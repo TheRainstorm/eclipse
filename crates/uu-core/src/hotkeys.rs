@@ -21,9 +21,10 @@ pub enum Action {
     NextComputer,
     Vsync,
     BossKey,
+    RemoteHdr,
 }
 impl Action {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::Stats,
         Self::Menu,
         Self::Mute,
@@ -40,12 +41,14 @@ impl Action {
         Self::NextComputer,
         Self::Vsync,
         Self::BossKey,
+        Self::RemoteHdr,
     ];
     pub fn label(self) -> &'static str {
         match self {
             Self::Stats => "HUD",
             Self::Vsync => uu_i18n::text("垂直同步"),
             Self::BossKey => uu_i18n::text("老板键：隐藏 / 恢复串流窗口"),
+            Self::RemoteHdr => uu_i18n::text("切换远端 Windows HDR"),
             Self::Menu => uu_i18n::text("悬浮菜单"),
             Self::Mute => uu_i18n::text("静音"),
             Self::Fullscreen => uu_i18n::text("全屏"),
@@ -62,7 +65,7 @@ impl Action {
         }
     }
     fn defaults(self) -> &'static [Chord] {
-        const DEFAULTS: [&[Chord]; 16] = [
+        const DEFAULTS: [&[Chord]; 17] = [
             &[Chord::ctrl_alt(0x53)],
             &[Chord::ctrl_alt(0x48)],
             &[Chord::ctrl_alt(0x4d)],
@@ -79,6 +82,7 @@ impl Action {
             &[Chord::ctrl_alt(0x28)],
             &[Chord::ctrl_alt(0x56)],
             &[Chord::ctrl_alt(0x42)],
+            &[Chord::ctrl_alt(0x52)],
         ];
         DEFAULTS[self as usize]
     }
@@ -298,6 +302,19 @@ impl Bindings {
 mod tests {
     use super::*;
     #[test]
+    fn remote_hdr_inherits_r_and_preserves_explicit_bindings() {
+        let bindings = Bindings::default();
+        let hdr = Chord::ctrl_alt(0x52);
+        let menu = Chord::ctrl_alt(0x48);
+        assert_eq!(bindings.find(hdr.key, hdr.modifiers, false, true, false), Some(Action::RemoteHdr));
+        assert_eq!(bindings.find(menu.key, menu.modifiers, false, true, false), Some(Action::Menu));
+        assert_eq!(bindings.find(hdr.key, hdr.modifiers, true, true, false), None);
+        assert_eq!(bindings.find(hdr.key, hdr.modifiers, false, false, false), None);
+        let saved: Bindings = serde_json::from_str(r#"{"menu":[{"key":82,"modifiers":{"ctrl":true,"alt":true}}]}"#).unwrap();
+        assert_eq!(saved.find(hdr.key, hdr.modifiers, false, true, false), Some(Action::Menu));
+        assert!(saved.chords(Action::RemoteHdr).is_empty());
+    }
+    #[test]
     fn boss_key_is_local_in_launcher_stream_and_nested_mode_and_preserves_existing_bindings() {
         let bindings=Bindings::default();let modifiers=Chord::ctrl_alt(0).modifiers;
         for streaming in [false,true] {for nested in [false,true] {
@@ -386,7 +403,7 @@ mod tests {
     #[test]
     fn all_defaults_use_ctrl_alt_and_saved_overrides_remain_exact() {
         let b:Bindings=serde_json::from_str("{}").unwrap();
-        for (action,keys) in Action::ALL.into_iter().zip([&[0x53][..],&[0x48],&[0x4d],&[0x46,0x58],&[0x51],&[0x5a],&[0x50],&[0x43],&[0x7b],&[0x44],&[0x25],&[0x27],&[0x26],&[0x28],&[0x56],&[0x42]]) {
+        for (action,keys) in Action::ALL.into_iter().zip([&[0x53][..],&[0x48],&[0x4d],&[0x46,0x58],&[0x51],&[0x5a],&[0x50],&[0x43],&[0x7b],&[0x44],&[0x25],&[0x27],&[0x26],&[0x28],&[0x56],&[0x42],&[0x52]]) {
             assert_eq!(b.chords(action),keys.iter().map(|key|Chord::ctrl_alt(*key)).collect::<Vec<_>>());
             for key in keys {
                 assert_eq!(b.find(*key,Chord::ctrl_alt(0).modifiers,false,true,false),Some(action));

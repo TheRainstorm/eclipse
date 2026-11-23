@@ -68,6 +68,33 @@ pub(super) fn fallback_message(fallback:uu_core::native_quality::Fallback)->Stri
     uu_i18n::format!("优先设置暂不可用，已自动使用 {} / {}",codec,fallback.applied_rate.label())
 }
 impl App {
+    pub(super) fn change_remote_hdr(&mut self, enabled: Option<bool>) {
+        use super::ui_feedback::{Kind, Scope};
+        let result = self.controller.as_ref()
+            .filter(|_| self.displays.ready() && !self.controller.closing())
+            .ok_or_else(|| uu_i18n::text("当前远端显示器已不可用"))
+            .and_then(|handle| handle.stats.remote_hdr.change(enabled));
+        match result {
+            Ok(()) => self.native_ui.feedback.report(Scope::Stream, Kind::Progress, uu_i18n::text("正在等待远端 HDR 确认")),
+            Err(error) => self.native_ui.feedback.error(Scope::Stream, error),
+        }
+    }
+
+    pub(super) fn poll_remote_hdr(&mut self) {
+        use super::ui_feedback::{Kind, Scope};
+        let Some(result) = self.controller.as_ref().and_then(|handle| handle.stats.remote_hdr.take_result()) else { return; };
+        match result {
+            Ok(color) if color.enabled && !color.active => self.native_ui.feedback.report(
+                Scope::Stream, Kind::Info, uu_i18n::text("远端 HDR 已启用，Windows 尚未激活 HDR 输出")),
+            Ok(color) => self.native_ui.feedback.success(Scope::Stream, if color.enabled {
+                uu_i18n::text("已开启远端 HDR")
+            } else {
+                uu_i18n::text("已关闭远端 HDR")
+            }),
+            Err(error) => self.native_ui.feedback.error(Scope::Stream, error),
+        }
+    }
+
     pub(super) fn stream_color(&self, ctx: &egui::Context) -> StreamColor {
         let Some(controller) = self.controller.as_ref() else { return StreamColor::Waiting };
         let hdr = controller.stats.native_hdr_response.lock().unwrap().is_some();

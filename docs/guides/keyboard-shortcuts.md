@@ -8,6 +8,7 @@
 |---|---|
 | HUD | Ctrl+Alt+S |
 | 悬浮菜单 | Ctrl+Alt+H |
+| 切换远端 Windows HDR | Ctrl+Alt+R |
 | 静音 | Ctrl+Alt+M |
 | 垂直同步 | Ctrl+Alt+V |
 | 全屏 | Ctrl+Alt+F 或 Ctrl+Alt+X |
@@ -20,6 +21,8 @@
 | 隐藏 / 恢复所有 Eclipse 窗口 | Ctrl+Alt+B |
 | 上一个 / 下一个远端屏幕 | Ctrl+Alt+Left / Right |
 | 上一台 / 下一台串流电脑 | Ctrl+Alt+Up / Down |
+
+串流菜单的“画面 → 远端 Windows HDR”与 Ctrl+Alt+R 都控制当前远端显示器的系统 HDR 开关。功能由支持该开关的 Windows 主机提供，修改需要当前会话的键盘权限。Windows 切换输出模式时，串流可能短暂重新准备画面。
 
 Ctrl+Alt+D 在 Windows 注册为进程级全局热键：隐藏全部串流窗口后仍可恢复，连接、HUD 历史与窗口几何保留；该命令在嵌套透传模式下仍由本机处理。全局热键注册失败时客户端拒绝隐藏窗口并提示占用原因，避免无法恢复。
 

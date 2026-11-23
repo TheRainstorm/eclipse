@@ -154,8 +154,8 @@ mod tests {
     }
 
     #[test]
-    fn mute_and_menu_are_distinct_and_toggle_only_on_first_press() {
-        for (key, action) in [(Key::M, Action::Mute), (Key::H, Action::Menu)] {
+    fn mute_menu_and_remote_hdr_are_distinct_and_toggle_only_on_first_press() {
+        for (key, action) in [(Key::M, Action::Mute), (Key::H, Action::Menu), (Key::R, Action::RemoteHdr)] {
             let mut keys = Shortcuts::default();
             assert_eq!(keys.key(key, true, false, CHORD, true, false), KeyAction::Trigger(action));
             assert_eq!(keys.key(key, true, true, Modifiers::NONE, true, false), KeyAction::Consumed);

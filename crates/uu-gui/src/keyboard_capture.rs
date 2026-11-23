@@ -374,7 +374,7 @@ mod tests {
     #[test]
     fn client_commands_are_local_without_remote_control_or_system_capture() {
         for (vk,action) in [(0x46,Action::Fullscreen),(0x58,Action::Fullscreen),(0x51,Action::Exit),
-            (0x53,Action::Stats),(0x4d,Action::Mute),(0x48,Action::Menu),(0x5a,Action::Capture),(0x50,Action::MouseMode),(0x43,Action::CursorMode),(0x56,Action::Vsync)] {
+            (0x53,Action::Stats),(0x4d,Action::Mute),(0x48,Action::Menu),(0x52,Action::RemoteHdr),(0x5a,Action::Capture),(0x50,Action::MouseMode),(0x43,Action::CursorMode),(0x56,Action::Vsync)] {
             let mut keys=Keys::new();
             assert_eq!(keys.event_with_shortcuts(vk,true,false,true,false,true,false),Decision::Shortcut(action));
             assert_eq!(keys.event_with_shortcuts(vk,true,false,false,false,false,false),Decision::Consume);
@@ -461,8 +461,8 @@ mod tests {
         assert_eq!(keys.event(0x51,true,true,shortcut_chord(true,true,false),false),Decision::Shortcut(Action::Exit));
     }
     #[test]
-    fn captured_mute_and_menu_chords_own_repeats_and_release_after_focus_loss() {
-        for (vk, action) in [(0x4d, Action::Mute), (0x48, Action::Menu)] {
+    fn captured_mute_and_hdr_chords_own_repeats_and_release_after_focus_loss() {
+        for (vk, action) in [(0x4d, Action::Mute), (0x48, Action::Menu), (0x52, Action::RemoteHdr)] {
             let mut keys = Keys::new();
             assert_eq!(keys.event(vk, true, true, true, false), Decision::Shortcut(action));
             assert_eq!(keys.event(vk, true, true, false, false), Decision::Consume);

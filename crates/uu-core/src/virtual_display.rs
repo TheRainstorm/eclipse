@@ -44,6 +44,8 @@ mod edid;
 mod provision_policy;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub(crate) use windows::display_hdr;
 
 pub const INSTALL_URL: &str = "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases";
 

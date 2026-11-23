@@ -587,6 +587,60 @@ fn target_name(path: &DISPLAYCONFIG_PATH_INFO) -> Result<DISPLAYCONFIG_TARGET_DE
     get_info(&mut name)?;
     Ok(name)
 }
+
+fn active_monitor(interface: &str) -> Result<DISPLAYCONFIG_PATH_INFO> {
+    let mut found = None;
+    for path in query(QDC_ONLY_ACTIVE_PATHS)?.paths {
+        if path.targetInfo.targetAvailable == 0 { continue; }
+        let name = target_name(&path)?;
+        if text(&name.monitorDevicePath).eq_ignore_ascii_case(interface) {
+            if found.replace(path).is_some() {
+                return Err(Error::Platform(uu_i18n::text("无法唯一识别当前远端显示器").into()));
+            }
+        }
+    }
+    found.ok_or_else(|| Error::Platform(uu_i18n::text("当前远端显示器已不可用").into()))
+}
+
+pub(crate) fn display_hdr(
+    capture: impl FnOnce() -> Result<(String, bool)> + Send + 'static,
+    operation: crate::native_displays::hdr::Operation,
+) -> Result<crate::native_displays::hdr::Color> {
+    worker(move || {
+        let (interface, writable) = capture()?;
+        let path = active_monitor(&interface)?;
+        let mut color = color_api::read(&path)?;
+        if let Some(enabled) = operation.target(color.hdr_user_enabled) {
+            if !writable {
+                return Err(Error::Platform(uu_i18n::text("当前会话无权更改远端 HDR").into()));
+            }
+            if enabled != color.hdr_user_enabled {
+                color_api::set(&path, enabled)?;
+                // The graphics driver can temporarily republish the target while
+                // applying output color. Confirm against the same monitor path.
+                let deadline = std::time::Instant::now() + Duration::from_millis(750);
+                loop {
+                    if let Ok(current) = active_monitor(&interface).and_then(|path| color_api::read(&path)) {
+                        color = current;
+                        if color.hdr_user_enabled == enabled && color.hdr_active == enabled { break; }
+                    }
+                    if std::time::Instant::now() >= deadline { break; }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                if color.hdr_user_enabled != enabled {
+                    return Err(Error::Platform(uu_i18n::text("远端 HDR 状态尚未确认").into()));
+                }
+            }
+        }
+        Ok(crate::native_displays::hdr::Color {
+            supported: color.hdr_supported,
+            enabled: color.hdr_user_enabled,
+            active: color.hdr_active,
+            writable,
+        })
+    })?
+}
+
 fn target_key(path: &DISPLAYCONFIG_PATH_INFO) -> Result<(TargetKey, String)> {
     let name = target_name(path)?;
     let monitor_path = text(&name.monitorDevicePath).to_ascii_lowercase();

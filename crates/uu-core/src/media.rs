@@ -81,6 +81,7 @@ pub struct MediaStats {
     pub native_frame_trace: std::sync::Mutex<Option<crate::frame_trace::Report>>,
     pub(crate) native_frame_trace_received: std::sync::Mutex<Option<(u64,std::time::Instant)>>,
     pub control_open: AtomicU32,
+    pub remote_hdr: crate::native_displays::hdr::Client,
     /// Snapshot of the user's connection policy: 0 preserve, 1 exclusive UU.
     pub display_mode: AtomicU32,
     pub display_responses: std::sync::Mutex<std::collections::VecDeque<(u64,u32,i32)>>,

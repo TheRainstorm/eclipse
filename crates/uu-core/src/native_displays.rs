@@ -29,6 +29,7 @@ fn sort_monitors(monitors: &mut [CaptureMonitor]) {
         }
     });
 }
+pub mod hdr;
 mod names;
 const INITIAL_REQUEST:&str="x-eclipse-initial-display-client";
 const INITIAL_REPLY:&str="x-eclipse-initial-display-host";

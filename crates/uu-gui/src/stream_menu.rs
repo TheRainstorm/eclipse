@@ -566,6 +566,33 @@ impl super::App {
         ui.memory_mut(|m| m.close_popup());
     }
 
+    fn remote_hdr_menu(&mut self, ui: &mut egui::Ui) {
+        let Some(handle) = self.controller.as_ref() else { return; };
+        let ready = self.displays.ready() && !self.controller.closing();
+        let hdr = &handle.stats.remote_hdr;
+        if ready { hdr.refresh(); }
+        let state = hdr.snapshot();
+        let writable = state.color.is_some_and(|color| color.supported && color.writable);
+        let enabled = state.color.is_some_and(|color| color.enabled);
+        let hint = if !state.available {
+            uu_i18n::text("当前连接未提供远端 HDR 控制")
+        } else if let Some(error) = state.query_error.as_deref() {
+            error
+        } else if state.color.is_some_and(|color| !color.supported) {
+            uu_i18n::text("Windows 未报告当前显示器支持 HDR")
+        } else if state.color.is_some_and(|color| !color.writable) {
+            uu_i18n::text("当前会话无权更改远端 HDR")
+        } else {
+            uu_i18n::text("更改远端当前显示器的 Windows HDR 设置，可能短暂重新准备画面")
+        };
+        let shortcut = self.preferences.hotkeys.label(uu_core::hotkeys::Action::RemoteHdr);
+        if ui.add_enabled_ui(ready && writable && !state.busy, |ui| {
+            menu_toggle(ui, uu_i18n::text("远端 Windows HDR"), enabled, &shortcut)
+        }).inner.on_disabled_hover_text(hint).on_hover_text(hint).clicked() {
+            self.change_remote_hdr(Some(!enabled));
+        }
+    }
+
     fn picture_menu(&mut self, ui: &mut egui::Ui) {
         let managed=self.server_managed_media();
         if self.uses_engine_controls() {
@@ -576,6 +603,7 @@ impl super::App {
                     self.preferences.hdr=!self.preferences.hdr;self.persist_preferences();self.send_capture_settings();
                 }
             });
+            self.remote_hdr_menu(ui);
             separator(ui);
         }
         if managed {ui.label(uu_i18n::text("画质由被控端服务面板控制"));}

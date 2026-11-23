@@ -3,6 +3,7 @@
 use crate::{
     capabilities::Capability,
     media::MediaStats,
+    native_displays::hdr,
     native_input::{InputCommand, NativeInputReceiver, NextInput},
 };
 use anyhow::{ensure, Context, Result};
@@ -52,6 +53,9 @@ enum Packet {
     ApplyDisplay { request:u64 },
     DisplaySelected { request:u64, accepted:bool, restart:bool },
     DisplayModeChanged,
+    DisplayHdrSupported,
+    DisplayHdrRequest { command: hdr::Command },
+    DisplayHdrResponse { reply: hdr::Reply },
     Ping { sequence: u64 },
     Pong { sequence: u64 },
     RequestInput { enabled: bool },
@@ -481,6 +485,8 @@ pub(crate) struct HostControl {
     admin_busy:AtomicBool,
     displays:Mutex<Option<Arc<crate::native_displays::Host>>>,
     capture_monitor: std::sync::OnceLock<String>,
+    #[cfg(windows)]
+    hdr_operation: tokio::sync::Mutex<()>,
     pending_display:Mutex<Option<u64>>,
     control_channel: Mutex<std::sync::Weak<RTCDataChannel>>,
     stopped:AtomicBool,
@@ -693,6 +699,8 @@ impl HostControl {
             session:Mutex::new(None),server_managed:AtomicBool::new(false),admin_busy:AtomicBool::new(false),
             displays:Mutex::new(None),
             capture_monitor: Default::default(),
+            #[cfg(windows)]
+            hdr_operation: Default::default(),
             pending_display:Mutex::new(None),
             control_channel: Mutex::default(),
             stopped:AtomicBool::new(false),
@@ -725,8 +733,41 @@ impl HostControl {
         }
         self.capture_monitor.get().map(String::as_str)
     }
+    #[cfg(windows)]
+    fn hdr_capture_monitor(&self) -> Option<&str> {
+        if self.session.lock().unwrap().as_ref()?.session_id.is_none() { return None; }
+        self.stable_capture_monitor()
+    }
+    #[cfg(windows)]
+    async fn display_hdr(self: Arc<Self>, channel: Arc<RTCDataChannel>, command: hdr::Command) {
+        let Ok(_operation) = self.hdr_operation.try_lock() else {
+            let reply = hdr::Reply { id: command.id, result: Err(uu_i18n::text("正在等待远端 HDR 确认").into()) };
+            let _ = send(&channel, Packet::DisplayHdrResponse { reply }).await;
+            return;
+        };
+        let host = self.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            crate::virtual_display::display_hdr(move || {
+                let monitor = host.hdr_capture_monitor().ok_or_else(|| crate::virtual_display::Error::Platform(
+                    uu_i18n::text("当前远端显示器已不可用").into()))?;
+                Ok((monitor.to_owned(), host.keyboard_allowed() && !host.server_managed()))
+            }, command.operation)
+        }).await.map_err(|error| error.to_string()).and_then(|result| {
+            result.map_err(|error| match error {
+                crate::virtual_display::Error::Platform(message) => message,
+                other => other.to_string(),
+            })
+        });
+        // Reply before the mode-renewal notice can retire this channel.
+        if !self.stopped.load(Ordering::Acquire) {
+            let reply = hdr::Reply { id: command.id, result: result.map_err(|error| error.chars().take(512).collect()) };
+            let _ = send(&channel, Packet::DisplayHdrResponse { reply }).await;
+        }
+    }
     pub fn set_displays(&self,displays:Option<Arc<crate::native_displays::Host>>){*self.displays.lock().unwrap()=displays;}
     pub async fn request_mode_renewal(&self, displays: &crate::native_displays::Host) -> Result<()> {
+        #[cfg(windows)]
+        let _hdr = self.hdr_operation.lock().await;
         let channel = {
             let mut pending = self.pending_display.lock().unwrap();
             // An accepted display selection uses the same confirmation. It
@@ -818,6 +859,10 @@ impl HostControl {
                             if opened.desktop_status().is_some() {
                                 let _ = send(&channel, Packet::DesktopExitLockSupported).await;
                             }
+                            #[cfg(windows)]
+                            if opened.hdr_capture_monitor().is_some() {
+                                let _ = send(&channel, Packet::DisplayHdrSupported).await;
+                            }
                         }
                     })
                 }));
@@ -834,6 +879,10 @@ impl HostControl {
                         if host.stopped.load(Ordering::Acquire){return;}
                         match packet {
                             Some(Packet::LockDesktop{request})=>{tokio::spawn(host.clone().lock_desktop(channel.clone(),request));},
+                            #[cfg(windows)]
+                            Some(Packet::DisplayHdrRequest { command }) => {
+                                tokio::spawn(host.clone().display_hdr(channel.clone(), command));
+                            },
                             Some(ending @ (Packet::SessionEnding | Packet::SessionEndingWithLock { .. })) => {
                                 let exit_lock = match ending {
                                     Packet::SessionEndingWithLock { lock } => Some(lock),
@@ -991,6 +1040,7 @@ impl HostControl {
 
 pub(crate) struct ViewerControl {
     desktop:mpsc::Receiver<crate::host_lock::Command>,
+    hdr: mpsc::Receiver<hdr::Command>,
     admin:mpsc::Receiver<crate::host_admin::Command>,
     gamepads:Option<crate::native_gamepad::Viewer>,
     media_epoch:u64,
@@ -1011,6 +1061,7 @@ impl ViewerControl {
         let media_epoch=stats.native_media_epoch.load(Ordering::Acquire);
         let admin=stats.host_admin.attach();
         let desktop=stats.desktop_lock.attach(&channel);
+        let hdr = stats.remote_hdr.attach();
         *stats.native_quality_applied.lock().unwrap()=None;
         stats.control_open.store(0,Ordering::Release);
         stats.server_managed.store(false,Ordering::Release);
@@ -1043,6 +1094,7 @@ impl ViewerControl {
             closed.control_open.store(0, Ordering::Release);
             closed.host_admin.disconnect();
             closed.desktop_lock.retire();
+            closed.remote_hdr.retire();
             closed.capabilities.enable(Capability::Input, false);
             closed
                 .native_input_available
@@ -1061,6 +1113,8 @@ impl ViewerControl {
                 Some(Packet::DesktopStatus{status})=>incoming.desktop_lock.status_received(status),
                 Some(Packet::DesktopExitLockSupported)=>incoming.desktop_lock.exit_lock_advertised(),
                 Some(Packet::DesktopLocked{request,error})=>incoming.desktop_lock.locked(request,error),
+                Some(Packet::DisplayHdrSupported) => incoming.remote_hdr.advertise(),
+                Some(Packet::DisplayHdrResponse { reply }) => incoming.remote_hdr.receive(reply),
                 Some(Packet::SessionEndingAck)=>incoming.desktop_lock.ended(),
                 Some(Packet::QualityApplied{applied})=>{
                     let mut previous=incoming.native_quality_applied.lock().unwrap();
@@ -1139,6 +1193,7 @@ impl ViewerControl {
         }));
         Self {
             desktop,
+            hdr,
             admin,
             gamepads:None,
             media_epoch,
@@ -1215,6 +1270,11 @@ impl ViewerControl {
                 Some(command)=self.admin.recv()=>{
                     send(&self.channel,Packet::AdminRequest{request:command.id,command:command.request}).await?;
                 },
+                Some(command)=self.hdr.recv()=>{
+                    if let Err(error)=send(&self.channel,Packet::DisplayHdrRequest { command }).await {
+                        self.stats.remote_hdr.receive(hdr::Reply { id: command.id, result: Err(error.to_string()) });
+                    }
+                },
                 action=async{match self.input.as_mut(){Some(input)=>input.next().await,None=>std::future::pending().await}}=>{
                     match action {
                         NextInput::Quality(request,settings)=>send(&self.channel,Packet::Quality{request,settings}).await?,
@@ -1251,6 +1311,7 @@ impl ViewerControl {
 impl Drop for ViewerControl {
     fn drop(&mut self) {
         if self.stats.native_media_epoch.load(Ordering::Acquire)!=self.media_epoch{return;}
+        self.stats.remote_hdr.retire();
         self.stats.capabilities.enable(Capability::Input, false);
         self.stats
             .native_input_available
