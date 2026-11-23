@@ -256,6 +256,7 @@ pub struct DxgiCapture {
     overlap:bool,
     encode_device:Option<uu_media::encoder::InputDevice>,
     hdr: Option<uu_media::hdr::Metadata>,
+    display_hdr_active: bool,
     allow_hdr:bool,
     adapter_vendor: u16,
     duplication: Option<IDXGIOutputDuplication>,
@@ -317,7 +318,8 @@ impl DxgiCapture {
         }
         let adapter_vendor =
             unsafe { selected.adapter.GetDesc1().map_err(backend)? }.VendorId as u16;
-        let hdr=if allow_hdr && selected.rotation==Rotation::None {output_hdr(&selected.output)}else{None};
+        let hdr_output = unrotated_hdr_output(&selected);
+        let hdr = if allow_hdr { hdr_output.as_ref().and_then(output_hdr_metadata) } else { None };
         let duplication=duplicate(&selected.output,&device,hdr.is_some()).map_err(|e| {
             if e.code()==windows::Win32::Foundation::E_ACCESSDENIED {backend("当前桌面拒绝采集；锁屏和 UAC 安全桌面需要 Windows 后台服务以 LocalSystem 运行")}
             else{backend(format!("{} for {}: {e}", if hdr.is_some(){"DuplicateOutput1 HDR"}else{"DuplicateOutput SDR"}, selected.monitor.name))}
@@ -350,6 +352,7 @@ impl DxgiCapture {
             overlap:false,
             encode_device:None,
             hdr,
+            display_hdr_active: hdr_output.is_some(),
             allow_hdr:allow_hdr && selected.rotation==Rotation::None,
             adapter_vendor,
             duplication: Some(duplication),
@@ -412,7 +415,8 @@ impl DxgiCapture {
         self.retry_at = Instant::now() + Duration::from_millis(100);
         let selected = self.current_output()?;
         let hdr = self.hdr.is_some();
-        if self.allow_hdr && hdr != output_hdr(&selected.output).is_some() {
+        self.display_hdr_active = unrotated_hdr_output(&selected).is_some();
+        if self.allow_hdr && hdr != self.display_hdr_active {
             // The stream format is fixed for this media generation. Reuse the
             // display-mode renewal to negotiate HDR again after a desktop switch.
             return Err(CaptureError::DisplayModeChanged);
@@ -696,6 +700,7 @@ impl Capture for DxgiCapture {
         self.source_frames.snapshot(qpc_now())
     }
     fn hdr_metadata(&self)->Option<uu_media::hdr::Metadata>{self.hdr}
+    fn display_hdr_active(&self) -> bool { self.display_hdr_active }
     fn encoder_input_device(&self)->Option<uu_media::encoder::InputDevice> {
         self.encode_device.clone().or_else(||uu_media::encoder::InputDevice::from_d3d11(self.device.clone()).ok())
     }
@@ -904,15 +909,17 @@ mod tests {
     }
 }
 
-fn output_hdr(output:&IDXGIOutput)->Option<uu_media::hdr::Metadata> {
-    let desc=unsafe{output.cast::<IDXGIOutput6>().ok()?.GetDesc1().ok()?};
-    if desc.ColorSpace!=DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {return None;}
-    let metadata=uu_media::hdr::Metadata {
+fn unrotated_hdr_output(output: &Output) -> Option<DXGI_OUTPUT_DESC1> {
+    if output.rotation != Rotation::None { return None; }
+    let desc = unsafe { output.output.cast::<IDXGIOutput6>().ok()?.GetDesc1().ok()? };
+    (desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020).then_some(desc)
+}
+fn output_hdr_metadata(desc: &DXGI_OUTPUT_DESC1) -> Option<uu_media::hdr::Metadata> {
+    let metadata = uu_media::hdr::Metadata {
         primaries:[desc.RedPrimary,desc.GreenPrimary,desc.BluePrimary],white:desc.WhitePoint,
         min_nits:desc.MinLuminance,max_nits:desc.MaxLuminance,max_full_frame_nits:desc.MaxFullFrameLuminance,
         sdr_white_nits:uu_media::hdr::desktop_sdr_white(&desc.DeviceName),
-    };
-    let metadata=metadata.with_display_defaults();
+    }.with_display_defaults();
     metadata.valid().then_some(metadata)
 }
 fn duplicate(output:&IDXGIOutput,device:&ID3D11Device,hdr:bool)->windows::core::Result<IDXGIOutputDuplication> {

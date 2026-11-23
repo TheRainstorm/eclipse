@@ -68,6 +68,8 @@ pub trait Capture: Send {
     fn frame_timing(&self) -> Option<FrameTiming> { None }
     /// Actual HDR source metadata, never inferred from bit depth alone.
     fn hdr_metadata(&self)->Option<uu_media::hdr::Metadata>{None}
+    /// Whether the selected output is in a mode eligible for HDR capture.
+    fn display_hdr_active(&self) -> bool { self.hdr_metadata().is_some() }
     /// The source owns delivery cadence at `set_frame_rate` and each read
     /// consumes one delivery. Callers must encode a returned image immediately
     /// rather than adding another output timer. An idle source may deliver an

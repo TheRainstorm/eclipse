@@ -45,6 +45,7 @@ impl Key { fn new(source: &CaptureSource) -> Self { Self { source: SourceKey::fr
 struct Metadata {
     resolution: (u32, u32),
     hdr: Option<HdrMetadata>,
+    display_hdr_active: bool,
     cursor: Option<uu_capture::cursor::Stream>,
     mapping: Option<DesktopMapping>,
     input_device: Option<InputDevice>,
@@ -219,6 +220,13 @@ impl Owner {
         subscribers.remove(&id);
         subscribers.is_empty()
     }
+    fn capturing_sdr_on_hdr_output(&self) -> bool {
+        if self.ready.lock().unwrap().phase != ReadyPhase::Running {
+            return false;
+        }
+        let metadata = self.metadata.lock().unwrap();
+        metadata.display_hdr_active && metadata.hdr.is_none()
+    }
     fn target_fps(&self) -> u32 {
         self.subscribers.lock().unwrap().values().map(|subscriber| subscriber.fps.load(Ordering::Acquire)).max().unwrap_or(1).clamp(1, 240)
     }
@@ -392,6 +400,7 @@ fn run_capture(owner: Weak<Owner>, mut capture: Box<dyn Capture>, configured_fps
         let mut metadata = initial.metadata.lock().unwrap();
         metadata.resolution = capture.resolution();
         metadata.hdr = capture.hdr_metadata();
+        metadata.display_hdr_active = capture.display_hdr_active();
         metadata.cursor = capture.cursor();
         metadata.mapping = capture.desktop_mapping();
         metadata.input_device = capture.encoder_input_device();
@@ -469,6 +478,7 @@ fn run_capture(owner: Weak<Owner>, mut capture: Box<dyn Capture>, configured_fps
             let mut metadata = owner.metadata.lock().unwrap();
             metadata.resolution = capture.resolution();
             metadata.hdr = capture.hdr_metadata();
+            metadata.display_hdr_active = capture.display_hdr_active();
         }
         owner.publish(&captured.frame, captured.source, captured.timing, configured_fps);
         next = following;
@@ -503,6 +513,23 @@ impl SharedCapture {
         let key = Key::new(source);
         let (owner, subscriber) = {
             let mut pool = pool().lock().unwrap();
+            if options.hdr {
+                // A reconnect can reach capture preparation while the host
+                // is still retiring the previous SDR encoder. Wait without
+                // extending that capture's lifetime by subscribing to it.
+                let (owners, waited) = CAPTURE_RELEASED.wait_timeout_while(
+                    pool, Duration::from_millis(1500), |owners| {
+                        owners.get(&key).is_some_and(|owner| owner.capturing_sdr_on_hdr_output())
+                    },
+                ).unwrap();
+                pool = owners;
+                if waited.timed_out() {
+                    tracing::info!(?source, "existing viewers still use SDR capture; keeping the shared source");
+                }
+                if options.cancelled.load(Ordering::Acquire) {
+                    return Err(CaptureError::Suspended("capture preparation cancelled".into()));
+                }
+            }
             let reusable = pool.get(&key).filter(|owner| {
                 !matches!(owner.ready.lock().unwrap().error.as_ref(), Some(CaptureError::DisplayModeChanged))
             });
@@ -528,13 +555,7 @@ impl SharedCapture {
             (owner, subscriber)
         };
         if let Err(error) = owner.wait_ready() {
-            let mut pool = pool().lock().unwrap();
-            let empty = owner.remove(subscriber.id);
-            if empty && pool.get(&key).is_some_and(|current| Arc::ptr_eq(current, &owner)) {
-                pool.remove(&key);
-            }
-            drop(pool);
-            if empty { owner.stop_and_join(); }
+            release(&owner, subscriber.id);
             return Err(error);
         }
         Ok(Box::new(Self { owner, subscriber, last_frame_info: None, last_frame_timing: None }))
@@ -580,13 +601,19 @@ impl Capture for SharedCapture {
 }
 impl Drop for SharedCapture {
     fn drop(&mut self) {
-        let mut pool = pool().lock().unwrap_or_else(|error| error.into_inner());
-        let empty = self.owner.remove(self.subscriber.id);
-        if empty {
-            if pool.get(&self.owner.key).is_some_and(|current| Arc::ptr_eq(current, &self.owner)) {
-                pool.remove(&self.owner.key);
-            }
-            self.owner.stop_and_join();
+        release(&self.owner, self.subscriber.id);
+    }
+}
+
+static CAPTURE_RELEASED: Condvar = Condvar::new();
+
+fn release(owner: &Arc<Owner>, subscriber: u64) {
+    let mut pool = pool().lock().unwrap_or_else(|error| error.into_inner());
+    if owner.remove(subscriber) {
+        owner.stop_and_join();
+        if pool.get(&owner.key).is_some_and(|current| Arc::ptr_eq(current, owner)) {
+            pool.remove(&owner.key);
+            CAPTURE_RELEASED.notify_all();
         }
     }
 }
@@ -1034,6 +1061,34 @@ mod tests {
         assert_ne!(next.pts, b.pts, "remaining viewer must continue receiving frames");
         drop(second);
         assert!(pool().lock().unwrap().is_empty(), "last viewer must release the shared owner");
+    }
+
+    #[test]
+    fn hdr_reconnect_waits_for_previous_sdr_capture_to_release_the_output() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let source = CaptureSource::Synthetic { width: 96, height: 64, fps: 120 };
+        let key = Key::new(&source);
+        let previous = SharedCapture::acquire(&source, options(120)).unwrap();
+        let old = pool().lock().unwrap().get(&key).unwrap().clone();
+        old.metadata.lock().unwrap().display_hdr_active = true;
+
+        let (started, start) = std::sync::mpsc::channel();
+        let (ready, result) = std::sync::mpsc::channel();
+        let next = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            let capture = SharedCapture::acquire(&source, OpenOptions { hdr: true, ..options(120) });
+            ready.send(capture).unwrap();
+        });
+        start.recv().unwrap();
+        assert!(matches!(result.recv_timeout(Duration::from_millis(50)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
+        drop(previous);
+        let mut next_capture = result.recv_timeout(Duration::from_secs(1)).unwrap().unwrap();
+        next.join().unwrap();
+
+        let current = pool().lock().unwrap().get(&key).unwrap().clone();
+        assert!(!Arc::ptr_eq(&old, &current));
+        assert!(current.first_options.hdr);
+        assert!(next_capture.next_frame().is_ok());
     }
 
     #[test]
