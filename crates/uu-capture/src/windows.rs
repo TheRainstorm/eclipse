@@ -242,6 +242,7 @@ pub struct DxgiCapture {
     mapping:crate::DesktopMapping,
     rotation: Rotation,
     last: Option<RawFrame>,
+    initial_hdr: Option<RawFrame>,
     cpu_fallback: bool,
     source_frames: crate::frame_info::SourceFrames,
     present_info: Option<crate::frame_info::SourceTime>,
@@ -327,7 +328,7 @@ impl DxgiCapture {
             std::env::var("ECLIPSE_CAPTURE_DIAGNOSTIC").ok().as_deref(),
         ).then(|| crate::capture_diagnostics::Recorder::new(qpc_now(), qpc_frequency,
             unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }, crate::capture_diagnostics::CAPACITY));
-        Ok(Self {
+        let mut capture = Self {
             diagnostics,
             cursor:Default::default(),
             source: selected.monitor,
@@ -335,6 +336,7 @@ impl DxgiCapture {
             mapping,
             rotation: selected.rotation,
             last: None,
+            initial_hdr: None,
             cpu_fallback: false,
             source_frames: Default::default(),
             present_info: None,
@@ -355,7 +357,11 @@ impl DxgiCapture {
             retry_at: Instant::now(),
             context,
             device,
-        })
+        };
+        if capture.hdr.is_some() {
+            capture.prepare_hdr()?;
+        }
+        Ok(capture)
     }
     fn timestamp(&self) -> Timestamp {
         Timestamp(self.started.elapsed().as_micros().min(u64::MAX as u128) as u64)
@@ -392,6 +398,7 @@ impl DxgiCapture {
         self.cursor.clear();
         if self.duplication.is_some() { self.source_frames.retire(); }
         self.last = None;
+        self.initial_hdr = None;
         self.staging = None;
         self.gdi_upload = None;
         self.capture_pool = None;
@@ -403,6 +410,16 @@ impl DxgiCapture {
             return Err(CaptureError::Suspended("等待桌面切换完成".into()));
         }
         self.retry_at = Instant::now() + Duration::from_millis(100);
+        let selected = self.current_output()?;
+        let hdr = self.hdr.is_some();
+        if self.allow_hdr && hdr != output_hdr(&selected.output).is_some() {
+            // The stream format is fixed for this media generation. Reuse the
+            // display-mode renewal to negotiate HDR again after a desktop switch.
+            return Err(CaptureError::DisplayModeChanged);
+        }
+        self.reopen(selected, hdr)
+    }
+    fn current_output(&self) -> Result<Output, CaptureError> {
         let mut matches=outputs().map_err(|e|CaptureError::Suspended(e.to_string()))?
             .into_iter().filter(|output|output_identity(output).is_ok_and(|identity|identity==self.identity));
         let selected=matches.next().ok_or_else(||CaptureError::Suspended("等待原显示输出身份恢复".into()))?;
@@ -414,20 +431,59 @@ impl DxgiCapture {
         if selected.monitor.width!=self.source.width || selected.monitor.height!=self.source.height || selected.rotation!=self.rotation {
             return Err(CaptureError::DisplayModeChanged);
         }
-        self.duplication = Some(unsafe {
-            let now_hdr=output_hdr(&selected.output);
-            if self.allow_hdr && self.hdr.is_some()!=now_hdr.is_some() {return Err(backend("显示器 HDR 状态已改变，请重新连接"));}
-            duplicate(&selected.output,&self.device,self.hdr.is_some()).map_err(|e| {
-                if self.recovery.retry(e.code(), true) {
-                    CaptureError::Suspended(format!("等待当前桌面 DuplicateOutput 恢复（{}）：{e}", self.source.name))
-                } else {
-                    backend(format!("DuplicateOutput while reopening {}: {e}", self.source.name))
-                }
-            })?
-        });
+        Ok(selected)
+    }
+    fn reopen(&mut self, selected: Output, hdr: bool) -> Result<(), CaptureError> {
+        self.duplication = Some(duplicate(&selected.output, &self.device, hdr).map_err(|error| {
+            if self.recovery.retry(error.code(), true) {
+                CaptureError::Suspended(format!("等待当前桌面 DuplicateOutput 恢复（{}）：{error}", self.source.name))
+            } else {
+                backend(format!("DuplicateOutput while reopening {}: {error}", self.source.name))
+            }
+        })?);
         self.source=selected.monitor;
         self.mapping.update(Some(crate::DesktopRect{x:self.source.x,y:self.source.y,width:self.source.width,height:self.source.height}));
         Ok(())
+    }
+    fn prepare_hdr(&mut self) -> Result<(), CaptureError> {
+        // The monitor may advertise HDR while its desktop has no image for
+        // Desktop Duplication, including an idle virtual display or lock screen.
+        // Negotiate HDR only after acquiring real scRGB pixels for this desktop.
+        self.gpu = true;
+        let deadline = Instant::now() + Duration::from_millis(250);
+        loop {
+            match self.acquire(None) {
+                Ok(Some(frame)) if frame.format == PixelFormat::ScRgb16 => {
+                    self.initial_hdr = Some(frame);
+                    self.gpu = false;
+                    return Ok(());
+                }
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < deadline => {}
+                Ok(None) => break,
+                Err(CaptureError::Suspended(_)) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+
+        let selected = self.current_output()?;
+        self.invalidate();
+        self.hdr = None;
+        self.gpu = false;
+        self.reopen(selected, false)?;
+        tracing::info!(source=%self.source.name, "HDR desktop yielded no scRGB startup frame; negotiated SDR capture");
+        Ok(())
+    }
+    fn remember_image(&mut self, frame: &RawFrame) {
+        self.source_frames.new_frame(self.present_info, self.accumulated_frames);
+        self.last = Some(frame.clone());
+    }
+    fn observe_delivery(&mut self, frame: &RawFrame, repeated: bool) {
+        if let Some(observer) = &mut self.diagnostics {
+            observer.returned(self.source_frames.snapshot(None), frame.pts.0, repeated);
+        }
     }
     fn acquire(&mut self, bounded_wait:Option<Duration>) -> Result<Option<RawFrame>, CaptureError> {
         // Includes desktop rebind/reopen and release on all exit paths; restore
@@ -629,11 +685,9 @@ impl Capture for DxgiCapture {
     fn wait_updated_frame(&mut self,wait:Duration)->Result<Option<RawFrame>,CaptureError> {
         if !self.overlap || !self.gpu{return Err(backend("overlap GPU capture was not enabled"));}
         if let Some(frame)=self.acquire(Some(wait))? {
-            self.source_frames.new_frame(self.present_info,self.accumulated_frames);
-            if let Some(observer) = &mut self.diagnostics {
-                observer.returned(self.source_frames.snapshot(None), frame.pts.0, false);
-            }
-            self.last=Some(frame.clone());Ok(Some(frame))
+            self.remember_image(&frame);
+            self.observe_delivery(&frame, false);
+            Ok(Some(frame))
         } else {Ok(None)}
     }
 
@@ -649,6 +703,16 @@ impl Capture for DxgiCapture {
         let enabled = enabled
             && self.rotation == Rotation::None
             && vendor.is_none_or(|v| v == self.adapter_vendor);
+        if let Some(frame) = self.initial_hdr.take() {
+            if enabled {
+                // Preparation can prove GPU pixels before an encoder is
+                // selected. Publish that image only after the caller opts in.
+                self.gpu = true;
+                self.remember_image(&frame);
+                return;
+            }
+            self.capture_pool = None;
+        }
         if self.gpu != enabled {
             if let Some(observer) = &mut self.diagnostics {
                 observer.retired(self.source_frames.snapshot(None), qpc_now(), "gpu_mode_cache_reset", false);
@@ -671,6 +735,9 @@ impl Capture for DxgiCapture {
         })
     }
     fn next_frame(&mut self) -> Result<RawFrame, CaptureError> {
+        if self.initial_hdr.take().is_some() {
+            self.capture_pool = None;
+        }
         let deadline = Instant::now() + Duration::from_millis(250);
         loop {
             if let Some(frame) = self.acquire(None)? {
@@ -678,11 +745,8 @@ impl Capture for DxgiCapture {
                     tracing::info!(source=%self.source.name,"DXGI image delivery resumed after CPU desktop capture");
                     self.cpu_fallback=false;
                 }
-                self.source_frames.new_frame(self.present_info, self.accumulated_frames);
-                self.last = Some(frame.clone());
-                if let Some(observer) = &mut self.diagnostics {
-                    observer.returned(self.source_frames.snapshot(None), frame.pts.0, false);
-                }
+                self.remember_image(&frame);
+                self.observe_delivery(&frame, false);
                 return Ok(frame);
             }
             if self.cpu_fallback {
@@ -692,9 +756,7 @@ impl Capture for DxgiCapture {
                 self.source_frames.repeated();
                 let mut frame = last.clone();
                 frame.pts = self.timestamp();
-                if let Some(observer) = &mut self.diagnostics {
-                    observer.returned(self.source_frames.snapshot(None), frame.pts.0, true);
-                }
+                self.observe_delivery(&frame, true);
                 return Ok(frame);
             }
             if Instant::now() >= deadline {
