@@ -346,7 +346,7 @@ impl HostUi {
     pub fn restart(&mut self,config:uu_core::Config,book:Book,trust:TrustStore,ctx:&egui::Context)->anyhow::Result<()> {
         book.sharing.validate()?;
         let preferences=uu_core::plugins::Preferences::load(&config).unwrap_or_default();
-        anyhow::ensure!(book.sharing.ip_enabled || !uu_core::plugins::registry().host_services(&preferences,&book.sharing.plugin_services).is_empty() || book.services.iter().any(|s|s.host_enabled),"{}", uu_i18n::format!("请先启用至少一个连接入口"));
+        anyhow::ensure!(book.sharing.ip_enabled || !book.sharing.community_nodes.is_empty() || !uu_core::plugins::registry().host_services(&preferences,&book.sharing.plugin_services).is_empty() || book.services.iter().any(|s|s.host_enabled),"{}", uu_i18n::format!("请先启用至少一个连接入口"));
         if !self.running() {return self.start(config,book,trust,ctx);}
         anyhow::ensure!(!self.stopping,"{}", uu_i18n::format!("服务正在停止，请稍后重试"));
         self.stop();
@@ -426,6 +426,18 @@ impl HostUi {
     }
     pub fn pairing_open(&self) -> bool {
         self.access.as_ref().is_some_and(|a| a.pairing.is_open())
+    }
+    pub fn community_ready(&self) -> bool {
+        !self.stopping && self.endpoints.iter().any(|endpoint| {
+            matches!(endpoint.identity, uu_core::host_runtime::EndpointIdentity::Community)
+                && matches!(*endpoint.state.borrow(), EndpointStatus::Ready)
+        })
+    }
+    pub fn community_contact(&self) -> anyhow::Result<String> {
+        anyhow::ensure!(self.community_ready(), "{}", uu_i18n::text("社区节点尚未上线"));
+        let access = self.access.as_ref().ok_or_else(|| anyhow::anyhow!("本机共享未运行"))?;
+        let active = self.active_sharing.as_ref().ok_or_else(|| anyhow::anyhow!("服务配置不可用"))?;
+        access.begin_community_pairing(&active.community_nodes)
     }
     pub fn allow_pairing(&mut self) {
         if let Some(access) = &self.access {

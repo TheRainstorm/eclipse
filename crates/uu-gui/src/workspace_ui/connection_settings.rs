@@ -7,6 +7,7 @@ pub(super) struct Draft {
     service_port: u16,
     discovery_port: u16,
     plugin_services: Vec<String>,
+    community_nodes: Vec<uu_core::internet::community::Node>,
 }
 impl From<&Sharing> for Draft {
     fn from(s: &Sharing) -> Self {
@@ -15,6 +16,7 @@ impl From<&Sharing> for Draft {
             service_port: s.service_port,
             discovery_port: s.discovery_port,
             plugin_services: s.plugin_services.clone(),
+            community_nodes: s.community_nodes.clone(),
         }
     }
 }
@@ -34,6 +36,7 @@ impl Workspace {
                     book.sharing.service_port = draft.service_port;
                     book.sharing.discovery_port = draft.discovery_port;
                     book.sharing.plugin_services = draft.plugin_services;
+                    book.sharing.community_nodes = draft.community_nodes;
                     Ok(())
                 })
             });
@@ -170,6 +173,25 @@ impl Workspace {
                 self.refresh();
             }
         }
+        card(ui, |ui| {
+            ui.strong(uu_i18n::text("社区直连"));
+            muted(ui, uu_i18n::text("节点帮助设备建立直连。当前网络无法打洞时，可使用自己的 TURN 服务器。"));
+            crate::connection_service_ui::community::edit(ui, &mut draft.community_nodes, !locked);
+            let identity = uu_core::host_runtime::EndpointIdentity::Community;
+            self.endpoint_state(ui, &identity);
+            if (self.host.running() || !draft.community_nodes.is_empty())
+                && ui.add_enabled(self.host.community_ready(), crate::theme::secondary_button(
+                    uu_i18n::text("复制设备码并允许配对"))).clicked() {
+                let scope = self.service_scope();
+                match self.host.community_contact() {
+                    Ok(code) => {
+                        ui.ctx().copy_text(code);
+                        self.feedback.success(scope, uu_i18n::text("设备码已复制。请在另一台设备粘贴，配对窗口开放 5 分钟。"));
+                    }
+                    Err(error) => self.feedback.error(scope, error.to_string()),
+                }
+            }
+        });
         for provider in &info.providers {
             card(ui, |ui| {
                 ui.horizontal(|ui| {

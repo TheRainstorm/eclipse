@@ -1417,6 +1417,10 @@ impl Workspace {
                                 editor.service = service.clone();
                                 editor.device = device.clone();
                             }
+                            Destination::Community { contact } => {
+                                editor.kind = 4;
+                                editor.device = contact.encode().unwrap_or_default();
+                            }
                             Destination::LegacyInternet { .. } | Destination::Unavailable(_) => {editor.kind=3;}
                         }
                     }
@@ -1444,6 +1448,9 @@ impl Workspace {
                 service: editor.service,
                 device: editor.device.trim().into(),
             },
+            4 => Destination::Community {
+                contact: uu_core::internet::community::Contact::parse(&editor.device)?,
+            },
             _=>anyhow::bail!("此连接方式需要安装所属插件后编辑"),
         };
         let store = self
@@ -1451,7 +1458,14 @@ impl Workspace {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("{}", uu_i18n::format!("设备配置不可用")))?;
         if editor.profile.is_none() {
-            let id=store.upsert_device(editor.name.trim(),destination,None)?;
+            let (name, peer) = match &destination {
+                Destination::Community { contact } => (
+                    if editor.name.trim().is_empty() { contact.device.name.clone() } else { editor.name.trim().to_owned() },
+                    Some(contact.device.id()),
+                ),
+                _ => (editor.name.trim().to_owned(), None),
+            };
+            let id=store.upsert_device(&name,destination,peer.as_deref())?;
             self.refresh();
             return Ok(id);
         }
@@ -1467,6 +1481,10 @@ impl Workspace {
         };
         if !editor.name.trim().is_empty() {
             profile.name = editor.name.trim().into();
+        }
+        if let Destination::Community { contact } = &destination {
+            let peer = contact.device.id();
+            anyhow::ensure!(profile.peer.as_ref().is_none_or(|id| id == &peer), "社区设备码与已配对的设备身份不一致");
         }
         if let Some(id) = editor.route {
             anyhow::ensure!(
@@ -1497,9 +1515,10 @@ impl Workspace {
             route.destination = updated;
         } else if let Some(route) = profile
             .routes
-            .iter()
+            .iter_mut()
             .find(|r| r.destination.same_target(&destination))
         {
+            if matches!(&destination, Destination::Community { .. }) { route.destination = destination; }
             profile.selected_route = route.id.clone();
         } else {
             let route = Route::new(destination);
@@ -2244,8 +2263,9 @@ impl Workspace {
                 if !editor.error.is_empty() { ui.colored_label(theme::palette(ui.visuals()).danger, &editor.error); }
                 field(ui, uu_i18n::text("设备名称（可选）"), &mut editor.name, uu_i18n::text("例如：工作电脑"));
                 let previous = (editor.kind, editor.provider.clone());
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     crate::theme::tab_value(ui,&mut editor.kind, 0, uu_i18n::text("IP 直连"));
+                    crate::theme::tab_value(ui,&mut editor.kind, 4, uu_i18n::text("社区直连"));
                     for provider in &info.providers {if crate::theme::selectable_tab(ui,editor.kind==1&&editor.provider==provider.id,provider.name).clicked(){editor.kind=1;editor.provider=provider.id.into();}}
                     crate::theme::tab_value(ui,&mut editor.kind, 2, uu_i18n::text("TURN服务器"));
                 });
@@ -2281,11 +2301,17 @@ impl Workspace {
                             if editor.name.trim().is_empty() { editor.name = name; }
                         }
                     },
+                    4 => {
+                        ui.label(uu_i18n::text("对方的社区设备码"));
+                        ui.add(egui::TextEdit::multiline(&mut editor.device).desired_rows(3)
+                            .desired_width(f32::INFINITY).char_limit(16 * 1024)
+                            .hint_text(uu_i18n::text("粘贴对方在社区直连中复制的设备码")));
+                    },
                     _ => { ui.weak(uu_i18n::text("此连接方式需要安装所属插件后编辑")); },
                 }
                 muted(ui,uu_i18n::text("首次连接时确认设备身份，以后不再重复配对。"));
                 ui.add_space(12.);
-                let ready = editor.kind == 0 || (editor.kind == 1 && self.providers.iter().any(|provider|provider.id==editor.provider)) || (editor.kind == 2 && self.device_picker.valid(
+                let ready = editor.kind == 0 || (editor.kind == 4 && !editor.device.trim().is_empty()) || (editor.kind == 1 && self.providers.iter().any(|provider|provider.id==editor.provider)) || (editor.kind == 2 && self.device_picker.valid(
                     self.book.services.iter().find(|service| service.id == editor.service), &editor.device));
                 ui.horizontal(|ui| {
                     if ui.add_enabled(ready, theme::primary_button(uu_i18n::text("保存并连接"))).clicked() { save = true; connect = true; }

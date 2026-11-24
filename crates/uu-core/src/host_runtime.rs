@@ -33,6 +33,7 @@ pub struct Endpoint {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EndpointIdentity {
     Ip,
+    Community,
     Plugin { id: String },
     Server { id: String, address: String },
 }
@@ -61,6 +62,7 @@ pub struct Runner {
     factory: Option<lan::ClipboardFactory>,
     ip_status: watch::Sender<EndpointStatus>,
     services: Vec<(Settings, watch::Sender<EndpointStatus>)>,
+    community: Option<watch::Sender<EndpointStatus>>,
     emit: Arc<dyn Fn(Event) + Send + Sync>,
     _owner: HostOwner,
     _input_activity: Option<uu_input::local_activity::Monitor>,
@@ -111,6 +113,7 @@ fn prepare_inner(
     ensure!(
         persistent || book.sharing.ip_enabled
             || !providers.is_empty()
+            || !book.sharing.community_nodes.is_empty()
             || book.services.iter().any(|s| s.host_enabled),
         "{}", uu_i18n::format!("请先在连接服务中启用至少一个入口"));
     let owner = HostOwner::claim(&config.at("device-trust"))?;
@@ -184,6 +187,16 @@ fn prepare_inner(
             },
         );
     }
+    let community = if book.sharing.community_nodes.is_empty() {
+        None
+    } else {
+        let (status, state) = watch::channel(EndpointStatus::Starting);
+        endpoints.push(Endpoint {
+            name: uu_i18n::text("社区直连").into(), state, provider: None,
+            identity: EndpointIdentity::Community,
+        });
+        Some(status)
+    };
     Ok(Prepared {
         access: access.clone(),
         requests: receive,
@@ -195,6 +208,7 @@ fn prepare_inner(
             factory,
             ip_status,
             services,
+            community,
             emit: Arc::new(emit),
             _owner: owner,
             _input_activity: input_activity,
@@ -225,6 +239,7 @@ impl Runner {
             factory,
             ip_status,
             services,
+            community,
             emit,
             _owner,
             _input_activity,
@@ -317,6 +332,15 @@ impl Runner {
                     settings, config, defaults, access, stop, status, phase, factory,
                 )
                 .await;
+                Ok(())
+            });
+        }
+        if let Some(status) = community {
+            let nodes = sharing.community_nodes.clone();
+            let defaults = sharing.native();
+            let (config, access, stop, phase, factory) = (config.clone(), access.clone(), stop.clone(), stream.clone(), factory.clone());
+            tasks.spawn(async move {
+                crate::device_internet::listen_community(nodes, config, defaults, access, stop, status, phase, factory).await;
                 Ok(())
             });
         }

@@ -517,6 +517,7 @@ enum Confirmation {
 struct Manager {
     client_config: Option<uu_core::Config>,
     pending_open: Option<crate::sessions::StreamTarget>,
+    community_contact: Option<String>,
     expected_profile: Option<String>,
     allow_legacy_profile: bool,
     virtual_display: super::virtual_display_ui::State,
@@ -570,7 +571,7 @@ impl Manager {
     }
     fn with_worker(worker: worker::Worker) -> Self {
         Self {
-            client_config: None, pending_open: None,
+            client_config: None, pending_open: None, community_contact: None,
             expected_profile: None,
             allow_legacy_profile: true,
             virtual_display: Default::default(),
@@ -786,6 +787,10 @@ impl Manager {
                         Ok(Response::Admin {
                             response: host_admin::Response::Error { message },
                         }) => self.report_completion(Err(message)),
+                        Ok(Response::CommunityContact { code }) => {
+                            self.community_contact = Some(code);
+                            self.report_completion(Ok(uu_i18n::text("设备码已复制。请在另一台设备粘贴，配对窗口开放 5 分钟。").into()));
+                        }
                         Ok(Response::Admin {
                             response: host_admin::Response::Saved { .. },
                         }) => {
@@ -999,6 +1004,7 @@ impl Manager {
         self.show_confirmation(ui.ctx());
     }
     fn show_body_contents(&mut self, ui: &mut egui::Ui) {
+        if let Some(code) = self.community_contact.take() { ui.ctx().copy_text(code); }
         self.feedback.tick(ui.ctx());
         self.feedback
             .show(ui, self.section.scope());
@@ -1112,6 +1118,22 @@ impl Manager {
                         });
                         self.dirty |= self.draft!=before;
                     });
+                });
+                section_card(ui, uu_i18n::text("社区直连"), |ui| {
+                    ui.weak(uu_i18n::text("节点帮助设备建立直连。当前网络无法打洞时，可使用自己的 TURN 服务器。"));
+                    let before = self.draft.community_nodes.clone();
+                    crate::connection_service_ui::community::edit(ui, &mut self.draft.community_nodes, enabled);
+                    self.dirty |= self.draft.community_nodes != before;
+                    let endpoint = self.endpoint_status.values.as_ref().and_then(|endpoints| endpoints.iter().find(|endpoint|
+                        matches!(endpoint.identity, uu_core::host_runtime::EndpointIdentity::Community)));
+                    if let Some(endpoint) = endpoint {
+                        crate::connection_service_ui::endpoint::show(ui, endpoint, self.service_connections.servers.labels().names());
+                    }
+                    let ready = endpoint.is_some_and(|endpoint| matches!(endpoint.status, uu_core::device_internet::EndpointStatus::Ready));
+                    if ui.add_enabled(enabled && ready, crate::theme::secondary_button(
+                        uu_i18n::text("复制设备码并允许配对"))).clicked() {
+                        self.submit(Job::Rpc(Request::CommunityContact));
+                    }
                 });
                 if let Some(request)=self.service_connections.show(ui,enabled,self.client_config.as_ref()) {
                     self.submit(Job::Rpc(Request::Connections{request}));

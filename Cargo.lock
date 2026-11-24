@@ -5521,6 +5521,7 @@ dependencies = [
  "webrtc",
  "windows-sys 0.59.0",
  "x11rb",
+ "x25519-dalek",
  "zeroize",
 ]
 

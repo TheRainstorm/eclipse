@@ -304,6 +304,13 @@ async fn connection(
                 let restart = matches!(response, host_admin::Response::Saved { restart: true });
                 Ok((Response::Admin { response }, restart))
             }
+            Request::CommunityContact => {
+                ensure!(endpoints.iter().any(|endpoint|
+                    matches!(endpoint.identity, uu_core::host_runtime::EndpointIdentity::Community)
+                        && matches!(*endpoint.state.borrow(), uu_core::device_internet::EndpointStatus::Ready)),
+                    "社区节点尚未上线");
+                Ok((Response::CommunityContact { code: admin.begin_community_pairing(&access)? }, false))
+            }
             Request::ConnectionHistory { revision } => Ok((Response::ConnectionHistory {
                 snapshot: access.sessions.history.changed_since(revision),
             }, false)),

@@ -13,6 +13,21 @@ use webrtc::stun::{
     xoraddr::XorMappedAddress,
 };
 
+pub(super) fn binding_response(packet: &[u8], remote: SocketAddr) -> Option<Vec<u8>> {
+    if !(20..=256).contains(&packet.len()) || packet[4..8] != [0x21,0x12,0xa4,0x42] {
+        return None;
+    }
+    let mut request = Message::new();
+    request.write(packet).ok()?;
+    if request.typ != BINDING_REQUEST {
+        return None;
+    }
+    let mut response = Message::new();
+    response.build(&[Box::new(request.transaction_id), Box::new(BINDING_SUCCESS),
+        Box::new(XorMappedAddress { ip: remote.ip(), port: remote.port() })]).ok()?;
+    Some(response.raw)
+}
+
 pub async fn serve(bind: SocketAddr, mut stop: watch::Receiver<bool>) -> Result<()> {
     let socket = crate::listen_socket::udp(bind)?;
     tracing::info!(address=%socket.local_addr()?,"STUN binding listening; TURN disabled");
@@ -30,12 +45,9 @@ pub async fn serve(bind: SocketAddr, mut stop: watch::Receiver<bool>) -> Result<
                 let entry=rates.entry(remote.ip()).or_insert((Instant::now(),0));
                 if entry.0.elapsed()>=Duration::from_secs(1){*entry=(Instant::now(),0);}
                 if entry.1>=60 {continue;}entry.1+=1;
-                let mut request=Message::new();
-                if request.write(&packet[..length]).is_err()||request.typ!=BINDING_REQUEST {continue;}
-                let mut response=Message::new();
-                response.build(&[Box::new(request.transaction_id),Box::new(BINDING_SUCCESS),
-                    Box::new(XorMappedAddress{ip:remote.ip(),port:remote.port()})])?;
-                let _=socket.send_to(&response.raw,remote).await;
+                if let Some(response)=binding_response(&packet[..length],remote) {
+                    let _=socket.send_to(&response,remote).await;
+                }
             }
         }
     }

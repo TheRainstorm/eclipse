@@ -6,6 +6,7 @@ mod labels;
 pub(crate) mod removal;
 pub(crate) mod device_picker;
 pub(crate) mod endpoint;
+pub(crate) mod community;
 #[cfg(any(windows, test))]
 mod pending;
 pub(crate) use directory::Directory;

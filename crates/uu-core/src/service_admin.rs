@@ -27,6 +27,7 @@ pub enum Request {
     },
     Status,
     Endpoints,
+    CommunityContact,
     ConnectionHistory { revision: Option<u64> },
     ConfigurationSwitch { token: String, release: bool },
     Approve {
@@ -181,6 +182,7 @@ pub enum Response {
     Endpoints {
         endpoints: Vec<crate::host_runtime::EndpointSnapshot>,
     },
+    CommunityContact { code: String },
     Admin {
         response: host_admin::Response,
     },

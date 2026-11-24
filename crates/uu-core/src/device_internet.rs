@@ -55,19 +55,42 @@ pub(crate) async fn view(
     config: &Config,
     frames: FrameSender,
     stats: Arc<MediaStats>,
+    stop: watch::Receiver<bool>,
+    input: Option<crate::native_input::NativeInputReceiver>,
+) -> Result<()> {
+    let label = match &settings.provider {
+        Provider::Plugin(id) => crate::plugins::registry().get(id)?.descriptor().name,
+        Provider::SelfHosted => uu_i18n::text("TURN服务器"),
+    };
+    view_via(connection, settings, config, frames, stats, stop, input, ViewerEntrance::Internet(label)).await
+}
+
+pub(crate) enum ViewerEntrance { Internet(&'static str), Community }
+
+pub(crate) async fn view_via(
+    connection: Connection,
+    settings: &Settings,
+    config: &Config,
+    frames: FrameSender,
+    stats: Arc<MediaStats>,
     mut stop: watch::Receiver<bool>,
     input: Option<crate::native_input::NativeInputReceiver>,
+    entrance: ViewerEntrance,
 ) -> Result<()> {
     let store = crate::device_trust::TrustStore::open(config.at("device-trust"))?;
     let book = device_book::Store::open(config.at("device-trust"))?;
     let name = book.read()?.sharing.name;
     let ice = connection.ice.clone();
-    stats.connection.set_service(match &settings.provider {
-        Provider::Plugin(id) => crate::plugins::registry().get(id)?.descriptor().name,
-        Provider::SelfHosted => uu_i18n::text("TURN服务器"),
+    stats.connection.set_service(match entrance {
+        ViewerEntrance::Internet(label) => label,
+        ViewerEntrance::Community => uu_i18n::text("社区直连"),
     });
     let mut bootstrap = tokio::select! {
-        result=Bootstrap::viewer(connection)=>result?,
+        result=Bootstrap::viewer(connection)=>match result {
+            Err(error) if matches!(entrance, ViewerEntrance::Community) => return Err(error.context(uu_i18n::text(
+                "社区节点已通知对方，但设备间直连未建立。若网络限制直连，可使用自己的 TURN 服务器。"))),
+            result => result?,
+        },
         _=cancelled(&mut stop)=>return Ok(()),
     };
     let result = async {
@@ -193,37 +216,79 @@ pub async fn listen(
     stream_status: watch::Sender<HostStatus>,
     clipboard: Option<crate::native_lan::ClipboardFactory>,
 ) {
-    listen_concurrent(settings, config, sharing, access, stop, status, stream_status, clipboard).await;
+    listen_concurrent(Entrance::Internet(settings), config, sharing, access, stop, status, stream_status, clipboard).await;
 }
 
-enum Listener { Plugin(Box<dyn crate::plugins::Listener>), SelfHosted(internet::self_hosted::Listener) }
+pub(crate) async fn listen_community(
+    nodes: Vec<internet::community::Node>, config: Config, sharing: SharingConfig, access: Arc<Access>,
+    stop: watch::Receiver<bool>, status: watch::Sender<EndpointStatus>, stream_status: watch::Sender<HostStatus>,
+    clipboard: Option<crate::native_lan::ClipboardFactory>,
+) {
+    listen_concurrent(Entrance::Community(nodes), config, sharing, access, stop, status, stream_status, clipboard).await;
+}
+
+enum Entrance { Internet(Settings), Community(Vec<internet::community::Node>) }
+enum Listener {
+    Plugin(Box<dyn crate::plugins::Listener>),
+    SelfHosted(internet::self_hosted::Listener),
+    Community(internet::community::Listener),
+}
 impl Listener {
-    async fn online(settings:&Settings,config:&Config,name:&str)->Result<Self> {
+    async fn online(entrance: &Entrance, config: &Config, access: &Access) -> Result<Self> {
+        let settings = match entrance {
+            Entrance::Internet(settings) => settings,
+            Entrance::Community(nodes) => return Ok(Self::Community(internet::community::Listener::online(nodes, access.store.clone()).await?)),
+        };
         match &settings.provider {
             Provider::Plugin(id)=>Ok(Self::Plugin(crate::plugins::registry().get(id)?.listen(config,settings.development_relay).await?)),
-            Provider::SelfHosted=>Ok(Self::SelfHosted(internet::self_hosted::Listener::online_named(&settings.self_hosted()?,&settings.device,name).await?)),
+            Provider::SelfHosted=>Ok(Self::SelfHosted(internet::self_hosted::Listener::online_named(&settings.self_hosted()?,&settings.device,&access.name).await?)),
         }
     }
-    async fn accept(&mut self)->Result<crate::plugins::Incoming>{match self{Self::Plugin(listener)=>listener.accept_session().await,Self::SelfHosted(listener)=>listener.accept().await.map(crate::plugins::Incoming::Native)}}
-    async fn close(&mut self){match self{Self::Plugin(listener)=>listener.close().await,Self::SelfHosted(listener)=>listener.close().await}}
+    fn availability(&self) -> Option<watch::Receiver<bool>> {
+        match self { Self::Community(listener) => Some(listener.availability()), _ => None }
+    }
+    async fn accept(&mut self) -> Result<crate::plugins::Incoming> {
+        match self {
+            Self::Plugin(listener) => listener.accept_session().await,
+            Self::SelfHosted(listener) => listener.accept().await.map(crate::plugins::Incoming::Native),
+            Self::Community(listener) => listener.accept().await.map(crate::plugins::Incoming::Native),
+        }
+    }
+    async fn close(&mut self) {
+        match self {
+            Self::Plugin(listener) => listener.close().await,
+            Self::SelfHosted(listener) => listener.close().await,
+            Self::Community(listener) => listener.close().await,
+        }
+    }
 }
 
-async fn listen_concurrent(settings: Settings, config: Config, sharing: SharingConfig, access: Arc<Access>, mut stop: watch::Receiver<bool>,
+async fn listen_concurrent(entrance: Entrance, config: Config, sharing: SharingConfig, access: Arc<Access>, mut stop: watch::Receiver<bool>,
     status: watch::Sender<EndpointStatus>, stream_status: watch::Sender<HostStatus>, clipboard: Option<crate::native_lan::ClipboardFactory>) {
     while !*stop.borrow() {
         status.send_replace(EndpointStatus::Starting);
-        let opening=async { tokio::time::timeout(Duration::from_secs(20),Listener::online(&settings,&config,&access.name)).await.context(uu_i18n::text("连接服务上线超时"))? };
+        let opening=async { tokio::time::timeout(Duration::from_secs(20),Listener::online(&entrance,&config,&access)).await.context(uu_i18n::text("连接服务上线超时"))? };
         let opened=tokio::select! { result=opening=>result, _=cancelled(&mut stop)=>break };
         let mut listener=match opened {
             Ok(listener)=>listener,
             Err(error)=>{status.send_replace(EndpointStatus::Error(format!("{error:#}")));tokio::select!{_=cancelled(&mut stop)=>break,_=tokio::time::sleep(Duration::from_secs(3))=>{}}continue;}
         };
         status.send_replace(EndpointStatus::Ready);
+        let mut availability = listener.availability();
         let mut sessions=tokio::task::JoinSet::new();
         let pending_authentication=Arc::new(Semaphore::new(MAX_PENDING_DEVICE_AUTH));
         loop {
             tokio::select! {
                 _=cancelled(&mut stop)=>break,
+                ready=async {
+                    let health = availability.as_mut().unwrap();
+                    health.changed().await.ok().map(|_| *health.borrow_and_update())
+                }, if availability.is_some() => {
+                    let Some(ready) = ready else { break; };
+                    status.send_replace(if ready { EndpointStatus::Ready } else {
+                        EndpointStatus::Error(uu_i18n::text("社区节点暂时离线，正在重新登记").into())
+                    });
+                }
                 result=sessions.join_next(),if !sessions.is_empty()=>{
                     if let Some(Ok(Err(error)))=result {tracing::warn!(%error,"native internet viewer ended");}
                 },

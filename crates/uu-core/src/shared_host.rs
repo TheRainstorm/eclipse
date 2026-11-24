@@ -267,6 +267,14 @@ pub struct Access {
     pub sessions: Arc<SessionGate>,
 }
 impl Access {
+    /// Local owner operation. The contact locates this device and the existing
+    /// pairing dialogue still requires a separate local approval.
+    pub fn begin_community_pairing(&self, nodes: &[crate::internet::community::Node]) -> Result<String> {
+        let code = crate::internet::community::Contact::create(&self.store, &self.name, nodes)?.encode()?;
+        self.pairing.open();
+        Ok(code)
+    }
+
     pub fn peer_permissions(&self,peer:&str)->Result<Option<(crate::device_trust::PublicDevice,Permissions)>> {
         if let Some(record)=self.pairing.temporary_peer(peer) {return Ok(Some(record));}
         Ok(self.store.peer(peer)?.filter(|r|!r.revoked).and_then(|r|r.inbound.map(|p|(r.device,p))))

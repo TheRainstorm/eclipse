@@ -166,7 +166,7 @@ fn config(root: &std::path::Path) -> Config {
         clipboard: None,
     }
 }
-fn access(
+pub(crate) fn access(
     root: &std::path::Path,
 ) -> (
     Arc<Access>,

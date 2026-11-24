@@ -64,6 +64,8 @@ pub struct Sharing {
     pub service_port: u16,
     pub discovery_port: u16,
     pub plugin_services: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub community_nodes: Vec<crate::internet::community::Node>,
     #[serde(flatten)]
     pub extensions: std::collections::BTreeMap<String,serde_json::Value>,
     pub ip_enabled: bool,
@@ -95,6 +97,7 @@ impl Default for Sharing {
             service_port: crate::native_discovery::SERVICE_PORT,
             discovery_port: crate::native_discovery::DISCOVERY_PORT,
             plugin_services: Vec::new(),
+            community_nodes: Vec::new(),
             extensions: Default::default(),
             ip_enabled: true,
             ipv6_enabled: true,
@@ -122,6 +125,7 @@ impl Sharing {
         }
     }
     pub fn validate(&self) -> Result<()> {
+        crate::internet::community::validate_nodes(&self.community_nodes)?;
         ensure!(self.virtual_display_limit<=crate::virtual_display::MAX_DISPLAY_LIMIT,"virtual display limit exceeds the native catalog budget");
         ensure!(self.plugin_services.len()<=64&&self.extensions.len()<=64,"too many extension settings");
         let mut unique=std::collections::BTreeSet::new();
@@ -171,6 +175,9 @@ pub enum Destination {
         service: String,
         device: String,
     },
+    Community {
+        contact: crate::internet::community::Contact,
+    },
     /// Imported legacy configuration is explicitly preserved until upgraded.
     LegacyInternet {
         settings: PathBuf,
@@ -191,6 +198,7 @@ impl Destination {
                 _ => false,
             },
             (Self::Plugin { plugin:a,device:x }, Self::Plugin { plugin:b,device:y }) => a==b&&x==y,
+            (Self::Community { contact: a }, Self::Community { contact: b }) => a.device.id() == b.device.id(),
             (Self::Unavailable(a),Self::Unavailable(b))=>a==b,
             (
                 Self::Vps {
@@ -212,6 +220,7 @@ impl Destination {
             Self::Plugin { plugin,.. } => crate::plugins::registry().get(plugin).map(|p|p.descriptor().name).unwrap_or(uu_i18n::text("插件连接服务")),
             Self::Unavailable(_)=>uu_i18n::text("未安装的连接插件"),
             Self::Vps { .. } => uu_i18n::text("TURN服务器"),
+            Self::Community { .. } => uu_i18n::text("社区直连"),
             Self::LegacyInternet { .. } => uu_i18n::text("旧版连接服务"),
         }
     }
@@ -219,6 +228,7 @@ impl Destination {
         match self {
             Self::Ip { address, .. } => address.clone(),
             Self::Plugin { device,.. } | Self::Vps { device, .. } => device.clone(),
+            Self::Community { contact } => contact.device.name.clone(),
             Self::Unavailable(_)=>uu_i18n::text("已保留的插件配置").into(),
             Self::LegacyInternet { .. } => uu_i18n::text("已迁移的旧配置").into(),
         }
@@ -421,10 +431,15 @@ impl Book {
                         !device.trim().is_empty()
                             && device.len() <= 512 && !device.chars().any(char::is_control),
                         "invalid plugin target");},
-                    Destination::Unavailable(value)=>ensure!(value["kind"].as_str().is_some_and(|s|!s.is_empty()&&s.len()<=64&&!matches!(s,"ip"|"plugin"|"vps"|"legacy_internet")),"invalid extension route"),
+                    Destination::Unavailable(value)=>ensure!(value["kind"].as_str().is_some_and(|s|!s.is_empty()&&s.len()<=64&&!matches!(s,"ip"|"plugin"|"vps"|"community"|"legacy_internet")),"invalid extension route"),
                     Destination::Vps { service, device } => {
                         self.service(service)?;
                         service_device(device)?;
+                    }
+                    Destination::Community { contact } => {
+                        contact.validate_fields()?;
+                        ensure!(profile.peer.as_ref().is_none_or(|id| id == &contact.device.id()),
+                            "社区设备码与已配对的设备身份不一致");
                     }
                     Destination::LegacyInternet { settings } => {
                         ensure!(!settings.as_os_str().is_empty(), "{}", uu_i18n::format!("旧配置路径无效"))
@@ -878,9 +893,10 @@ impl Store {
             let profile = &mut book.devices[target];
             if let Some(route) = profile
                 .routes
-                .iter()
+                .iter_mut()
                 .find(|route| route.destination.same_target(&destination))
             {
+                if matches!(&destination, Destination::Community { .. }) { route.destination = destination; }
                 profile.selected_route = route.id.clone();
             } else {
                 let route = Route::new(destination);
