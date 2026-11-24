@@ -14,6 +14,17 @@ pub enum Decision {
 pub fn shortcut_chord(ctrl: bool, alt: bool, right_alt: bool) -> bool {
     ctrl && alt && !right_alt
 }
+
+const MODIFIER_KEYS: [u32; 8] = [0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0x5b, 0x5c];
+
+pub fn modifier_index(vk: u32) -> Option<usize> {
+    match vk {
+        0xa0..=0xa5 => Some((vk - 0xa0) as usize),
+        0x5b..=0x5c => Some((vk - 0x5b + 6) as usize),
+        _ => None,
+    }
+}
+
 /// Track physical modifier transitions even while capture is disabled. Windows
 /// does not update GetAsyncKeyState for a key swallowed by the low-level hook.
 /// Window messages query their own queue-time state; the hook keeps its own state.
@@ -23,7 +34,8 @@ pub struct Modifiers { down: u8 }
 impl Modifiers {
     pub const fn new() -> Self { Self { down: 0 } }
     pub fn observe(&mut self, vk: u32, pressed: bool) {
-        let bit = match vk { 0xa0..=0xa5 => 1 << (vk-0xa0), 0x5b => 1 << 6, 0x5c => 1 << 7, _ => return };
+        let Some(index) = modifier_index(vk) else { return; };
+        let bit = 1 << index;
         if pressed { self.down |= bit; } else { self.down &= !bit; }
     }
     pub fn shortcut_modifiers(&self)->uu_core::hotkeys::Modifiers {uu_core::hotkeys::Modifiers {ctrl:self.down&0x0c!=0,alt:self.down&0x30!=0,shift:self.down&3!=0,meta:self.win()}}
@@ -37,12 +49,60 @@ impl Modifiers {
     pub fn shift(&self) -> bool { self.down & 0x03 != 0 }
     pub fn from_key_state(mut is_down:impl FnMut(u32)->bool)->Self {
         let mut modifiers=Self::new();
-        for vk in [0xa0,0xa1,0xa2,0xa3,0xa4,0xa5,0x5b,0x5c] {
+        for vk in MODIFIER_KEYS {
             modifiers.observe(vk,is_down(vk));
         }
         modifiers
     }
 }
+
+/// The hook and window queue share the Windows message clock, but can process
+/// events at different times. Accept a release only when it is the window's
+/// latest transition for that side and falls between the hook's last
+/// transition and its next event.
+#[cfg(any(windows, test))]
+pub struct HookModifiers {
+    pub state: Modifiers,
+    last_transition: [u64; 8],
+}
+#[cfg(any(windows, test))]
+impl HookModifiers {
+    pub const fn new() -> Self {
+        Self { state: Modifiers::new(), last_transition: [0; 8] }
+    }
+
+    pub fn seed(&mut self, state: Modifiers, at: u64) {
+        self.state = state;
+        self.last_transition.fill(at);
+    }
+
+    pub fn observe(&mut self, vk: u32, pressed: bool, at: u64) {
+        if let Some(index) = modifier_index(vk) {
+            self.state.observe(vk, pressed);
+            self.last_transition[index] = self.last_transition[index].max(at);
+        }
+    }
+
+    pub fn recover_releases(
+        &mut self,
+        at: u64,
+        mut window_transition: impl FnMut(usize) -> (u64, bool),
+        mut on_release: impl FnMut(u32),
+    ) {
+        for (index, vk) in MODIFIER_KEYS.into_iter().enumerate() {
+            if self.state.down & (1 << index) == 0 {
+                continue;
+            }
+            let (release, pressed) = window_transition(index);
+            if !pressed && release > self.last_transition[index] && release <= at {
+                self.state.observe(vk, false);
+                self.last_transition[index] = release;
+                on_release(vk);
+            }
+        }
+    }
+}
+
 /// In released mode, keep Win messages and their entire chord local. The
 /// low-level hook owns shell suppression; captured window messages share its
 /// remote ownership instead of being excluded solely because they are Win.
@@ -76,7 +136,7 @@ impl Keys {
         for held in &mut self.held { if *held == 1 { *held = 2; } }
     }
     fn remote_modifier(&self)->bool {
-        [0xa0,0xa1,0xa2,0xa3,0xa4,0xa5,0x5b,0x5c].into_iter().any(|vk|self.down(vk))
+        MODIFIER_KEYS.into_iter().any(|vk| self.down(vk as usize))
     }
     fn consume(&mut self,vk:u32,pressed:bool)->Decision {
         if let Some(held)=self.held.get_mut(vk as usize) { *held=if pressed{2}else{0}; }
@@ -120,17 +180,13 @@ impl Keys {
     }
     fn event_with_bindings(&mut self,vk:u32,pressed:bool,remote_active:bool,shortcuts_active:bool,nested_passthrough:bool,
         modifiers:uu_core::hotkeys::Modifiers,right_alt:bool,already_down:bool)->Decision {
+        if !pressed {
+            return self.release(vk);
+        }
         let altgr = self.down(0xa5);
         let Some(held) = self.held.get_mut(vk as usize) else {
             return Decision::Forward;
         };
-        if !pressed {
-            return match std::mem::take(held) {
-                1 => Decision::Remote { vk, pressed: false },
-                2 => Decision::Consume,
-                _ => Decision::Forward,
-            };
-        }
         if *held == 2 {
             return Decision::Consume;
         }
@@ -159,6 +215,14 @@ impl Keys {
         if !remote_active { return Decision::Forward; }
         *held = 1;
         Decision::Remote { vk, pressed: true }
+    }
+
+    fn release(&mut self, vk: u32) -> Decision {
+        match self.held.get_mut(vk as usize).map(std::mem::take) {
+            Some(1) => Decision::Remote { vk, pressed: false },
+            Some(2) => Decision::Consume,
+            _ => Decision::Forward,
+        }
     }
 }
 /// A recipient change cannot split a held chord across remote sessions. Keep
@@ -195,6 +259,12 @@ impl RecipientKeys {
         if !modifiers.any() { self.blocked_chord=false;self.consume_chord=false;self.bindings_blocked=false; }
         !self.blocked_chord
     }
+
+    #[cfg(any(windows, test))]
+    pub fn observed_release(&mut self, vk: u32) -> Decision {
+        self.keys.release(vk)
+    }
+
     pub fn event(&mut self,vk:u32,pressed:bool,route:WindowRoute,modifiers:&Modifiers,already_down:bool)->Decision {
         let ready=self.ready(modifiers);
         // Recipient changes suspend remote input until the old modifiers
@@ -204,7 +274,13 @@ impl RecipientKeys {
         let decision=self.keys.event_with_bindings(vk,pressed,route.input&&route.foreground&&ready,
             route.shortcuts&&route.foreground&&!self.bindings_blocked,
             route.nested_passthrough,modifiers.shortcut_modifiers(),modifiers.altgr(),already_down);
-        if !ready && self.consume_chord && decision==Decision::Forward {self.keys.consume(vk,pressed)}else{decision}
+        // Once capture has released, the local desktop owns fresh presses.
+        // Repeats and releases of retired presses were handled above.
+        if route.input && route.foreground && !ready && self.consume_chord && decision==Decision::Forward {
+            self.keys.consume(vk,pressed)
+        } else {
+            decision
+        }
     }
 }
 /// WM_KEY* uses generic modifiers; scan code and extended bit retain sides.
@@ -301,6 +377,88 @@ mod tests {
         assert_eq!(keys.event(0x41,true,route,&modifiers,false),Decision::Remote{vk:0x41,pressed:true});
         assert_eq!(keys.event(0x41,false,route,&modifiers,false),Decision::Remote{vk:0x41,pressed:false});
     }
+    #[test]
+    fn old_capture_does_not_consume_fresh_local_keys() {
+        let active = WindowRoute {
+            input: true, foreground: true, system_capture: true,
+            shortcuts: true, nested_passthrough: false,
+        };
+        let mut keys = RecipientKeys::new();
+        let mut modifiers = Modifiers::new();
+        keys.select((1, 1), &modifiers);
+        modifiers.observe(0x5b, true);
+        assert_eq!(keys.event(0x5b, true, active, &modifiers, false),
+            Decision::Remote { vk: 0x5b, pressed: true });
+        assert_eq!(keys.event(0x56, true, active, &modifiers, false),
+            Decision::Remote { vk: 0x56, pressed: true });
+
+        keys.select((0, 0), &modifiers);
+        for local in [WindowRoute { input: false, ..active }, WindowRoute { foreground: false, ..active }] {
+            assert_eq!(keys.event(0x41, true, local, &modifiers, false), Decision::Forward);
+            assert_eq!(keys.event(0x41, false, local, &modifiers, true), Decision::Forward);
+            assert_eq!(keys.event(0x56, true, local, &modifiers, true), Decision::Consume);
+        }
+        assert_eq!(keys.event(0x56, false, active, &modifiers, true), Decision::Consume);
+        modifiers.observe(0x5b, false);
+        assert_eq!(keys.event(0x5b, false, active, &modifiers, true), Decision::Consume);
+    }
+
+    #[test]
+    fn verified_window_release_restores_shortcut_matching_and_releases_remote_once() {
+        let route = WindowRoute {
+            input: true, foreground: true, system_capture: true,
+            shortcuts: true, nested_passthrough: false,
+        };
+        for win in [0x5b, 0x5c] {
+            let mut modifiers = HookModifiers::new();
+            modifiers.seed(Modifiers::new(), 10);
+            let mut keys = RecipientKeys::new();
+            keys.select((1, 1), &modifiers.state);
+            modifiers.observe(win, true, 20);
+            assert_eq!(keys.event(win, true, route, &modifiers.state, false),
+                Decision::Remote { vk: win, pressed: true });
+            let mut forwarded = Vec::new();
+            for at in [30, 31] {
+                modifiers.recover_releases(at, |index| {
+                    (if MODIFIER_KEYS[index] == win { 25 } else { 0 }, false)
+                }, |vk| forwarded.push(keys.observed_release(vk)));
+            }
+            assert_eq!(forwarded, [Decision::Remote { vk: win, pressed: false }]);
+            assert!(!modifiers.state.win());
+            for vk in [0xa2, 0xa4] {
+                modifiers.observe(vk, true, 32);
+                assert_eq!(keys.event(vk, true, route, &modifiers.state, false),
+                    Decision::Remote { vk, pressed: true });
+            }
+            assert_eq!(keys.event(0x46, true, route, &modifiers.state, false),
+                Decision::Shortcut(Action::Fullscreen));
+        }
+    }
+
+    #[test]
+    fn recovery_keeps_true_holds_and_ignores_older_or_unordered_releases() {
+        let mut modifiers = HookModifiers::new();
+        modifiers.seed(Modifiers::from_key_state(|vk| vk == 0xa5), 10);
+        modifiers.observe(0x5b, true, 20);
+        modifiers.observe(0x5b, true, 19);
+        modifiers.observe(0x5c, true, 25);
+        for left_transition in [(0, false), (19, false), (20, false), (41, false), (39, true)] {
+            modifiers.recover_releases(40, |index| match MODIFIER_KEYS[index] {
+                0x5b => left_transition,
+                0x5c => (24, false),
+                0xa5 => (9, false),
+                _ => (0, false),
+            }, |_| panic!("no release newer than that side's down and no later than the current event"));
+        }
+        modifiers.recover_releases(42, |index| {
+            (if MODIFIER_KEYS[index] == 0x5b { 41 } else { 0 }, false)
+        }, |vk| assert_eq!(vk, 0x5b));
+        assert!(modifiers.state.win(), "right Win stays held");
+        assert!(modifiers.state.altgr(), "right Alt stays held");
+        modifiers.observe(0x5c, false, 43);
+        assert!(!modifiers.state.win());
+    }
+
     #[test]
     fn local_commands_can_navigate_repeatedly_while_old_remote_modifiers_stay_suspended() {
         let mut keys=RecipientKeys::new();let mut modifiers=Modifiers::new();
