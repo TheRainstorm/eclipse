@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{sync_channel, SyncSender},
+        mpsc::{sync_channel, Receiver, SyncSender},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -29,6 +29,7 @@ use webrtc::{
 const MAX_CONTROL: usize = 16 * 1024;
 const LEASE: Duration = Duration::from_secs(5);
 const KEYBOARD_MOUSE_IDLE: Duration = Duration::from_millis(500);
+const INPUT_QUEUE_CAPACITY: usize = 128;
 mod protocol_input;
 pub use protocol_input::InputSession;
 #[derive(Serialize, Deserialize)]
@@ -121,6 +122,7 @@ struct WorkerState {
     applied_epoch: AtomicU64,
     seen: Mutex<Instant>,
     applied: AtomicU64,
+    coalesced_absolute: AtomicU64,
     submitted: AtomicU64,
     contended: AtomicU64,
     errors: AtomicU64,
@@ -158,6 +160,41 @@ impl WorkerState {
 }
 struct InputApplied {queue_us:u32,inject_us:u32,injected:Option<crate::video_e2e::WireClockStamp>}
 struct InputJob {epoch:u64,mapping_epoch:Option<u64>,command:Option<InputCommand>,text:Option<String>,queued:Instant,reply:Option<oneshot::Sender<InputApplied>>}
+impl InputJob {
+    fn latest_absolute(
+        mut self,
+        rx: &Receiver<Self>,
+        pending: &mut Option<Self>,
+        accept_after: Instant,
+        coalesced: &AtomicU64,
+    ) -> Self {
+        if !matches!(self.command, Some(InputCommand::Absolute { .. })) {
+            return self;
+        }
+        // Positions already waiting behind a slow injection can replace one
+        // another. Edges, relative movement and changes of scope keep order.
+        // Cap the drain even if the producer keeps refilling the queue.
+        let mut skipped = 0;
+        for _ in 1..INPUT_QUEUE_CAPACITY {
+            let Ok(next) = rx.try_recv() else { break; };
+            if next.epoch != self.epoch
+                || next.mapping_epoch != self.mapping_epoch
+                || next.queued < accept_after
+                || !matches!(next.command, Some(InputCommand::Absolute { .. }))
+            {
+                *pending = Some(next);
+                break;
+            }
+            // Only the position actually injected owns its timing reply.
+            self = next;
+            skipped += 1;
+        }
+        if skipped > 0 {
+            coalesced.fetch_add(skipped, Ordering::Relaxed);
+        }
+        self
+    }
+}
 struct InputWorker {
     state: Arc<WorkerState>,
     tx: SyncSender<InputJob>,
@@ -191,13 +228,14 @@ impl InputWorker {
             applied_epoch: AtomicU64::new(0),
             seen: Mutex::new(Instant::now()),
             applied: AtomicU64::new(0),
+            coalesced_absolute: AtomicU64::new(0),
             submitted: AtomicU64::new(0),
             contended: AtomicU64::new(0),
             errors: AtomicU64::new(0),
             failure: Mutex::new(None),
             timing,
         });
-        let (tx, rx) = sync_channel::<InputJob>(128);
+        let (tx, rx) = sync_channel::<InputJob>(INPUT_QUEUE_CAPACITY);
         let (ready, boot) = oneshot::channel();
         let actor = state.clone();
         let task = std::thread::Builder::new()
@@ -220,8 +258,12 @@ impl InputWorker {
                 let mut keyboard_cutoff = actor.authority.priority.keyboard_mouse().accept_after;
                 let mut mapped_rect=Some(rect);
                 let mut mapped_epoch=None;
+                let mut pending = None;
                 loop {
-                    let received = rx.recv_timeout(Duration::from_millis(50));
+                    let received = match pending.take() {
+                        Some(job) => Ok(job),
+                        None => rx.recv_timeout(Duration::from_millis(50)),
+                    };
                     if actor.stop.load(Ordering::Acquire) {
                         break;
                     }
@@ -303,6 +345,14 @@ impl InputWorker {
                         {
                             if job.command.is_none() && job.text.is_none() {continue;}
                             if priority.paused || job.queued < priority.accept_after {continue;}
+                            let job = job.latest_absolute(
+                                &rx, &mut pending, priority.accept_after, &actor.coalesced_absolute,
+                            );
+                            if job.epoch != actor.epoch.load(Ordering::Acquire)
+                                || !actor.enabled.load(Ordering::Acquire)
+                            {
+                                continue;
+                            }
                             let required=match job.command {Some(InputCommand::Key{..})|None=>1,Some(InputCommand::ReleaseAll{})=>0,_=>2};
                             if required!=0 && actor.allowed.load(Ordering::Acquire)&required==0 {continue;}
                             {
@@ -437,10 +487,19 @@ impl InputWorker {
     }
     fn enqueue(&self,command:Option<InputCommand>,text:Option<String>,reply:Option<oneshot::Sender<InputApplied>>)->bool {
         self.state.submitted.fetch_add(1,Ordering::Relaxed);
-        let mapping=self.state.mapping.lock().unwrap().clone();
-        let mapping_epoch=if let Some(mapping)=mapping {
-            let current=mapping.lock();if current.0.is_none(){return false;}Some(current.1)
-        }else{None};
+        // Coordinate retirement still serializes with OS injection in the
+        // actor. Ingress needs only its revision and can queue while the
+        // injector holds the coordinate lock.
+        let mapping_epoch = {
+            let mapping = self.state.mapping.lock().unwrap();
+            match mapping.as_ref() {
+                Some(mapping) => {
+                    let Some(revision) = mapping.live_revision() else { return false; };
+                    Some(revision)
+                }
+                None => None,
+            }
+        };
         match self.tx.try_send(InputJob {epoch:self.state.epoch.load(Ordering::Acquire),mapping_epoch,command,text,queued:Instant::now(),reply}) {
             Ok(())=>true,
             Err(std::sync::mpsc::TrySendError::Full(_))=>{
@@ -518,6 +577,7 @@ impl HostControl {
             "enabled":state.enabled.load(Ordering::Relaxed),"available":state.available.load(Ordering::Relaxed),
             "mapping_live":mapping_live,"keyboard_mouse_owner":owned,"held":held,"owner_idle_ms":idle,
             "submitted":state.submitted.load(Ordering::Relaxed),"applied":state.applied.load(Ordering::Relaxed),
+            "coalesced_absolute":state.coalesced_absolute.load(Ordering::Relaxed),
             "contended":state.contended.load(Ordering::Relaxed),"errors":state.errors.load(Ordering::Relaxed),
             "timing":state.timing.snapshot().input})
     }
@@ -1447,6 +1507,70 @@ mod tests {
         assert!(worker.push(InputCommand::Key{usage:6,pressed:true}));
         wait(||worker.state.applied.load(Ordering::Acquire)==2).await;
         assert_eq!(worker.state.applied.load(Ordering::Acquire),2,"old queued events must not execute after a fresh grant");
+        worker.stop().await;
+    }
+    #[tokio::test]
+    async fn slow_injection_keeps_ingress_moving_and_skips_queued_old_positions() {
+        struct BlockedDrag {
+            first: Option<(oneshot::Sender<()>, Receiver<()>)>,
+            events: Arc<Mutex<Vec<uu_input::InputEvent>>>,
+        }
+        impl InputInjector for BlockedDrag {
+            fn inject(&mut self, event: uu_input::InputEvent) -> Result<(), uu_input::InputError> {
+                if let Some((entered, resume)) = self.first.take() {
+                    let _ = entered.send(());
+                    resume.recv_timeout(Duration::from_secs(3)).unwrap();
+                }
+                self.events.lock().unwrap().push(event);
+                Ok(())
+            }
+            fn release_all(&mut self) -> Result<(), uu_input::InputError> { Ok(()) }
+        }
+        let rect = DesktopRect::new(0, 0, 1920, 1080).unwrap();
+        let (entered, injecting) = oneshot::channel();
+        let (resume, blocked) = std::sync::mpsc::channel();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let recorded = events.clone();
+        let worker = InputWorker::with_factory(rect, move || {
+            Ok(Box::new(BlockedDrag { first: Some((entered, blocked)), events: recorded }))
+        }).await.unwrap();
+        *worker.state.mapping.lock().unwrap() = Some(uu_capture::DesktopMapping::new(
+            uu_capture::DesktopRect { x: 0, y: 0, width: 1920, height: 1080 },
+        ));
+        wait_for_grant(&worker).await;
+        let button = crate::native_input::MouseButton::Left;
+        let press = InputCommand::Button { button, pressed: true };
+        let release = InputCommand::Button { button, pressed: false };
+        let wheel = InputCommand::Wheel { dx: 0, dy: 1 };
+        let relative = InputCommand::Relative { dx: 3, dy: 4 };
+        let position = |x: u16| InputCommand::Absolute { x: x * 500, y: 1000 };
+        assert!(worker.push(press));
+        injecting.await.unwrap();
+        let (superseded, old_reply) = oneshot::channel();
+        let (applied, new_reply) = oneshot::channel();
+        let (filled, queued) = oneshot::channel();
+        let sender = worker.clone();
+        let send = std::thread::spawn(move || {
+            let accepted = sender.push_with_ack(position(0), Some(superseded))
+                && (1..49).all(|x| sender.push(position(x)))
+                && sender.push_with_ack(position(49), Some(applied))
+                && sender.push(wheel)
+                && (50..70).all(|x| sender.push(position(x)))
+                && sender.push(relative)
+                && sender.push(release);
+            let _ = filled.send(accepted);
+        });
+        let accepted = timeout(Duration::from_secs(1), queued).await;
+        let _ = resume.send(());
+        send.join().unwrap();
+        assert!(accepted.expect("ingress waited for the blocked injector").unwrap());
+        wait(|| worker.state.applied.load(Ordering::Acquire) == 6).await;
+        let expected = [press, position(49), wheel, position(69), relative, release]
+            .map(|command| command.event(rect).unwrap());
+        assert_eq!(events.lock().unwrap().as_slice(), &expected);
+        assert_eq!(worker.state.coalesced_absolute.load(Ordering::Acquire), 68);
+        assert!(old_reply.await.is_err());
+        assert!(new_reply.await.is_ok());
         worker.stop().await;
     }
     #[tokio::test]
