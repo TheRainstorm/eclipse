@@ -1,13 +1,13 @@
 {
   "version": 1,
   "created_at": "2026-10-27T21:14:34Z",
-  "updated_at": "2026-11-25T07:11:27Z",
+  "updated_at": "2026-11-25T07:18:04Z",
   "files": {
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "18251fb0979d466c284a539ed9147d12e1cb5eef65b106db219d51d68cecf9cc",
-      "size": 153775,
-      "normalized_sha256": "18251fb0979d466c284a539ed9147d12e1cb5eef65b106db219d51d68cecf9cc"
+      "sha256": "2a430611a452b96295b7388aa4b486a8daf69cc878c3d60d9b2ed5503c0a64dc",
+      "size": 153883,
+      "normalized_sha256": "2a430611a452b96295b7388aa4b486a8daf69cc878c3d60d9b2ed5503c0a64dc"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -149,9 +149,9 @@
     },
     "crates/uu-cli/src/community_mesh_cli.rs": {
       "role": "index",
-      "sha256": "c6dc158788265ea1dbc1ac1f63243f3f7b1d699bdc8655201c3411b59d04d457",
-      "size": 3958,
-      "normalized_sha256": "c6dc158788265ea1dbc1ac1f63243f3f7b1d699bdc8655201c3411b59d04d457"
+      "sha256": "a2d57b5e91f1c1097e483ad605d3eb26d6aaa591e9ac3584d7bde54c200314ce",
+      "size": 3649,
+      "normalized_sha256": "a2d57b5e91f1c1097e483ad605d3eb26d6aaa591e9ac3584d7bde54c200314ce"
     },
     "crates/uu-cli/src/lan_cli.rs": {
       "role": "index",
@@ -443,15 +443,15 @@
     },
     "crates/uu-core/src/internet/community/mesh/node.rs": {
       "role": "index",
-      "sha256": "241c7e3391481e267761065a0b50ab43a74c880dea666e5b7506e3ad97feaedd",
-      "size": 10491,
-      "normalized_sha256": "241c7e3391481e267761065a0b50ab43a74c880dea666e5b7506e3ad97feaedd"
+      "sha256": "4aba3dedc1dca7caeef891dba2094bac0145575fdb3e88795c5a94380979327d",
+      "size": 11373,
+      "normalized_sha256": "4aba3dedc1dca7caeef891dba2094bac0145575fdb3e88795c5a94380979327d"
     },
     "crates/uu-core/src/internet/community/mesh/quic.rs": {
       "role": "index",
-      "sha256": "aca8b97a7843f6de378b059cf5ed661125c3503506157220e7df8179c09ee621",
-      "size": 10601,
-      "normalized_sha256": "aca8b97a7843f6de378b059cf5ed661125c3503506157220e7df8179c09ee621"
+      "sha256": "c0bedc161a4aa4e0a4bc5da83dc3c749f43e484739a4aaa0d03af10c6c28651d",
+      "size": 10576,
+      "normalized_sha256": "c0bedc161a4aa4e0a4bc5da83dc3c749f43e484739a4aaa0d03af10c6c28651d"
     },
     "crates/uu-core/src/internet/community/server.rs": {
       "role": "index",
