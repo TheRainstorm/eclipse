@@ -1,9 +1,6 @@
 use anyhow::{ensure, Result};
 use clap::{Args, Subcommand};
-use std::{
-    net::{IpAddr, SocketAddr},
-    path::PathBuf,
-};
+use std::{net::SocketAddr, path::PathBuf};
 use tokio::sync::watch;
 use uu_core::internet::community::{mesh, server};
 
@@ -31,7 +28,7 @@ pub struct Code {
 pub struct Serve {
     #[command(flatten)]
     node: Code,
-    /// Local UDP bind, if different from the advertised port or address family wildcard.
+    /// Local UDP bind. By default use the advertised address if local, otherwise the family wildcard.
     #[arg(long)]
     bind: Option<SocketAddr>,
     /// File with a v2 node code. Repeat to join more than one known node.
@@ -84,14 +81,6 @@ pub async fn run(command: Command) -> Result<()> {
                 "too many community seed files"
             );
             let seeds = seed.into_iter().map(load).collect::<Result<_>>()?;
-            let bind = bind.unwrap_or_else(|| {
-                let any: IpAddr = if node.advertise.is_ipv4() {
-                    [0; 4].into()
-                } else {
-                    [0; 16].into()
-                };
-                SocketAddr::new(any, node.advertise.port())
-            });
             let (stop, receive) = watch::channel(false);
             let serving = mesh::serve(
                 mesh::Config {

@@ -11,7 +11,8 @@ use futures_util::{stream, StreamExt};
 use serde::Deserialize;
 use std::{
     collections::VecDeque,
-    net::SocketAddr,
+    io,
+    net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -23,13 +24,35 @@ use tokio::{
 };
 
 pub struct Config {
-    pub bind: SocketAddr,
+    pub bind: Option<SocketAddr>,
     /// The independently reachable address of this exact QUIC/UDP socket.
     pub advertise: SocketAddr,
     pub identity_dir: PathBuf,
     pub seeds: Vec<Point>,
     pub max_online: usize,
     pub signal_kib_per_sec: usize,
+}
+
+pub(super) fn bind_socket(
+    bind: Option<SocketAddr>,
+    advertise: SocketAddr,
+) -> io::Result<tokio::net::UdpSocket> {
+    if let Some(bind) = bind {
+        return crate::listen_socket::udp(bind);
+    }
+    match crate::listen_socket::udp(advertise) {
+        // Prefer the exact local address so raw STUN and ring datagrams
+        // retain the advertised source even on a multihomed host.
+        Err(error) if error.kind() == io::ErrorKind::AddrNotAvailable => {
+            let any: IpAddr = if advertise.is_ipv4() {
+                [0; 4].into()
+            } else {
+                [0; 16].into()
+            };
+            crate::listen_socket::udp(SocketAddr::new(any, advertise.port()))
+        }
+        socket => socket,
+    }
 }
 
 #[derive(Default)]
@@ -249,12 +272,15 @@ pub async fn serve(config: Config, mut stop: watch::Receiver<bool>) -> Result<()
     validate_points(&config.seeds)?;
     server::validate_limits(config.max_online, config.signal_kib_per_sec)?;
     ensure!(
-        config.bind.is_ipv4() == config.advertise.is_ipv4(),
+        config
+            .bind
+            .is_none_or(|bind| bind.is_ipv4() == config.advertise.is_ipv4()),
         "bind and advertise must share an address family"
     );
     let identity = Identity::open(&config.identity_dir)?;
     let public = identity.point(config.advertise)?;
-    let (endpoint, udp, datagrams) = quic::listener(config.bind, identity.tls()?)?;
+    let socket = bind_socket(config.bind, config.advertise)?;
+    let (endpoint, udp, datagrams) = quic::listener(socket, identity.tls()?)?;
     let mesh = Arc::new(Mesh {
         identity,
         public,

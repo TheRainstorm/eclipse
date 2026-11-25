@@ -60,7 +60,7 @@ impl Lab {
         let (stop, receive) = watch::channel(false);
         let running = tokio::spawn(serve(
             Config {
-                bind: self.point.address,
+                bind: None,
                 advertise: self.point.address,
                 identity_dir: self.dir.clone(),
                 seeds,
@@ -81,6 +81,16 @@ impl Lab {
         .expect("node did not accept QUIC on its UDP port");
         (stop, running)
     }
+}
+
+#[tokio::test]
+async fn automatic_bind_uses_local_advertised_ip_and_does_not_hide_a_port_conflict() {
+    let socket = node::bind_socket(None, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let local = socket.local_addr().unwrap();
+    assert_eq!(local.ip(), std::net::Ipv4Addr::LOCALHOST);
+    assert!(node::bind_socket(None, local).is_err());
+    let different = node::bind_socket(Some("127.0.0.1:0".parse().unwrap()), local).unwrap();
+    assert_ne!(local.port(), different.local_addr().unwrap().port());
 }
 
 #[test]

@@ -31,7 +31,7 @@
   --advertise 203.0.113.10:3480 --state-dir ./community-node > node.txt
 ```
 
-3. 从另一条网络验证 `node.txt`，成功后即可分发。IPv6 写作 `[2001:db8::10]:3480`，供接入者使用时也需要对应地址族。`--advertise` 是对外地址，若实际监听端口不同，用 `--bind` 指定本地监听。一个实例使用一个地址族。
+3. 从另一条网络验证 `node.txt`，成功后即可分发。IPv6 写作 `[2001:db8::10]:3480`，接入者也需要对应地址族。若 `--advertise` 的 IP 在本机，节点默认绑定该 IP；经路由器转发时默认监听该端口的所有接口。内外端口不同或本机有多个出网接口时，用 `--bind` 指定接收转发的本机 IP 和端口。一个实例使用一个地址族。
 
 ```sh
 ./eclipse-signal community mesh-probe --node node.txt

@@ -202,10 +202,10 @@ impl AsyncUdpSocket for Mux {
 }
 
 pub(super) fn listener(
-    bind: SocketAddr,
+    socket: UdpSocket,
     tls: quinn::ServerConfig,
 ) -> Result<(Endpoint, Arc<UdpSocket>, mpsc::Receiver<Packet>)> {
-    let udp = crate::listen_socket::udp(bind)?.into_std()?;
+    let udp = socket.into_std()?;
     let sender = Arc::new(UdpSocket::from_std(udp.try_clone()?)?);
     let runtime = Arc::new(TokioRuntime);
     let (packets, input) = mpsc::channel(512);
