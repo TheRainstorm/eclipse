@@ -65,7 +65,7 @@ pub(crate) async fn view(
     view_via(connection, settings, config, frames, stats, stop, input, ViewerEntrance::Internet(label)).await
 }
 
-pub(crate) enum ViewerEntrance { Internet(&'static str), Community }
+pub(crate) enum ViewerEntrance { Internet(&'static str), Community { mesh: bool } }
 
 pub(crate) async fn view_via(
     connection: Connection,
@@ -83,11 +83,12 @@ pub(crate) async fn view_via(
     let ice = connection.ice.clone();
     stats.connection.set_service(match entrance {
         ViewerEntrance::Internet(label) => label,
-        ViewerEntrance::Community => uu_i18n::text("社区直连"),
+        ViewerEntrance::Community { mesh: false } => uu_i18n::text("社区直连"),
+        ViewerEntrance::Community { mesh: true } => uu_i18n::text("社区网络"),
     });
     let mut bootstrap = tokio::select! {
         result=Bootstrap::viewer(connection)=>match result {
-            Err(error) if matches!(entrance, ViewerEntrance::Community) => return Err(error.context(uu_i18n::text(
+            Err(error) if matches!(entrance, ViewerEntrance::Community { .. }) => return Err(error.context(uu_i18n::text(
                 "社区节点已通知对方，但设备间直连未建立。若网络限制直连，可使用自己的 TURN 服务器。"))),
             result => result?,
         },
@@ -227,7 +228,15 @@ pub(crate) async fn listen_community(
     listen_concurrent(Entrance::Community(nodes), config, sharing, access, stop, status, stream_status, clipboard).await;
 }
 
-enum Entrance { Internet(Settings), Community(Vec<internet::community::Node>) }
+pub(crate) async fn listen_community_mesh(
+    seeds: Vec<internet::community::mesh::Point>, config: Config, sharing: SharingConfig, access: Arc<Access>,
+    stop: watch::Receiver<bool>, status: watch::Sender<EndpointStatus>, stream_status: watch::Sender<HostStatus>,
+    clipboard: Option<crate::native_lan::ClipboardFactory>,
+) {
+    listen_concurrent(Entrance::CommunityMesh(seeds), config, sharing, access, stop, status, stream_status, clipboard).await;
+}
+
+enum Entrance { Internet(Settings), Community(Vec<internet::community::Node>), CommunityMesh(Vec<internet::community::mesh::Point>) }
 enum Listener {
     Plugin(Box<dyn crate::plugins::Listener>),
     SelfHosted(internet::self_hosted::Listener),
@@ -238,6 +247,7 @@ impl Listener {
         let settings = match entrance {
             Entrance::Internet(settings) => settings,
             Entrance::Community(nodes) => return Ok(Self::Community(internet::community::Listener::online(nodes, access.store.clone()).await?)),
+            Entrance::CommunityMesh(seeds) => return Ok(Self::Community(internet::community::Listener::online_mesh(seeds, access.store.clone()).await?)),
         };
         match &settings.provider {
             Provider::Plugin(id)=>Ok(Self::Plugin(crate::plugins::registry().get(id)?.listen(config,settings.development_relay).await?)),
@@ -273,8 +283,10 @@ async fn listen_concurrent(entrance: Entrance, config: Config, sharing: SharingC
             Ok(listener)=>listener,
             Err(error)=>{status.send_replace(EndpointStatus::Error(format!("{error:#}")));tokio::select!{_=cancelled(&mut stop)=>break,_=tokio::time::sleep(Duration::from_secs(3))=>{}}continue;}
         };
-        status.send_replace(EndpointStatus::Ready);
         let mut availability = listener.availability();
+        status.send_replace(if availability.as_ref().is_none_or(|health| *health.borrow()) {
+            EndpointStatus::Ready
+        } else { EndpointStatus::Starting });
         let mut sessions=tokio::task::JoinSet::new();
         let pending_authentication=Arc::new(Semaphore::new(MAX_PENDING_DEVICE_AUTH));
         loop {

@@ -10,6 +10,7 @@
 mod native_cli;
 mod lan_cli;
 mod internet_cli;
+mod community_mesh_cli;
 #[cfg(windows)]
 mod service_cli;
 
@@ -141,6 +142,11 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
+    /// Run or inspect a UDP-only community node without desktop access.
+    CommunityNode {
+        #[command(subcommand)]
+        command: community_mesh_cli::Command,
+    },
     /// Install or manage the Windows background host for lock-screen streaming.
     #[cfg(windows)]
     Service {
@@ -306,6 +312,9 @@ async fn main() -> Result<()> {
     }
 
     uu_core::install_crypto_provider();
+    if let Command::CommunityNode { command } = cli.command {
+        return community_mesh_cli::run(command).await;
+    }
     #[cfg(windows)]
     if matches!(&cli.command, Command::Service { command:service_cli::Command::RelocateProfile { .. } }) {
         let Command::Service { command } = cli.command else { unreachable!() };
@@ -325,6 +334,7 @@ async fn main() -> Result<()> {
         Command::Service{command}=>service_cli::run(command,config).await,
         Command::Internet{command}=>internet_cli::run(command,config).await,
         Command::Nat { .. } => unreachable!("NAT probe is handled before profile initialization"),
+        Command::CommunityNode { .. } => unreachable!("node does not use a desktop profile"),
         Command::Lan {command} => lan_cli::run(command,config.at("native-lan")).await,
         Command::Probe { h264, frame } => probe(&config, h264.as_deref(), frame.as_deref()),
         Command::NativeSources {json} => native_cli::sources(json),

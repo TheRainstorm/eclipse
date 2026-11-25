@@ -5494,6 +5494,7 @@ dependencies = [
  "hmac",
  "if-addrs",
  "libc",
+ "quinn",
  "rand 0.8.8",
  "rcgen",
  "reqwest",

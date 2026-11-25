@@ -1,0 +1,21 @@
+[Unit]
+Description=Eclipse UDP-only community rendezvous
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=eclipse-signal
+Group=eclipse-signal
+EnvironmentFile=/etc/eclipse-community-mesh/service.env
+StateDirectory=eclipse-community-mesh
+StateDirectoryMode=0700
+ExecStart=/opt/eclipse-signal/current/eclipse-signal community mesh-serve --advertise ${ADVERTISE} --state-dir ${STATE_DIRECTORY}
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

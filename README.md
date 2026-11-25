@@ -18,11 +18,11 @@ Eclipse 将多屏远程办公、游戏串流和主机共享管理放在同一个
 ### 连接与自托管
 
 - **免账号直连**：局域网发现、IPv4 / IPv6 地址连接，配对后保存设备公钥身份；支持配对密码、临时授权与逐设备撤销。
-- **社区直连**（开发版）：分享设备码即可从外网发起连接，不用注册账号。志愿节点只负责通知与打洞，不中转串流，也不维护用户和设备目录。
+- **社区网络**（开发版）：分享设备码即可从外网发起连接，不用注册账号。志愿节点只用一个 UDP 端口即可加入，已知入口离线时可由后来发现的节点接替。不转发串流，不维护账号或设备目录。
 - **自己的公网连接服务**：WSS 设备目录、ICE / STUN 打洞、直连优先与 TURN/UDP 中转。面向 NAT / CGNAT 网络协商可用路径，无需两台电脑都暴露公网地址；UDP 完全受限的网络仍有边界。
 - **一份接入码加入私人设备组**：导入服务器地址、组凭据及必要证书；不同组隔离设备目录，组内发现仍需独立设备配对。可管理多个TURN服务器。
 
-[设备连接与授权](docs/guides/device-connection-and-trust.md) · [社区直连](docs/guides/community-direct.md) · [连接服务部署](docs/guides/connection-service.md)
+[设备连接与授权](docs/guides/device-connection-and-trust.md) · [社区网络](docs/guides/community-direct.md) · [连接服务部署](docs/guides/connection-service.md)
 
 ### 多屏与工作区
 

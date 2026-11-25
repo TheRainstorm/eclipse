@@ -304,12 +304,15 @@ async fn connection(
                 let restart = matches!(response, host_admin::Response::Saved { restart: true });
                 Ok((Response::Admin { response }, restart))
             }
-            Request::CommunityContact => {
+            Request::CommunityContact | Request::CommunityMeshContact => {
+                let mesh = matches!(request, Request::CommunityMeshContact);
+                use uu_core::host_runtime::EndpointIdentity;
+                let identity = if mesh { EndpointIdentity::CommunityMesh } else { EndpointIdentity::Community };
                 ensure!(endpoints.iter().any(|endpoint|
-                    matches!(endpoint.identity, uu_core::host_runtime::EndpointIdentity::Community)
+                    endpoint.identity == identity
                         && matches!(*endpoint.state.borrow(), uu_core::device_internet::EndpointStatus::Ready)),
                     "社区节点尚未上线");
-                Ok((Response::CommunityContact { code: admin.begin_community_pairing(&access)? }, false))
+                Ok((Response::CommunityContact { code: admin.begin_community_pairing(&access, mesh)? }, false))
             }
             Request::ConnectionHistory { revision } => Ok((Response::ConnectionHistory {
                 snapshot: access.sessions.history.changed_since(revision),

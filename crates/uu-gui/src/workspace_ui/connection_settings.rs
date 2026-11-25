@@ -8,6 +8,7 @@ pub(super) struct Draft {
     discovery_port: u16,
     plugin_services: Vec<String>,
     community_nodes: Vec<uu_core::internet::community::Node>,
+    community_mesh: Vec<uu_core::internet::community::mesh::Point>,
 }
 impl From<&Sharing> for Draft {
     fn from(s: &Sharing) -> Self {
@@ -17,6 +18,7 @@ impl From<&Sharing> for Draft {
             discovery_port: s.discovery_port,
             plugin_services: s.plugin_services.clone(),
             community_nodes: s.community_nodes.clone(),
+            community_mesh: s.community_mesh.clone(),
         }
     }
 }
@@ -37,6 +39,7 @@ impl Workspace {
                     book.sharing.discovery_port = draft.discovery_port;
                     book.sharing.plugin_services = draft.plugin_services;
                     book.sharing.community_nodes = draft.community_nodes;
+                    book.sharing.community_mesh = draft.community_mesh;
                     Ok(())
                 })
             });
@@ -174,23 +177,31 @@ impl Workspace {
             }
         }
         card(ui, |ui| {
-            ui.strong(uu_i18n::text("社区直连"));
-            muted(ui, uu_i18n::text("节点帮助设备建立直连。当前网络无法打洞时，可使用自己的 TURN 服务器。"));
-            crate::connection_service_ui::community::edit(ui, &mut draft.community_nodes, !locked);
-            let identity = uu_core::host_runtime::EndpointIdentity::Community;
-            self.endpoint_state(ui, &identity);
-            if (self.host.running() || !draft.community_nodes.is_empty())
-                && ui.add_enabled(self.host.community_ready(), crate::theme::secondary_button(
-                    uu_i18n::text("复制设备码并允许配对"))).clicked() {
-                let scope = self.service_scope();
-                match self.host.community_contact() {
-                    Ok(code) => {
-                        ui.ctx().copy_text(code);
-                        self.feedback.success(scope, uu_i18n::text("设备码已复制。请在另一台设备粘贴，配对窗口开放 5 分钟。"));
+            use crate::connection_service_ui::community;
+            use uu_core::host_runtime::EndpointIdentity;
+            ui.strong(uu_i18n::text("社区网络"));
+            muted(ui, uu_i18n::text("社区节点只帮助设备直连。入口离线时会寻找已知的其他节点，不中转串流。"));
+            let mut action = |ui: &mut egui::Ui, identity: EndpointIdentity, configured: bool| {
+                self.endpoint_state(ui, &identity);
+                if (self.host.running() || configured) && ui.add_enabled(self.host.community_ready(&identity),
+                    crate::theme::secondary_button(uu_i18n::text("复制设备码并允许配对"))).clicked() {
+                    let scope = self.service_scope();
+                    match self.host.community_contact(&identity) {
+                        Ok(code) => {
+                            ui.ctx().copy_text(code);
+                            self.feedback.success(scope, uu_i18n::text("设备码已复制。请在另一台设备粘贴，配对窗口开放 5 分钟。"));
+                        }
+                        Err(error) => self.feedback.error(scope, error.to_string()),
                     }
-                    Err(error) => self.feedback.error(scope, error.to_string()),
                 }
-            }
+            };
+            community::edit_mesh(ui, &mut draft.community_mesh, !locked);
+            action(ui, EndpointIdentity::CommunityMesh, !draft.community_mesh.is_empty());
+            egui::CollapsingHeader::new(uu_i18n::text("旧版社区直连"))
+                .default_open(!draft.community_nodes.is_empty()).show(ui, |ui| {
+                community::edit_legacy(ui, &mut draft.community_nodes, !locked);
+                action(ui, EndpointIdentity::Community, !draft.community_nodes.is_empty());
+            });
         });
         for provider in &info.providers {
             card(ui, |ui| {

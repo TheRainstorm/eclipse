@@ -2265,7 +2265,7 @@ impl Workspace {
                 let previous = (editor.kind, editor.provider.clone());
                 ui.horizontal_wrapped(|ui| {
                     crate::theme::tab_value(ui,&mut editor.kind, 0, uu_i18n::text("IP 直连"));
-                    crate::theme::tab_value(ui,&mut editor.kind, 4, uu_i18n::text("社区直连"));
+                    crate::theme::tab_value(ui,&mut editor.kind, 4, uu_i18n::text("社区网络"));
                     for provider in &info.providers {if crate::theme::selectable_tab(ui,editor.kind==1&&editor.provider==provider.id,provider.name).clicked(){editor.kind=1;editor.provider=provider.id.into();}}
                     crate::theme::tab_value(ui,&mut editor.kind, 2, uu_i18n::text("TURN服务器"));
                 });
@@ -2305,7 +2305,7 @@ impl Workspace {
                         ui.label(uu_i18n::text("对方的社区设备码"));
                         ui.add(egui::TextEdit::multiline(&mut editor.device).desired_rows(3)
                             .desired_width(f32::INFINITY).char_limit(16 * 1024)
-                            .hint_text(uu_i18n::text("粘贴对方在社区直连中复制的设备码")));
+                            .hint_text(uu_i18n::text("粘贴被控电脑复制的社区设备码")));
                     },
                     _ => { ui.weak(uu_i18n::text("此连接方式需要安装所属插件后编辑")); },
                 }

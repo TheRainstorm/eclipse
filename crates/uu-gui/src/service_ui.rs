@@ -1119,21 +1119,32 @@ impl Manager {
                         self.dirty |= self.draft!=before;
                     });
                 });
-                section_card(ui, uu_i18n::text("社区直连"), |ui| {
-                    ui.weak(uu_i18n::text("节点帮助设备建立直连。当前网络无法打洞时，可使用自己的 TURN 服务器。"));
-                    let before = self.draft.community_nodes.clone();
-                    crate::connection_service_ui::community::edit(ui, &mut self.draft.community_nodes, enabled);
-                    self.dirty |= self.draft.community_nodes != before;
-                    let endpoint = self.endpoint_status.values.as_ref().and_then(|endpoints| endpoints.iter().find(|endpoint|
-                        matches!(endpoint.identity, uu_core::host_runtime::EndpointIdentity::Community)));
-                    if let Some(endpoint) = endpoint {
-                        crate::connection_service_ui::endpoint::show(ui, endpoint, self.service_connections.servers.labels().names());
-                    }
-                    let ready = endpoint.is_some_and(|endpoint| matches!(endpoint.status, uu_core::device_internet::EndpointStatus::Ready));
-                    if ui.add_enabled(enabled && ready, crate::theme::secondary_button(
-                        uu_i18n::text("复制设备码并允许配对"))).clicked() {
-                        self.submit(Job::Rpc(Request::CommunityContact));
-                    }
+                section_card(ui, uu_i18n::text("社区网络"), |ui| {
+                    use crate::connection_service_ui::community;
+                    use uu_core::host_runtime::EndpointIdentity;
+                    ui.weak(uu_i18n::text("社区节点只帮助设备直连。入口离线时会寻找已知的其他节点，不中转串流。"));
+                    let before = (self.draft.community_mesh.clone(), self.draft.community_nodes.clone());
+                    let endpoints = self.endpoint_status.values.as_deref().unwrap_or(&[]);
+                    let action = |ui: &mut egui::Ui, identity: EndpointIdentity| {
+                        let endpoint = endpoints.iter().find(|endpoint| endpoint.identity == identity);
+                        if let Some(endpoint) = endpoint {
+                            crate::connection_service_ui::endpoint::show(ui, endpoint, self.service_connections.servers.labels().names());
+                        }
+                        let ready = endpoint.is_some_and(|endpoint| matches!(endpoint.status, uu_core::device_internet::EndpointStatus::Ready));
+                        ui.add_enabled(enabled && ready, crate::theme::secondary_button(
+                            uu_i18n::text("复制设备码并允许配对"))).clicked()
+                    };
+                    community::edit_mesh(ui, &mut self.draft.community_mesh, enabled);
+                    let mesh = action(ui, EndpointIdentity::CommunityMesh);
+                    let legacy = egui::CollapsingHeader::new(uu_i18n::text("旧版社区直连"))
+                        .default_open(!self.draft.community_nodes.is_empty())
+                        .show(ui, |ui| {
+                            community::edit_legacy(ui, &mut self.draft.community_nodes, enabled);
+                            action(ui, EndpointIdentity::Community)
+                        }).body_returned.unwrap_or_default();
+                    self.dirty |= before.0 != self.draft.community_mesh || before.1 != self.draft.community_nodes;
+                    if mesh { self.submit(Job::Rpc(Request::CommunityMeshContact)); }
+                    else if legacy { self.submit(Job::Rpc(Request::CommunityContact)); }
                 });
                 if let Some(request)=self.service_connections.show(ui,enabled,self.client_config.as_ref()) {
                     self.submit(Job::Rpc(Request::Connections{request}));

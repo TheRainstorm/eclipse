@@ -275,6 +275,14 @@ impl Access {
         Ok(code)
     }
 
+    pub fn begin_mesh_pairing(&self, seeds: &[crate::internet::community::mesh::Point]) -> Result<String> {
+        use crate::internet::community::{mesh, Contact};
+        let hints = mesh::contact_hints(self.store.directory(), seeds);
+        let code = Contact::create_mesh(&self.store, &self.name, &hints)?.encode()?;
+        self.pairing.open();
+        Ok(code)
+    }
+
     pub fn peer_permissions(&self,peer:&str)->Result<Option<(crate::device_trust::PublicDevice,Permissions)>> {
         if let Some(record)=self.pairing.temporary_peer(peer) {return Ok(Some(record));}
         Ok(self.store.peer(peer)?.filter(|r|!r.revoked).and_then(|r|r.inbound.map(|p|(r.device,p))))

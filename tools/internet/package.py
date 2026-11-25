@@ -23,7 +23,7 @@ SOURCES = ['Cargo.toml', 'Cargo.lock', 'rust-toolchain', 'rust-toolchain.toml', 
            'LICENSE', 'LICENSE-MIT', 'LICENSE-APACHE', 'THIRD-PARTY-NOTICES.txt']
 PAYLOAD = ['eclipse-signal', 'LICENSE', 'LICENSE-MIT', 'LICENSE-APACHE',
            'THIRD-PARTY-NOTICES.txt', 'eclipse-signal.service', 'eclipse-turn.service',
-           'coturn.conf.example', 'eclipse-community.service']
+           'coturn.conf.example', 'eclipse-community.service', 'eclipse-community-mesh.service']
 
 
 def digest(path):

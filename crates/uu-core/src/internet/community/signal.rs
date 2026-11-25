@@ -1,4 +1,4 @@
-//! Two bounded encrypted messages over an on-demand TLS WebSocket.
+//! Two bounded end-to-end encrypted messages over an on-demand signal wire.
 use super::{random, Node, Token};
 use crate::internet::Transport;
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -8,20 +8,54 @@ use rustls_pki_types::{pem::PemObject, CertificateDer};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 use std::{future::pending, sync::Arc};
-use tokio::{
-    io::{AsyncRead, AsyncWrite},
-    net::TcpStream,
-};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_tungstenite::{
     tungstenite::{protocol::WebSocketConfig, Message},
-    Connector, MaybeTlsStream, WebSocketStream,
+    Connector, WebSocketStream,
 };
 use x25519_dalek::{EphemeralSecret, PublicKey, SharedSecret, StaticSecret};
 
 pub(super) const MAX_FRAME: usize = 32 * 1024;
-const MAX_CONTROL: usize = 320;
+pub(super) const MAX_CONTROL: usize = 320;
 const NONCE_LEN: usize = 12;
-type ClientSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+pub(super) type Socket = Box<dyn Wire>;
+
+pub(super) enum Frame {
+    Control(Vec<u8>),
+    Payload(Vec<u8>),
+}
+
+#[async_trait::async_trait]
+pub(super) trait Wire: Send {
+    async fn send_frame(&mut self, frame: Frame) -> Result<()>;
+    async fn read_frame(&mut self, limit: usize) -> Result<Frame>;
+    async fn finish(&mut self);
+}
+
+#[async_trait::async_trait]
+impl<S: AsyncRead + AsyncWrite + Unpin + Send> Wire for WebSocketStream<S> {
+    async fn send_frame(&mut self, frame: Frame) -> Result<()> {
+        let message = match frame {
+            Frame::Control(bytes) => Message::Text(String::from_utf8(bytes)?),
+            Frame::Payload(bytes) => Message::Binary(bytes),
+        };
+        self.send(message).await?;
+        Ok(())
+    }
+
+    async fn read_frame(&mut self, limit: usize) -> Result<Frame> {
+        match self.next().await.context("社区信令已关闭")?? {
+            Message::Text(text) if text.len() <= limit => Ok(Frame::Control(text.into_bytes())),
+            Message::Binary(bytes) if bytes.len() <= limit => Ok(Frame::Payload(bytes)),
+            _ => bail!("invalid community signaling frame"),
+        }
+    }
+
+    async fn finish(&mut self) {
+        let _ = self.close(None).await;
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -55,7 +89,7 @@ pub(super) fn roots(pem: &str) -> Result<rustls::RootCertStore> {
     Ok(roots)
 }
 
-pub(super) async fn open(node: &Node, request: &Request) -> Result<ClientSocket> {
+pub(super) async fn open(node: &Node, request: &Request) -> Result<Socket> {
     crate::install_crypto_provider();
     node.address()?;
     let connector = node
@@ -78,34 +112,31 @@ pub(super) async fn open(node: &Node, request: &Request) -> Result<ClientSocket>
     .await
     .context("无法连接社区节点信令")?;
     send_control(&mut socket, request).await?;
-    Ok(socket)
+    Ok(Box::new(socket))
 }
 
-pub(super) async fn send_control<S: AsyncRead + AsyncWrite + Unpin>(
-    socket: &mut WebSocketStream<S>,
+pub(super) async fn send_control(
+    socket: &mut (impl Wire + ?Sized),
     value: &impl Serialize,
 ) -> Result<()> {
     socket
-        .send(Message::Text(serde_json::to_string(value)?))
-        .await?;
-    Ok(())
+        .send_frame(Frame::Control(serde_json::to_vec(value)?))
+        .await
 }
 
-pub(super) async fn read_control<T: DeserializeOwned, S: AsyncRead + AsyncWrite + Unpin>(
-    socket: &mut WebSocketStream<S>,
+pub(super) async fn read_control<T: DeserializeOwned>(
+    socket: &mut (impl Wire + ?Sized),
+    limit: usize,
 ) -> Result<T> {
-    match socket.next().await.context("社区信令已关闭")?? {
-        Message::Text(text) if text.len() <= MAX_CONTROL => Ok(serde_json::from_str(&text)?),
+    match socket.read_frame(limit).await? {
+        Frame::Control(bytes) => Ok(serde_json::from_slice(&bytes)?),
         _ => bail!("invalid community signaling control message"),
     }
 }
 
-pub(super) async fn payload<S: AsyncRead + AsyncWrite + Unpin>(
-    socket: &mut WebSocketStream<S>,
-    minimum: usize,
-) -> Result<Vec<u8>> {
-    match socket.next().await.context("社区信令已关闭")?? {
-        Message::Binary(bytes) if (minimum..=MAX_FRAME).contains(&bytes.len()) => Ok(bytes),
+pub(super) async fn payload(socket: &mut (impl Wire + ?Sized), minimum: usize) -> Result<Vec<u8>> {
+    match socket.read_frame(MAX_FRAME).await? {
+        Frame::Payload(bytes) if bytes.len() >= minimum => Ok(bytes),
         _ => bail!("invalid community signaling payload"),
     }
 }
@@ -188,13 +219,13 @@ enum Side {
 }
 
 pub(super) struct Link {
-    socket: Option<ClientSocket>,
+    socket: Option<Socket>,
     ticket: Token,
     side: Side,
 }
 
 impl Link {
-    pub(super) fn viewer(socket: ClientSocket, ticket: Token, host: PublicKey) -> Result<Self> {
+    pub(super) fn viewer(socket: Socket, ticket: Token, host: PublicKey) -> Result<Self> {
         let secret = EphemeralSecret::random_from_rng(rand::rngs::OsRng);
         let public_key = PublicKey::from(&secret);
         let cipher = Cipher::new(secret.diffie_hellman(&host), &public_key, &host, &ticket)?;
@@ -209,7 +240,7 @@ impl Link {
         })
     }
 
-    pub(super) fn host(socket: ClientSocket, ticket: Token, secret: Arc<StaticSecret>) -> Self {
+    pub(super) fn host(socket: Socket, ticket: Token, secret: Arc<StaticSecret>) -> Self {
         Self {
             socket: Some(socket),
             ticket,
@@ -232,12 +263,13 @@ impl Transport for Link {
                 sent_offer,
             } if !*sent_offer => {
                 let offer = encrypt(&cipher.offer, &value, public_key.as_bytes())?;
-                socket.send(Message::Binary(offer)).await?;
+                socket.send_frame(Frame::Payload(offer)).await?;
                 *sent_offer = true;
             }
             Side::Answering(cipher) => {
                 let answer = encrypt(&cipher.answer, &value, &[])?;
-                socket.send(Message::Binary(answer)).await?;
+                socket.send_frame(Frame::Payload(answer)).await?;
+                socket.finish().await;
                 self.socket.take();
             }
             _ => bail!("unexpected community signaling send"),
@@ -257,13 +289,13 @@ impl Transport for Link {
                 sent_offer: true,
                 ..
             } => {
-                let mut answer = payload(socket, MIN_ANSWER).await?;
+                let mut answer = payload(&mut **socket, MIN_ANSWER).await?;
                 let value = decrypt(&cipher.answer, &mut answer)?;
                 self.socket.take();
                 Ok(value)
             }
             Side::Receiving { secret } => {
-                let mut offer = payload(socket, MIN_OFFER).await?;
+                let mut offer = payload(&mut **socket, MIN_OFFER).await?;
                 let (key, body) = offer.split_at_mut(32);
                 let viewer = PublicKey::from(<[u8; 32]>::try_from(&*key)?);
                 let host = PublicKey::from(&**secret);

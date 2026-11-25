@@ -99,11 +99,17 @@ fn valid_datagrams_reject_truncation_and_trailing_bytes() {
             ticket: random(),
         },
     ] {
-        let mut bytes = request.bytes();
-        assert_eq!(Datagram::parse(&bytes), Some(request));
-        assert_eq!(Datagram::parse(&bytes[..bytes.len() - 1]), None);
-        bytes.push(0);
-        assert_eq!(Datagram::parse(&bytes), None);
+        for (mode, other) in [
+            (DatagramMode::Legacy, DatagramMode::Mesh),
+            (DatagramMode::Mesh, DatagramMode::Legacy),
+        ] {
+            let mut bytes = request.bytes(mode);
+            assert_eq!(Datagram::parse(&bytes, mode), Some(request));
+            assert_eq!(Datagram::parse(&bytes, other), None);
+            assert_eq!(Datagram::parse(&bytes[..bytes.len() - 1], mode), None);
+            bytes.push(0);
+            assert_eq!(Datagram::parse(&bytes, mode), None);
+        }
     }
 }
 

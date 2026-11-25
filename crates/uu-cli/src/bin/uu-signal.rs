@@ -6,6 +6,8 @@ use tokio::sync::watch;
 
 #[path = "uu-signal/groups.rs"]
 mod groups;
+#[path = "../community_mesh_cli.rs"]
+mod community_mesh_cli;
 
 #[derive(Parser)]
 #[command(subcommand_negates_reqs = true)]
@@ -104,6 +106,12 @@ enum Action {
 }
 #[derive(Subcommand)]
 enum Community {
+    /// Serve the peer-discovered community network on one UDP port.
+    MeshServe(community_mesh_cli::Serve),
+    /// Print a peer-discovered node code.
+    MeshCode(community_mesh_cli::Code),
+    /// Check QUIC identity and STUN reachability over the same UDP port.
+    MeshProbe(community_mesh_cli::Probe),
     /// Serve UDP presence and STUN, plus on-demand TLS signaling.
     Serve {
         #[arg(long, default_value = "127.0.0.1:9443")]
@@ -132,7 +140,11 @@ enum Community {
 
 async fn community(command: Community) -> Result<()> {
     use uu_core::internet::community::{Node, server};
+    use community_mesh_cli::Command;
     match command {
+        Community::MeshServe(args) => community_mesh_cli::run(Command::Serve(args)).await,
+        Community::MeshCode(args) => community_mesh_cli::run(Command::Code(args)).await,
+        Community::MeshProbe(args) => community_mesh_cli::run(Command::Probe(args)).await,
         Community::Serve { signal_bind, udp_bind, certificate, private_key, max_online, signal_kib_per_sec } => {
             let (stop, receive) = watch::channel(false);
             let serving = server::serve(server::Config {

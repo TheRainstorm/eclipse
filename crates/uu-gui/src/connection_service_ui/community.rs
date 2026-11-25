@@ -1,8 +1,56 @@
 use eframe::egui;
-use uu_core::internet::community::{Node, MAX_NODES};
+use uu_core::internet::community::{mesh, Node, MAX_NODES};
 
-pub(crate) fn edit(ui: &mut egui::Ui, nodes: &mut Vec<Node>, enabled: bool) {
-    let id = ui.id().with("community-node-code");
+pub(crate) fn edit_legacy(ui: &mut egui::Ui, nodes: &mut Vec<Node>, enabled: bool) {
+    edit(
+        ui,
+        nodes,
+        enabled,
+        "v1",
+        "粘贴社区节点码或 WSS 地址",
+        |node| format!("{} · UDP {}", node.url, node.udp_port),
+        |input, nodes| {
+            let node = Node::parse(input)?;
+            anyhow::ensure!(
+                !nodes
+                    .iter()
+                    .any(|old| old.url == node.url && old.udp_port == node.udp_port),
+                "{}",
+                uu_i18n::text("社区节点重复")
+            );
+            Ok(node)
+        },
+    );
+}
+
+pub(crate) fn edit_mesh(ui: &mut egui::Ui, nodes: &mut Vec<mesh::Point>, enabled: bool) {
+    edit(
+        ui,
+        nodes,
+        enabled,
+        "v2",
+        "粘贴社区网络节点码",
+        |node| format!("UDP · {}", node.address),
+        |input, nodes| {
+            let point = mesh::Point::parse(input)?;
+            let mut next = nodes.to_vec();
+            next.push(point.clone());
+            mesh::validate_points(&next)?;
+            Ok(point)
+        },
+    );
+}
+
+fn edit<T>(
+    ui: &mut egui::Ui,
+    nodes: &mut Vec<T>,
+    enabled: bool,
+    version: &str,
+    hint: &'static str,
+    label: impl Fn(&T) -> String,
+    parse: impl Fn(&str, &[T]) -> anyhow::Result<T>,
+) {
+    let id = ui.id().with(("community-node-code", version));
     let mut input = ui
         .data(|data| data.get_temp::<String>(id))
         .unwrap_or_default();
@@ -12,8 +60,7 @@ pub(crate) fn edit(ui: &mut egui::Ui, nodes: &mut Vec<Node>, enabled: bool) {
     let mut remove = None;
     for (index, node) in nodes.iter().enumerate() {
         ui.horizontal_wrapped(|ui| {
-            ui.label(&node.url);
-            ui.weak(format!("UDP {}", node.udp_port));
+            ui.label(label(node));
             if ui
                 .add_enabled(
                     enabled,
@@ -36,7 +83,7 @@ pub(crate) fn edit(ui: &mut egui::Ui, nodes: &mut Vec<Node>, enabled: bool) {
                     [width, 28.],
                     egui::TextEdit::singleline(&mut input)
                         .char_limit(16 * 1024)
-                        .hint_text(uu_i18n::text("粘贴社区节点码或 WSS 地址")),
+                        .hint_text(uu_i18n::text(hint)),
                 )
                 .changed()
             {
@@ -49,14 +96,7 @@ pub(crate) fn edit(ui: &mut egui::Ui, nodes: &mut Vec<Node>, enabled: bool) {
                 )
                 .clicked()
             {
-                match Node::parse(&input) {
-                    Ok(node)
-                        if nodes
-                            .iter()
-                            .any(|old| old.url == node.url && old.udp_port == node.udp_port) =>
-                    {
-                        error = uu_i18n::text("社区节点重复").into();
-                    }
+                match parse(&input, nodes) {
                     Ok(node) => {
                         nodes.push(node);
                         input.clear();

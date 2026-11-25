@@ -34,6 +34,7 @@ pub struct Endpoint {
 pub enum EndpointIdentity {
     Ip,
     Community,
+    CommunityMesh,
     Plugin { id: String },
     Server { id: String, address: String },
 }
@@ -63,6 +64,7 @@ pub struct Runner {
     ip_status: watch::Sender<EndpointStatus>,
     services: Vec<(Settings, watch::Sender<EndpointStatus>)>,
     community: Option<watch::Sender<EndpointStatus>>,
+    community_mesh: Option<watch::Sender<EndpointStatus>>,
     emit: Arc<dyn Fn(Event) + Send + Sync>,
     _owner: HostOwner,
     _input_activity: Option<uu_input::local_activity::Monitor>,
@@ -114,6 +116,7 @@ fn prepare_inner(
         persistent || book.sharing.ip_enabled
             || !providers.is_empty()
             || !book.sharing.community_nodes.is_empty()
+            || !book.sharing.community_mesh.is_empty()
             || book.services.iter().any(|s| s.host_enabled),
         "{}", uu_i18n::format!("请先在连接服务中启用至少一个入口"));
     let owner = HostOwner::claim(&config.at("device-trust"))?;
@@ -197,6 +200,16 @@ fn prepare_inner(
         });
         Some(status)
     };
+    let community_mesh = if book.sharing.community_mesh.is_empty() {
+        None
+    } else {
+        let (status, state) = watch::channel(EndpointStatus::Starting);
+        endpoints.push(Endpoint {
+            name: uu_i18n::text("社区网络").into(), state, provider: None,
+            identity: EndpointIdentity::CommunityMesh,
+        });
+        Some(status)
+    };
     Ok(Prepared {
         access: access.clone(),
         requests: receive,
@@ -209,6 +222,7 @@ fn prepare_inner(
             ip_status,
             services,
             community,
+            community_mesh,
             emit: Arc::new(emit),
             _owner: owner,
             _input_activity: input_activity,
@@ -240,6 +254,7 @@ impl Runner {
             ip_status,
             services,
             community,
+            community_mesh,
             emit,
             _owner,
             _input_activity,
@@ -341,6 +356,14 @@ impl Runner {
             let (config, access, stop, phase, factory) = (config.clone(), access.clone(), stop.clone(), stream.clone(), factory.clone());
             tasks.spawn(async move {
                 crate::device_internet::listen_community(nodes, config, defaults, access, stop, status, phase, factory).await;
+                Ok(())
+            });
+        }
+        if let Some(status) = community_mesh {
+            let seeds = sharing.community_mesh.clone();
+            let (config, defaults, access, stop, phase, factory) = (config.clone(), sharing.native(), access.clone(), stop.clone(), stream.clone(), factory.clone());
+            tasks.spawn(async move {
+                crate::device_internet::listen_community_mesh(seeds, config, defaults, access, stop, status, phase, factory).await;
                 Ok(())
             });
         }

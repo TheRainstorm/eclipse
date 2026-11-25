@@ -66,6 +66,8 @@ pub struct Sharing {
     pub plugin_services: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub community_nodes: Vec<crate::internet::community::Node>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub community_mesh: Vec<crate::internet::community::mesh::Point>,
     #[serde(flatten)]
     pub extensions: std::collections::BTreeMap<String,serde_json::Value>,
     pub ip_enabled: bool,
@@ -98,6 +100,7 @@ impl Default for Sharing {
             discovery_port: crate::native_discovery::DISCOVERY_PORT,
             plugin_services: Vec::new(),
             community_nodes: Vec::new(),
+            community_mesh: Vec::new(),
             extensions: Default::default(),
             ip_enabled: true,
             ipv6_enabled: true,
@@ -126,6 +129,7 @@ impl Sharing {
     }
     pub fn validate(&self) -> Result<()> {
         crate::internet::community::validate_nodes(&self.community_nodes)?;
+        crate::internet::community::mesh::validate_points(&self.community_mesh)?;
         ensure!(self.virtual_display_limit<=crate::virtual_display::MAX_DISPLAY_LIMIT,"virtual display limit exceeds the native catalog budget");
         ensure!(self.plugin_services.len()<=64&&self.extensions.len()<=64,"too many extension settings");
         let mut unique=std::collections::BTreeSet::new();

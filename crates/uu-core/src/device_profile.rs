@@ -105,12 +105,12 @@ pub async fn view(
             let peer = contact.device.id();
             ensure!(expected.as_ref().is_none_or(|id| id == &peer), "社区设备码与已配对的设备身份不一致");
             let connection = tokio::select! {
-                result=crate::internet::community::join(contact)=>result?,
+                result=crate::internet::community::join(contact, store.directory(), &book.sharing.community_mesh)=>result?,
                 _=cancelled(&mut stop)=>return Ok(()),
             };
             let settings = Settings { expected_peer: Some(peer), profile: Some(launch.profile), ..Default::default() };
             return crate::device_internet::view_via(connection, &settings, &config, frames, stats,
-                stop, input, crate::device_internet::ViewerEntrance::Community).await;
+                stop, input, crate::device_internet::ViewerEntrance::Community { mesh: contact.is_mesh() }).await;
         }
         Destination::LegacyInternet { settings } => {
             ensure!(

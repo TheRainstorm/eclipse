@@ -1,10 +1,9 @@
 //! Volunteer node. Device presence is a bounded, expiring table in memory.
 use super::{
-    random, signal, unhex, verify, Datagram, Inbox, Proof, Token, ATTACH_DOMAIN, LEASE,
-    MAX_DATAGRAM, REGISTER_DOMAIN, SIGNAL_PATH,
+    random, signal, unhex, verify, Datagram, DatagramMode, Inbox, Proof, Token, ATTACH_DOMAIN,
+    LEASE, MAX_DATAGRAM, REGISTER_DOMAIN, SIGNAL_PATH,
 };
 use anyhow::{bail, ensure, Context, Result};
-use futures_util::SinkExt;
 use hmac::{Hmac, Mac};
 use rustls_pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use sha2::Sha256;
@@ -17,19 +16,13 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 use tokio::{
-    net::{TcpListener, TcpStream, UdpSocket},
+    net::{TcpListener, UdpSocket},
     sync::{oneshot, watch, OwnedSemaphorePermit, Semaphore},
     task::JoinSet,
     time::{timeout, Instant},
 };
 use tokio_rustls::TlsAcceptor;
-use tokio_tungstenite::{
-    tungstenite::{
-        handshake::server::{Request, Response},
-        Message,
-    },
-    WebSocketStream,
-};
+use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 
 const MAX_CONNECTIONS: usize = 128;
 const MAX_CALLS: usize = 48;
@@ -41,7 +34,7 @@ const MAX_SOURCE_PACKETS: usize = 90;
 const UDP_PACKET_BUDGET: usize = 4096;
 const MAX_RATE_SOURCES: usize = 16_384;
 const COOKIE_PERIOD: u64 = 15;
-const HANDSHAKE: Duration = Duration::from_secs(4);
+pub(super) const HANDSHAKE: Duration = Duration::from_secs(4);
 const RING_WAIT: Duration = Duration::from_secs(6);
 const EXCHANGE: Duration = Duration::from_secs(20);
 
@@ -63,8 +56,6 @@ struct Lease {
     token: Token,
     renewed: Instant,
 }
-
-type Socket = WebSocketStream<tokio_rustls::server::TlsStream<TcpStream>>;
 
 struct CallEntry {
     inbox: Inbox,
@@ -144,7 +135,7 @@ impl Budget {
     }
 }
 
-struct State {
+pub(super) struct State {
     started: Instant,
     cookie_key: [u8; 32],
     max_online: usize,
@@ -156,7 +147,7 @@ struct State {
 }
 
 impl State {
-    fn new(max_online: usize, relay_budget: usize) -> Self {
+    pub(super) fn new(max_online: usize, relay_budget: usize) -> Self {
         let now = Instant::now();
         Self {
             started: now,
@@ -338,10 +329,53 @@ impl Drop for SourceSlot {
     }
 }
 
-struct Attached {
-    socket: Socket,
+pub(super) struct Admission {
     _global: OwnedSemaphorePermit,
     _source: SourceSlot,
+}
+
+pub(super) struct Connections {
+    slots: Arc<Semaphore>,
+    attempts: Budget,
+    challenges: Budget,
+}
+impl Connections {
+    pub(super) fn new() -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+            attempts: Budget::new(Instant::now()),
+            challenges: Budget::new(Instant::now()),
+        }
+    }
+
+    pub(super) fn challenge(&mut self, ip: IpAddr) -> bool {
+        self.challenges.take(
+            ip,
+            Instant::now(),
+            MAX_NEW_TLS_PER_SEC,
+            MAX_SOURCE_TLS_PER_SEC,
+        )
+    }
+
+    pub(super) fn admit(&mut self, ip: IpAddr, state: &Arc<State>) -> Option<Admission> {
+        if !self.attempts.take(
+            ip,
+            Instant::now(),
+            MAX_NEW_TLS_PER_SEC,
+            MAX_SOURCE_TLS_PER_SEC,
+        ) {
+            return None;
+        }
+        Some(Admission {
+            _global: self.slots.clone().try_acquire_owned().ok()?,
+            _source: state.limit_source(ip)?,
+        })
+    }
+}
+
+struct Attached {
+    socket: signal::Socket,
+    _admission: Admission,
 }
 
 struct Call {
@@ -352,7 +386,7 @@ struct Call {
 }
 
 impl Call {
-    async fn notify(&mut self, udp: &UdpSocket) -> Result<Attached> {
+    async fn notify(&mut self, udp: &UdpSocket, mode: DatagramMode) -> Result<Attached> {
         for _ in 0..3 {
             let lease = self
                 .state
@@ -362,7 +396,7 @@ impl Call {
                 lease: lease.token,
                 ticket: self.ticket,
             }
-            .bytes();
+            .bytes(mode);
             udp.send_to(&ring, lease.endpoint).await?;
             if let Ok(result) = timeout(RING_WAIT / 3, &mut self.receive).await {
                 return Ok(result.context("community host disconnected")?);
@@ -378,8 +412,52 @@ impl Drop for Call {
     }
 }
 
-async fn stop_requested(stop: &mut watch::Receiver<bool>) {
+pub(super) async fn stop_requested(stop: &mut watch::Receiver<bool>) {
     while !*stop.borrow_and_update() && stop.changed().await.is_ok() {}
+}
+
+pub(super) struct DatagramReplies {
+    budget: Budget,
+    mode: DatagramMode,
+}
+impl DatagramReplies {
+    pub(super) fn new(mode: DatagramMode) -> Self {
+        Self {
+            budget: Budget::new(Instant::now()),
+            mode,
+        }
+    }
+
+    pub(super) fn expire(state: &State) {
+        state
+            .online
+            .lock()
+            .unwrap()
+            .retain(|_, lease| lease.renewed.elapsed() < LEASE);
+    }
+
+    pub(super) fn reply(
+        &mut self,
+        state: &State,
+        endpoint: SocketAddr,
+        packet: &[u8],
+    ) -> Option<Vec<u8>> {
+        let now = Instant::now();
+        if packet.len() > MAX_DATAGRAM
+            || !self
+                .budget
+                .take(endpoint.ip(), now, UDP_PACKET_BUDGET, MAX_SOURCE_PACKETS)
+        {
+            return None;
+        }
+        if let Some(request) = Datagram::parse(packet, self.mode) {
+            state
+                .registration(endpoint, request, now)
+                .map(|reply| reply.bytes(self.mode))
+        } else {
+            super::super::stun::binding_response(packet, endpoint)
+        }
+    }
 }
 
 async fn udp_loop(
@@ -388,32 +466,35 @@ async fn udp_loop(
     mut stop: watch::Receiver<bool>,
 ) -> Result<()> {
     let mut buffer = [0; MAX_DATAGRAM + 1];
-    let mut budget = Budget::new(Instant::now());
+    let mut replies = DatagramReplies::new(DatagramMode::Legacy);
     let mut expire = tokio::time::interval(Duration::from_secs(5));
     loop {
         tokio::select! {
             _ = stop_requested(&mut stop) => return Ok(()),
-            _ = expire.tick() => {
-                state.online.lock().unwrap().retain(|_, lease| lease.renewed.elapsed() < LEASE);
-            }
+            _ = expire.tick() => DatagramReplies::expire(&state),
             packet = udp.recv_from(&mut buffer) => {
                 let (size, endpoint) = packet?;
-                let now = Instant::now();
-                if size > MAX_DATAGRAM || !budget.take(endpoint.ip(), now, UDP_PACKET_BUDGET, MAX_SOURCE_PACKETS) { continue; }
-                let packet = &buffer[..size];
-                let response = if let Some(request) = Datagram::parse(packet) {
-                    state.registration(endpoint, request, now).map(Datagram::bytes)
-                } else {
-                    super::super::stun::binding_response(packet, endpoint)
-                };
-                if let Some(response) = response { let _ = udp.send_to(&response, endpoint).await; }
+                if let Some(response) = replies.reply(&state, endpoint, &buffer[..size]) {
+                    let _ = udp.send_to(&response, endpoint).await;
+                }
             }
         }
     }
 }
 
-async fn signaling(mut outer: Attached, udp: Arc<UdpSocket>, state: Arc<State>) -> Result<()> {
-    match timeout(HANDSHAKE, signal::read_control(&mut outer.socket)).await?? {
+pub(super) async fn signaling(
+    socket: signal::Socket,
+    admission: Admission,
+    request: signal::Request,
+    udp: Arc<UdpSocket>,
+    state: Arc<State>,
+    mode: DatagramMode,
+) -> Result<()> {
+    let mut outer = Attached {
+        socket,
+        _admission: admission,
+    };
+    match request {
         signal::Request::Attach { ticket, proof } => {
             state.attach(unhex(&ticket)?, unhex(&proof)?, outer)
         }
@@ -421,20 +502,17 @@ async fn signaling(mut outer: Attached, udp: Arc<UdpSocket>, state: Arc<State>) 
             let mut call = match state.start_call(unhex(&inbox)?) {
                 Ok(call) => call,
                 Err(reply) => {
-                    return Ok(
-                        timeout(HANDSHAKE, signal::send_control(&mut outer.socket, &reply))
-                            .await??,
-                    )
+                    return timeout(HANDSHAKE, finish_control(&mut *outer.socket, &reply)).await?
                 }
             };
-            let mut host = match call.notify(&udp).await {
+            let mut host = match call.notify(&udp, mode).await {
                 Ok(host) => host,
                 Err(_) => {
-                    return Ok(timeout(
+                    return timeout(
                         HANDSHAKE,
-                        signal::send_control(&mut outer.socket, &signal::Reply::Offline),
+                        finish_control(&mut *outer.socket, &signal::Reply::Offline),
                     )
-                    .await??)
+                    .await?
                 }
             };
             let ready = signal::Reply::Ready {
@@ -442,18 +520,21 @@ async fn signaling(mut outer: Attached, udp: Arc<UdpSocket>, state: Arc<State>) 
             };
             timeout(EXCHANGE, async {
                 tokio::try_join!(
-                    signal::send_control(&mut outer.socket, &ready),
-                    signal::send_control(&mut host.socket, &ready)
+                    signal::send_control(&mut *outer.socket, &ready),
+                    signal::send_control(&mut *host.socket, &ready)
                 )?;
-                let offer = signal::payload(&mut outer.socket, signal::MIN_OFFER).await?;
+                let offer = signal::payload(&mut *outer.socket, signal::MIN_OFFER).await?;
                 state.permit_payload(offer.len())?;
-                host.socket.send(Message::Binary(offer)).await?;
-                let answer = signal::payload(&mut host.socket, signal::MIN_ANSWER).await?;
+                host.socket
+                    .send_frame(signal::Frame::Payload(offer))
+                    .await?;
+                let answer = signal::payload(&mut *host.socket, signal::MIN_ANSWER).await?;
                 state.permit_payload(answer.len())?;
-                outer.socket.send(Message::Binary(answer)).await?;
-                // Close both WebSockets after forwarding the answer. A peer
-                // may already have dropped its socket to proceed with ICE.
-                let _ = tokio::join!(outer.socket.close(None), host.socket.close(None));
+                outer
+                    .socket
+                    .send_frame(signal::Frame::Payload(answer))
+                    .await?;
+                tokio::join!(outer.socket.finish(), host.socket.finish());
                 Ok::<(), anyhow::Error>(())
             })
             .await
@@ -463,6 +544,15 @@ async fn signaling(mut outer: Attached, udp: Arc<UdpSocket>, state: Arc<State>) 
     }
 }
 
+pub(super) async fn finish_control(
+    socket: &mut dyn signal::Wire,
+    reply: &impl serde::Serialize,
+) -> Result<()> {
+    signal::send_control(socket, reply).await?;
+    socket.finish().await;
+    Ok(())
+}
+
 async fn tcp_loop(
     tcp: TcpListener,
     udp: Arc<UdpSocket>,
@@ -470,8 +560,7 @@ async fn tcp_loop(
     state: Arc<State>,
     mut stop: watch::Receiver<bool>,
 ) -> Result<()> {
-    let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-    let mut budget = Budget::new(Instant::now());
+    let mut connections = Connections::new();
     let mut tasks = JoinSet::new();
     loop {
         tokio::select! {
@@ -479,14 +568,12 @@ async fn tcp_loop(
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
             accepted = tcp.accept() => {
                 let (tcp, remote) = accepted?;
-                if !budget.take(remote.ip(), Instant::now(), MAX_NEW_TLS_PER_SEC, MAX_SOURCE_TLS_PER_SEC) { continue; }
-                let Ok(global) = slots.clone().try_acquire_owned() else { continue; };
-                let Some(source) = state.limit_source(remote.ip()) else { continue; };
+                let Some(admission) = connections.admit(remote.ip(), &state) else { continue; };
                 let (udp, tls, state) = (udp.clone(), tls.clone(), state.clone());
                 tasks.spawn(async move {
                     let result = async {
                         tcp.set_nodelay(true)?;
-                        let socket = timeout(HANDSHAKE, async {
+                        let mut socket = timeout(HANDSHAKE, async {
                             let socket = tls.accept(tcp).await?;
                             Ok::<_, anyhow::Error>(tokio_tungstenite::accept_hdr_async_with_config(
                                 socket,
@@ -498,7 +585,8 @@ async fn tcp_loop(
                                 Some(signal::config()),
                             ).await?)
                         }).await.context("community TLS handshake timed out")??;
-                        signaling(Attached { socket, _global: global, _source: source }, udp, state).await
+                        let request = timeout(HANDSHAKE, signal::read_control(&mut socket, signal::MAX_CONTROL)).await??;
+                        signaling(Box::new(socket), admission, request, udp, state, DatagramMode::Legacy).await
                     }.await;
                     if result.is_err() { tracing::debug!("community signaling connection ended"); }
                 });
@@ -509,15 +597,20 @@ async fn tcp_loop(
     Ok(())
 }
 
-pub async fn serve(config: Config, stop: watch::Receiver<bool>) -> Result<()> {
+pub(super) fn validate_limits(max_online: usize, signal_kib_per_sec: usize) -> Result<()> {
     ensure!(
-        (1..=32_768).contains(&config.max_online),
+        (1..=32_768).contains(&max_online),
         "community online capacity must be 1..32768"
     );
     ensure!(
-        (32..=2048).contains(&config.signal_kib_per_sec),
+        (32..=2048).contains(&signal_kib_per_sec),
         "community signaling bandwidth must be 32..2048 KiB/s"
     );
+    Ok(())
+}
+
+pub async fn serve(config: Config, stop: watch::Receiver<bool>) -> Result<()> {
+    validate_limits(config.max_online, config.signal_kib_per_sec)?;
     crate::install_crypto_provider();
     let chain = CertificateDer::pem_file_iter(&config.certificate)?
         .collect::<std::result::Result<Vec<_>, _>>()?;

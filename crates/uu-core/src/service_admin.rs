@@ -28,6 +28,7 @@ pub enum Request {
     Status,
     Endpoints,
     CommunityContact,
+    CommunityMeshContact,
     ConnectionHistory { revision: Option<u64> },
     ConfigurationSwitch { token: String, release: bool },
     Approve {

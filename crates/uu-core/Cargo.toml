@@ -39,6 +39,7 @@ webrtc = "0.11"
 tokio-rustls = {version="0.26",default-features=false,features=["ring","logging","tls12"]}
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 uu-proto = { path = "../uu-proto" }
 uu-media = { path = "../uu-media" }
 uu-capture = { path = "../uu-capture" }
