@@ -164,7 +164,7 @@ pub async fn listen_udp_in_port_range(
     laddr: SocketAddr,
 ) -> Result<Arc<dyn Conn + Send + Sync>> {
     if laddr.port() != 0 || (port_min == 0 && port_max == 0) {
-        return Ok(vnet.bind(laddr).await?);
+        return bind_candidate_socket(vnet, laddr).await;
     }
     let i = if port_min == 0 { 1 } else { port_min };
     let j = if port_max == 0 { 0xFFFF } else { port_max };
@@ -176,7 +176,7 @@ pub async fn listen_udp_in_port_range(
     let mut port_current = port_start;
     loop {
         let laddr = SocketAddr::new(laddr.ip(), port_current);
-        match vnet.bind(laddr).await {
+        match bind_candidate_socket(vnet, laddr).await {
             Ok(c) => return Ok(c),
             Err(err) => log::debug!("failed to listen {}: {}", laddr, err),
         };
@@ -191,4 +191,46 @@ pub async fn listen_udp_in_port_range(
     }
 
     Err(Error::ErrPort)
+}
+
+async fn bind_candidate_socket(net: &Net, addr: SocketAddr) -> Result<Arc<dyn Conn + Send + Sync>> {
+    #[cfg(windows)]
+    if !net.is_virtual() {
+        return Ok(Arc::new(bind_windows_udp(addr)?));
+    }
+    Ok(net.bind(addr).await?)
+}
+
+#[cfg(windows)]
+fn bind_windows_udp(addr: SocketAddr) -> std::io::Result<tokio::net::UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        setsockopt, WSAGetLastError, SOCKET_ERROR, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+    };
+
+    let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
+    if addr.is_ipv6() {
+        socket.set_only_v6(true)?;
+    }
+    // Windows can otherwise bind a wildcard and a specific address to the
+    // same port, leaving the STUN socket unable to receive on that interface.
+    let exclusive = 1i32;
+    let result = unsafe {
+        setsockopt(
+            socket.as_raw_socket() as _,
+            SOL_SOCKET,
+            SO_EXCLUSIVEADDRUSE,
+            (&exclusive as *const i32).cast(),
+            std::mem::size_of_val(&exclusive) as i32,
+        )
+    };
+    if result == SOCKET_ERROR {
+        return Err(std::io::Error::from_raw_os_error(unsafe {
+            WSAGetLastError()
+        }));
+    }
+    socket.set_nonblocking(true)?;
+    socket.bind(&addr.into())?;
+    tokio::net::UdpSocket::from_std(socket.into())
 }

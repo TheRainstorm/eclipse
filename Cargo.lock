@@ -6136,6 +6136,7 @@ dependencies = [
  "rand 0.8.8",
  "serde",
  "serde_json",
+ "socket2 0.5.10",
  "stun",
  "thiserror 1.0.69",
  "tokio",
@@ -6145,6 +6146,7 @@ dependencies = [
  "waitgroup",
  "webrtc-mdns",
  "webrtc-util",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
