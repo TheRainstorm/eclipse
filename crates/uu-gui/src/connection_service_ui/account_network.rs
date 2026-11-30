@@ -1,0 +1,478 @@
+//! Account network controls. Each mutation targets the network shown in the header.
+use crate::theme;
+use eframe::egui;
+use uu_core::internet::accounts::{Action, Permissions, Role, View};
+use uu_i18n::text;
+use zeroize::Zeroizing;
+
+#[derive(Default)]
+pub(super) struct Network {
+    owner: String,
+    new_zone: String,
+    within: bool,
+    from: String,
+    to: String,
+    invite_id: String,
+    invite_name: String,
+    invite_zone: String,
+    device_source: String,
+    device_target: String,
+    account: Option<AccountForm>,
+    confirm: Option<(String, Action)>,
+}
+
+struct AccountForm {
+    email: String,
+    create: bool,
+    admin: bool,
+    enabled: bool,
+    permissions: Permissions,
+    password: Zeroizing<String>,
+}
+
+fn pick(
+    ui: &mut egui::Ui,
+    id: &str,
+    label: &str,
+    value: &mut String,
+    options: impl Iterator<Item = (String, String)>,
+) {
+    let options: Vec<_> = options.collect();
+    let selected = options
+        .iter()
+        .find(|(key, _)| key == value)
+        .map(|(_, name)| name.clone())
+        .unwrap_or_else(|| text("请选择").to_owned());
+    ui.horizontal(|ui| {
+        ui.label(text(label));
+        theme::Select::from_id_salt(id)
+            .selected_text(selected)
+            .show_ui(ui, |ui| {
+                for (key, name) in options {
+                    theme::selectable_value(ui, value, key, name);
+                }
+            });
+    });
+}
+
+impl Network {
+    pub(super) fn show(&mut self, ui: &mut egui::Ui, view: &View) -> Option<Action> {
+        if !view.accounts.iter().any(|a| a.email == self.owner) {
+            *self = Self {
+                owner: view.email.clone(),
+                ..Default::default()
+            };
+        }
+        let admin = matches!(view.role, Role::Admin);
+        ui.horizontal_wrapped(|ui| {
+            if admin {
+                let previous = self.owner.clone();
+                pick(
+                    ui,
+                    "network-owner",
+                    "设备网络",
+                    &mut self.owner,
+                    view.accounts
+                        .iter()
+                        .map(|a| (a.email.clone(), a.email.clone())),
+                );
+                if self.owner != previous {
+                    *self = Self {
+                        owner: self.owner.clone(),
+                        ..Default::default()
+                    };
+                }
+            } else {
+                ui.strong(text("设备网络"));
+                ui.label(&self.owner);
+            }
+        });
+        let mut action = None;
+        self.account_controls(ui, view, admin, &mut action);
+        self.devices(ui, view, &mut action);
+        self.zones(ui, view, &mut action);
+        self.grants(ui, view, &mut action);
+        if let Some((label, _)) = &self.confirm {
+            let mut confirm = false;
+            let mut cancel = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(label);
+                confirm = ui.button(text("确认")).clicked();
+                cancel = ui.button(text("取消")).clicked();
+            });
+            if confirm {
+                action = self.confirm.take().map(|(_, a)| a);
+            }
+            if cancel {
+                self.confirm = None;
+            }
+        }
+        action
+    }
+
+    fn account_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        view: &View,
+        admin: bool,
+        action: &mut Option<Action>,
+    ) {
+        ui.horizontal(|ui| {
+            if ui.button(text("刷新")).clicked() {
+                *action = Some(Action::List);
+            }
+            if admin && ui.button(text("新建账号")).clicked() {
+                self.account = Some(AccountForm {
+                    email: String::new(),
+                    create: true,
+                    admin: false,
+                    enabled: true,
+                    permissions: Permissions::default(),
+                    password: Default::default(),
+                });
+            }
+            if ui
+                .button(text(if admin {
+                    "账号设置"
+                } else {
+                    "修改密码"
+                }))
+                .clicked()
+            {
+                if let Some(a) = view.accounts.iter().find(|a| a.email == self.owner) {
+                    self.account = Some(AccountForm {
+                        email: a.email.clone(),
+                        create: false,
+                        admin: matches!(a.role, Role::Admin),
+                        enabled: a.enabled,
+                        permissions: a.permissions.clone(),
+                        password: Default::default(),
+                    });
+                }
+            }
+        });
+        if let Some(form) = self.account.as_mut() {
+            let mut close = false;
+            ui.group(|ui| {
+                if form.create {
+                    ui.label(text("新账号邮箱"));
+                    ui.text_edit_singleline(&mut form.email);
+                } else {
+                    ui.strong(&form.email);
+                }
+                ui.label(text("新密码"));
+                ui.add(egui::TextEdit::singleline(&mut *form.password).password(true));
+                if admin {
+                    ui.checkbox(&mut form.admin, text("管理员"));
+                    if !form.create {
+                        ui.checkbox(&mut form.enabled, text("启用账号"));
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(&mut form.permissions.enroll, text("允许设备入网"));
+                        ui.checkbox(&mut form.permissions.connect, text("允许连接其它设备"));
+                        ui.checkbox(&mut form.permissions.host, text("允许被连接"));
+                    });
+                }
+                let role = if form.admin {
+                    Role::Admin
+                } else {
+                    Role::Member
+                };
+                ui.horizontal_wrapped(|ui| {
+                    if form.create {
+                        if ui
+                            .add_enabled(
+                                !form.email.trim().is_empty() && !form.password.is_empty(),
+                                theme::primary_button(text("创建账号")),
+                            )
+                            .clicked()
+                        {
+                            *action = Some(Action::CreateAccount {
+                                email: form.email.trim().into(),
+                                password: form.password.to_string(),
+                                role,
+                                permissions: form.permissions.clone(),
+                            });
+                            close = true;
+                        }
+                    } else {
+                        if admin && ui.button(text("保存权限")).clicked() {
+                            *action = Some(Action::SetAccount {
+                                email: form.email.clone(),
+                                role,
+                                permissions: form.permissions.clone(),
+                                enabled: form.enabled,
+                            });
+                            close = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                !form.password.is_empty(),
+                                theme::secondary_button(text("保存新密码")),
+                            )
+                            .clicked()
+                        {
+                            *action = Some(Action::SetPassword {
+                                email: form.email.clone(),
+                                password: form.password.to_string(),
+                            });
+                            close = true;
+                        }
+                        if admin
+                            && form.email != view.email
+                            && ui.button(text("删除账号及网络")).clicked()
+                        {
+                            self.confirm = Some((
+                                format!("{} · {}", text("删除账号及网络"), form.email),
+                                Action::DeleteAccount {
+                                    email: form.email.clone(),
+                                },
+                            ));
+                            close = true;
+                        }
+                    }
+                    if ui.button(text("取消")).clicked() {
+                        close = true;
+                    }
+                });
+            });
+            if close {
+                self.account = None;
+            }
+        }
+    }
+    fn devices(&mut self, ui: &mut egui::Ui, view: &View, action: &mut Option<Action>) {
+        ui.separator();
+        let email = &self.owner;
+        ui.strong(text("设备"));
+        let zones = || view.zones.iter().filter(|z| &z.email == email);
+        for device in view.devices.iter().filter(|d| &d.email == email) {
+            ui.push_id(&device.device, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(&device.name).on_hover_text(&device.device);
+                    if device.revoked {
+                        ui.weak(text("已撤销"));
+                        return;
+                    }
+                    if device.pending {
+                        ui.weak(text("等待设备领取"));
+                    }
+                    if ui.small_button(text("复制 ID")).clicked() {
+                        ui.ctx().copy_text(device.device.clone());
+                    }
+                    let mut zone = device.zone.clone();
+                    pick(
+                        ui,
+                        "device-zone",
+                        "区域",
+                        &mut zone,
+                        zones().map(|z| (z.zone.clone(), z.zone.clone())),
+                    );
+                    if zone != device.zone {
+                        *action = Some(Action::MoveDevice {
+                            device: device.device.clone(),
+                            zone,
+                        });
+                    }
+                    if ui.button(text("撤销设备")).clicked() {
+                        self.confirm = Some((
+                            format!("{} · {}", text("撤销设备"), device.name),
+                            Action::RevokeDevice {
+                                device: device.device.clone(),
+                            },
+                        ));
+                    }
+                });
+            });
+        }
+        ui.separator();
+        egui::CollapsingHeader::new(text("预先批准设备入网")).show(ui, |ui| {
+            ui.label(text("对方的设备 ID"));
+            ui.add(theme::Input::new(&mut self.invite_id).desired_width(f32::INFINITY));
+            ui.label(text("设备名称"));
+            ui.add(theme::Input::new(&mut self.invite_name).desired_width(f32::INFINITY));
+            pick(
+                ui,
+                "invite-zone",
+                "加入区域",
+                &mut self.invite_zone,
+                zones().map(|z| (z.zone.clone(), z.zone.clone())),
+            );
+            if ui
+                .add_enabled(
+                    !self.invite_id.trim().is_empty()
+                        && !self.invite_name.trim().is_empty()
+                        && !self.invite_zone.is_empty(),
+                    theme::secondary_button(text("批准设备入网")),
+                )
+                .clicked()
+            {
+                *action = Some(Action::PermitDevice {
+                    email: email.clone(),
+                    device: self.invite_id.trim().into(),
+                    name: self.invite_name.trim().into(),
+                    zone: self.invite_zone.clone(),
+                });
+            }
+        });
+    }
+    fn zones(&mut self, ui: &mut egui::Ui, view: &View, action: &mut Option<Action>) {
+        let email = &self.owner;
+        let zones = || view.zones.iter().filter(|z| &z.email == email);
+        ui.separator();
+        ui.strong(text("防火墙区域"));
+        for z in zones() {
+            ui.push_id(&z.zone, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(&z.zone);
+                    let mut within = z.within;
+                    if ui.checkbox(&mut within, text("允许区内互联")).changed() {
+                        *action = Some(Action::SetZone {
+                            email: email.clone(),
+                            zone: z.zone.clone(),
+                            within,
+                        });
+                    }
+                    if z.zone != "lan" && ui.button(text("删除区域")).clicked() {
+                        self.confirm = Some((
+                            format!("{} · {}", text("删除区域"), z.zone),
+                            Action::DeleteZone {
+                                email: email.clone(),
+                                zone: z.zone.clone(),
+                            },
+                        ));
+                    }
+                });
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.new_zone)
+                    .hint_text(text("新区域名称"))
+                    .desired_width(140.),
+            );
+            ui.checkbox(&mut self.within, text("允许区内互联"));
+            if ui
+                .add_enabled(
+                    !self.new_zone.trim().is_empty(),
+                    theme::secondary_button(text("添加区域")),
+                )
+                .clicked()
+            {
+                *action = Some(Action::CreateZone {
+                    email: email.clone(),
+                    zone: self.new_zone.trim().into(),
+                    within: self.within,
+                });
+            }
+        });
+        ui.separator();
+        ui.strong(text("跨区域放行"));
+        ui.weak(text("仅允许列出的发起方向。反向连接需要单独放行。"));
+        for rule in view.zone_rules.iter().filter(|r| &r.email == email) {
+            ui.horizontal(|ui| {
+                ui.label(format!("{} → {}", rule.source, rule.target));
+                if ui.button(text("移除")).clicked() {
+                    *action = Some(Action::SetZoneRule {
+                        email: email.clone(),
+                        source: rule.source.clone(),
+                        target: rule.target.clone(),
+                        allow: false,
+                    });
+                }
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
+            pick(
+                ui,
+                "source-zone",
+                "发起区域",
+                &mut self.from,
+                zones().map(|z| (z.zone.clone(), z.zone.clone())),
+            );
+            pick(
+                ui,
+                "target-zone",
+                "目标区域",
+                &mut self.to,
+                zones().map(|z| (z.zone.clone(), z.zone.clone())),
+            );
+            if ui
+                .add_enabled(
+                    !self.from.is_empty() && !self.to.is_empty() && self.from != self.to,
+                    theme::secondary_button(text("添加放行规则")),
+                )
+                .clicked()
+            {
+                *action = Some(Action::SetZoneRule {
+                    email: email.clone(),
+                    source: self.from.clone(),
+                    target: self.to.clone(),
+                    allow: true,
+                });
+            }
+        });
+    }
+    fn grants(&mut self, ui: &mut egui::Ui, view: &View, action: &mut Option<Action>) {
+        let email = &self.owner;
+        let devices = || {
+            view.devices
+                .iter()
+                .filter(|d| &d.email == email && !d.revoked)
+        };
+        ui.separator();
+        ui.strong(text("设备例外规则"));
+        let label = |id: &str| {
+            view.devices
+                .iter()
+                .find(|d| d.device == id)
+                .map_or_else(|| id.to_owned(), |d| d.name.clone())
+        };
+        for grant in view
+            .grants
+            .iter()
+            .filter(|g| devices().any(|d| d.device == g.target))
+        {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!(
+                    "{} → {}",
+                    label(&grant.source),
+                    label(&grant.target)
+                ));
+                if ui.button(text("移除")).clicked() {
+                    *action = Some(Action::SetDeviceGrant {
+                        source: grant.source.clone(),
+                        target: grant.target.clone(),
+                        allow: false,
+                    });
+                }
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(text("发起设备 ID"));
+            ui.add(egui::TextEdit::singleline(&mut self.device_source).desired_width(150.));
+            pick(
+                ui,
+                "grant-target",
+                "目标设备",
+                &mut self.device_target,
+                devices().map(|d| (d.device.clone(), d.name.clone())),
+            );
+            if ui
+                .add_enabled(
+                    !self.device_source.trim().is_empty()
+                        && !self.device_target.is_empty()
+                        && self.device_source.trim() != self.device_target,
+                    theme::secondary_button(text("添加设备授权")),
+                )
+                .clicked()
+            {
+                *action = Some(Action::SetDeviceGrant {
+                    source: self.device_source.trim().into(),
+                    target: self.device_target.clone(),
+                    allow: true,
+                });
+            }
+        });
+    }
+}

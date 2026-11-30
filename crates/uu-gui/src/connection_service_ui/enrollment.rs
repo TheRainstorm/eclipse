@@ -18,7 +18,7 @@ enum Activation {
     Applied,
     Deferred,
 }
-struct Joined {
+pub(super) struct Joined {
     service: Service,
     activation: Activation,
     #[cfg(windows)]
@@ -48,6 +48,8 @@ fn activation_state(actual: &str, restart_required: bool, intended: &str) -> App
 #[derive(Default)]
 pub(crate) struct Join {
     open: bool,
+    account_mode: bool,
+    account: super::account::Account,
     code: Zeroizing<String>,
     error: String,
     notice: String,
@@ -88,7 +90,20 @@ impl Join {
     }
     pub(crate) fn open(&mut self) {
         self.open = true;
+        self.account_mode = false;
+        self.account = Default::default();
         self.error.clear();
+    }
+    pub(super) fn open_account(&mut self, config: Option<&Config>, address: &str) {
+        self.open();
+        self.account_mode = true;
+        match super::account::Account::for_service(config, address) {
+            Ok(account) => self.account = account,
+            Err(error) => {
+                self.error = format!("{error:#}");
+                self.open = false;
+            }
+        }
     }
     pub(crate) fn poll(&mut self, ctx: &egui::Context) {
         #[cfg(windows)]
@@ -118,6 +133,7 @@ impl Join {
                     let _ = joined.service;
                     self.open = false;
                     self.code.clear();
+                    self.account = Default::default();
                     self.error.clear();
                     self.changed = true;
                     self.deferred = joined.activation == Activation::Deferred;
@@ -224,14 +240,51 @@ impl Join {
             return;
         }
         let mut open = true;
-        egui::Window::new(uu_i18n::text("添加服务器"))
+        let title = if self.account_mode && self.account.managing() {
+            "管理账号网络"
+        } else {
+            "添加服务器"
+        };
+        egui::Window::new(uu_i18n::text(title))
             .id("connection-service-enrollment".into())
             .open(&mut open)
             .collapsible(false)
-            .resizable(false)
-            .default_width(440.)
+            .resizable(true)
+            .vscroll(true)
+            .default_width(if self.account_mode { 540. } else { 440. })
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(ctx, |ui| {
+                ui.add_enabled_ui(self.pending.is_none(), |ui| {
+                    ui.horizontal(|ui| {
+                        crate::theme::tab_value(
+                            ui,
+                            &mut self.account_mode,
+                            false,
+                            uu_i18n::text("接入码"),
+                        );
+                        if crate::theme::tab_value(
+                            ui,
+                            &mut self.account_mode,
+                            true,
+                            uu_i18n::text("账号网络"),
+                        )
+                        .clicked()
+                        {
+                            self.error.clear();
+                        }
+                    });
+                });
+                ui.separator();
+                if self.account_mode {
+                    if let Some(job) = self.account.show(ui, config, self.pending.is_some()) {
+                        self.pending = Some(job);
+                        self.error.clear();
+                    }
+                    if !self.error.is_empty() {
+                        ui.colored_label(crate::theme::palette(ui.visuals()).danger, &self.error);
+                    }
+                    return;
+                }
                 ui.label(uu_i18n::text("粘贴管理员提供的接入码或链接"));
                 ui.add_enabled(
                     self.pending.is_none(),
@@ -286,9 +339,13 @@ impl Join {
                 }
             });
         self.open = open && self.open;
+        if !self.open {
+            self.account = Default::default();
+            self.code.clear();
+        }
     }
 }
-fn join(config: &Config, code: &str) -> Result<Joined, String> {
+pub(super) fn join(config: &Config, code: &str) -> Result<Joined, String> {
     let invitation =
         Enrollment::decode(code).map_err(|error| uu_i18n::text(&error.to_string()).to_owned())?;
     let directory = config.at("device-trust");
@@ -477,6 +534,68 @@ mod tests {
         assert!(join.pending.is_none() && !join.error.is_empty());
         assert_eq!(join.code.as_str(), "owned fixture");
         assert!(join.open && !join.deferred);
+    }
+    #[test]
+    fn account_enrollment_mirrors_the_gui_device_into_separate_host_storage() {
+        use uu_core::{
+            device_book::Store,
+            device_trust::TrustStore,
+            service_admin::connections::{execute, Request},
+        };
+        let root =
+            std::env::temp_dir().join(format!("eclipse-account-mirror-{}", uuid::Uuid::new_v4()));
+        let client = root.join("desktop");
+        let host = root.join("host");
+        let client_id = TrustStore::open(&client).unwrap().card("Desktop").id();
+        let host_id = TrustStore::open(&host).unwrap().card("Host").id();
+        assert_ne!(client_id, host_id);
+        let ca =
+            include_str!("../../../../vendor/webrtc-dtls/examples/certificates/server.pub.pem");
+        let invitation = Enrollment {
+            version: 2,
+            name: "desktop@example.test".into(),
+            url: format!("wss://signal.example.invalid/v1/signal?account={client_id}"),
+            token: Zeroizing::new("ab".repeat(32)),
+            ca: Some(ca.into()),
+        };
+        let request = Request::Import {
+            invitation: invitation.encode().unwrap(),
+        };
+        let transmitted = serde_json::to_vec(&request).unwrap();
+        let snapshot = execute(&host, &[], serde_json::from_slice(&transmitted).unwrap()).unwrap();
+        assert!(snapshot.restart_required);
+        assert!(!serde_json::to_string(&snapshot)
+            .unwrap()
+            .contains(invitation.token.as_str()));
+        let imported = snapshot.imported.unwrap();
+        assert_eq!(imported.device, client_id);
+        let mirrored = uu_core::internet::enrollment::import(
+            &client,
+            &invitation,
+            Publication::Mirror(&imported.device),
+            true,
+        )
+        .unwrap();
+        let saved = Store::open(&host)
+            .unwrap()
+            .read()
+            .unwrap()
+            .services
+            .pop()
+            .unwrap();
+        assert_eq!(mirrored.published_name, saved.published_name);
+        assert_eq!(mirrored.address, saved.address);
+        assert_ne!(mirrored.token_file, saved.token_file);
+        assert_eq!(
+            std::fs::read(&mirrored.token_file).unwrap(),
+            std::fs::read(&saved.token_file).unwrap()
+        );
+        assert_ne!(mirrored.certificate, saved.certificate);
+        for path in [mirrored.certificate.unwrap(), saved.certificate.unwrap()] {
+            assert_eq!(std::fs::read_to_string(path).unwrap().trim(), ca.trim());
+        }
+        assert_eq!(TrustStore::open(&host).unwrap().card("Host").id(), host_id);
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[cfg(not(windows))]
     #[test]

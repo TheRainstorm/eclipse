@@ -188,7 +188,7 @@ impl Servers {
             }
             if servers.is_empty() {
                 ui.weak(uu_i18n::text(
-                    "粘贴接入码添加服务器，两台电脑使用同一设备组的接入码。",
+                    "使用账号加入设备网络，也可以粘贴已有设备组的接入码。",
                 ));
             }
             for server in servers {
@@ -293,7 +293,7 @@ impl Servers {
                                 }
                             });
                             ui.horizontal_wrapped(|ui| {
-                                ui.weak(uu_i18n::text("设备组"));
+                                ui.weak(uu_i18n::text(if uu_core::internet::account_client::device_id(&server.address).is_some() { "账号网络" } else { "设备组" }));
                                 ui.label(&server.name);
                             });
                             if let Ok(url) = url::Url::parse(&server.address) {
@@ -318,6 +318,11 @@ impl Servers {
                                 }
                             }
                         });
+                    if uu_core::internet::account_client::device_id(&server.address).is_some() {
+                        if ui.button(uu_i18n::text("管理账号网络")).clicked() {
+                            self.join.open_account(config, &server.address);
+                        }
+                    }
                     if let Some(target) = self.directory.show_service(ui, config, &server.address) {
                         self.open = Some(target);
                     }
@@ -537,6 +542,37 @@ mod tests {
             label.as_str(),
             "访问令牌" | "证书与高级设置" | "本机在服务器的设备名称"
         )));
+    }
+    #[test]
+    fn account_login_and_claim_use_separate_credentials() {
+        let mut h = FormHarness::new();
+        h.state.join.open();
+        h.frame(vec![]);
+        h.frame(vec![]);
+        h.click("账号网络", 0);
+        h.frame(vec![]);
+        assert!(h.painted.iter().any(|(s,_)|s=="账号密码"));
+        h.click("已获设备授权", 0);
+        h.frame(vec![]);
+        assert!(h.painted.iter().any(|(s,_)|s=="领取设备授权并加入网络"));
+        assert!(h.painted.iter().any(|(s,_)|s=="复制 ID"));
+        assert!(!h.painted.iter().any(|(s,_)|s=="账号密码"));
+    }
+
+    #[test]
+    fn member_sees_network_policy_and_admin_also_sees_account_creation() {
+        use uu_core::internet::accounts::{Role,View};
+        let mut network=super::super::account_network::Network::default();
+        let mut view=View {email:"owner@example.test".into(),role:Role::Member,accounts:vec![],devices:vec![],zones:vec![],zone_rules:vec![],grants:vec![]};
+        let ctx=egui::Context::default();
+        let mut render=|view:&View| texts(ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1000.,950.))),..Default::default()},|ctx|{
+            egui::CentralPanel::default().show(ctx,|ui|{network.show(ui,view);});
+        }));
+        let member=render(&view);
+        assert!(member.iter().any(|s|s=="跨区域放行"));
+        assert!(!member.iter().any(|s|s=="新建账号"));
+        view.role=Role::Admin;
+        assert!(render(&view).iter().any(|s|s=="新建账号"));
     }
     #[test]
     fn inline_alias_drafts_keep_unsaved_edits_across_refresh_and_confirm_only_a_successful_save() {

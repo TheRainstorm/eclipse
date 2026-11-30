@@ -1,4 +1,6 @@
 //! Shared enrollment and online-device controls for foreground and installed hosts.
+mod account;
+mod account_network;
 mod directory;
 mod enrollment;
 mod servers;
