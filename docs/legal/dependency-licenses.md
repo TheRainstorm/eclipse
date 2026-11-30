@@ -102,6 +102,7 @@
 | [const-oid](https://github.com/RustCrypto/formats/tree/master/const-oid) | 0.9.6 | `Apache-2.0 OR MIT` |
 | [convert_case](https://github.com/rutrum/convert-case) | 0.8.0 | `MIT` |
 | [cookie-factory](https://github.com/rust-bakery/cookie-factory) | 0.3.3 | `MIT` |
+| [core-foundation](https://github.com/servo/core-foundation-rs) | 0.10.1 | `MIT OR Apache-2.0` |
 | [core-foundation](https://github.com/servo/core-foundation-rs) | 0.9.4 | `MIT OR Apache-2.0` |
 | [core-foundation-sys](https://github.com/servo/core-foundation-rs) | 0.8.7 | `MIT OR Apache-2.0` |
 | [core-graphics](https://github.com/servo/core-foundation-rs) | 0.23.2 | `MIT OR Apache-2.0` |
@@ -138,6 +139,10 @@
 | [document-features](https://github.com/slint-ui/document-features) | 0.2.12 | `MIT OR Apache-2.0` |
 | [downcast-rs](https://github.com/marcianx/downcast-rs) | 1.2.1 | `MIT/Apache-2.0` |
 | [dpi](https://github.com/rust-windowing/winit) | 0.1.2 | `Apache-2.0 AND MIT` |
+| [drm](https://github.com/Smithay/drm-rs) | 0.12.0 | `MIT` |
+| [drm-ffi](https://github.com/Smithay/drm-rs) | 0.8.0 | `MIT` |
+| [drm-fourcc](https://github.com/danielzfranklin/drm-fourcc-rs) | 2.2.0 | `MIT` |
+| [drm-sys](https://github.com/Smithay/drm-rs) | 0.7.0 | `MIT` |
 | [ecdsa](https://github.com/RustCrypto/signatures/tree/master/ecdsa) | 0.16.9 | `Apache-2.0 OR MIT` |
 | [ecolor](https://github.com/emilk/egui) | 0.29.1 | `MIT OR Apache-2.0` |
 | [eframe](https://github.com/emilk/egui/tree/master/crates/eframe) | 0.29.1 | `MIT OR Apache-2.0` |
@@ -260,8 +265,10 @@
 | [libredox](https://gitlab.redox-os.org/redox-os/libredox.git) | 0.1.25 | `MIT` |
 | [libspa](https://gitlab.freedesktop.org/pipewire/pipewire-rs) | 0.9.2 | `MIT` |
 | [libspa-sys](https://gitlab.freedesktop.org/pipewire/pipewire-rs) | 0.9.2 | `MIT` |
+| [libyaml-rs](https://github.com/yaml/libyaml-rs) | 0.3.0 | `MIT` |
 | [linux-raw-sys](https://github.com/sunfishcode/linux-raw-sys) | 0.12.1 | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` |
 | [linux-raw-sys](https://github.com/sunfishcode/linux-raw-sys) | 0.4.15 | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` |
+| [linux-raw-sys](https://github.com/sunfishcode/linux-raw-sys) | 0.6.5 | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` |
 | [litemap](https://github.com/unicode-org/icu4x) | 0.8.3 | `Unicode-3.0` |
 | [litrs](https://github.com/LukasKalbertodt/litrs) | 1.0.1 | `MIT OR Apache-2.0` |
 | [lock_api](https://github.com/Amanieu/parking_lot) | 0.4.14 | `MIT OR Apache-2.0` |
@@ -334,6 +341,7 @@
 | [opaque-debug](https://github.com/RustCrypto/utils) | 0.3.1 | `MIT OR Apache-2.0` |
 | [openh264](https://github.com/ralfbiedert/openh264-rs) | 0.9.9 | `BSD-2-Clause` |
 | [openh264-sys2](https://github.com/ralfbiedert/openh264-rs) | 0.9.9 | `BSD-2-Clause` |
+| [openssl-probe](https://github.com/rustls/openssl-probe) | 0.2.1 | `MIT OR Apache-2.0` |
 | [opus](https://github.com/SpaceManiac/opus-rs) | 0.3.1 | `MIT/Apache-2.0` |
 | [orbclient](https://gitlab.redox-os.org/redox-os/orbclient) | 0.3.55 | `MIT` |
 | [ordered-stream](https://github.com/danieldg/ordered-stream) | 0.2.0 | `MIT OR Apache-2.0` |
@@ -413,18 +421,22 @@
 | [rustix](https://github.com/bytecodealliance/rustix) | 0.38.44 | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` |
 | [rustix](https://github.com/bytecodealliance/rustix) | 1.1.5 | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` |
 | [rustls](https://github.com/rustls/rustls) | 0.23.46 | `Apache-2.0 OR ISC OR MIT` |
+| [rustls-native-certs](https://github.com/rustls/rustls-native-certs) | 0.8.4 | `Apache-2.0 OR ISC OR MIT` |
 | [rustls-pki-types](https://github.com/rustls/pki-types) | 1.15.1 | `MIT OR Apache-2.0` |
 | [rustls-webpki](https://github.com/rustls/webpki) | 0.103.15 | `ISC` |
 | [rustversion](https://github.com/dtolnay/rustversion) | 1.0.23 | `MIT OR Apache-2.0` |
 | [ryu](https://github.com/dtolnay/ryu) | 1.0.23 | `Apache-2.0 OR BSL-1.0` |
 | [safe_arch](https://github.com/Lokathor/safe_arch) | 1.2.0 | `Zlib OR Apache-2.0 OR MIT` |
 | [same-file](https://github.com/BurntSushi/same-file) | 1.0.6 | `Unlicense/MIT` |
+| [schannel](https://github.com/steffengy/schannel-rs) | 0.1.30 | `MIT` |
 | [scoped-tls](https://github.com/alexcrichton/scoped-tls) | 1.0.1 | `MIT/Apache-2.0` |
 | [scopeguard](https://github.com/bluss/scopeguard) | 1.2.0 | `MIT OR Apache-2.0` |
 | [sdl2](https://github.com/Rust-SDL2/rust-sdl2) | 0.38.0 | `MIT` |
 | [sdl2-sys](https://github.com/rust-sdl2/rust-sdl2) | 0.38.0 | `MIT AND Zlib` |
 | [sdp](https://github.com/webrtc-rs/sdp) | 0.6.2 | `MIT OR Apache-2.0` |
 | [sec1](https://github.com/RustCrypto/formats/tree/master/sec1) | 0.7.3 | `Apache-2.0 OR MIT` |
+| [security-framework](https://github.com/kornelski/rust-security-framework) | 3.7.0 | `MIT OR Apache-2.0` |
+| [security-framework-sys](https://github.com/kornelski/rust-security-framework) | 2.17.0 | `MIT OR Apache-2.0` |
 | [semver](https://github.com/dtolnay/semver) | 1.0.28 | `MIT OR Apache-2.0` |
 | [serde](https://github.com/serde-rs/serde) | 1.0.229 | `MIT OR Apache-2.0` |
 | [serde_core](https://github.com/serde-rs/serde) | 1.0.229 | `MIT OR Apache-2.0` |
@@ -626,6 +638,7 @@
 | [xkbcommon-dl](https://github.com/rust-windowing/xkbcommon-dl) | 0.4.2 | `MIT` |
 | [xkeysym](https://github.com/notgull/xkeysym) | 0.2.1 | `MIT OR Apache-2.0 OR Zlib` |
 | [xml-rs](https://github.com/kornelski/xml-rs) | 0.8.29 | `MIT` |
+| [yaml_serde](https://github.com/yaml/yaml-serde) | 0.10.7 | `MIT OR Apache-2.0` |
 | [yasna](https://github.com/qnighy/yasna.rs) | 0.5.2 | `MIT OR Apache-2.0` |
 | [yoke](https://github.com/unicode-org/icu4x) | 0.8.3 | `Unicode-3.0` |
 | [yoke-derive](https://github.com/unicode-org/icu4x) | 0.8.4 | `Unicode-3.0` |

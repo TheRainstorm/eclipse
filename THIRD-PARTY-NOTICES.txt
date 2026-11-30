@@ -660,6 +660,13 @@ Upstream: https://github.com/rust-bakery/cookie-factory
 Authors: Geoffroy Couprie <geo.couprie@gmail.com>; Pierre Chifflier <chifflier@wzdftpd.net>
 No separate license file in the crate archive; see the SPDX standard texts and upstream notices.
 
+## core-foundation 0.10.1
+SPDX: MIT OR Apache-2.0
+Upstream: https://github.com/servo/core-foundation-rs
+Authors: The Servo Project Developers
+License file: LICENSE-APACHE -> text 954f335b8baf5e1a5748b3a1bf6eeb2ec0b28ae19813f02063d64be005765a76
+License file: LICENSE-MIT -> text 3bfacc197ff245b6217891d481f11cf9be791a06baa086ba1f80c80a2273e947
+
 ## core-foundation 0.9.4
 SPDX: MIT OR Apache-2.0
 Upstream: https://github.com/servo/core-foundation-rs
@@ -902,6 +909,30 @@ Upstream: https://github.com/rust-windowing/winit
 Authors:
 License file: LICENSE -> text 6dc0e068dcf3a5bc8e054205b85b7720e1d49265bbc64bf515d2cf79197df69a
 License file: LICENSE-LIBM-MIT -> text e07664cb9e31644242c7c178258826374a0533c384de181cb87d17179a2dc077
+
+## drm 0.12.0
+SPDX: MIT
+Upstream: https://github.com/Smithay/drm-rs
+Authors: Tyler Slabinski <tslabinski@slabity.net>; Victoria Brekenfeld <crates-io@drakulix.de>
+License file: LICENSE -> text 30fefc3a7d6a0041541858293bcbea2dde4caa4c0a5802f996a7f7e8c0085652
+
+## drm-ffi 0.8.0
+SPDX: MIT
+Upstream: https://github.com/Smithay/drm-rs
+Authors: Tyler Slabinski <tslabinski@slabity.net>
+License file: LICENSE -> text 30fefc3a7d6a0041541858293bcbea2dde4caa4c0a5802f996a7f7e8c0085652
+
+## drm-fourcc 2.2.0
+SPDX: MIT
+Upstream: https://github.com/danielzfranklin/drm-fourcc-rs
+Authors: Daniel Franklin <daniel@danielzfranklin.org>
+No separate license file in the crate archive; see the SPDX standard texts and upstream notices.
+
+## drm-sys 0.7.0
+SPDX: MIT
+Upstream: https://github.com/Smithay/drm-rs
+Authors: Tyler Slabinski <tslabinski@slabity.net>
+License file: LICENSE -> text 30fefc3a7d6a0041541858293bcbea2dde4caa4c0a5802f996a7f7e8c0085652
 
 ## ecdsa 0.16.9
 SPDX: Apache-2.0 OR MIT
@@ -1720,6 +1751,12 @@ Upstream: https://gitlab.freedesktop.org/pipewire/pipewire-rs
 Authors: Tom Wagner <tom.a.wagner@protonmail.com>; Guillaume Desmottes <guillaume.desmottes@collabora.com>
 License file: LICENSE -> text 615298f525a31d0f752d99213db67ad711fb2d61c99e04a257fe10f678104ffb
 
+## libyaml-rs 0.3.0
+SPDX: MIT
+Upstream: https://github.com/yaml/libyaml-rs
+Authors: David Tolnay <dtolnay@gmail.com>; YAML Organization <noreply@yaml.org>
+License file: LICENSE-MIT -> text 30fefc3a7d6a0041541858293bcbea2dde4caa4c0a5802f996a7f7e8c0085652
+
 ## linux-raw-sys 0.12.1
 SPDX: Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
 Upstream: https://github.com/sunfishcode/linux-raw-sys
@@ -1730,6 +1767,15 @@ License file: LICENSE-Apache-2.0_WITH_LLVM-exception -> text 2f213ec6b1355dc841d
 License file: LICENSE-MIT -> text 30fefc3a7d6a0041541858293bcbea2dde4caa4c0a5802f996a7f7e8c0085652
 
 ## linux-raw-sys 0.4.15
+SPDX: Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+Upstream: https://github.com/sunfishcode/linux-raw-sys
+Authors: Dan Gohman <dev@sunfishcode.online>
+License file: COPYRIGHT -> text 7813bacdaa2b101210b073010307f381a880d6457bed79d2becf26901dc3b93f
+License file: LICENSE-APACHE -> text 954f335b8baf5e1a5748b3a1bf6eeb2ec0b28ae19813f02063d64be005765a76
+License file: LICENSE-Apache-2.0_WITH_LLVM-exception -> text 2f213ec6b1355dc841dc489c9e7ce1dddd07611df474efcf61b8a960797398e9
+License file: LICENSE-MIT -> text 30fefc3a7d6a0041541858293bcbea2dde4caa4c0a5802f996a7f7e8c0085652
+
+## linux-raw-sys 0.6.5
 SPDX: Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
 Upstream: https://github.com/sunfishcode/linux-raw-sys
 Authors: Dan Gohman <dev@sunfishcode.online>
@@ -2207,6 +2253,13 @@ SPDX: BSD-2-Clause
 Upstream: https://github.com/ralfbiedert/openh264-rs
 Authors: Ralf Biedert <rb@xr.io>
 License file: upstream/LICENSE -> text dd5c1c9668512530fa5a96e4c29ac4033d70a7eeb0eed7a42fddb6dd794ebdbb
+
+## openssl-probe 0.2.1
+SPDX: MIT OR Apache-2.0
+Upstream: https://github.com/rustls/openssl-probe
+Authors: Alex Crichton <alex@alexcrichton.com>
+License file: LICENSE-APACHE -> text 954f335b8baf5e1a5748b3a1bf6eeb2ec0b28ae19813f02063d64be005765a76
+License file: LICENSE-MIT -> text 84e1bbfebd74e4196cfa0ea5cf58e677aa24b47c6661adbb19fb07920d089d1d
 
 ## opus 0.3.1
 SPDX: MIT/Apache-2.0
@@ -2766,6 +2819,15 @@ License file: LICENSE-APACHE -> text 954f335b8baf5e1a5748b3a1bf6eeb2ec0b28ae1981
 License file: LICENSE-ISC -> text af6da3f3f6b4929e02f81fd890835fd6d70ffddae12a8d735c0d7f294ac5ffd7
 License file: LICENSE-MIT -> text a3320aa8d192a02cc2c9f31ebcceb861d71b737acdff1397d0d8a49361e86e73
 
+## rustls-native-certs 0.8.4
+SPDX: Apache-2.0 OR ISC OR MIT
+Upstream: https://github.com/rustls/rustls-native-certs
+Authors:
+License file: LICENSE -> text 29fbc81a3f88db204872696133ac1d8c23ddc227513568013c298ba37b9a3a4f
+License file: LICENSE-APACHE -> text 954f335b8baf5e1a5748b3a1bf6eeb2ec0b28ae19813f02063d64be005765a76
+License file: LICENSE-ISC -> text af6da3f3f6b4929e02f81fd890835fd6d70ffddae12a8d735c0d7f294ac5ffd7
+License file: LICENSE-MIT -> text a3320aa8d192a02cc2c9f31ebcceb861d71b737acdff1397d0d8a49361e86e73
+
 ## rustls-pki-types 1.15.1
 SPDX: MIT OR Apache-2.0
 Upstream: https://github.com/rustls/pki-types
@@ -2807,6 +2869,12 @@ Upstream: https://github.com/BurntSushi/same-file
 Authors: Andrew Gallant <jamslam@gmail.com>
 License file: COPYING -> text 65314a6c96683f76f7495709bb0ddecb4eaa6fa244b28f23c4812ef8e5524066
 License file: LICENSE-MIT -> text 739620ea44ad8f99e96ea272e583b63a7d44a83a71250d7550b2544ea6b49fbf
+
+## schannel 0.1.30
+SPDX: MIT
+Upstream: https://github.com/steffengy/schannel-rs
+Authors: Steven Fackler <sfackler@gmail.com>; Steffen Butzer <steffen.butzer@outlook.com>
+License file: LICENSE.md -> text 1ecbb241444ad7feca24a4a99f13ffa757eef72e5f9eae08ba8d6ffb268c14fc
 
 ## scoped-tls 1.0.1
 SPDX: MIT/Apache-2.0
@@ -2856,6 +2924,20 @@ Upstream: https://github.com/RustCrypto/formats/tree/master/sec1
 Authors: RustCrypto Developers
 License file: LICENSE-APACHE -> text e8541ea93f027a6c2cf077362f74492bdf0bb8354f63029962d84f1c130937a4
 License file: LICENSE-MIT -> text aaf07745e8e4cbe127d2b2ac206c8752ff7d336525c8bb9875ff64492cd73e48
+
+## security-framework 3.7.0
+SPDX: MIT OR Apache-2.0
+Upstream: https://github.com/kornelski/rust-security-framework
+Authors: Steven Fackler <sfackler@gmail.com>; Kornel <kornel@geekhood.net>
+License file: LICENSE-APACHE -> text 954f335b8baf5e1a5748b3a1bf6eeb2ec0b28ae19813f02063d64be005765a76
+License file: LICENSE-MIT -> text 37412fff76e3ad06d95d677566b2b771ad595aada257e204eaf040ca938bcb62
+
+## security-framework-sys 2.17.0
+SPDX: MIT OR Apache-2.0
+Upstream: https://github.com/kornelski/rust-security-framework
+Authors: Steven Fackler <sfackler@gmail.com>; Kornel <kornel@geekhood.net>
+License file: LICENSE-APACHE -> text 954f335b8baf5e1a5748b3a1bf6eeb2ec0b28ae19813f02063d64be005765a76
+License file: LICENSE-MIT -> text 37412fff76e3ad06d95d677566b2b771ad595aada257e204eaf040ca938bcb62
 
 ## semver 1.0.28
 SPDX: MIT OR Apache-2.0
@@ -4218,6 +4300,13 @@ Upstream: https://github.com/kornelski/xml-rs
 Authors: Vladimir Matveev <vmatveev@citrine.cc>
 License file: LICENSE -> text 06250c7066bcd3f947667887383bf797d5c128d53e27d140fadc461adacdadf1
 
+## yaml_serde 0.10.7
+SPDX: MIT OR Apache-2.0
+Upstream: https://github.com/yaml/yaml-serde
+Authors: YAML Organization <noreply@yaml.org>
+License file: LICENSE-APACHE -> text 85ad950cce8752f716dbf49be95b2639172cb49f291336d57f1fdc9989e38179
+License file: LICENSE-MIT -> text 30fefc3a7d6a0041541858293bcbea2dde4caa4c0a5802f996a7f7e8c0085652
+
 ## yasna 0.5.2
 SPDX: MIT OR Apache-2.0
 Upstream: https://github.com/qnighy/yasna.rs
@@ -4394,7 +4483,7 @@ Additional component notice: island-rounded-font.txt -> text 51bdcd81d165061bf40
 Additional component notice: pyrowave.txt -> text 04fcbb595524ba541d356b8711be1f534b817330ae023c430eda8e414df68b8d
 
 Crates without a separate license file in the published archive:
-asn1-rs-derive 0.4.0, asn1-rs-impl 0.1.0, asn1-rs-impl 0.2.0, block 0.1.6, block2 0.5.1, block2 0.6.2, clipboard-win 5.4.1, codespan-reporting 0.11.1, com_macros 0.6.0, com_macros_support 0.6.0, cookie-factory 0.3.3, crc-catalog 2.5.0, dasp_sample 0.11.0, dispatch 0.2.0, dispatch2 0.3.1, ecolor 0.29.1, egui 0.29.1, egui-wgpu 0.29.1, emath 0.29.1, epaint 0.29.1, gl_generator 0.14.0, gpu-alloc 0.6.2, gpu-alloc-types 0.3.1, gpu-descriptor 0.3.2, gpu-descriptor-types 0.2.0, hexf-parse 0.2.1, jni 0.22.4, jni-macros 0.22.4, jni-sys-macros 0.4.1, khronos_api 3.1.0, ksni 0.3.7, malloc_buf 0.0.6, naga 22.1.0, ndk 0.8.0, ndk 0.9.0, ndk-context 0.1.1, ndk-sys 0.5.0+25.2.9519653, ndk-sys 0.6.0+11769913, objc-sys 0.3.5, objc2 0.5.3, objc2 0.6.5, objc2-app-kit 0.2.2, objc2-app-kit 0.3.2, objc2-cloud-kit 0.2.2, objc2-contacts 0.2.2, objc2-core-data 0.2.2, objc2-core-foundation 0.3.2, objc2-core-graphics 0.3.2, objc2-core-image 0.2.2, objc2-core-location 0.2.2, objc2-encode 4.1.0, objc2-io-surface 0.3.2, objc2-link-presentation 0.2.2, objc2-metal 0.2.2, objc2-quartz-core 0.2.2, objc2-symbols 0.2.2, objc2-ui-kit 0.2.2, objc2-uniform-type-identifiers 0.2.2, objc2-user-notifications 0.2.2, oboe 0.6.1, oboe-sys 0.6.1, openh264 0.9.9, profiling 1.0.18, r-efi 5.3.0, r-efi 6.0.0, spirv 0.3.0+sdk-1.3.268.0, valuable 0.1.1, winapi-i686-pc-windows-gnu 0.4.0, winapi-x86_64-pc-windows-gnu 0.4.0, yasna 0.5.2
+asn1-rs-derive 0.4.0, asn1-rs-impl 0.1.0, asn1-rs-impl 0.2.0, block 0.1.6, block2 0.5.1, block2 0.6.2, clipboard-win 5.4.1, codespan-reporting 0.11.1, com_macros 0.6.0, com_macros_support 0.6.0, cookie-factory 0.3.3, crc-catalog 2.5.0, dasp_sample 0.11.0, dispatch 0.2.0, dispatch2 0.3.1, drm-fourcc 2.2.0, ecolor 0.29.1, egui 0.29.1, egui-wgpu 0.29.1, emath 0.29.1, epaint 0.29.1, gl_generator 0.14.0, gpu-alloc 0.6.2, gpu-alloc-types 0.3.1, gpu-descriptor 0.3.2, gpu-descriptor-types 0.2.0, hexf-parse 0.2.1, jni 0.22.4, jni-macros 0.22.4, jni-sys-macros 0.4.1, khronos_api 3.1.0, ksni 0.3.7, malloc_buf 0.0.6, naga 22.1.0, ndk 0.8.0, ndk 0.9.0, ndk-context 0.1.1, ndk-sys 0.5.0+25.2.9519653, ndk-sys 0.6.0+11769913, objc-sys 0.3.5, objc2 0.5.3, objc2 0.6.5, objc2-app-kit 0.2.2, objc2-app-kit 0.3.2, objc2-cloud-kit 0.2.2, objc2-contacts 0.2.2, objc2-core-data 0.2.2, objc2-core-foundation 0.3.2, objc2-core-graphics 0.3.2, objc2-core-image 0.2.2, objc2-core-location 0.2.2, objc2-encode 4.1.0, objc2-io-surface 0.3.2, objc2-link-presentation 0.2.2, objc2-metal 0.2.2, objc2-quartz-core 0.2.2, objc2-symbols 0.2.2, objc2-ui-kit 0.2.2, objc2-uniform-type-identifiers 0.2.2, objc2-user-notifications 0.2.2, oboe 0.6.1, oboe-sys 0.6.1, openh264 0.9.9, profiling 1.0.18, r-efi 5.3.0, r-efi 6.0.0, spirv 0.3.0+sdk-1.3.268.0, valuable 0.1.1, winapi-i686-pc-windows-gnu 0.4.0, winapi-x86_64-pc-windows-gnu 0.4.0, yasna 0.5.2
 
 ## License text 01316da6c16abba70ad6d2bf3e2c7259fff66eb777d953f36211c9f017c862d4
 Copyright (c) 2019 Ivan Molodetskikh
@@ -6441,6 +6530,15 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
+## License text 1ecbb241444ad7feca24a4a99f13ffa757eef72e5f9eae08ba8d6ffb268c14fc
+Copyright (c) 2015 steffengy
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
 ## License text 1fc3bc7f4a1b9e2f87c3d2bca91c78bf33607a79603de9b19569721ad26d12d2
 Apache License
                            Version 2.0, January 2004
@@ -7757,6 +7855,17 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+## License text 29fbc81a3f88db204872696133ac1d8c23ddc227513568013c298ba37b9a3a4f
+Rustls is distributed under the following three licenses:
+
+- Apache License version 2.0.
+- MIT license.
+- ISC license.
+
+These are included as LICENSE-APACHE, LICENSE-MIT and LICENSE-ISC
+respectively.  You may use this software under the terms of any
+of these licenses, at your option.
+
 ## License text 2aa92cada6431e75615e3fe6cb1a9082c98f777d48ae1c087c0da0e37f7b8bff
 Copyright (c) Radzivon Bartoshyk. All rights reserved.
 
@@ -8562,6 +8671,28 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+## License text 37412fff76e3ad06d95d677566b2b771ad595aada257e204eaf040ca938bcb62
+The MIT License (MIT)
+
+Copyright (c) 2015 Steven Fackler
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ## License text 37ecdbc1c72e7651b5d06b51be11a3873ed7aed6d0a050dfd3c34fa99c56e3ef
 Graphosaurus (c) by the petgraph project.
