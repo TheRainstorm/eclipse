@@ -24,7 +24,7 @@ impl DisplayLayout {
         // immutable launch file and alias may change on every connection.
         let identity = serde_json::to_vec(&target.key()).ok()?;
         let key = format!("{:x}", Sha256::digest(identity));
-        Some(config.at(format!("display-tabs/{key}.json")))
+        Some(config.at(format!("display-tabs/{key}.yaml")))
     }
     /// Selection belongs to the device, while tab order may be scoped to an
     /// explicit display window. Resolve the device-level layout without
@@ -35,13 +35,7 @@ impl DisplayLayout {
         Self::path(config, &super::sessions::StreamTarget {connection,alias:String::new(),view_only:target.view_only})
     }
     pub fn load(path: &Path) -> anyhow::Result<Self> {
-        let data = match std::fs::read(path) {
-            Ok(data) => data,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(e) => return Err(e.into()),
-        };
-        anyhow::ensure!(data.len() <= 65536, "{}", uu_i18n::format!("显示器排序文件过大"));
-        let mut layout: Self = serde_json::from_slice(&data)?;
+        let mut layout:Self=uu_core::config_file::read_with(path, 65536, |format,bytes|format.decode(bytes))?.unwrap_or_default();
         for ids in [&mut layout.numbers, &mut layout.order] {
             let mut seen = std::collections::HashSet::new();
             ids.retain(|id| *id >= 0 && seen.len() < 256 && seen.insert(*id));
@@ -118,7 +112,7 @@ impl DisplayLayout {
         self.order != old
     }
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
-        super::settings::save_json(self, path)
+        super::settings::save_yaml(self, path)
     }
 }
 

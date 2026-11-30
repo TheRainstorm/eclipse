@@ -1009,7 +1009,7 @@ mod tests {
         store.save_client_config(&host.id,a.clone()).unwrap();store.save_client_config(&host.id,b.clone()).unwrap();h.workspace.refresh();
         let profile=h.workspace.book.device(&host.id).unwrap().clone();h.workspace.edit_client_config(&profile,None,false);
         h.workspace.client_editor.as_mut().unwrap().value.name="同名".into();
-        let path=h.root.join("data/device-trust/connections.json");
+        let path=h.root.join("data/device-trust/connections.yaml");
         let unchanged=std::fs::read(&path).unwrap();
         h.click("保存配置");assert!(!h.workspace.client_editor.as_ref().unwrap().error.is_empty());
         assert_eq!(std::fs::read(&path).unwrap(),unchanged);

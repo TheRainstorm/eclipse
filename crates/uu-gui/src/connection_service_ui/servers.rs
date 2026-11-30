@@ -634,7 +634,7 @@ mod tests {
         assert_eq!(harness.state.labels.saved_generation(), 0);
         assert!(!harness
             .config
-            .at("connection-service-aliases.json")
+            .at("connection-service-aliases.yaml")
             .exists());
         harness.replace_alias("家里的服务器", "新的别名");
         harness.click("保存", 0);

@@ -42,6 +42,7 @@ __pycache__/
 device-list.*.json
 device-list.*.tmp
 gui-settings*.json
+gui-settings*.yaml
 gui-settings*.tmp
 uu-session-*.jsonl
 

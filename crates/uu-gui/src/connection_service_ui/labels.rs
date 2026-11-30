@@ -63,11 +63,8 @@ pub(crate) fn route_name(names: &Names, address: &str, group_name: &str) -> Stri
     }
 }
 pub(crate) fn load_names(config: &Config) -> anyhow::Result<Names> {
-    match crate::settings::read_bounded(&config.at("connection-service-aliases.json"), 64 * 1024) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Names::new()),
-        Err(error) => Err(error.into()),
-    }
+    Ok(uu_core::config_file::read_with(&config.at("connection-service-aliases.yaml"),
+        64 * 1024, |format, bytes| format.decode::<Names>(bytes))?.unwrap_or_default())
 }
 #[derive(Default)]
 pub(crate) struct Labels {
@@ -192,7 +189,7 @@ impl Labels {
                 } else {
                     names.insert(key, alias.trim().into());
                 }
-                crate::settings::save_json(&names, &config.at("connection-service-aliases.json"))?;
+                crate::settings::save_yaml(&names, &config.at("connection-service-aliases.yaml"))?;
                 Ok(names)
             })()
             .map_err(|e| e.to_string());
@@ -277,7 +274,7 @@ mod tests {
         assert_eq!(first.display_name(&a), "家庭服务器");
         assert!(first.take_changed());
         let original_generation = first.saved_generation();
-        let path = config.at("connection-service-aliases.json");
+        let path = config.at("connection-service-aliases.yaml");
         std::fs::write(&path, b"invalid fixture JSON").unwrap();
         first.save(&ctx, &config, a, "new unsaved alias".into());
         settled(&mut first, &config, &ctx);

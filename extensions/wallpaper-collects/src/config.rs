@@ -37,17 +37,16 @@ impl Default for Config {
 }
 impl Config {
     pub fn previous(application: &uu_plugin_sdk::engine::Config) -> Self {
-        use std::io::Read;
         let read = (|| -> anyhow::Result<Self> {
-            let mut bytes = Vec::new();
-            std::fs::File::open(application.at("gui-settings.json"))?
-                .take(65537)
-                .read_to_end(&mut bytes)?;
-            anyhow::ensure!(
-                bytes.len() <= 65536,
-                "previous wallpaper settings too large"
-            );
-            let value: serde_json::Value = serde_json::from_slice(&bytes)?;
+            let path = application.at("gui-settings.yaml");
+            use std::io::Read;
+            let yaml = path.try_exists()?;
+            let mut bytes=Vec::new();
+            std::fs::File::open(if yaml {path} else {application.at("gui-settings.json")})?.take(65537).read_to_end(&mut bytes)?;
+            anyhow::ensure!(bytes.len() <= 65536, "settings too large");
+            let value:serde_json::Value = if yaml {
+                uu_plugin_sdk::engine::config_file::from_yaml(&bytes)?
+            } else {serde_json::from_slice(&bytes)?};
             let mut config = Self::default();
             if let Some(page) = value.get("wallhaven_page") {
                 config.page = serde_json::from_value(page.clone())?;

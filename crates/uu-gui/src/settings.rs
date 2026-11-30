@@ -199,19 +199,17 @@ impl Settings {
     pub fn path() -> Option<PathBuf> {
         uu_core::Config::from_env()
             .ok()
-            .map(|c| c.at("gui-settings.json"))
+            .map(|c| c.at("gui-settings.yaml"))
     }
     pub fn load(path: &Path) -> anyhow::Result<Self> {
-        let bytes = match read_bounded(path, 64 * 1024) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(_) => anyhow::bail!("{}", uu_i18n::format!("无法读取设置，或文件超过 64 KiB；原文件已保留")),
-        };
-        // Deserialize directly from bytes so duplicate fields remain invalid;
-        // Value is only used to distinguish a missing source during migration.
-        let mut s: Self = serde_json::from_slice(&bytes)
+        Ok(uu_core::config_file::read_with(path, 64 * 1024, Self::decode)?.unwrap_or_default())
+    }
+    fn decode(format: uu_core::config_file::Format, bytes: &[u8]) -> anyhow::Result<Self> {
+        // Decode the domain object directly to reject duplicate fields. Inspect
+        // the original keys separately only for legacy wallpaper migrations.
+        let mut s: Self = format.decode(bytes)
             .map_err(|_| anyhow::anyhow!("{}", uu_i18n::format!("设置文件格式无效；原文件已保留，未自动覆盖")))?;
-        let stored: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let stored: serde_json::Value = format.decode(bytes)?;
         if s.wallpaper_plugin.is_none() {
             if let Some(source @ ("anime" | "wallhaven"))=stored.get("wallpaper_source").and_then(serde_json::Value::as_str) {
                 s.wallpaper_plugin=Some(super::wallpaper_plugins::Selection{plugin:source.into(),source:source.into()});
@@ -252,7 +250,7 @@ impl Settings {
         let latest = Self::load(path)?;
         let mut merged = self.clone();
         merged.onboarding_dismissed |= latest.onboarding_dismissed;
-        save_json(&merged, path)
+        save_yaml(&merged, path)
     }
 
     /// A compatibility stream saves only client preferences. Software settings
@@ -272,9 +270,12 @@ impl Settings {
             self.save(path)?;
             return Ok(None);
         }
-        let original = read_bounded(path, 1024 * 1024)
+        // A failed first migration leaves only the legacy JSON. Back up the
+        // actual unreadable configuration before creating its replacement.
+        let source = if path.try_exists()? { path.to_owned() } else { path.with_extension("json") };
+        let original = read_bounded(&source, 1024 * 1024)
             .map_err(|_| anyhow::anyhow!("{}", uu_i18n::format!("无法安全备份异常设置；请先修复文件或读取权限后重试")))?;
-        let backup = path.with_file_name(format!("gui-settings.backup-{}.json", uuid::Uuid::new_v4()));
+        let backup = path.with_file_name(format!("gui-settings.backup-{}.{}", uuid::Uuid::new_v4(), source.extension().and_then(|s|s.to_str()).unwrap_or("yaml")));
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)] {
@@ -288,9 +289,9 @@ impl Settings {
             return Err(error.into());
         }
         drop(file);
-        anyhow::ensure!(read_bounded(path, 1024 * 1024)? == original,
+        anyhow::ensure!(read_bounded(&source, 1024 * 1024)? == original && (source == path || !path.try_exists()?),
             "{}", uu_i18n::format!("设置在备份期间发生变化，已保留备份；请重新读取后重试"));
-        save_json(self, path).map_err(|_| anyhow::anyhow!("{}", uu_i18n::format!("异常设置已备份，但新设置保存失败；请检查目录写权限")))?;
+        save_yaml(self, path).map_err(|_| anyhow::anyhow!("{}", uu_i18n::format!("异常设置已备份，但新设置保存失败；请检查目录写权限")))?;
         Ok(Some(backup))
     }
 }
@@ -303,6 +304,12 @@ pub(super) fn read_bounded(path: &Path, limit: usize) -> std::io::Result<Vec<u8>
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "settings size limit exceeded"));
     }
     Ok(bytes)
+}
+
+pub(super) fn save_yaml(value: &impl Serialize, path: &Path) -> anyhow::Result<()> {
+    let bytes = uu_core::config_file::encode(value)?;
+    anyhow::ensure!(bytes.len() <= 64 * 1024, "configuration exceeds 64 KiB");
+    save_bytes(path, &bytes)
 }
 
 pub(super) fn save_json(value: &impl Serialize, path: &Path) -> anyhow::Result<()> {
@@ -884,7 +891,7 @@ mod tests {
     fn resolution_load_clamps_only_values_above_the_supported_range() {
         use uu_core::client_settings::CUSTOM_RESOLUTION;
         let root=std::env::temp_dir().join(format!("eclipse-resolution-bound-{}",uuid::Uuid::new_v4()));
-        let path=root.join("gui-settings.json");
+        let path=root.join("gui-settings.yaml");
         std::fs::create_dir(&root).unwrap();
         for resolution in [CUSTOM_RESOLUTION+1,usize::MAX] {
             let mut settings=Settings::default();
@@ -913,7 +920,7 @@ mod tests {
     #[test]
     fn application_theme_defaults_light_and_preserves_explicit_saved_choices() {
         let root=std::env::temp_dir().join(format!("eclipse-application-theme-{}",uuid::Uuid::new_v4()));
-        let path=root.join("gui-settings.json");
+        let path=root.join("gui-settings.yaml");
         std::fs::create_dir(&root).unwrap();
         let mut legacy=serde_json::to_value(Settings::default()).unwrap();
         legacy.as_object_mut().unwrap().remove("theme_preference");
@@ -940,7 +947,7 @@ mod tests {
     #[test]
     fn stale_client_save_cannot_replace_global_theme_with_its_snapshot() {
         let root=std::env::temp_dir().join(format!("eclipse-theme-profile-{}",uuid::Uuid::new_v4()));
-        let path=root.join("gui-settings.json");
+        let path=root.join("gui-settings.yaml");
         let mut global=Settings::default();global.theme_preference=egui::ThemePreference::Dark;
         global.save(&path).unwrap();
         let mut stream=Settings::load(&path).unwrap();
@@ -958,7 +965,7 @@ mod tests {
     #[test]
     fn virtual_creation_presets_migrate_save_and_survive_stale_stream_preferences() {
         let root=std::env::temp_dir().join(format!("eclipse-display-specs-{}",uuid::Uuid::new_v4()));
-        let path=root.join("gui-settings.json");
+        let path=root.join("gui-settings.yaml");
         let legacy=Settings::default();
         let mut old=serde_json::to_value(&legacy).unwrap();old.as_object_mut().unwrap().remove("virtual_display_presets");
         std::fs::create_dir(&root).unwrap();let original=serde_json::to_vec(&old).unwrap();std::fs::write(&path,&original).unwrap();
@@ -1008,7 +1015,7 @@ mod tests {
         expected["devices"][0]["display_clients"]=serde_json::json!([{"target":target.display_client_key().unwrap(),"settings":client}]);
         save_profile_client_settings(&store,&target,client).unwrap();
         assert_eq!(serde_json::to_value(store.read().unwrap()).unwrap(),expected);
-        let stored=std::fs::read_to_string(root.join("connections.json")).unwrap();
+        let stored=std::fs::read_to_string(root.join("connections.yaml")).unwrap();
         assert!(stored.contains(&format!("virtual:{}",target.virtual_display().unwrap().id)));
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1031,7 +1038,7 @@ mod tests {
         let second=store.read().unwrap();let profile=second.device(&id).unwrap();
         assert!(profile.client_configs.is_empty());assert_eq!(profile.display_clients.len(),1);
         assert_eq!(profile.display_clients[0].settings,client);
-        let path=root.join("connections.json");let before=std::fs::read(&path).unwrap();
+        let path=root.join("connections.yaml");let before=std::fs::read(&path).unwrap();
         client.fps=0;
         assert!(save_profile_client_settings(&store,&target,client).is_err());
         assert!(save_profile_client_settings(&store,&super::super::sessions::ConnectionTarget::NativeDevice(uuid::Uuid::new_v4().to_string()),ClientSettings::default()).is_err());
@@ -1042,7 +1049,7 @@ mod tests {
     fn legacy_wallpaper_urls_migrate_without_rewriting_the_original() {
         let root=std::env::temp_dir().join(format!("eclipse-wallpaper-settings-{}",uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
-        let path=root.join("gui-settings.json");
+        let path=root.join("gui-settings.yaml");
         for (json,expected,url) in [
             (r#"{}"#,WallpaperSource::Photography,PHOTOGRAPHY_WALLPAPER),
             (r#"{"wallpaper_api":"https://picsum.photos/1920/1080"}"#,WallpaperSource::Photography,PHOTOGRAPHY_WALLPAPER),
@@ -1110,7 +1117,7 @@ mod tests {
     fn legacy_vsync_chord_owner_keeps_the_whole_settings_file_loadable() {
         use uu_core::hotkeys::{Action,Chord};
         let root=std::env::temp_dir().join(format!("eclipse-legacy-vsync-{}",uuid::Uuid::new_v4()));
-        std::fs::create_dir(&root).unwrap();let path=root.join("gui-settings.json");
+        std::fs::create_dir(&root).unwrap();let path=root.join("gui-settings.yaml");
         let mut legacy=Settings::default();legacy.fps=144;legacy.vsync=false;
         legacy.client.hotkeys.set(Action::Stats,vec![Chord::ctrl_alt(0x56)]);
         // Reproduce a valid pre-VSync-action file without validating it against
@@ -1128,7 +1135,7 @@ mod tests {
     fn application_bindings_migrate_and_survive_stream_saves() {
         use uu_core::hotkeys::{Action,Chord};
         let root=std::env::temp_dir().join(format!("eclipse-application-keys-{}",uuid::Uuid::new_v4()));
-        let path=root.join("gui-settings.json");
+        let path=root.join("gui-settings.yaml");
         let mut legacy=Settings::default();
         legacy.client.hotkeys.set(Action::Stats,vec![Chord::ctrl_alt(0x54)]);
         legacy.save(&path).unwrap();
@@ -1164,7 +1171,7 @@ mod tests {
     #[test]
     fn compatibility_preferences_survive_reopen_without_reverting_launcher_settings() {
         let root=std::env::temp_dir().join(format!("eclipse-client-settings-{}",uuid::Uuid::new_v4()));
-        let path=root.join("gui-settings.json");
+        let path=root.join("gui-settings.yaml");
         let mut stream=Settings::default();
         assert_eq!(serde_json::from_str::<Settings>(r#"{"show_input_status":true}"#).unwrap().device_icon_size,230.);
         assert!(!serde_json::from_str::<Settings>("{}").unwrap().close_to_tray);
@@ -1202,7 +1209,7 @@ mod tests {
     fn lan_ports_persist_and_invalid_ports_preserve_the_original_file() {
         let root=std::env::temp_dir().join(format!("eclipse-port-settings-{}",uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
-        let path=root.join("gui-settings.json");
+        let path=root.join("gui-settings.yaml");
         let mut settings=Settings::default();
         assert!(serde_json::from_str::<Settings>("{}").unwrap().lan_discovery);
         settings.lan_discovery=false;
@@ -1249,7 +1256,7 @@ mod tests {
     fn automatic_save_preserves_corrupt_settings_and_requires_explicit_backup() {
         let root = std::env::temp_dir().join(format!("uu-settings-recovery-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
-        let path = root.join("gui-settings.json");
+        let path = root.join("gui-settings.yaml");
         let original = br#"{"volume":"private-fixture-marker"}"#;
         std::fs::write(&path, original).unwrap();
         let mut current = Settings::default();
@@ -1276,7 +1283,7 @@ mod tests {
     fn settings_changed_by_another_window_are_rechecked_before_save() {
         let root = std::env::temp_dir().join(format!("uu-settings-recheck-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
-        let path = root.join("gui-settings.json");
+        let path = root.join("gui-settings.yaml");
         Settings::default().save(&path).unwrap();
         let loaded = Settings::load(&path).unwrap();
         std::fs::write(&path, b"partial replacement").unwrap();
@@ -1289,7 +1296,7 @@ mod tests {
     fn settings_size_limits_and_failed_backups_do_not_replace_originals() {
         let root = std::env::temp_dir().join(format!("uu-settings-size-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
-        let path = root.join("gui-settings.json");
+        let path = root.join("gui-settings.yaml");
         let data = vec![b' '; 1024 * 1024 + 1];
         std::fs::write(&path, &data).unwrap();
         assert!(Settings::load(&path).is_err());
@@ -1303,6 +1310,29 @@ mod tests {
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
         std::fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn yaml_preferences_migrate_once_and_keep_a_damaged_canonical_file() {
+        let root=std::env::temp_dir().join(format!("eclipse-yaml-settings-{}",uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let yaml=root.join("gui-settings.yaml");
+        let json=yaml.with_extension("json");
+        let original=br#"{"fps":87,"volume":61}"#;
+        std::fs::write(&json,original).unwrap();
+        assert_eq!(Settings::load(&yaml).unwrap().fps,87);
+        assert_eq!(std::fs::read(&json).unwrap(),original);
+        assert!(std::fs::read_to_string(&yaml).unwrap().contains("fps: 87"));
+        std::fs::write(&yaml,b"fps: 72\nvolume: 34\n").unwrap();
+        let latest=Settings::load(&yaml).unwrap();
+        assert_eq!((latest.fps, latest.volume),(72,34));
+        std::fs::write(&yaml,b"fps: [").unwrap();
+        assert!(latest.save(&yaml).is_err());
+        assert_eq!(std::fs::read(&yaml).unwrap(),b"fps: [");
+        let backup=latest.backup_and_save(&yaml).unwrap().unwrap();
+        assert_eq!(std::fs::read(backup).unwrap(),b"fps: [");
+        assert_eq!(Settings::load(&yaml).unwrap().fps,72);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn partial_settings_keep_defaults_and_repeated_save_replaces_atomically() {
         let dir = std::env::temp_dir().join(format!("uu-settings-test-{}", std::process::id()));

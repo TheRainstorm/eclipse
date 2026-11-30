@@ -62,6 +62,10 @@ Windows 在程序旁的 `eclipse-profile.yaml` 记录自选目录；升级时同
 
 复制出的身份仍代表原设备。迁到另一台电脑并希望成为新的独立设备时，应使用空白配置重新配对。
 
+## 可编辑的 YAML
+
+在当前数据目录中，`community.yaml` 保存 DHT 引导节点，`gui-settings.yaml` 保存界面与串流默认偏好，`device-trust/connections.yaml` 保存设备、路线和共享设置。`plugins/settings.yaml` 保存插件选项，`connection-service-aliases.yaml` 保存本机别名。首次读取旧配置时会验证 JSON 后写入对应的 YAML，并保留旧文件。若 YAML 已存在，它就是生效的配置；解析失败会报告错误。配对密钥、数据库、缓存、日志和单次启动快照沿用各自的格式。
+
 ## Windows 主机服务
 
 每份客户端配置的 data/server 保存独立的主机身份、配对密码、授权、连接服务与虚拟显示器设置。客户端和主机使用各自的身份。

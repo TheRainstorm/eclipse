@@ -422,7 +422,7 @@ fn save_device(
 
 fn prepare_profile(config: &Config, id: &str) -> anyhow::Result<crate::sessions::StreamTarget> {
     let store = Store::open(config.at("device-trust"))?;
-    let defaults = crate::settings::Settings::load(&config.at("gui-settings.json"))?.client;
+    let defaults = crate::settings::Settings::load(&config.at("gui-settings.yaml"))?.client;
     let launch = store.launch(id)?;
     let snapshot = store.publish_launch_with_defaults(id, &defaults)?;
     Ok(crate::sessions::StreamTarget {
@@ -682,7 +682,7 @@ mod tests {
 
         // A real preparation error also releases the slot, without launching.
         std::fs::write(
-            fixture.config.at("gui-settings.json"),
+            fixture.config.at("gui-settings.yaml"),
             "invalid settings fixture",
         )
         .unwrap();

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Run an owned headless Wayland compositor; never inject into the user's desktop."""
+import yaml
 import argparse
 import json
 import os
@@ -35,7 +36,7 @@ def main():
     data = out / 'data' / 'uu-remote'
     data.mkdir(parents=True)
     shutil.copyfile(args.state, data / 'state.json')
-    (data / 'gui-settings.json').write_text(json.dumps({'display_mode': 'preserve', 'fps': 60, 'muted': True, 'clipboard': False, 'hud': True, 'relative_mouse': args.relative_mouse}))
+    (data / 'gui-settings.yaml').write_text(yaml.safe_dump({'display_mode': 'preserve', 'fps': 60, 'muted': True, 'clipboard': False, 'hud': True, 'relative_mouse': args.relative_mouse}))
     config = out / 'sway.conf'
     marker = out / 'compositor-shortcut'
     config.write_text(f'bindsym Mod4+F23 exec touch {marker}\n' + 'output HEADLESS-1 mode 1600x1000@60Hz\nxwayland disable\nseat seat0 fallback true\ndefault_border none\nfocus_follows_mouse no\nfor_window [app_id=".*"] floating enable\n')
@@ -116,9 +117,9 @@ def main():
         screenshot('stream-window')
         result['phases'].append('native-wayland-stream')
         keys('s'); time.sleep(.3); screenshot('hud-toggle')
-        wait_for(lambda: not json.loads((data / 'gui-settings.json').read_text()).get('hud', True))
+        wait_for(lambda: not yaml.safe_load((data / 'gui-settings.yaml').read_text()).get('hud', True))
         keys('s')
-        wait_for(lambda: json.loads((data / 'gui-settings.json').read_text()).get('hud', False))
+        wait_for(lambda: yaml.safe_load((data / 'gui-settings.yaml').read_text()).get('hud', False))
         keys('x'); wait_for(lambda: window().get('fullscreen_mode') == 1)
         screenshot('fullscreen')
         time.sleep(.5)

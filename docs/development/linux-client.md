@@ -39,7 +39,7 @@ python3 install.py
 
 需要运行 PipeWire、`xdg-desktop-portal` 和与桌面匹配的后端，例如 KDE 的 `xdg-desktop-portal-kde` 或 GNOME 的 `xdg-desktop-portal-gnome`。门户 API 定义见 [ScreenCast](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.ScreenCast.html) 和 [RemoteDesktop](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.RemoteDesktop.html)。系统拒绝授权时显示失败原因，不能通过应用绕过授权。
 
-开发验证可使用独立 D-Bus 与生成视频，不接触真实桌面和系统输入。需要 `python3-dbus python3-gi`，生成视频还需 PipeWire 工具及 SPA 视频测试源：
+开发验证可使用独立 D-Bus 与生成视频，不接触真实桌面和系统输入。需要 `python3-dbus python3-gi python3-yaml`，生成视频还需 PipeWire 工具及 SPA 视频测试源：
 
 ```sh
 cargo build --release -p uu-capture --example portal_probe --locked

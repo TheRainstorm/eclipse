@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Native viewer checks in an owned headless Sway; never inject into the user's desktop."""
+import yaml
 import argparse
 import json
 import os
@@ -42,7 +43,7 @@ def main():
                UU_DECODER='hw' if args.expect_hardware else args.decoder, RUST_LOG='error')
     data = out / 'profile' / 'data'
     data.mkdir(parents=True)
-    (data / 'gui-settings.json').write_text(json.dumps(dict(
+    (data / 'gui-settings.yaml').write_text(yaml.safe_dump(dict(
         hud=True, clipboard=False, muted=True, lan_discovery=False,
         onboarding_dismissed=True, close_to_tray=False, app_autostart=False)))
     marker = out / 'compositor-shortcut'
@@ -202,7 +203,7 @@ def main():
         wait(lambda: window().get('focused'), description='focused stream surface')
         screenshot('window')
         keys('s'); keys('s')
-        if not json.loads((data / 'gui-settings.json').read_text()).get('muted'):
+        if not yaml.safe_load((data / 'gui-settings.yaml').read_text()).get('muted'):
             raise RuntimeError('A native viewing shortcut overwrote the saved audio preference')
         keys('x')
         wait(lambda: window().get('fullscreen_mode') == 1, description='enter fullscreen')

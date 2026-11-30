@@ -335,7 +335,7 @@ mod native {
         preferences.muted = true;
         preferences.volume = 0;
         preferences
-            .save(&uu_core::Config::from_env().unwrap().at("gui-settings.json"))
+            .save(&uu_core::Config::from_env().unwrap().at("gui-settings.yaml"))
             .unwrap();
         REGIONS.with(|slot| *slot.borrow_mut() = Some(Default::default()));
         let launch = |path, alias: &str| {

@@ -265,7 +265,7 @@ mod tests {
     fn standalone_window_loads_and_observes_the_same_saved_theme() {
         let root =
             std::env::temp_dir().join(format!("eclipse-theme-watch-{}", uuid::Uuid::new_v4()));
-        let path = root.join("gui-settings.json");
+        let path = root.join("gui-settings.yaml");
         let mut settings = super::super::settings::Settings::default();
         settings.theme_preference = ThemePreference::Dark;
         settings.color_theme = ColorTheme::LightBlue;

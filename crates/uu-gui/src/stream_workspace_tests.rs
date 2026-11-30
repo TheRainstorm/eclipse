@@ -1373,7 +1373,7 @@ fn native_windows_attach_reorder_and_detach_two_live_generated_sessions() {
     let mut preferences = crate::settings::Settings::default();
     preferences.software_decoder = true;
     preferences
-        .save(&uu_core::Config::from_env().unwrap().at("gui-settings.json"))
+        .save(&uu_core::Config::from_env().unwrap().at("gui-settings.yaml"))
         .unwrap();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(3)
