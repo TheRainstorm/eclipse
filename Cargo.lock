@@ -5481,6 +5481,7 @@ name = "uu-capture"
 version = "0.24.10"
 dependencies = [
  "anyhow",
+ "drm",
  "ashpd",
  "futures-util",
  "libc",

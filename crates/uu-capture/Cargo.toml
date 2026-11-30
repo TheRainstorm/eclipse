@@ -19,6 +19,7 @@ windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Devices_Dis
 
 
 [target.'cfg(target_os = "linux")'.dependencies]
+drm = "0.12"
 x11rb = { version = "0.13", features = ["randr"] }
 ashpd = { version = "0.11", default-features = false, features = ["tokio"] }
 pipewire = "0.9"
