@@ -2,7 +2,7 @@ use anyhow::{ensure, Result};
 use clap::{Args, Subcommand};
 use std::{net::SocketAddr, path::PathBuf};
 use tokio::sync::watch;
-use uu_core::internet::community::{mesh, server};
+use uu_core::internet::community::{bootstrap, mesh, server};
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
@@ -34,6 +34,9 @@ pub struct Serve {
     /// File with a v2 node code. Repeat to join more than one known node.
     #[arg(long)]
     seed: Vec<PathBuf>,
+    /// YAML bootstrap list. Defaults to community.yaml in the state directory when no --seed is supplied.
+    #[arg(long)]
+    config: Option<PathBuf>,
     #[arg(long, default_value_t = server::DEFAULT_ONLINE_LIMIT)]
     max_online: usize,
     #[arg(long, default_value_t = server::DEFAULT_SIGNAL_KIB_PER_SEC)]
@@ -73,6 +76,7 @@ pub async fn run(command: Command) -> Result<()> {
             node,
             bind,
             seed,
+            config,
             max_online,
             signal_kib_per_sec,
         }) => {
@@ -80,7 +84,13 @@ pub async fn run(command: Command) -> Result<()> {
                 seed.len() <= uu_core::internet::community::MAX_NODES,
                 "too many community seed files"
             );
-            let seeds = seed.into_iter().map(load).collect::<Result<_>>()?;
+            let mut seeds = match config {
+                Some(path) => bootstrap::load_file(&path)?,
+                None if seed.is_empty() => bootstrap::load_directory(&node.state_dir)?,
+                None => Vec::new(),
+            };
+            for path in seed { let point=load(path)?; if !seeds.contains(&point) {seeds.push(point);} }
+            mesh::validate_points(&seeds)?;
             let (stop, receive) = watch::channel(false);
             let serving = mesh::serve(
                 mesh::Config {

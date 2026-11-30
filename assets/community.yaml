@@ -1,0 +1,10 @@
+# Initial contacts for Eclipse community discovery. Use bootstrap: [] for
+# manual entry points and the verified local cache only. Device sharing is opt-in.
+# Each identifier and certificate fingerprint is a hexadecimal public value.
+bootstrap:
+  - address: "120.55.164.85:3481"
+    key: "d684e176e8d51127b813e22d1f331b515e76eb3d41c50c7c4a7f35ba0120e8dc"
+    certificate: "7772f7ff423e55c4b7056549acb365e30d769f9229f1a18b00a365dfa370f4b3"
+  - address: "47.101.136.48:3481"
+    key: "a0fc03ad80ff5b27c202c9214b2bba2d8eed682880bcbb1e6ad2652d020334ba"
+    certificate: "9982090449008117b590514cf60f73311eb4dc93ca1fbe6751a157870cd7e5b4"

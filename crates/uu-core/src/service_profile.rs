@@ -2,7 +2,7 @@
 //! Windows runs one selected host from protected storage and mirrors host data
 //! back as the owning user; a different frontend never edits that profile.
 use anyhow::{ensure, Context, Result};
-use crate::config_file;
+use crate::{config_file, internet::community::bootstrap};
 const BOOK_YAML: &str = "device-trust/connections.yaml";
 const LEGACY_BOOK: &str = "device-trust/connections.json";
 use serde::{Deserialize, Serialize};
@@ -201,6 +201,19 @@ pub fn valid_id(value: &str) -> bool {
 /// Runs as the ordinary GUI user, before requesting installation authorization.
 pub fn prepare_source(config: &crate::Config) -> Result<()> {
     let source = config.at("server");
+    let points = bootstrap::load(config)?;
+    let path = source.join(bootstrap::FILE);
+    let saved = bootstrap::load_existing(&path)?;
+    prepare_host_book(config,&source)?;
+    // This runs as the profile owner. The privileged service receives validated
+    // bootstrap contents, never a caller-supplied path to open itself.
+    if saved.as_ref() != Some(&points) {
+        crate::private_file::write_atomic(&path,&bootstrap::to_yaml(&points)?)?;
+    }
+    Ok(())
+}
+
+fn prepare_host_book(config:&crate::Config,source:&Path)->Result<()> {
     if source.join(BOOK_YAML).try_exists()? || source.join(LEGACY_BOOK).try_exists()? {
         let identity = source.join("device-trust/identity.pk8");
         let metadata = fs::metadata(&identity)
@@ -269,6 +282,9 @@ impl DataSnapshot {
                 let format=if relative==Path::new(LEGACY_BOOK){config_file::Format::Json}else{config_file::Format::Yaml};
                 let book=crate::device_book::Store::decode_at(&source.join("device-trust"),format,&bytes)?;
                 (PathBuf::from(BOOK_YAML),config_file::encode(&book)?)
+            } else if relative==Path::new(bootstrap::FILE) {
+                let points=bootstrap::parse_yaml(std::str::from_utf8(&bytes)?)?;
+                (relative.clone(),bootstrap::to_yaml(&points)?)
             } else {
                 (relative.clone(),bytes)
             };
@@ -399,6 +415,25 @@ pub fn copy_data(source: &Path, destination: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bootstrap_mirror_validates_source_and_copies_explicit_empty() {
+        let dir=tempfile::tempdir().unwrap();
+        let config=crate::Config::in_profile(dir.path());
+        let user=config.at(bootstrap::FILE);
+        let host=config.at("server");
+        let protected=dir.path().join("protected");
+        crate::private_file::write_atomic(&user,b"bootstrap: []\n").unwrap();
+        prepare_source(&config).unwrap();
+        copy_data(&host,&protected).unwrap();
+        assert!(bootstrap::load_file(&protected.join(bootstrap::FILE)).unwrap().is_empty());
+        let good=fs::read(host.join(bootstrap::FILE)).unwrap();
+        crate::private_file::write_atomic(&user,b"bootstrap: [").unwrap();
+        assert!(prepare_source(&config).is_err());
+        assert_eq!(fs::read(host.join(bootstrap::FILE)).unwrap(),good);
+        crate::private_file::write_atomic(&host.join(bootstrap::FILE),b"bootstrap: [").unwrap();
+        assert!(DataSnapshot::capture(&host).is_err());
+        assert!(bootstrap::load_file(&protected.join(bootstrap::FILE)).unwrap().is_empty());
+    }
     #[test]
     fn moved_profile_keeps_runtime_and_survives_switching_profiles_and_package_updates() {
         let root=std::env::temp_dir().join(format!("eclipse-profile-binding-{}",uuid::Uuid::new_v4()));
