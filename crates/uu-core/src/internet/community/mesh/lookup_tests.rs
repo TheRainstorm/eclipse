@@ -1,6 +1,5 @@
 //! Fixed routing tables isolate iterative forwarding from maintenance gossip.
 use super::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::net::UdpSocket;
 
 struct Temp(PathBuf);
@@ -34,7 +33,7 @@ impl Node {
         }
     }
 
-    fn serve(&self, legacy: bool, old_calls: Arc<AtomicUsize>) -> tokio::task::JoinHandle<()> {
+    fn serve(&self) -> tokio::task::JoinHandle<()> {
         let ep = self.endpoint.clone();
         let mesh = self.mesh.clone();
         tokio::spawn(async move {
@@ -43,40 +42,20 @@ impl Node {
                     continue;
                 };
                 let decoded: Result<Query> = signal::read_control(&mut wire, MAX_DISCOVERY).await;
-                let target = match decoded {
-                    Ok(Query::FindNode(find)) if !legacy => Some(find.parameters().unwrap()),
-                    Ok(Query::Discover(_)) => {
-                        old_calls.fetch_add(1, Ordering::Relaxed);
-                        None
-                    }
-                    _ => continue,
-                };
-                let reply = mesh
-                    .describe(wire.remote(), None, target.map(|(key, _)| key))
-                    .unwrap();
-                if let Some((target, nonce)) = target {
-                    let _ = server::finish_control(
-                        &mut wire,
-                        &FindReply::create(
-                            &mesh.identity,
-                            target,
-                            nonce,
-                            reply,
-                            unix_now().unwrap(),
-                        )
-                        .unwrap(),
-                    )
-                    .await;
-                } else {
-                    let _ = server::finish_control(&mut wire, &reply).await;
-                }
+                let Ok(Query::FindNode(find)) = decoded else { continue; };
+                let (target, nonce) = find.parameters().unwrap();
+                let reply = mesh.describe(wire.remote(), None, target).unwrap();
+                let _ = server::finish_control(
+                    &mut wire,
+                    &FindReply::create(&mesh.identity, target, nonce, reply, unix_now().unwrap()).unwrap(),
+                ).await;
             }
         })
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn separate_seeds_converge_over_twelve_edges_and_a_legacy_v2_hop() {
+async fn separate_seeds_converge_over_twelve_edges() {
     crate::install_crypto_provider();
     let root = Temp(std::env::temp_dir().join(format!("eclipse-xor-{}", uuid::Uuid::new_v4())));
     let mut nodes = Vec::new();
@@ -85,7 +64,6 @@ async fn separate_seeds_converge_over_twelve_edges_and_a_legacy_v2_hop() {
     }
     let target = routing::rendezvous_target(&[37u8; 32], &[29u8; 32]);
     nodes.sort_by_cached_key(|n| routing::distance(&target, &routing::node_key(&n.mesh.public)));
-    let legacy_calls = Arc::new(AtomicUsize::new(0));
     let mut servers = Vec::new();
     for (i, node) in nodes.iter().enumerate() {
         let mut peers = node.mesh.peers.lock().unwrap();
@@ -101,7 +79,7 @@ async fn separate_seeds_converge_over_twelve_edges_and_a_legacy_v2_hop() {
                 .confirmed(nodes[neighbor].mesh.advertisement().unwrap());
         }
         drop(peers);
-        servers.push(node.serve(i == 3, legacy_calls.clone()));
+        servers.push(node.serve());
     }
     let seed1 = nodes.first().unwrap().mesh.public.clone();
     let seed2 = nodes.last().unwrap().mesh.public.clone();
@@ -117,17 +95,11 @@ async fn separate_seeds_converge_over_twelve_edges_and_a_legacy_v2_hop() {
     expected.truncate(routing::K);
     assert_eq!(host, expected);
     assert_eq!(viewer, expected);
-    assert_eq!(legacy_calls.load(Ordering::Relaxed), 2);
     assert_eq!(discovery::remembered(&host_cache).len(), routing::K);
     let probes = super::super::probe_routing(&nodes[0].mesh.public)
         .await
-        .unwrap()
         .unwrap();
     assert_eq!(probes, vec![nodes[1].mesh.public.clone()]);
-    assert!(super::super::probe_routing(&nodes[3].mesh.public)
-        .await
-        .unwrap()
-        .is_none());
     for n in nodes {
         n.endpoint.close(0u32.into(), b"fixture finished");
     }
@@ -150,19 +122,19 @@ async fn find_node_withholds_unconfirmed_and_expired_reverse_announcements() {
 
     let mismatch = node
         .mesh
-        .describe(other_caller, Some(advertised.clone()), Some(target))
+        .describe(other_caller, Some(advertised.clone()), target)
         .unwrap();
     assert!(mismatch.neighbors.is_empty());
     assert!(node.mesh.peers.lock().unwrap().candidates.is_empty());
     let first = node
         .mesh
-        .describe(requester, Some(advertised.clone()), Some(target))
+        .describe(requester, Some(advertised.clone()), target)
         .unwrap();
     assert!(first.neighbors.is_empty());
     assert_eq!(node.mesh.peers.lock().unwrap().candidates.len(), 1);
     let pending = node
         .mesh
-        .describe(other_caller, None, Some(target))
+        .describe(other_caller, None, target)
         .unwrap();
     assert!(pending.neighbors.is_empty());
     {
@@ -171,7 +143,7 @@ async fn find_node_withholds_unconfirmed_and_expired_reverse_announcements() {
     }
     let verified = node
         .mesh
-        .describe(other_caller, None, Some(target))
+        .describe(other_caller, None, target)
         .unwrap();
     assert_eq!(verified.neighbors.len(), 1);
     assert_eq!(verified.neighbors[0].point, origin.mesh.public);
@@ -183,7 +155,7 @@ async fn find_node_withholds_unconfirmed_and_expired_reverse_announcements() {
         .expire(advertised.expires);
     assert!(node
         .mesh
-        .describe(other_caller, None, Some(target))
+        .describe(other_caller, None, target)
         .unwrap()
         .neighbors
         .is_empty());

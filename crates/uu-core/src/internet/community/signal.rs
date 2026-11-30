@@ -1,18 +1,11 @@
 //! Two bounded end-to-end encrypted messages over an on-demand signal wire.
-use super::{random, Node, Token};
+use super::{random, Token};
 use crate::internet::Transport;
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use futures_util::{SinkExt, StreamExt};
 use ring::{aead, hkdf};
-use rustls_pki_types::{pem::PemObject, CertificateDer};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 use std::{future::pending, sync::Arc};
-use tokio::io::{AsyncRead, AsyncWrite};
-use tokio_tungstenite::{
-    tungstenite::{protocol::WebSocketConfig, Message},
-    Connector, WebSocketStream,
-};
 use x25519_dalek::{EphemeralSecret, PublicKey, SharedSecret, StaticSecret};
 
 pub(super) const MAX_FRAME: usize = 32 * 1024;
@@ -33,30 +26,6 @@ pub(super) trait Wire: Send {
     async fn finish(&mut self);
 }
 
-#[async_trait::async_trait]
-impl<S: AsyncRead + AsyncWrite + Unpin + Send> Wire for WebSocketStream<S> {
-    async fn send_frame(&mut self, frame: Frame) -> Result<()> {
-        let message = match frame {
-            Frame::Control(bytes) => Message::Text(String::from_utf8(bytes)?),
-            Frame::Payload(bytes) => Message::Binary(bytes),
-        };
-        self.send(message).await?;
-        Ok(())
-    }
-
-    async fn read_frame(&mut self, limit: usize) -> Result<Frame> {
-        match self.next().await.context("社区信令已关闭")?? {
-            Message::Text(text) if text.len() <= limit => Ok(Frame::Control(text.into_bytes())),
-            Message::Binary(bytes) if bytes.len() <= limit => Ok(Frame::Payload(bytes)),
-            _ => bail!("invalid community signaling frame"),
-        }
-    }
-
-    async fn finish(&mut self) {
-        let _ = self.close(None).await;
-    }
-}
-
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Request {
@@ -70,49 +39,6 @@ pub(super) enum Reply {
     Ready { ticket: String },
     Offline,
     Busy,
-}
-
-pub(super) fn config() -> WebSocketConfig {
-    WebSocketConfig {
-        max_message_size: Some(MAX_FRAME),
-        max_frame_size: Some(MAX_FRAME),
-        ..Default::default()
-    }
-}
-
-pub(super) fn roots(pem: &str) -> Result<rustls::RootCertStore> {
-    let mut roots = rustls::RootCertStore::empty();
-    for cert in CertificateDer::pem_slice_iter(pem.as_bytes()) {
-        roots.add(cert?)?;
-    }
-    ensure!(!roots.is_empty(), "社区节点根证书无效");
-    Ok(roots)
-}
-
-pub(super) async fn open(node: &Node, request: &Request) -> Result<Socket> {
-    crate::install_crypto_provider();
-    node.address()?;
-    let connector = node
-        .ca_pem
-        .as_deref()
-        .map(|pem| {
-            Ok::<_, anyhow::Error>(Connector::Rustls(Arc::new(
-                rustls::ClientConfig::builder()
-                    .with_root_certificates(roots(pem)?)
-                    .with_no_client_auth(),
-            )))
-        })
-        .transpose()?;
-    let (mut socket, _) = tokio_tungstenite::connect_async_tls_with_config(
-        node.url.as_str(),
-        Some(config()),
-        true,
-        connector,
-    )
-    .await
-    .context("无法连接社区节点信令")?;
-    send_control(&mut socket, request).await?;
-    Ok(Box::new(socket))
 }
 
 pub(super) async fn send_control(

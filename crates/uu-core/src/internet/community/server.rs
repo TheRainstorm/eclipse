@@ -1,28 +1,23 @@
 //! Volunteer node. Device presence is a bounded, expiring table in memory.
 use super::{
-    random, signal, unhex, verify, Datagram, DatagramMode, Inbox, Proof, Token, ATTACH_DOMAIN,
-    LEASE, MAX_DATAGRAM, REGISTER_DOMAIN, SIGNAL_PATH,
+    random, signal, unhex, verify, Datagram, Inbox, Proof, Token, ATTACH_DOMAIN,
+    LEASE, MAX_DATAGRAM, REGISTER_DOMAIN,
 };
 use anyhow::{bail, ensure, Context, Result};
 use hmac::{Hmac, Mac};
-use rustls_pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use sha2::Sha256;
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
-    path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
 use subtle::ConstantTimeEq;
 use tokio::{
-    net::{TcpListener, UdpSocket},
+    net::UdpSocket,
     sync::{oneshot, watch, OwnedSemaphorePermit, Semaphore},
-    task::JoinSet,
     time::{timeout, Instant},
 };
-use tokio_rustls::TlsAcceptor;
-use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 
 const MAX_CONNECTIONS: usize = 128;
 const MAX_CALLS: usize = 48;
@@ -40,15 +35,6 @@ const EXCHANGE: Duration = Duration::from_secs(20);
 
 pub const DEFAULT_ONLINE_LIMIT: usize = 12_000;
 pub const DEFAULT_SIGNAL_KIB_PER_SEC: usize = 128;
-
-pub struct Config {
-    pub udp_bind: SocketAddr,
-    pub signal_bind: SocketAddr,
-    pub certificate: PathBuf,
-    pub private_key: PathBuf,
-    pub max_online: usize,
-    pub signal_kib_per_sec: usize,
-}
 
 #[derive(Clone, Copy)]
 struct Lease {
@@ -386,7 +372,7 @@ struct Call {
 }
 
 impl Call {
-    async fn notify(&mut self, udp: &UdpSocket, mode: DatagramMode) -> Result<Attached> {
+    async fn notify(&mut self, udp: &UdpSocket) -> Result<Attached> {
         for _ in 0..3 {
             let lease = self
                 .state
@@ -396,7 +382,7 @@ impl Call {
                 lease: lease.token,
                 ticket: self.ticket,
             }
-            .bytes(mode);
+            .bytes();
             udp.send_to(&ring, lease.endpoint).await?;
             if let Ok(result) = timeout(RING_WAIT / 3, &mut self.receive).await {
                 return Ok(result.context("community host disconnected")?);
@@ -418,13 +404,11 @@ pub(super) async fn stop_requested(stop: &mut watch::Receiver<bool>) {
 
 pub(super) struct DatagramReplies {
     budget: Budget,
-    mode: DatagramMode,
 }
 impl DatagramReplies {
-    pub(super) fn new(mode: DatagramMode) -> Self {
+    pub(super) fn new() -> Self {
         Self {
             budget: Budget::new(Instant::now()),
-            mode,
         }
     }
 
@@ -450,34 +434,12 @@ impl DatagramReplies {
         {
             return None;
         }
-        if let Some(request) = Datagram::parse(packet, self.mode) {
+        if let Some(request) = Datagram::parse(packet) {
             state
                 .registration(endpoint, request, now)
-                .map(|reply| reply.bytes(self.mode))
+                .map(|reply| reply.bytes())
         } else {
             super::super::stun::binding_response(packet, endpoint)
-        }
-    }
-}
-
-async fn udp_loop(
-    udp: Arc<UdpSocket>,
-    state: Arc<State>,
-    mut stop: watch::Receiver<bool>,
-) -> Result<()> {
-    let mut buffer = [0; MAX_DATAGRAM + 1];
-    let mut replies = DatagramReplies::new(DatagramMode::Legacy);
-    let mut expire = tokio::time::interval(Duration::from_secs(5));
-    loop {
-        tokio::select! {
-            _ = stop_requested(&mut stop) => return Ok(()),
-            _ = expire.tick() => DatagramReplies::expire(&state),
-            packet = udp.recv_from(&mut buffer) => {
-                let (size, endpoint) = packet?;
-                if let Some(response) = replies.reply(&state, endpoint, &buffer[..size]) {
-                    let _ = udp.send_to(&response, endpoint).await;
-                }
-            }
         }
     }
 }
@@ -488,7 +450,6 @@ pub(super) async fn signaling(
     request: signal::Request,
     udp: Arc<UdpSocket>,
     state: Arc<State>,
-    mode: DatagramMode,
 ) -> Result<()> {
     let mut outer = Attached {
         socket,
@@ -505,7 +466,7 @@ pub(super) async fn signaling(
                     return timeout(HANDSHAKE, finish_control(&mut *outer.socket, &reply)).await?
                 }
             };
-            let mut host = match call.notify(&udp, mode).await {
+            let mut host = match call.notify(&udp).await {
                 Ok(host) => host,
                 Err(_) => {
                     return timeout(
@@ -553,50 +514,6 @@ pub(super) async fn finish_control(
     Ok(())
 }
 
-async fn tcp_loop(
-    tcp: TcpListener,
-    udp: Arc<UdpSocket>,
-    tls: TlsAcceptor,
-    state: Arc<State>,
-    mut stop: watch::Receiver<bool>,
-) -> Result<()> {
-    let mut connections = Connections::new();
-    let mut tasks = JoinSet::new();
-    loop {
-        tokio::select! {
-            _ = stop_requested(&mut stop) => break,
-            Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
-            accepted = tcp.accept() => {
-                let (tcp, remote) = accepted?;
-                let Some(admission) = connections.admit(remote.ip(), &state) else { continue; };
-                let (udp, tls, state) = (udp.clone(), tls.clone(), state.clone());
-                tasks.spawn(async move {
-                    let result = async {
-                        tcp.set_nodelay(true)?;
-                        let mut socket = timeout(HANDSHAKE, async {
-                            let socket = tls.accept(tcp).await?;
-                            Ok::<_, anyhow::Error>(tokio_tungstenite::accept_hdr_async_with_config(
-                                socket,
-                                |request: &Request, response: Response| {
-                                    if request.uri().path() == SIGNAL_PATH && request.uri().query().is_none() { Ok(response) }
-                                    else { Err(tokio_tungstenite::tungstenite::http::Response::builder()
-                                        .status(404).body(None).unwrap()) }
-                                },
-                                Some(signal::config()),
-                            ).await?)
-                        }).await.context("community TLS handshake timed out")??;
-                        let request = timeout(HANDSHAKE, signal::read_control(&mut socket, signal::MAX_CONTROL)).await??;
-                        signaling(Box::new(socket), admission, request, udp, state, DatagramMode::Legacy).await
-                    }.await;
-                    if result.is_err() { tracing::debug!("community signaling connection ended"); }
-                });
-            },
-        }
-    }
-    tasks.shutdown().await;
-    Ok(())
-}
-
 pub(super) fn validate_limits(max_online: usize, signal_kib_per_sec: usize) -> Result<()> {
     ensure!(
         (1..=32_768).contains(&max_online),
@@ -606,31 +523,6 @@ pub(super) fn validate_limits(max_online: usize, signal_kib_per_sec: usize) -> R
         (32..=2048).contains(&signal_kib_per_sec),
         "community signaling bandwidth must be 32..2048 KiB/s"
     );
-    Ok(())
-}
-
-pub async fn serve(config: Config, stop: watch::Receiver<bool>) -> Result<()> {
-    validate_limits(config.max_online, config.signal_kib_per_sec)?;
-    crate::install_crypto_provider();
-    let chain = CertificateDer::pem_file_iter(&config.certificate)?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    let key = PrivateKeyDer::from_pem_file(&config.private_key)?;
-    let tls = TlsAcceptor::from(Arc::new(
-        rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(chain, key)?,
-    ));
-    let udp = Arc::new(crate::listen_socket::udp(config.udp_bind)?);
-    let tcp = crate::listen_socket::tcp(config.signal_bind)?;
-    tracing::info!(udp = %udp.local_addr()?, wss = %tcp.local_addr()?, "community direct rendezvous ready");
-    let state = Arc::new(State::new(
-        config.max_online,
-        config.signal_kib_per_sec * 1024,
-    ));
-    tokio::try_join!(
-        udp_loop(udp.clone(), state.clone(), stop.clone()),
-        tcp_loop(tcp, udp, tls, state, stop)
-    )?;
     Ok(())
 }
 

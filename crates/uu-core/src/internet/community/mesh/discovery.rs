@@ -3,7 +3,7 @@
 use super::routing::{distance, node_key, Key, ALPHA, K};
 use super::{quic, same_or_public, unix_now, Point, Record, MAX_DISCOVERY, MAX_HINTS, MAX_PEERS};
 use crate::internet::community::signal;
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use futures_util::{
     stream::{self, FuturesUnordered},
     StreamExt,
@@ -18,21 +18,10 @@ const CACHE_NAME: &str = "community-peers-v2.json";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Lookup {
-    pub(super) discover: u8,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) record: Option<Record>,
-}
-
-/// FIND_NODE has no device presence, lookup history, or value storage. A v2-only
-/// peer closes this unknown control stream; it can still provide signed hints.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct FindNode {
     pub(super) find_node: u8,
     pub(super) target: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    nonce: Option<String>,
+    nonce: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) record: Option<Record>,
 }
@@ -60,8 +49,7 @@ pub(super) struct FindReply {
     find_node: u8,
     target: String,
     nodes: Found,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    clock: Option<ClockProof>,
+    clock: ClockProof,
 }
 
 fn clock_body(nonce: &Key, target: &Key, unix: u64, nodes: &Found) -> Result<Vec<u8>> {
@@ -76,13 +64,9 @@ fn clock_body(nonce: &Key, target: &Key, unix: u64, nodes: &Found) -> Result<Vec
 }
 
 impl FindNode {
-    pub(super) fn parameters(&self) -> Result<(Key, Option<Key>)> {
-        let nonce = match (self.find_node, &self.nonce) {
-            (1, None) => None,
-            (2, Some(value)) => Some(super::unhex::<32>(value)?),
-            _ => anyhow::bail!("unsupported or malformed community FIND_NODE"),
-        };
-        Ok((super::unhex::<32>(&self.target)?, nonce))
+    pub(super) fn parameters(&self) -> Result<(Key, Key)> {
+        ensure!(self.find_node == 2, "unsupported community FIND_NODE");
+        Ok((super::unhex::<32>(&self.target)?, super::unhex::<32>(&self.nonce)?))
     }
 }
 
@@ -90,25 +74,19 @@ impl FindReply {
     pub(super) fn create(
         identity: &super::Identity,
         target: Key,
-        nonce: Option<Key>,
+        nonce: Key,
         nodes: Found,
         now: u64,
     ) -> Result<Self> {
-        let clock = if let Some(nonce) = nonce {
-            let body = clock_body(&nonce, &target, now, &nodes)?;
-            let signature = identity
-                .sign
-                .sign(&[CLOCK_DOMAIN, body.as_slice()].concat());
-            Some(ClockProof {
-                nonce: hex::encode(nonce),
-                unix: now,
-                signature: hex::encode(signature.as_ref()),
-            })
-        } else {
-            None
+        let body = clock_body(&nonce, &target, now, &nodes)?;
+        let signature = identity.sign.sign(&[CLOCK_DOMAIN, body.as_slice()].concat());
+        let clock = ClockProof {
+            nonce: hex::encode(nonce),
+            unix: now,
+            signature: hex::encode(signature.as_ref()),
         };
         Ok(Self {
-            find_node: if clock.is_some() { 2 } else { 1 },
+            find_node: 2,
             target: hex::encode(target),
             nodes,
             clock,
@@ -126,7 +104,7 @@ impl FindReply {
             self.find_node == 2 && self.target == hex::encode(target),
             "mismatched community FIND_NODE response"
         );
-        let clock = self.clock.context("missing signed FIND_NODE clock")?;
+        let clock = self.clock;
         ensure!(
             clock.nonce == hex::encode(nonce),
             "mismatched community FIND_NODE challenge"
@@ -135,30 +113,9 @@ impl FindReply {
         super::signature::verify_domain(point.id(), CLOCK_DOMAIN, &body, &clock.signature)?;
         // A leaf can compare a fresh, pinned source response in its issuer's time domain.
         // A volunteer will store and re-advertise records, so its own bounded time
-        // window must still admit them. Never adjust the machine clock or legacy discovery.
+        // window must still admit them. Never adjust the machine clock.
         checked_at(point, self.nodes, volunteer_time.unwrap_or(clock.unix))
     }
-}
-
-pub(super) async fn query(
-    point: &Point,
-    endpoint: Option<&quinn::Endpoint>,
-    record: Option<Record>,
-) -> Result<Found> {
-    let reply: Found = timeout(DISCOVER, async {
-        let mut stream = quic::Stream::dial(point, endpoint).await?;
-        signal::send_control(
-            &mut stream,
-            &Lookup {
-                discover: 2,
-                record,
-            },
-        )
-        .await?;
-        signal::read_control(&mut stream, MAX_DISCOVERY).await
-    })
-    .await??;
-    checked_at(point, reply, unix_now()?)
 }
 
 fn checked_at(point: &Point, mut reply: Found, now: u64) -> Result<Found> {
@@ -185,54 +142,27 @@ pub(super) async fn find_at(
     target: Key,
     record: Option<Record>,
 ) -> Result<Found> {
-    find_exchange(point, endpoint, target, record)
-        .await
-        .map(|(found, _)| found)
-}
-
-async fn find_exchange(
-    point: &Point,
-    endpoint: Option<&quinn::Endpoint>,
-    target: Key,
-    record: Option<Record>,
-) -> Result<(Found, bool)> {
     let nonce: Key = rand::random();
     let request = FindNode {
         find_node: 2,
-        nonce: Some(hex::encode(nonce)),
+        nonce: hex::encode(nonce),
         target: hex::encode(target),
-        record: record.clone(),
+        record,
     };
-    // A failed initial pin/handshake is not a protocol negotiation. Only try
-    // the v2 request after reaching the configured QUIC peer.
     let mut wire = timeout(DISCOVER, quic::Stream::dial(point, endpoint)).await??;
-    let exchange = timeout(DISCOVER, async {
+    let reply: FindReply = timeout(DISCOVER, async {
         signal::send_control(&mut wire, &request).await?;
-        signal::read_control::<FindReply>(&mut wire, MAX_DISCOVERY).await
-    })
-    .await;
-    drop(wire);
-    match exchange {
-        Ok(Ok(reply)) => {
-            let local = if endpoint.is_some() {
-                Some(unix_now()?)
-            } else {
-                None
-            };
-            Ok((reply.verify(point, &target, &nonce, local)?, true))
-        }
-        _ => Ok((query(point, endpoint, record).await?, false)),
-    }
+        signal::read_control(&mut wire, MAX_DISCOVERY).await
+    }).await??;
+    let local = if endpoint.is_some() { Some(unix_now()?) } else { None };
+    reply.verify(point, &target, &nonce, local)
 }
 
 /// Probe protocol support with a random key, then dial returned endpoints
 /// independently so the result cannot confuse signed hearsay with liveness.
-pub(super) async fn probe_routing(point: &Point) -> Result<Option<Vec<Point>>> {
+pub(super) async fn probe_routing(point: &Point) -> Result<Vec<Point>> {
     point.validate()?;
-    let (found, targeted) = find_exchange(point, None, rand::random(), None).await?;
-    if !targeted {
-        return Ok(None);
-    }
+    let found = find_at(point, None, rand::random(), None).await?;
     let points = merge(found.neighbors.into_iter().map(|r| r.point), K);
     let mut replies = stream::iter(
         points
@@ -248,7 +178,7 @@ pub(super) async fn probe_routing(point: &Point) -> Result<Option<Vec<Point>>> {
         }
     }
     verified.sort_by_cached_key(node_key);
-    Ok(Some(verified))
+    Ok(verified)
 }
 
 const MAX_LOOKUP_QUERIES: usize = 24;
@@ -400,55 +330,6 @@ pub(super) fn remember(directory: &Path, verified: &[Point]) -> Result<()> {
     Ok(())
 }
 
-/// Two bounded rounds are enough for the peer-set stage. Do not allocate a
-/// persistent connection for a cached hint or a recipient's UDP lease.
-pub(in crate::internet::community) async fn refresh(
-    seeds: Vec<Point>,
-    directory: Option<&Path>,
-) -> Vec<Point> {
-    let mut found = Vec::new();
-    let mut heard = Vec::new();
-    let mut queried = HashSet::new();
-    for round in 0..2 {
-        let candidates = if round == 0 {
-            seeds.clone()
-        } else {
-            std::mem::take(&mut heard)
-        };
-        let batch = merge(candidates, MAX_PEERS)
-            .into_iter()
-            .filter(|p| queried.insert((p.id().to_string(), p.address)))
-            .collect::<Vec<_>>();
-        let replies = stream::iter(
-            batch
-                .into_iter()
-                .map(|point| async move { query(&point, None, None).await }),
-        )
-        .buffer_unordered(6)
-        .collect::<Vec<_>>()
-        .await;
-        for reply in replies.into_iter().flatten() {
-            found.push(reply.record.point);
-            if round == 0 {
-                heard.extend(reply.neighbors.into_iter().map(|r| r.point));
-            }
-        }
-    }
-    let found = merge(found, MAX_PEERS);
-    if let Some(directory) = directory.filter(|_| !found.is_empty()) {
-        let directory = directory.to_path_buf();
-        let verified = found.clone();
-        if let Err(error) = tokio::task::spawn_blocking(move || remember(&directory, &verified))
-            .await
-            .map_err(anyhow::Error::from)
-            .and_then(|result| result)
-        {
-            tracing::debug!(%error, "cannot update community node cache");
-        }
-    }
-    found
-}
-
 #[cfg(test)]
 mod clock_tests {
     use super::*;
@@ -474,7 +355,7 @@ mod clock_tests {
         };
         assert!(nodes.record.verify(now + 8 * 3600).is_err());
         assert!(nodes.record.verify(now - 8 * 3600).is_err());
-        let reply = FindReply::create(&id, target, Some(nonce), nodes.clone(), now).unwrap();
+        let reply = FindReply::create(&id, target, nonce, nodes.clone(), now).unwrap();
         assert!(reply.clone().verify(&point, &target, &nonce, None).is_ok());
         assert!(reply
             .clone()
@@ -489,20 +370,20 @@ mod clock_tests {
             .verify(&point, &rand::random(), &nonce, None)
             .is_err());
         let mut bad = reply.clone();
-        bad.clock.as_mut().unwrap().unix -= 3600;
+        bad.clock.unix -= 3600;
         assert!(bad.verify(&point, &target, &nonce, None).is_err());
         let mut bad = reply.clone();
-        bad.clock.as_mut().unwrap().signature = "00".repeat(64);
+        bad.clock.signature = "00".repeat(64);
         assert!(bad.verify(&point, &target, &nonce, None).is_err());
         let mut bad = reply.clone();
         bad.nodes.neighbors.push(nodes.record.clone());
         assert!(bad.verify(&point, &target, &nonce, None).is_err());
-        let mut bad = reply;
-        bad.clock = None;
-        assert!(bad.verify(&point, &target, &nonce, None).is_err());
+        let mut missing = serde_json::to_value(&reply).unwrap();
+        missing.as_object_mut().unwrap().remove("clock");
+        assert!(serde_json::from_value::<FindReply>(missing).is_err());
         for bad_time in [now - 3600, now + 3600, u64::MAX] {
             let signed =
-                FindReply::create(&id, target, Some(nonce), nodes.clone(), bad_time).unwrap();
+                FindReply::create(&id, target, nonce, nodes.clone(), bad_time).unwrap();
             assert!(
                 signed.verify(&point, &target, &nonce, None).is_err(),
                 "fresh proof cannot extend the advertisement TTL"

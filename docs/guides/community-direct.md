@@ -12,7 +12,6 @@
 
 - 所有已知节点都离线时，从仍在线的志愿者取得一个新节点码，在连接服务中添加。被控端保存并重启共享，控制端保留原来的设备码。没有一个可达的地址线索时，无法凭空发现陌生节点。
 - 节点登记成功表示可以通知被控端，不表示媒体一定能打洞。遇到阻拦 UDP 或双方网络不允许直连时，可试用可达的 IPv6、已配置的直接路由，或自己管理的 TURN 服务器。社区网络不会降级为中转。
-- 旧版 WSS 节点码放在「旧版社区直连」。旧设备码仍可使用。启用新版节点后可导入同一被控端重新签发的设备码，保留设备记录和配对。之后正常的节点接替不需要重复此操作。
 
 ## 修改引导节点
 
@@ -54,28 +53,6 @@ DHT 以设备码中的私有联络信息派生查找目标，按 XOR 距离寻�
 Windows 上同样依次用 `eclipse-cli.exe community-node serve`、`code` 和 `probe`，参数相同。在 PowerShell 用 `| Set-Content -Encoding ascii node.txt` 保存节点码。`serve` 前台运行，关闭该进程会停止节点服务，不会影响已建立的直连。这个命令不读取桌面设置，也不启动共享。
 
 Linux 服务端包还提供 `eclipse-community-mesh.service`。沿用 `eclipse-signal` 系统用户和 `/opt/eclipse-signal/current` 安装位置。在 `/etc/eclipse-community-mesh/service.env` 设置 `ADVERTISE=公网IP:端口`，再安装并启动服务。状态目录由 systemd 保留在 `/var/lib/eclipse-community-mesh`，导出节点码时使用同一目录和服务用户。引导列表保存在节点状态目录的 `community.yaml`。如需使用其它位置，在 systemd drop-in 的启动参数中指定 `--config`。
-
-### 旧版 WSS 节点
-
-旧版需要一个 TCP 信令端口、一个 UDP 端口及可验证的 TLS 证书，不参加新版节点交换。两种端口必须指向同一实例。
-
-```sh
-./eclipse-signal community serve \
-  --signal-bind 0.0.0.0:9443 \
-  --udp-bind 0.0.0.0:3478 \
-  --certificate server.pem \
-  --private-key server.key
-```
-
-生成可粘贴的节点码。`--url` 和 `--udp-port` 使用用户实际可达的地址及端口。WSS 路径默认为 `/v1/community`。如果证书使用私有 CA，可在生成节点码时加 `--ca ca.pem`，节点码会携带该信任根。
-
-```sh
-./eclipse-signal community code \
-  --url wss://community.example:9443 \
-  --udp-port 3478
-```
-
-如果同机运行私人连接服务或 coturn，社区进程需使用自己的 TCP 和 UDP 监听端口。使用 systemd 时，服务端包提供 `eclipse-community.service`，沿用 `eclipse-signal` 系统用户和程序安装位置。将证书与私钥放入 `/etc/eclipse-community/`，用 `/etc/eclipse-community/service.env` 配置 `SIGNAL_BIND` 和 `UDP_BIND`，再安装并启动该服务。
 
 ## 带宽和故障边界
 

@@ -21,7 +21,9 @@ mod routing;
 #[cfg(test)]
 mod tests;
 
-pub(super) use discovery::{find_nodes, merge, refresh, remembered, scoped_cache};
+pub(super) use discovery::{find_nodes, merge, scoped_cache};
+#[cfg(test)]
+use discovery::remembered;
 pub use node::{serve, Config};
 pub(super) use routing::rendezvous_target;
 
@@ -296,9 +298,8 @@ pub fn code(directory: &Path, address: SocketAddr) -> Result<String> {
     Identity::open(directory)?.point(address)?.encode()
 }
 
-/// `None` means the pinned endpoint proved v2 discovery only. `Some` contains
-/// the responding FIND_NODE peer's independently reverified neighbors.
-pub async fn probe_routing(point: &Point) -> Result<Option<Vec<Point>>> {
+/// Return the responding FIND_NODE peer's independently verified neighbors.
+pub async fn probe_routing(point: &Point) -> Result<Vec<Point>> {
     discovery::probe_routing(point).await
 }
 

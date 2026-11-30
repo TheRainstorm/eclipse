@@ -1,27 +1,5 @@
 use eframe::egui;
-use uu_core::internet::community::{bootstrap, mesh, Node, MAX_NODES};
-
-pub(crate) fn edit_legacy(ui: &mut egui::Ui, nodes: &mut Vec<Node>, enabled: bool) {
-    edit(
-        ui,
-        nodes,
-        enabled,
-        "v1",
-        "粘贴社区节点码或 WSS 地址",
-        |node| format!("{} · UDP {}", node.url, node.udp_port),
-        |input, nodes| {
-            let node = Node::parse(input)?;
-            anyhow::ensure!(
-                !nodes
-                    .iter()
-                    .any(|old| old.url == node.url && old.udp_port == node.udp_port),
-                "{}",
-                uu_i18n::text("社区节点重复")
-            );
-            Ok(node)
-        },
-    );
-}
+use uu_core::internet::community::{bootstrap, mesh, MAX_NODES};
 
 /// Both the viewer and the foreground host use this profile file. Windows
 /// transfers its validated contents to the service instead of passing a path.

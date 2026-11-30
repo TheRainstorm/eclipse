@@ -2,7 +2,7 @@
 use super::{unhex, Point};
 use crate::internet::community::{
     signal::{Frame, Wire, MAX_FRAME},
-    DatagramMode, MAX_DATAGRAM,
+    DATAGRAM_MAGIC, MAX_DATAGRAM,
 };
 use anyhow::{bail, ensure, Context as _, Result};
 use quinn::{udp, AsyncUdpSocket, Endpoint, Runtime, TokioRuntime, UdpPoller};
@@ -136,7 +136,7 @@ struct Mux {
 }
 
 fn side_datagram(packet: &[u8]) -> bool {
-    packet.starts_with(DatagramMode::Mesh.magic())
+    packet.starts_with(DATAGRAM_MAGIC)
         || (packet.len() >= 20 && packet[0] & 0xc0 == 0 && packet[4..8] == [0x21, 0x12, 0xa4, 0x42])
 }
 

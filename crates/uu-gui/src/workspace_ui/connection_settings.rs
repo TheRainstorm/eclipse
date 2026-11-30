@@ -8,7 +8,6 @@ pub(super) struct Draft {
     service_port: u16,
     discovery_port: u16,
     plugin_services: Vec<String>,
-    community_nodes: Vec<uu_core::internet::community::Node>,
     community_mesh_enabled: Option<bool>,
     community_mesh: Vec<uu_core::internet::community::mesh::Point>,
 }
@@ -20,7 +19,6 @@ impl From<&Sharing> for Draft {
             service_port: s.service_port,
             discovery_port: s.discovery_port,
             plugin_services: s.plugin_services.clone(),
-            community_nodes: s.community_nodes.clone(),
             community_mesh: s.community_mesh.clone(),
             community_mesh_enabled: s.community_mesh_enabled,
         }
@@ -36,7 +34,6 @@ impl Draft {
         settings.service_port = self.service_port;
         settings.discovery_port = self.discovery_port;
         settings.plugin_services = self.plugin_services;
-        settings.community_nodes = self.community_nodes;
         settings.community_mesh = self.community_mesh;
         settings.community_mesh_enabled = self.community_mesh_enabled;
     }
@@ -216,11 +213,6 @@ impl Workspace {
                 }
             };
             action(ui,EndpointIdentity::CommunityMesh,draft.mesh_enabled());
-            egui::CollapsingHeader::new(uu_i18n::text("旧版社区直连"))
-                .default_open(!draft.community_nodes.is_empty()).show(ui, |ui| {
-                community::edit_legacy(ui, &mut draft.community_nodes, !locked);
-                action(ui, EndpointIdentity::Community, !draft.community_nodes.is_empty());
-            });
         });
         for provider in &info.providers {
             card(ui, |ui| {

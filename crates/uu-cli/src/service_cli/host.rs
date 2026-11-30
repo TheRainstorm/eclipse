@@ -310,15 +310,14 @@ async fn connection(
                 config.write_data("community.yaml", &yaml)?;
                 Ok((Response::Applied, false))
             }
-            Request::CommunityContact | Request::CommunityMeshContact => {
-                let mesh = matches!(request, Request::CommunityMeshContact);
+            Request::CommunityMeshContact => {
                 use uu_core::host_runtime::EndpointIdentity;
-                let identity = if mesh { EndpointIdentity::CommunityMesh } else { EndpointIdentity::Community };
+                let identity = EndpointIdentity::CommunityMesh;
                 ensure!(endpoints.iter().any(|endpoint|
                     endpoint.identity == identity
                         && matches!(*endpoint.state.borrow(), uu_core::device_internet::EndpointStatus::Ready)),
                     "社区节点尚未上线");
-                Ok((Response::CommunityContact { code: admin.begin_community_pairing(&Paths::discover()?.runtime_config()?, &access, mesh)? }, false))
+                Ok((Response::CommunityContact { code: admin.begin_community_pairing(&Paths::discover()?.runtime_config()?, &access)? }, false))
             }
             Request::ConnectionHistory { revision } => Ok((Response::ConnectionHistory {
                 snapshot: access.sessions.history.changed_since(revision),

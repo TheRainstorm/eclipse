@@ -102,16 +102,7 @@ mod tests {
         assert!(Args::try_parse_from(base.into_iter().chain(["--turn-url", "turn:example.test:3478", "--turn-secret-file", "secret"])).is_err());
         assert!(Args::try_parse_from(["eclipse-signal", "bootstrap-admin", "--email", "operator@example.test", "--accounts-file", "accounts.json"]).is_ok());
     }
-    #[test]
-    fn community_has_no_group_or_turn_requirements() {
-        let serve = [
-            "eclipse-signal", "community", "serve", "--certificate", "cert", "--private-key", "key",
-        ];
-        let args = Args::try_parse_from(serve).unwrap();
-        assert!(matches!(args.command, Some(Action::Community { command: Community::Serve { .. } })));
-        assert!(args.groups_file.is_none() && args.turn_url.is_empty());
-        assert!(Args::try_parse_from(serve.into_iter().chain(["--turn-url", "turn:service.example:3478"])).is_err());
-    }
+
 }
 #[derive(Subcommand)]
 enum Action {
@@ -141,62 +132,14 @@ enum Community {
     MeshCode(community_mesh_cli::Code),
     /// Check QUIC identity and STUN reachability over the same UDP port.
     MeshProbe(community_mesh_cli::Probe),
-    /// Serve UDP presence and STUN, plus on-demand TLS signaling.
-    Serve {
-        #[arg(long, default_value = "127.0.0.1:9443")]
-        signal_bind: SocketAddr,
-        #[arg(long, default_value = "127.0.0.1:3478")]
-        udp_bind: SocketAddr,
-        #[arg(long)]
-        certificate: PathBuf,
-        #[arg(long)]
-        private_key: PathBuf,
-        #[arg(long, default_value_t = uu_core::internet::community::server::DEFAULT_ONLINE_LIMIT)]
-        max_online: usize,
-        #[arg(long, default_value_t = uu_core::internet::community::server::DEFAULT_SIGNAL_KIB_PER_SEC)]
-        signal_kib_per_sec: usize,
-    },
-    /// Print a node code for the receiver's community connection settings.
-    Code {
-        #[arg(long)]
-        url: String,
-        #[arg(long, default_value_t = uu_core::internet::community::DEFAULT_UDP_PORT)]
-        udp_port: u16,
-        #[arg(long)]
-        ca: Option<PathBuf>,
-    },
 }
 
 async fn community(command: Community) -> Result<()> {
-    use uu_core::internet::community::{Node, server};
     use community_mesh_cli::Command;
     match command {
         Community::MeshServe(args) => community_mesh_cli::run(Command::Serve(args)).await,
         Community::MeshCode(args) => community_mesh_cli::run(Command::Code(args)).await,
         Community::MeshProbe(args) => community_mesh_cli::run(Command::Probe(args)).await,
-        Community::Serve { signal_bind, udp_bind, certificate, private_key, max_online, signal_kib_per_sec } => {
-            let (stop, receive) = watch::channel(false);
-            let serving = server::serve(server::Config {
-                udp_bind, signal_bind, certificate, private_key, max_online, signal_kib_per_sec,
-            }, receive);
-            tokio::pin!(serving);
-            tokio::select! {
-                result = &mut serving => result,
-                result = tokio::signal::ctrl_c() => {
-                    result?;
-                    stop.send_replace(true);
-                    serving.await
-                },
-            }
-        }
-        Community::Code { url, udp_port, ca } => {
-            let ca = ca.map(|path| {
-                anyhow::ensure!(path.metadata()?.len() <= 2048, "community CA file is too large");
-                Ok::<_, anyhow::Error>(std::fs::read_to_string(path)?)
-            }).transpose()?;
-            println!("{}", Node::new(&url, udp_port, ca)?.encode()?);
-            Ok(())
-        }
     }
 }
 fn bootstrap_admin(path: PathBuf, email: &str) -> Result<()> {

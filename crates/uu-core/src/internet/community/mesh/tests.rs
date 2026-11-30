@@ -71,7 +71,7 @@ impl Lab {
         ));
         timeout(Duration::from_secs(4), async {
             loop {
-                if discovery::query(&self.point, None, None).await.is_ok() {
+                if discovery::find_at(&self.point, None, rand::random(), None).await.is_ok() {
                     break;
                 }
                 assert!(!running.is_finished(), "node failed to start");
@@ -212,7 +212,7 @@ async fn same_device_code_streams_again_through_only_a_learned_node() {
     let (stop_successor, successor_task) = successor.start(vec![seed.point.clone()]).await;
     timeout(Duration::from_secs(12), async {
         loop {
-            if discovery::query(&seed.point, None, None)
+            if discovery::find_at(&seed.point, None, rand::random(), None)
                 .await
                 .is_ok_and(|reply| {
                     reply
@@ -233,7 +233,7 @@ async fn same_device_code_streams_again_through_only_a_learned_node() {
         .expect("STUN must answer on the QUIC port");
     let mut spoofed = successor.point.clone();
     spoofed.certificate = hex::encode([42; 32]);
-    assert!(discovery::query(&spoofed, None, None).await.is_err());
+    assert!(discovery::find_at(&spoofed, None, rand::random(), None).await.is_err());
 
     let initial_code = access.begin_mesh_pairing(&[seed.point.clone()]).unwrap();
     let contact = Contact::parse(&initial_code).unwrap();
@@ -289,7 +289,7 @@ async fn same_device_code_streams_again_through_only_a_learned_node() {
         .unwrap()
         .unwrap()
         .unwrap();
-    assert!(discovery::query(&seed.point, None, None).await.is_err());
+    assert!(discovery::find_at(&seed.point, None, rand::random(), None).await.is_err());
     frames(
         &stats,
         stats.decoded_total.load(Ordering::Acquire) + 12,

@@ -65,8 +65,6 @@ pub struct Sharing {
     pub discovery_port: u16,
     pub plugin_services: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub community_nodes: Vec<crate::internet::community::Node>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub community_mesh: Vec<crate::internet::community::mesh::Point>,
     /// Older books enabled the mesh by saving a manual node. A new installation
     /// can share using the editable bootstrap list without adding a node here.
@@ -103,7 +101,6 @@ impl Default for Sharing {
             service_port: crate::native_discovery::SERVICE_PORT,
             discovery_port: crate::native_discovery::DISCOVERY_PORT,
             plugin_services: Vec::new(),
-            community_nodes: Vec::new(),
             community_mesh: Vec::new(),
             community_mesh_enabled: None,
             extensions: Default::default(),
@@ -137,7 +134,6 @@ impl Sharing {
         }
     }
     pub fn validate(&self) -> Result<()> {
-        crate::internet::community::validate_nodes(&self.community_nodes)?;
         crate::internet::community::mesh::validate_points(&self.community_mesh)?;
         ensure!(self.virtual_display_limit<=crate::virtual_display::MAX_DISPLAY_LIMIT,"virtual display limit exceeds the native catalog budget");
         ensure!(self.plugin_services.len()<=64&&self.extensions.len()<=64,"too many extension settings");
@@ -235,7 +231,7 @@ impl Destination {
             Self::Plugin { plugin,.. } => crate::plugins::registry().get(plugin).map(|p|p.descriptor().name).unwrap_or(uu_i18n::text("插件连接服务")),
             Self::Unavailable(_)=>uu_i18n::text("未安装的连接插件"),
             Self::Vps { .. } => uu_i18n::text("TURN服务器"),
-            Self::Community { .. } => uu_i18n::text("社区直连"),
+            Self::Community { .. } => uu_i18n::text("社区网络"),
             Self::LegacyInternet { .. } => uu_i18n::text("旧版连接服务"),
         }
     }
@@ -699,6 +695,15 @@ impl Store {
             value.version = 4;
         }
         if value.version==4 {value.version=5;}
+        // The WSS community entrance has been retired. Discard its routes,
+        // without interpreting its parameters or removing unrelated addresses.
+        value.sharing.extensions.remove("community_nodes");
+        value.retain_routes(|route| {
+            !matches!(&route.destination, Destination::Unavailable(raw)
+                if raw["kind"].as_str() == Some("community")
+                    && raw["contact"]["nodes"].is_array()
+                    && raw["contact"]["mesh"].as_array().is_none_or(Vec::is_empty))
+        });
         for service in &mut value.services {
             for file in std::iter::once(&mut service.token_file).chain(service.certificate.iter_mut()) {
                 if file.is_relative() {
@@ -1137,6 +1142,35 @@ mod tests {
         (root,store)
     }
     fn generated_ip(index:u8) -> Destination {Destination::Ip {address:format!("192.0.2.{index}:48998"),legacy_device:None}}
+    #[test]
+    fn retired_wss_community_routes_do_not_make_existing_books_unreadable() {
+        let (root, store) = upsert_fixture();
+        let old = serde_json::json!({
+            "kind": "community",
+            "contact": {
+                "device": {}, "inbox": "", "encryption_key": "", "proof": "",
+                "nodes": [{"url": "wss://example.test/v1/community", "udp_port": 3478}]
+            }
+        });
+        let mut mixed = Profile::new("Mixed", Destination::Unavailable(old.clone()));
+        let remaining = Route::new(generated_ip(5));
+        mixed.routes.push(remaining.clone());
+        let retired = Profile::new("Retired", Destination::Unavailable(old));
+        let mut book = Book::default();
+        book.sharing.extensions.insert("community_nodes".into(), serde_json::json!([{}]));
+        book.sharing.extensions.insert("other_extension".into(), serde_json::json!({"enabled": true}));
+        book.devices = vec![mixed.clone(), retired.clone()];
+        crate::private_file::write_atomic(&root.join("connections.yaml"), &crate::config_file::encode(&book).unwrap()).unwrap();
+        let read = store.read().unwrap();
+        assert_eq!(read.devices.len(), 1);
+        assert_eq!(read.device(&mixed.id).unwrap().selected_route, remaining.id);
+        assert!(read.device(&retired.id).is_err());
+        assert!(!read.sharing.extensions.contains_key("community_nodes"));
+        assert!(read.sharing.extensions.contains_key("other_extension"));
+        store.edit(|_| Ok(())).unwrap();
+        assert!(!std::fs::read_to_string(root.join("connections.yaml")).unwrap().contains("community_nodes"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn adding_same_route_or_unique_name_retains_profile_identity_order_and_preferences() {
         let (root,store)=upsert_fixture();

@@ -65,7 +65,7 @@ pub(crate) async fn view(
     view_via(connection, settings, config, frames, stats, stop, input, ViewerEntrance::Internet(label)).await
 }
 
-pub(crate) enum ViewerEntrance { Internet(&'static str), Community { mesh: bool } }
+pub(crate) enum ViewerEntrance { Internet(&'static str), Community }
 
 pub(crate) async fn view_via(
     connection: Connection,
@@ -84,12 +84,11 @@ pub(crate) async fn view_via(
     let ice = connection.ice.clone();
     stats.connection.set_service(match entrance {
         ViewerEntrance::Internet(label) => label,
-        ViewerEntrance::Community { mesh: false } => uu_i18n::text("社区直连"),
-        ViewerEntrance::Community { mesh: true } => uu_i18n::text("社区网络"),
+        ViewerEntrance::Community => uu_i18n::text("社区网络"),
     });
     let mut bootstrap = tokio::select! {
         result=Bootstrap::viewer(connection)=>match result {
-            Err(error) if matches!(entrance, ViewerEntrance::Community { .. }) => return Err(error.context(uu_i18n::text(
+            Err(error) if matches!(entrance, ViewerEntrance::Community) => return Err(error.context(uu_i18n::text(
                 "社区节点已通知对方，但设备间直连未建立。若网络限制直连，可使用自己的 TURN 服务器。"))),
             result => result?,
         },
@@ -220,14 +219,6 @@ pub async fn listen(
     listen_concurrent(Entrance::Internet(settings), config, sharing, access, stop, status, stream_status, clipboard).await;
 }
 
-pub(crate) async fn listen_community(
-    nodes: Vec<internet::community::Node>, config: Config, sharing: SharingConfig, access: Arc<Access>,
-    stop: watch::Receiver<bool>, status: watch::Sender<EndpointStatus>, stream_status: watch::Sender<HostStatus>,
-    clipboard: Option<crate::native_lan::ClipboardFactory>,
-) {
-    listen_concurrent(Entrance::Community(nodes), config, sharing, access, stop, status, stream_status, clipboard).await;
-}
-
 pub(crate) async fn listen_community_mesh(
     seeds: Vec<internet::community::mesh::Point>, config: Config, sharing: SharingConfig, access: Arc<Access>,
     stop: watch::Receiver<bool>, status: watch::Sender<EndpointStatus>, stream_status: watch::Sender<HostStatus>,
@@ -236,7 +227,7 @@ pub(crate) async fn listen_community_mesh(
     listen_concurrent(Entrance::CommunityMesh(seeds), config, sharing, access, stop, status, stream_status, clipboard).await;
 }
 
-enum Entrance { Internet(Settings), Community(Vec<internet::community::Node>), CommunityMesh(Vec<internet::community::mesh::Point>) }
+enum Entrance { Internet(Settings), CommunityMesh(Vec<internet::community::mesh::Point>) }
 enum Listener {
     Plugin(Box<dyn crate::plugins::Listener>),
     SelfHosted(internet::self_hosted::Listener),
@@ -246,7 +237,6 @@ impl Listener {
     async fn online(entrance: &Entrance, config: &Config, access: &Access) -> Result<Self> {
         let settings = match entrance {
             Entrance::Internet(settings) => settings,
-            Entrance::Community(nodes) => return Ok(Self::Community(internet::community::Listener::online(nodes, access.store.clone()).await?)),
             Entrance::CommunityMesh(manual) => {
                 let seeds = internet::community::configured_seeds(config, manual)?;
                 return Ok(Self::Community(internet::community::Listener::online_mesh(&seeds, access.store.clone()).await?));

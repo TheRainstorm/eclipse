@@ -142,10 +142,9 @@ impl Service {
         self.execute_granted(access,Permissions::CONTROL.with_details(details),request, true)
     }
     pub fn restart_local_manager(&self)->Result<()> {(self.restart)()}
-    pub fn begin_community_pairing(&self, config: &crate::Config, access: &crate::shared_host::Access, mesh: bool) -> Result<String> {
+    pub fn begin_community_pairing(&self, config: &crate::Config, access: &crate::shared_host::Access) -> Result<String> {
         let active = self.defaults();
-        if mesh { crate::internet::community::community_mesh_contact(config, access, &active) }
-        else { access.begin_community_pairing(&active.community_nodes) }
+        crate::internet::community::community_mesh_contact(config, access, &active)
     }
     fn execute_granted(&self,access:&crate::shared_host::Access,grant:Permissions,request:Request,local:bool)->Result<Response> {
         grant.validate()?;
@@ -183,7 +182,7 @@ impl Service {
                 ensure!(expected.len()==64,"{}", uu_i18n::format!("服务配置版本无效，请重新读取"));
                 self.store.edit(|book| {
                     ensure!(revision(&book.sharing)?==expected,"{}", uu_i18n::format!("服务配置已被其它窗口修改，请重新读取后保存"));
-                    ensure!(settings.ip_enabled||!settings.plugin_services.is_empty()||!settings.community_nodes.is_empty()||settings.mesh_enabled()||book.services.iter().any(|s|s.host_enabled),"{}", uu_i18n::format!("至少保留一个连接入口"));
+                    ensure!(settings.ip_enabled||!settings.plugin_services.is_empty()||settings.mesh_enabled()||book.services.iter().any(|s|s.host_enabled),"{}", uu_i18n::format!("至少保留一个连接入口"));
                     book.sharing=settings.clone();
                     Ok(())
                 })?;
@@ -196,7 +195,6 @@ impl Service {
                 next.service_port=active.service_port;
                 next.discovery_port=active.discovery_port;
                 next.plugin_services=active.plugin_services.clone();
-                next.community_nodes=active.community_nodes.clone();
                 next.community_mesh=active.community_mesh.clone();
                 next.community_mesh_enabled=active.community_mesh_enabled;
                 crate::virtual_display::Manager::shared().set_limit(next.virtual_display_limit)?;

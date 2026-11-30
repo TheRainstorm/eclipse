@@ -278,12 +278,6 @@ pub struct Access {
 impl Access {
     /// Local owner operation. The contact locates this device and the existing
     /// pairing dialogue still requires a separate local approval.
-    pub fn begin_community_pairing(&self, nodes: &[crate::internet::community::Node]) -> Result<String> {
-        let code = crate::internet::community::Contact::create(&self.store, &self.name, nodes)?.encode()?;
-        self.pairing.open();
-        Ok(code)
-    }
-
     pub fn begin_mesh_pairing(&self, seeds: &[crate::internet::community::mesh::Point]) -> Result<String> {
         use crate::internet::community::{mesh, Contact};
         let hints = mesh::contact_hints(self.store.directory(), seeds);

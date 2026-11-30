@@ -1,13 +1,13 @@
 //! Volunteer server for the UDP-only community overlay. Rendezvous and
-//! media limits are shared with the existing WebSocket volunteer protocol.
+//! media limits bound each short-lived QUIC rendezvous.
 use super::{
-    discovery::{self, FindNode, FindReply, Found, Lookup},
+    discovery::{self, FindNode, FindReply, Found},
     quic,
     routing::{self, Key, Table},
     same_or_public, unix_now, validate_points, Identity, Point, Record, MAX_DISCOVERY, MAX_HINTS,
     MAX_PEERS,
 };
-use crate::internet::community::{server, signal, DatagramMode};
+use crate::internet::community::{server, signal};
 use anyhow::{ensure, Result};
 use futures_util::{stream, StreamExt};
 use serde::Deserialize;
@@ -98,7 +98,7 @@ impl Mesh {
         &self,
         caller: SocketAddr,
         record: Option<Record>,
-        target: Option<Key>,
+        target: Key,
     ) -> Result<Found> {
         let now = unix_now()?;
         let mut peers = self.peers.lock().unwrap();
@@ -112,7 +112,6 @@ impl Mesh {
         }) {
             peers.hint(record, &self.public);
         }
-        let target = target.unwrap_or_else(|| routing::node_key(&self.public));
         let neighbors = peers.table.nearest(&target, |p| {
             p.address != caller && same_or_public(caller, p.address)
         });
@@ -216,7 +215,6 @@ impl Mesh {
 #[serde(untagged)]
 enum Query {
     FindNode(FindNode),
-    Discover(Lookup),
     Rendezvous(signal::Request),
 }
 
@@ -254,16 +252,11 @@ async fn accept(
                         match query {
                             Query::FindNode(lookup) => {
                                 let (target,nonce) = lookup.parameters()?;
-                                let nodes = mesh.describe(wire.remote(), lookup.record, Some(target))?;
+                                let nodes = mesh.describe(wire.remote(), lookup.record, target)?;
                                 let reply = FindReply::create(&mesh.identity,target,nonce,nodes,unix_now()?)?;
                                 timeout(server::HANDSHAKE, server::finish_control(&mut wire, &reply)).await?
                             }
-                            Query::Discover(lookup) => {
-                                ensure!(lookup.discover == 2, "unknown community discovery version");
-                                let reply = mesh.describe(wire.remote(), lookup.record, None)?;
-                                timeout(server::HANDSHAKE, server::finish_control(&mut wire, &reply)).await?
-                            }
-                            Query::Rendezvous(request) => server::signaling(Box::new(wire), slot, request, udp, state, DatagramMode::Mesh).await,
+                            Query::Rendezvous(request) => server::signaling(Box::new(wire), slot, request, udp, state).await,
                         }
                     }.await;
                     if let Err(error) = result { tracing::trace!(%error, "community QUIC exchange ended"); }
@@ -278,7 +271,7 @@ async fn udp_loop(
     mut incoming: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
     state: &server::State,
 ) -> Result<()> {
-    let mut limits = server::DatagramReplies::new(DatagramMode::Mesh);
+    let mut limits = server::DatagramReplies::new();
     let mut expire = tokio::time::interval(Duration::from_secs(5));
     loop {
         tokio::select! {

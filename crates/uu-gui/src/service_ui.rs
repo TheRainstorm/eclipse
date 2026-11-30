@@ -1128,7 +1128,7 @@ impl Manager {
                     use crate::connection_service_ui::community;
                     use uu_core::host_runtime::EndpointIdentity;
                     ui.weak(uu_i18n::text("社区节点只帮助设备直连。入口离线时会寻找已知的其他节点，不中转串流。"));
-                    let before = (self.draft.community_mesh_enabled, self.draft.community_mesh.clone(), self.draft.community_nodes.clone());
+                    let before = (self.draft.community_mesh_enabled, self.draft.community_mesh.clone());
                     let endpoints = self.endpoint_status.values.as_deref().unwrap_or(&[]);
                     let action = |ui: &mut egui::Ui, identity: EndpointIdentity| {
                         let endpoint = endpoints.iter().find(|endpoint| endpoint.identity == identity);
@@ -1141,15 +1141,8 @@ impl Manager {
                     };
                     community::mesh_settings(ui,self.client_config.as_ref(),&mut self.draft.community_mesh,&mut self.draft.community_mesh_enabled,enabled);
                     let mesh = action(ui, EndpointIdentity::CommunityMesh);
-                    let legacy = egui::CollapsingHeader::new(uu_i18n::text("旧版社区直连"))
-                        .default_open(!self.draft.community_nodes.is_empty())
-                        .show(ui, |ui| {
-                            community::edit_legacy(ui, &mut self.draft.community_nodes, enabled);
-                            action(ui, EndpointIdentity::Community)
-                        }).body_returned.unwrap_or_default();
-                    self.dirty |= before != (self.draft.community_mesh_enabled, self.draft.community_mesh.clone(), self.draft.community_nodes.clone());
+                    self.dirty |= before != (self.draft.community_mesh_enabled, self.draft.community_mesh.clone());
                     if mesh { self.submit(Job::Rpc(Request::CommunityMeshContact)); }
-                    else if legacy { self.submit(Job::Rpc(Request::CommunityContact)); }
                 });
                 if let Some(request)=self.service_connections.show(ui,enabled,self.client_config.as_ref()) {
                     self.submit(Job::Rpc(Request::Connections{request}));

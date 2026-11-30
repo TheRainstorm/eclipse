@@ -124,7 +124,6 @@ pub(crate) fn tone(status: &EndpointStatus) -> crate::theme::Tone {
 pub(crate) fn name(snapshot: &EndpointSnapshot, names: &Names) -> String {
     match &snapshot.identity {
         EndpointIdentity::Ip => uu_i18n::text("IP 直连").into(),
-        EndpointIdentity::Community => uu_i18n::text("社区直连").into(),
         EndpointIdentity::CommunityMesh => uu_i18n::text("社区网络").into(),
         EndpointIdentity::Plugin { .. } => snapshot.name.clone(),
         EndpointIdentity::Server { address, .. } => {
