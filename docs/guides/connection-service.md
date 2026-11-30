@@ -242,7 +242,7 @@ eclipse-cli nat --stun stun:stun.example.com:3478 --json
 - **入站过滤**检查客户端主动联系备用端点之前，能否收到该端点发来的包。分别测试同 IP 异端口、异 IP 异端口。未收到回包时，在主动联系后做对照，区分端点限制与备用路径本身不可达。
 - **Full Cone** 要同时观测到端点无关映射和端点无关过滤。设备防火墙、家庭网关和运营商 NAT 可以共同决定结果。换网络、出口或探测端口时，沿用相同判读流程重新测量。 [RFC 4787 的 UDP 行为术语](https://www.rfc-editor.org/rfc/rfc4787.html#section-4.1)
 
-使用 `eclipse-cli internet probe --settings settings.json --connection-details` 可以显式查看实际串流使用的 UDP 端点、ICE 候选类型及是否中转。用它核对公网打洞结果时，也应检查操作系统去该端点的路由。
+使用 `eclipse-cli internet probe --settings settings.yaml --connection-details` 可以显式查看实际串流使用的 UDP 端点、ICE 候选类型及是否中转。用它核对公网打洞结果时，也应检查操作系统去该端点的路由。
 
 只验证公网 IPv4 直连时，在测试主机的 `internet host` 和客户端的 `internet probe` 都加上 `--public-ipv4-direct`。两端在信令中确认使用该模式，媒体只使用公网 IPv4 UDP 和 STUN 候选。客户端可加 `--progress-seconds 1` 查看 ICE 状态和已解码帧数，按 Ctrl+C 结束本次测试。普通连接仍会自动尝试可用路径。
 

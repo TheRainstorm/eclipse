@@ -1,6 +1,6 @@
 //! One process-wide profile selection: Windows portable storage and Linux XDG.
 
-use std::{ffi::OsStr, io::Read, path::{Path, PathBuf}, sync::{Mutex, OnceLock}};
+use std::{ffi::OsStr, path::{Path, PathBuf}, sync::{Mutex, OnceLock}};
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
@@ -169,7 +169,7 @@ impl Config {
 
     pub fn profile_selection_file(executable: &Path) -> anyhow::Result<PathBuf> {
         #[cfg(windows)]
-        { Ok(executable.parent().ok_or_else(||anyhow::anyhow!("application directory unavailable"))?.join("eclipse-profile.json")) }
+        { Ok(executable.parent().ok_or_else(||anyhow::anyhow!("application directory unavailable"))?.join("eclipse-profile.yaml")) }
         #[cfg(not(windows))]
         {
             let _ = executable;
@@ -177,7 +177,7 @@ impl Config {
                 .or_else(||std::env::var_os("HOME").map(|h|PathBuf::from(h).join(".config")))
                 .ok_or_else(||anyhow::anyhow!("user configuration directory unavailable"))?;
             anyhow::ensure!(root.is_absolute(), "configuration directory must be absolute");
-            Ok(root.join("eclipse/profile.json"))
+            Ok(root.join("eclipse/profile.yaml"))
         }
     }
 
@@ -222,7 +222,7 @@ impl Config {
             "已有配置目录不存在或不是绝对目录"
         );
         anyhow::ensure!(
-            directory.join("gui-settings.json").is_file()
+            (directory.join("gui-settings.yaml").is_file() || directory.join("gui-settings.json").is_file())
                 || directory.join("device-trust").is_dir(),
             "所选目录中没有已有 Eclipse 配置"
         );
@@ -355,7 +355,8 @@ impl ProfileSelection {
 
 fn save_selection(path: &Path, selected: &ProfileSelection) -> anyhow::Result<()> {
     selected.config()?;
-    crate::private_file::write_atomic(path, &serde_json::to_vec_pretty(selected)?)?;
+    read_profile_selection(path)?;
+    crate::private_file::write_atomic(path, &crate::config_file::encode(selected)?)?;
     Ok(())
 }
 
@@ -373,19 +374,10 @@ fn selected_profile(
 }
 
 fn read_profile_selection(path: &Path) -> anyhow::Result<Option<Config>> {
-    let file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
-    };
-    let mut bytes = Vec::new();
-    file.take(16 * 1024 + 1).read_to_end(&mut bytes)?;
-    anyhow::ensure!(
-        bytes.len() <= 16 * 1024,
-        "profile selection file is too large"
-    );
-    let selected: ProfileSelection = serde_json::from_slice(&bytes)?;
-    Ok(Some(selected.config()?))
+    crate::config_file::read_with(path,16*1024,|format,bytes| {
+        let selected:ProfileSelection=format.decode(bytes)?;
+        selected.config()
+    })
 }
 
 /// A relocation request is prepared while the GUI is alive and performed only
@@ -543,7 +535,7 @@ mod tests {
     #[test]
     fn saved_profile_selection_is_explicit_bounded_and_does_not_switch_a_cache() {
         let directory = Directory::new();
-        let selection = directory.0.join("selection.json");
+        let selection = directory.0.join("selection.yaml");
         let selected = directory.0.join("my profile");
         assert!(read_profile_selection(&selection).unwrap().is_none());
         std::fs::write(&selection, serde_json::to_vec(&ProfileSelection { version:1, directory:Some(selected.clone()), data_dir:None, state_dir:None }).unwrap()).unwrap();
@@ -563,7 +555,7 @@ mod tests {
         let existing = Config::existing_flat_profile(&legacy).unwrap();
         let exe = directory.0.join("app/eclipse");
         std::fs::create_dir_all(exe.parent().unwrap().join("eclipse-data")).unwrap();
-        let selector = exe.parent().unwrap().join("selection.json");
+        let selector = exe.parent().unwrap().join("selection.yaml");
         let fresh = selected_profile(None, &exe, &selector).unwrap().unwrap();
         assert_ne!(
             fresh.data_dir, legacy,
@@ -597,7 +589,7 @@ mod tests {
         let separate = selected_profile(
             None,
             &other,
-            &other.parent().unwrap().join("selection.json"),
+            &other.parent().unwrap().join("selection.yaml"),
         )
         .unwrap()
         .unwrap();
@@ -607,7 +599,7 @@ mod tests {
     #[test]
     fn explicit_root_overrides_even_a_broken_selector_and_mixed_layouts_are_rejected() {
         let directory = Directory::new();
-        let selector = directory.0.join("selection.json");
+        let selector = directory.0.join("selection.yaml");
         std::fs::write(&selector, b"broken selection").unwrap();
         let explicit = directory.0.join("isolated");
         let selected = selected_profile(

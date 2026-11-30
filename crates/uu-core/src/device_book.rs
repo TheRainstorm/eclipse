@@ -6,7 +6,7 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 pub use uu_media::encoder::{AmdQuality,LowPower,Tuning as EncoderTuning};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -645,11 +645,11 @@ impl Store {
         Ok(value)
     }
     pub fn read(&self) -> Result<Book> {
-        let path = self.directory.join("connections.json");
-        if !path.try_exists().with_context(|| format!("检查设备连接配置失败：{}", path.display()))? {
-            return Ok(Book::default());
-        }
-        let mut value: Book = serde_json::from_slice(&read_private(&path)?)
+        Ok(crate::config_file::read_private_with(&self.directory.join("connections.yaml"), 1024*1024,
+            |format,bytes| Self::decode_at(&self.directory,format,bytes))?.unwrap_or_default())
+    }
+    pub(crate) fn decode_at(directory:&Path,format:crate::config_file::Format,bytes:&[u8])->Result<Book> {
+        let mut value:Book = format.decode(bytes)
             .map_err(|_| anyhow::anyhow!("{}", uu_i18n::format!("设备连接配置损坏，原文件已保留")))?;
         if matches!(value.version, 2 | 3) {
             // Move the old default listeners away from Sunshine once. Values
@@ -664,7 +664,7 @@ impl Store {
                 if file.is_relative() {
                     ensure!(!file.as_os_str().is_empty() && file.components().all(|part| matches!(part, std::path::Component::Normal(_))),
                         "service credential path must remain within its configuration store");
-                    *file = self.directory.join(&*file);
+                    *file = directory.join(&*file);
                 }
             }
         }
@@ -689,15 +689,19 @@ impl Store {
                 }
             }
         }
-        let encoded=serde_json::to_vec_pretty(&value)?;
+        let encoded=crate::config_file::encode(&value)?;
         ensure!(encoded.len()<=1024*1024,"{}", uu_i18n::format!("设备与配置记录总量超过1 MiB，请先移除不再使用的记录"));
-        let original=self.directory.join("connections.json");
-        if original.try_exists().with_context(|| format!("检查设备连接配置失败：{}", original.display()))? {
+        let original=self.directory.join("connections.yaml");
+        if original.try_exists()? {
             let bytes=read_private(&original)?;
-            let version=serde_json::from_slice::<serde_json::Value>(&bytes)?["version"].as_u64().unwrap_or(0);
+            let document:serde_json::Value=crate::config_file::from_yaml(&bytes)?;
+            let version=document["version"].as_u64().unwrap_or(0);
             if matches!(version, 2 | 3 | 4) {
-                let backup = self.directory.join(format!("connections.v{version}-backup-{}.json",uuid::Uuid::new_v4()));
-                crate::private_file::write_atomic(&backup,&bytes).with_context(|| format!("备份设备连接配置失败：{}", backup.display()))?;
+                let legacy=read_private(&original.with_extension("json")).ok().filter(|raw|
+                    serde_json::from_slice::<serde_json::Value>(raw).is_ok_and(|v|v==document));
+                let (suffix, raw)=legacy.as_ref().map_or(("yaml",bytes.as_slice()),|raw|("json",raw.as_slice()));
+                let backup=self.directory.join(format!("connections.v{version}-backup-{}.{suffix}",uuid::Uuid::new_v4()));
+                crate::private_file::write_atomic(&backup,raw).with_context(||format!("备份设备连接配置失败：{}",backup.display()))?;
             }
         }
         crate::private_file::write_atomic(&original, &encoded)
@@ -1168,9 +1172,9 @@ mod tests {
         store.save_device(duplicate.clone()).unwrap();
         assert_eq!(store.upsert_device("Second generated name",generated_ip(2),Some(&peer)).unwrap(),id);
         assert_eq!(store.read().unwrap().device(&duplicate.id).unwrap().id,id);
-        let original=std::fs::read(root.join("connections.json")).unwrap();
+        let original=std::fs::read(root.join("connections.yaml")).unwrap();
         assert!(store.upsert_device("Wrong host",generated_ip(1),Some(&"bb".repeat(32))).is_err());
-        assert_eq!(std::fs::read(root.join("connections.json")).unwrap(),original);
+        assert_eq!(std::fs::read(root.join("connections.yaml")).unwrap(),original);
         let conflict=store.upsert_device("First generated name",generated_ip(3),Some(&"bb".repeat(32))).unwrap();
         assert_ne!(id,conflict,"matching names cannot replace an established identity");
         std::fs::remove_dir_all(root).unwrap();
@@ -1224,7 +1228,7 @@ mod tests {
         let book=reopened.read().unwrap();
         assert_eq!(book.devices.iter().map(|p|p.id.as_str()).collect::<Vec<_>>(),vec![profiles[1].id.as_str(),profiles[2].id.as_str(),profiles[0].id.as_str()]);
         assert_eq!(book.devices[1].name,"Renamed elsewhere");
-        let path=root.join("connections.json");let unchanged=std::fs::read(&path).unwrap();
+        let path=root.join("connections.yaml");let unchanged=std::fs::read(&path).unwrap();
         assert!(store.forget_many(&[profiles[0].id.clone(),uuid::Uuid::new_v4().to_string()]).is_err());
         assert_eq!(std::fs::read(&path).unwrap(),unchanged);
         assert_eq!(store.forget_many(&[profiles[0].id.clone(),profiles[2].id.clone()]).unwrap(),2);
@@ -1403,14 +1407,14 @@ mod tests {
         store.save_client_config(&profile.id,named.clone()).unwrap();store.select_client_config(&profile.id,Some(named.id.clone())).unwrap();
         let alternate=NamedClientSettings::new("Office", ClientSettings{fps:30,..Default::default()});
         store.save_client_config(&profile.id,alternate.clone()).unwrap();
-        let saved=std::fs::read(root.join("connections.json")).unwrap();
+        let saved=std::fs::read(root.join("connections.yaml")).unwrap();
         for (config,fps) in [(LaunchConfig::GlobalDefault,90),(LaunchConfig::Named(alternate.id.clone()),30)] {
             let launch=store.launch_with_config(&profile.id,&config).unwrap();
             let path=store.publish_prepared_launch(launch,&defaults).unwrap();
             assert_eq!(Launch::read(&path).unwrap().client.unwrap().fps,fps);
         }
         assert!(store.launch_with_config(&profile.id,&LaunchConfig::Named("missing".into())).is_err());
-        assert_eq!(std::fs::read(root.join("connections.json")).unwrap(),saved);
+        assert_eq!(std::fs::read(root.join("connections.yaml")).unwrap(),saved);
         let frozen=store.publish_launch_with_defaults(&profile.id,&defaults).unwrap();
         named.settings.fps=30;store.save_client_config(&profile.id,named.clone()).unwrap();
         profile.name="Updated host".into();store.save_device(profile.clone()).unwrap();
@@ -1435,9 +1439,9 @@ mod tests {
         let first=store.save_named_client_config(&host.id,None," Office ",ClientSettings{fps:120,..Default::default()}).unwrap();
         let frozen=store.publish_launch_with_defaults(&host.id,&ClientSettings::default()).unwrap();
         let second=other_process.save_named_client_config(&host.id,None,"Travel",ClientSettings{fps:30,..Default::default()}).unwrap();
-        let unchanged=std::fs::read(root.join("connections.json")).unwrap();
+        let unchanged=std::fs::read(root.join("connections.yaml")).unwrap();
         assert!(store.save_named_client_config(&host.id,None," Travel ",ClientSettings::default()).is_err(),"a stale name list must not overwrite another process's preset");
-        assert_eq!(std::fs::read(root.join("connections.json")).unwrap(),unchanged);
+        assert_eq!(std::fs::read(root.join("connections.yaml")).unwrap(),unchanged);
         assert_eq!(store.save_named_client_config(&host.id,Some(&first),"Office",ClientSettings{fps:60,..Default::default()}).unwrap(),first);
         let book=store.read().unwrap();let profile=book.device(&host.id).unwrap();
         assert_eq!(profile.client_configs.len(),2);
@@ -1449,9 +1453,9 @@ mod tests {
         assert_eq!(Launch::read(&frozen).unwrap().client.unwrap().fps,120);
         other_process.remove_client_config(&host.id,&first).unwrap();
         assert!(store.read().unwrap().device(&host.id).unwrap().selected_client.is_none());
-        let unchanged=std::fs::read(root.join("connections.json")).unwrap();
+        let unchanged=std::fs::read(root.join("connections.yaml")).unwrap();
         assert!(store.save_named_client_config(&host.id,Some(&first),"Office",ClientSettings::default()).is_err(),"saving a removed selected ID must not resurrect it");
-        assert_eq!(std::fs::read(root.join("connections.json")).unwrap(),unchanged);
+        assert_eq!(std::fs::read(root.join("connections.yaml")).unwrap(),unchanged);
         assert_eq!(Launch::read(&frozen).unwrap().client.unwrap().fps,120);
         assert_eq!(Launch::read(&store.publish_launch_with_defaults(&host.id,&ClientSettings{fps:75,..Default::default()}).unwrap()).unwrap().client.unwrap().fps,75);
         std::fs::remove_dir_all(root).unwrap();
@@ -1472,9 +1476,9 @@ mod tests {
         assert_eq!(profile.client_configs.iter().find(|v|v.id==second.id).unwrap().settings.fps,30);
         assert!(store.save_named_client_config(&host.id,None,"Same",ClientSettings::default()).is_err());
         second.name="Renamed elsewhere".into();store.save_client_config(&host.id,second.clone()).unwrap();
-        let unchanged=std::fs::read(root.join("connections.json")).unwrap();
+        let unchanged=std::fs::read(root.join("connections.yaml")).unwrap();
         assert!(store.save_named_client_config(&host.id,Some(&second.id),"Same",ClientSettings::default()).is_err());
-        assert_eq!(std::fs::read(root.join("connections.json")).unwrap(),unchanged);
+        assert_eq!(std::fs::read(root.join("connections.yaml")).unwrap(),unchanged);
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
@@ -1489,9 +1493,9 @@ mod tests {
         assert_ne!(store.read().unwrap().device(&a.id).unwrap().id,store.read().unwrap().device(&b.id).unwrap().id);
         let peer="a".repeat(64);store.bind(&a.id,&peer).unwrap();store.bind(&b.id,&peer).unwrap();
         let book=store.read().unwrap();let merged=book.device(&b.id).unwrap();assert_eq!(merged.id,a.id);assert_eq!(merged.client_configs.len(),2);assert_eq!(merged.selected_client.as_deref(),Some(cb.id.as_str()));
-        let saved=std::fs::read(root.join("connections.json")).unwrap();
+        let saved=std::fs::read(root.join("connections.yaml")).unwrap();
         assert!(store.save_device(b.clone()).is_err(),"a stale route editor must not resurrect a merged device");
-        assert_eq!(std::fs::read(root.join("connections.json")).unwrap(),saved);
+        assert_eq!(std::fs::read(root.join("connections.yaml")).unwrap(),saved);
         assert_eq!(store.read().unwrap().device(&b.id).unwrap().id,a.id);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1642,7 +1646,7 @@ mod tests {
         store.save_service(service).unwrap();
         let profile = Profile::new("Generated", Destination::Vps { service:id, device:"a".repeat(64) });
         store.save_device(profile.clone()).unwrap();
-        let persisted: serde_json::Value = serde_json::from_slice(&std::fs::read(original.join("connections.json")).unwrap()).unwrap();
+        let persisted: serde_json::Value = crate::config_file::from_yaml(&std::fs::read(original.join("connections.yaml")).unwrap()).unwrap();
         assert_eq!(persisted["services"][0]["token_file"], token.file_name().unwrap().to_str().unwrap());
         std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
         std::fs::rename(&original, &moved).unwrap();
@@ -1656,7 +1660,7 @@ mod tests {
         let mut invalid = persisted;
         for path in ["", "../outside.token"] {
             invalid["services"][0]["token_file"] = path.into();
-            std::fs::write(moved.join("connections.json"), serde_json::to_vec(&invalid).unwrap()).unwrap();
+            std::fs::write(moved.join("connections.yaml"), serde_json::to_vec(&invalid).unwrap()).unwrap();
             assert!(relocated.read().is_err());
         }
         std::fs::remove_dir_all(root).unwrap();

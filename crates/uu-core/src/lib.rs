@@ -3,6 +3,7 @@
 mod private_file;
 mod listen_socket;
 pub mod config;
+pub mod config_file;
 mod profile_storage;
 pub mod service_profile;
 pub mod time;

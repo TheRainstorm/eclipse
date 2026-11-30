@@ -85,9 +85,10 @@ def uninstall(prefix, purge=False, dry_run=False):
     if purge:
         paths.extend(path for path in profile_paths(Path.home(), os.environ)
                      if path.exists() or path.is_symlink())
-        selection = config / 'eclipse/profile.json'
-        if selection.exists() or selection.is_symlink():
-            paths.append(selection)
+        for name in ('profile.yaml', 'profile.json'):
+            selection = config / 'eclipse' / name
+            if selection.exists() or selection.is_symlink():
+                paths.append(selection)
     paths = list(dict.fromkeys(paths))
     report = dict(dry_run=dry_run, purge=purge, paths=[str(path) for path in paths])
     if purge:

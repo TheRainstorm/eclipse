@@ -154,7 +154,7 @@ python3 uninstall.py
 - **壁纸合集已随完整包提供**：打开“应用设置 → 插件”，启用“壁纸合集”，再到“外观”选择 Pipw 二次元或 Wallhaven；必应每日壁纸无需插件。
 - **UU 兼容插件也已随包提供**：在“应用设置 → 插件”启用，再选择需要的 UU 兼容客户端、账号连接服务等模块。登录、远程协助和实验性兼容入口见 [UU 插件仓库说明](https://github.com/TheRainstorm/uu-client-plugins#readme)。只有单独更新插件时，才需要下载匹配主程序 SDK 的插件包。
 
-壁纸合集和 UU 插件均默认关闭，用户自行启用。升级时保留 `eclipse-data`、自选目录的 `eclipse-profile.json` 及外部数据，并使用匹配主程序 SDK 的插件。[插件说明](docs/guides/plugins.md)
+壁纸合集和 UU 插件均默认关闭，用户自行启用。升级时保留 `eclipse-data`、自选目录的 `eclipse-profile.yaml` 及外部数据，并使用匹配主程序 SDK 的插件。[插件说明](docs/guides/plugins.md)
 
 正式包使用版本标签命名，例如 `eclipse-windows-x64-v0.24.10.zip`。开发包使用 `eclipse-windows-x64-dev-<主程序提交号>.zip`。UU 插件源码版本记录在包内清单中。
 

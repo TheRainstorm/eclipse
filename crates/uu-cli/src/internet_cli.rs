@@ -88,11 +88,7 @@ pub enum Command {
     },
 }
 fn settings(path: &std::path::Path) -> Result<internet::Settings> {
-    ensure!(
-        std::fs::metadata(path)?.len() < 64 * 1024,
-        "connection settings file too large"
-    );
-    serde_json::from_slice(&std::fs::read(path)?).context("invalid internet settings")
+    uu_core::config_file::read_document(path,64*1024).context("invalid internet settings")
 }
 pub async fn run(command: Command, config: uu_core::Config) -> Result<()> {
     match command {

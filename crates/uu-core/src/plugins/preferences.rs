@@ -2,7 +2,7 @@
 use crate::{Config,device_trust::TrustStore};
 use anyhow::{ensure,Context,Result};
 use serde::{Deserialize,Serialize};
-use std::{collections::BTreeMap,io::Read};
+use std::collections::BTreeMap;
 
 #[derive(Clone,Debug,Default,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(default,deny_unknown_fields)]
@@ -14,20 +14,15 @@ pub struct PluginPreferences {
 #[serde(default,deny_unknown_fields)]
 pub struct Preferences {pub plugins:BTreeMap<String,PluginPreferences>}
 impl Preferences {
-    pub const FILE:&'static str="plugins/settings.json";
+    pub const FILE:&'static str="plugins/settings.yaml";
     pub fn get(&self,id:&str)->PluginPreferences {self.plugins.get(id).cloned().unwrap_or_default()}
     pub fn load(config:&Config)->Result<Self> {
-        let file=match std::fs::File::open(config.at(Self::FILE)) {
-            Ok(file)=>file,
-            Err(error) if error.kind()==std::io::ErrorKind::NotFound=>return Ok(Self::default()),
-            Err(error)=>return Err(error).context("cannot read plugin settings"),
-        };
-        let mut bytes=Vec::new();file.take(65537).read_to_end(&mut bytes)?;
-        ensure!(bytes.len()<=65536,"plugin settings exceed 64 KiB; original preserved");
-        let value:Self=serde_json::from_slice(&bytes).context("invalid plugin settings; original preserved")?;
-        ensure!(value.plugins.len()<=64,"too many plugin settings");
-        for id in value.plugins.keys(){valid_id(id)?;}
-        Ok(value)
+        Ok(crate::config_file::read_with(&config.at(Self::FILE),65536,|format,bytes|{
+            let value:Self=format.decode(bytes).context("invalid plugin settings; original preserved")?;
+            ensure!(value.plugins.len()<=64,"too many plugin settings");
+            for id in value.plugins.keys(){valid_id(id)?;}
+            Ok(value)
+        })?.unwrap_or_default())
     }
     /// Edit one plugin under a cross-process lock; stale editors cannot reverse
     /// another window's opt-in or overwrite other plugins and client settings.
@@ -38,7 +33,7 @@ impl Preferences {
         let mut latest=Self::load(config)?;
         ensure!(latest.get(id)==*expected,"{}",uu_i18n::text("插件设置已在其它窗口更改，请重新读取后保存"));
         latest.plugins.insert(id.into(),value);
-        let bytes=serde_json::to_vec_pretty(&latest)?;
+        let bytes=crate::config_file::encode(&latest)?;
         ensure!(bytes.len()<=65536,"plugin settings exceed 64 KiB");
         crate::private_file::write_atomic(&config.at(Self::FILE),&bytes)?;
         Ok(latest)

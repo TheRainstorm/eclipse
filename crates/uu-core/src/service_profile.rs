@@ -2,6 +2,9 @@
 //! Windows runs one selected host from protected storage and mirrors host data
 //! back as the owning user; a different frontend never edits that profile.
 use anyhow::{ensure, Context, Result};
+use crate::config_file;
+const BOOK_YAML: &str = "device-trust/connections.yaml";
+const LEGACY_BOOK: &str = "device-trust/connections.json";
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -176,15 +179,16 @@ impl Binding {
 /// Copying a profile must rebase credentials owned by that profile, including
 /// the separate host subtree. External files remain external by design.
 pub(crate) fn rebase_copied_connections(source: &Path, staging: &Path, destination: &Path) -> Result<()> {
-    let file = staging.join("device-trust/connections.json");
-    if !file.try_exists()? { return Ok(()); }
-    let mut book: crate::device_book::Book = serde_json::from_slice(&fs::read(&file)?)?;
+    let file=staging.join(BOOK_YAML);
+    let Some(mut book)=config_file::read_private_with(&file,1024*1024,|format,bytes|{
+        crate::device_book::Store::decode_at(&source.join("device-trust"),format,bytes)
+    })? else {return Ok(())};
     for service in &mut book.services {
         for path in std::iter::once(&mut service.token_file).chain(service.certificate.iter_mut()) {
             if let Ok(relative) = path.strip_prefix(source) { *path = destination.join(relative); }
         }
     }
-    crate::private_file::write_atomic(&file, &serde_json::to_vec_pretty(&book)?)?;
+    crate::private_file::write_atomic(&file, &config_file::encode(&book)?)?;
     Ok(())
 }
 pub fn valid_id(value: &str) -> bool {
@@ -197,8 +201,7 @@ pub fn valid_id(value: &str) -> bool {
 /// Runs as the ordinary GUI user, before requesting installation authorization.
 pub fn prepare_source(config: &crate::Config) -> Result<()> {
     let source = config.at("server");
-    let connections = source.join("device-trust/connections.json");
-    if connections.try_exists().with_context(|| format!("检查服务连接配置失败：{}", connections.display()))? {
+    if source.join(BOOK_YAML).try_exists()? || source.join(LEGACY_BOOK).try_exists()? {
         let identity = source.join("device-trust/identity.pk8");
         let metadata = fs::metadata(&identity)
             .with_context(|| format!("检查服务端身份文件失败，原配置已保留：{}", identity.display()))?;
@@ -255,19 +258,21 @@ impl DataSnapshot {
         let mut captured = Vec::new();
         for (relative, expected) in &files {
             let path = source.join(relative);
-            let bytes = fs::read(&path).with_context(|| format!("读取服务配置快照失败：{}", path.display()))?;
+            let is_book=relative==Path::new(BOOK_YAML) || relative==Path::new(LEGACY_BOOK);
+            if relative==Path::new(LEGACY_BOOK) && files.contains_key(Path::new(BOOK_YAML)) {continue;}
+            let bytes=if is_book {crate::device_trust::read_private(&path)?.to_vec()} else {fs::read(&path).with_context(||format!("读取服务配置快照失败：{}",path.display()))?};
             ensure!(
                 <[u8; 32]>::from(Sha256::digest(&bytes)) == *expected,
                 "Host profile changed during copy"
             );
-            let bytes = if relative == Path::new("device-trust/connections.json") {
-                serde_json::to_vec_pretty(
-                    &crate::device_book::Store::open(source.join("device-trust"))?.read()?,
-                )?
+            let (target,bytes)=if is_book {
+                let format=if relative==Path::new(LEGACY_BOOK){config_file::Format::Json}else{config_file::Format::Yaml};
+                let book=crate::device_book::Store::decode_at(&source.join("device-trust"),format,&bytes)?;
+                (PathBuf::from(BOOK_YAML),config_file::encode(&book)?)
             } else {
-                bytes
+                (relative.clone(),bytes)
             };
-            captured.push((relative.clone(), zeroize::Zeroizing::new(bytes)));
+            captured.push((target,zeroize::Zeroizing::new(bytes)));
         }
         ensure!(
             crate::profile_storage::snapshot(source)? == files,
@@ -303,8 +308,8 @@ impl DataSnapshot {
         let mut published = std::collections::BTreeMap::new();
         for (relative, original) in &self.files {
             let mut bytes = zeroize::Zeroizing::new(original.to_vec());
-            if relative == Path::new("device-trust/connections.json") {
-                let mut book: crate::device_book::Book = serde_json::from_slice(&bytes)?;
+            if relative == Path::new(BOOK_YAML) {
+                let mut book: crate::device_book::Book = config_file::from_yaml(&bytes)?;
                 book.sharing.validate()?;
                 for service in &mut book.services {
                     for path in std::iter::once(&mut service.token_file)
@@ -346,7 +351,7 @@ impl DataSnapshot {
                         }
                     }
                 }
-                bytes = zeroize::Zeroizing::new(serde_json::to_vec_pretty(&book)?);
+                bytes = zeroize::Zeroizing::new(config_file::encode(&book)?);
             }
             let target = destination.join(relative);
             let changed = match fs::read(&target) {

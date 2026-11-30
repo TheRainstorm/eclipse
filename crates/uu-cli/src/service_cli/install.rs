@@ -447,7 +447,8 @@ pub(super) fn relocate_profile(request: uu_core::config::ProfileRelocation, appl
     Ok(())
 }
 fn require_host_profile_files(root: &Path) -> Result<()> {
-    for name in ["device-trust/identity.pk8", "device-trust/connections.json"] {
+    let book=if root.join("device-trust/connections.yaml").try_exists()? {"device-trust/connections.yaml"} else {"device-trust/connections.json"};
+    for name in ["device-trust/identity.pk8", book] {
         let path = root.join(name);
         let meta = fs::metadata(&path)
             .with_context(|| format!("检查服务配置必需文件失败：{}", path.display()))?;
@@ -1288,7 +1289,7 @@ mod tests {
         for path in [
             protected.at("device-trust/identity.pk8"),
             protected.at("device-trust/peers.json"),
-            protected.at("device-trust/connections.json"),
+            protected.at("device-trust/connections.yaml"),
         ] {
             verify_acl(&wide(path.as_os_str())).unwrap();
         }

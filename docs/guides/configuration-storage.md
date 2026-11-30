@@ -21,12 +21,16 @@ Eclipse/
 │   └── wallpaper-collects/  # 完整包自带，默认关闭
 └── eclipse-data/            # Windows 首次运行自动创建
     ├── data/
-    │   ├── gui-settings.json
+    │   ├── gui-settings.yaml
     │   ├── device-trust/
+    │   │   └── connections.yaml  # 共享选项、设备和串流配置
     │   ├── plugins/
     │   └── server/          # 此配置的主机资料副本
     └── state/
 ```
+
+应用偏好、设备和共享选项、连接服务别名及插件启用设置使用 YAML。升级后，程序在首次读取这些设置时校验同名旧 JSON，生成对应的 YAML 并保留旧文件。已有 YAML 优先；如果文件损坏，修复后再启动或重新打开配置页面。关闭正在编辑该设置的窗口或服务后再手工修改，可以避免并发保存。
+
 
 ## 在设置中更换目录
 
@@ -42,7 +46,7 @@ Eclipse/
 
 新解压目录不会自动读取其它安装或旧 AppData 的配置；只有明确选择后才共用旧目录。若已经手动移动或删除旧目录，先恢复原目录，再使用此入口。不要把旧平铺目录作为新的数据根目录，否则会在里面额外寻找 `data` 子目录。
 
-Windows 在程序旁的 `eclipse-profile.json` 记录自选目录；升级时同时保留此文件。选择“恢复默认目录”可将数据迁回程序旁的 `eclipse-data`，默认目录也须为空，同样需要迁移并重启。Linux 的自选位置记录在 `$XDG_CONFIG_HOME/eclipse/profile.json`（未设置时为 `~/.config/eclipse/profile.json`），更新安装包不改变该选择。
+Windows 在程序旁的 `eclipse-profile.yaml` 记录自选目录；升级时同时保留此文件。选择“恢复默认目录”可将数据迁回程序旁的 `eclipse-data`，默认目录也须为空，同样需要迁移并重启。Linux 的自选位置记录在 `$XDG_CONFIG_HOME/eclipse/profile.yaml`（未设置时为 `~/.config/eclipse/profile.yaml`），更新安装包不改变该选择。
 
 设置中的迁移不会移动程序文件和插件动态库，它们仍在软件目录。`wallpapers/favorites` 和 `wallpapers/cache` 也在程序目录，复制或备份整个应用时一并保留。
 
@@ -52,7 +56,7 @@ Windows 在程序旁的 `eclipse-profile.json` 记录自选目录；升级时同
 
 使用自选目录时，复制程序目录不会自动带走外部数据：同时备份所选的数据根目录，或先在设置中迁回默认便携目录。连接服务在配置内保存的凭据使用相对位置；自己选择的外部证书、令牌文件还需单独保留。
 
-要体验首次使用，Windows 将完整包解压到新的可写目录即可；不要复制已有的 eclipse-data 或 eclipse-profile.json。Linux 可在新解压目录创建空的 eclipse-data，再运行该目录的程序。只想重看教程，在“应用设置 → 常规”点击“打开新手教程”，无需移动数据。
+要体验首次使用，Windows 将完整包解压到新的可写目录即可；不要复制已有的 eclipse-data 或 eclipse-profile.yaml。Linux 可在新解压目录创建空的 eclipse-data，再运行该目录的程序。只想重看教程，在“应用设置 → 常规”点击“打开新手教程”，无需移动数据。
 
 复制出的身份仍代表原设备。迁到另一台电脑并希望成为新的独立设备时，应使用空白配置重新配对。
 
