@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 use zeroize::Zeroizing;
 
+pub(crate) mod assistance;
+
 pub const MAX_AUTH_MESSAGE: usize = 8 * 1024;
 const WAIT: Duration = Duration::from_secs(180);
 
@@ -851,6 +853,23 @@ mod tests {
         let (a, b) = mpsc::channel(8);
         let (c, d) = mpsc::channel(8);
         (Memory { tx: a, rx: d }, Memory { tx: c, rx: b })
+    }
+    #[tokio::test]
+    async fn assistance_rejects_an_incorrect_end_to_end_key_without_granting_trust() {
+        let root = std::env::temp_dir().join(format!("eclipse-assist-proof-{}", uuid::Uuid::new_v4()));
+        let viewer = TrustStore::open(root.join("viewer")).unwrap();
+        let host = TrustStore::open(root.join("host")).unwrap();
+        let (events, _) = mpsc::unbounded_channel();
+        let pairing = PairingControl::new(events);
+        let (mut x, mut y) = wires();
+        let (left, right) = tokio::join!(
+            async { let r=assistance::authenticate(&mut x,&viewer,"Viewer",&[1;32],&[2;16],None).await; drop(x); r },
+            async { let r=assistance::authenticate(&mut y,&host,"Host",&[1;32],&[3;16],Some(&pairing)).await; drop(y); r }
+        );
+        assert!(left.is_err() && right.is_err());
+        assert!(pairing.temporary_peer(&viewer.card("Viewer").id()).is_none());
+        assert!(host.peers().unwrap().is_empty() && viewer.peers().unwrap().is_empty());
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[tokio::test]
     async fn a_closed_pairing_window_returns_an_actionable_reason_to_the_client() {

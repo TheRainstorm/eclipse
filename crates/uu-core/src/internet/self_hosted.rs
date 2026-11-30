@@ -1,6 +1,6 @@
 //! Self-hosted WSS provider. Uses the same authenticated native session as UU.
 use super::{
-    server::{read_token, ws_config, Event, Request},
+    server::{ws_config, Event, Request},
     Connection, Transport,
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -30,7 +30,7 @@ impl Config {
     pub fn validate_local(&self)->Result<()> {
         let url=url::Url::parse(&self.url).context(uu_i18n::text("服务器地址格式无效"))?;
         ensure!(url.scheme()=="wss" && url.host_str().is_some() && url.username().is_empty() && url.password().is_none(),uu_i18n::text("服务器需要有效的 WSS 地址，访问凭据请单独填写"));
-        let _=read_token(&self.token_file).context(uu_i18n::text("无法读取服务器访问凭据文件"))?;
+        let _=super::account_client::wire_token(self).context(uu_i18n::text("无法读取服务器访问凭据文件"))?;
         if let Some(path)=&self.ca_file {
             let mut roots=rustls::RootCertStore::empty();
             for cert in CertificateDer::pem_file_iter(path).context(uu_i18n::text("无法读取服务器证书"))? {roots.add(cert?)?;}
@@ -39,22 +39,19 @@ impl Config {
         Ok(())
     }
 }
-type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
-async fn open(config: &Config, request: Request) -> Result<Socket> {
+pub(super) type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+pub(super) async fn connect(url: &str, ca: Option<&std::path::Path>, token: Option<&str>) -> Result<Socket> {
     crate::install_crypto_provider();
-    ensure!(
-        config.url.starts_with("wss://"),
-        "self-hosted signaling requires WSS"
-    );
-    let token = read_token(&config.token_file)?;
-    let mut http = config
-        .url
-        .clone()
-        .into_client_request()
-        .context("invalid signaling URL")?;
-    http.headers_mut()
-        .insert("authorization", format!("Bearer {token}").parse()?);
-    let connector = if let Some(ca) = &config.ca_file {
+    let endpoint = url::Url::parse(url)?;
+    ensure!(endpoint.scheme() == "wss" && endpoint.username().is_empty() && endpoint.password().is_none()
+        && endpoint.host_str().is_some() && endpoint.fragment().is_none(), "self-hosted signaling requires WSS");
+    let mut http = url.into_client_request().context("invalid signaling URL")?;
+    if let Some(token) = token {
+        let mut bearer = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&format!("Bearer {token}"))?;
+        bearer.set_sensitive(true);
+        http.headers_mut().insert("authorization", bearer);
+    }
+    let connector = if let Some(ca) = ca {
         let mut roots = rustls::RootCertStore::empty();
         for cert in CertificateDer::pem_file_iter(ca)? {
             roots.add(cert?)?;
@@ -67,7 +64,7 @@ async fn open(config: &Config, request: Request) -> Result<Socket> {
     } else {
         None
     };
-    let (mut socket, _) = timeout(
+    let (socket, _) = timeout(
         Duration::from_secs(15),
         // Signaling exchanges small request/response messages; do not defer
         // them behind TCP's small-packet coalescing and delayed ACKs.
@@ -75,6 +72,11 @@ async fn open(config: &Config, request: Request) -> Result<Socket> {
     )
     .await
     .context("self-hosted signaling connection timed out")??;
+    Ok(socket)
+}
+async fn open(config: &Config, request: Request) -> Result<Socket> {
+    let token = super::account_client::wire_token(config)?;
+    let mut socket = connect(&config.url, config.ca_file.as_deref(), Some(&token)).await?;
     socket
         .send(Message::Text(serde_json::to_string(&request)?.into()))
         .await?;
@@ -174,6 +176,7 @@ impl Host {
                     let (session,ice)=session(event)?;
                     return Ok(Connection {
                         transport: Box::new(SelfTransport {
+                    assistance: None,
                             socket: self.socket.take().unwrap(),
                             session: session.clone(),
                             seen: Instant::now(),
@@ -213,6 +216,7 @@ pub async fn join(config: &Config, device: &str) -> Result<Connection> {
     let (session,ice)=session(event)?;
     Ok(Connection {
                 transport: Box::new(SelfTransport {
+                    assistance: None,
                     socket,
                     session: session.clone(),
                     seen: Instant::now(),
@@ -221,13 +225,30 @@ pub async fn join(config: &Config, device: &str) -> Result<Connection> {
                 ice,
     })
 }
+pub(super) async fn join_assist(config: &Config, device: &str, password: &str) -> Result<Connection> {
+    let (code, key) = super::account_client::split_password(password)?;
+    let mut socket = open(config, Request::JoinAssist { version: 2, device: device.into(), password: code.into() }).await?;
+    let (session, ice) = match receive(&mut socket).await? {
+        Event::AssistSession { session, stun, turn, password } if password == code => {
+            (session, crate::direct_ice::InternetIce::automatic(stun, turn)?)
+        }
+        Event::Error { code } => bail!("远程协助请求被拒绝：{code}"),
+        _ => bail!("远程协助授权响应无效"),
+    };
+    let transport = Box::new(SelfTransport {
+        assistance: Some(key), socket, session: session.clone(), seen: Instant::now(),
+    });
+    Ok(Connection { session, ice, transport })
+}
 struct SelfTransport {
+    assistance: Option<zeroize::Zeroizing<Vec<u8>>>,
     socket: Socket,
     session: String,
     seen: Instant,
 }
 #[async_trait::async_trait]
 impl Transport for SelfTransport {
+    fn assistance_key(&self) -> Option<&[u8]> { self.assistance.as_ref().map(|s| s.as_slice()) }
     async fn send(&mut self, body: Value) -> Result<()> {
         self.socket
             .send(Message::Text(
@@ -288,6 +309,7 @@ impl Listener {
         // Version 2 opts a host into multiplexing. A v1 host is kept at one
         // viewer by new servers, and an old server can explicitly decline v2.
         let mut socket = register(config,device,name).await?;
+        let account_root = super::account_client::local_root(config)?;
         let (outgoing, mut requests) = tokio::sync::mpsc::channel::<Request>(128);
         let (accepted, incoming) = tokio::sync::mpsc::channel(INCOMING_QUEUE_CAPACITY);
         let task = tokio::spawn(async move {
@@ -302,12 +324,20 @@ impl Listener {
                     },
                     event=receive(&mut socket)=>{
                         match event {
-                            Ok(event @ (Event::Connected{..} | Event::Session{..}))=>{
-                                let Ok((session,ice))=session(event) else{break;};
+                            Ok(event @ (Event::Connected{..} | Event::Session{..} | Event::AssistSession{..}))=>{
+                                let (session, ice, assistance) = if let Event::AssistSession { session, stun, turn, password } = event {
+                                    let Some(root) = &account_root else {break};
+                                    let Ok(key) = super::account_client::derive_assistance(root, &password) else {break};
+                                    let Ok(ice) = crate::direct_ice::InternetIce::automatic(stun, turn) else {break};
+                                    (session, ice, Some(key))
+                                } else {
+                                    let Ok((session,ice))=session(event) else{break;};
+                                    (session, ice, None)
+                                };
                                 if sessions.contains_key(&session) {break;}
                                 let (send,receive)=tokio::sync::mpsc::channel(64);
                                 sessions.insert(session.clone(),send);
-                                let connection=Connection{transport:Box::new(RoutedTransport{outgoing:outgoing.clone(),incoming:receive,session:session.clone(),closed:false}),session:session.clone(),ice};
+                                let connection=Connection{transport:Box::new(RoutedTransport{assistance,outgoing:outgoing.clone(),incoming:receive,session:session.clone(),closed:false}),session:session.clone(),ice};
                                 if accepted.try_send(connection).is_err(){
                                     sessions.remove(&session);
                                     let request=Request::Leave{session};
@@ -344,6 +374,7 @@ impl Listener {
 }
 impl Drop for Listener { fn drop(&mut self) { self.task.abort(); } }
 struct RoutedTransport {
+    assistance: Option<zeroize::Zeroizing<Vec<u8>>>,
     outgoing: tokio::sync::mpsc::Sender<Request>,
     incoming: tokio::sync::mpsc::Receiver<Value>,
     session: String,
@@ -351,6 +382,7 @@ struct RoutedTransport {
 }
 #[async_trait::async_trait]
 impl Transport for RoutedTransport {
+    fn assistance_key(&self) -> Option<&[u8]> { self.assistance.as_ref().map(|s| s.as_slice()) }
     async fn send(&mut self, body: Value) -> Result<()> {
         ensure!(!self.closed, "signaling session closed");
         timeout(Duration::from_secs(1), self.outgoing.send(Request::Signal{session:self.session.clone(),body})).await.context("signaling queue timed out")?.context("signaling listener closed")

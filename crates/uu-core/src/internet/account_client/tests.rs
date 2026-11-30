@@ -1,0 +1,283 @@
+//! Exercise the GUI-issued one-shot handoff through the normal native serving
+//! path, including a host with a separate protected service identity.
+use super::*;
+use crate::{
+    device_auth::PairingControl,
+    device_internet::EndpointStatus,
+    internet::{self, accounts, enrollment, server},
+    native,
+    shared_host::{Access, SessionGate},
+};
+use std::sync::{atomic::Ordering, Arc};
+use tokio::sync::{mpsc, watch};
+
+struct Directory(PathBuf);
+impl Drop for Directory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+impl Directory {
+    fn config(&self, name: &str) -> Config {
+        Config {
+            data_dir: self.0.join(name),
+            state_dir: self.0.join(format!("{name}-state")),
+            signaling_host: "fixture.invalid".into(),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn account_assistance_crosses_networks_decodes_then_retires_with_revocation() {
+    crate::install_crypto_provider();
+    let root =
+        Directory(std::env::temp_dir().join(format!("eclipse-account-wire-{}", Uuid::new_v4())));
+    std::fs::create_dir(&root.0).unwrap();
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let pem = root.0.join("cert.pem");
+    std::fs::write(&pem, cert.cert.pem()).unwrap();
+    let key = root.0.join("key.pem");
+    std::fs::write(&key, cert.key_pair.serialize_pem()).unwrap();
+    let db = root.0.join("accounts.json");
+    const OWNER: &str = "owner@example.test";
+    const GUEST: &str = "helper@example.test";
+    const PW: &str = "generated-password-for-test";
+    accounts::Store::new(db.clone())
+        .bootstrap(OWNER, PW)
+        .unwrap();
+    let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind = reservation.local_addr().unwrap();
+    drop(reservation);
+    let url = format!("wss://localhost:{}", bind.port());
+    let (service_stop, stop) = watch::channel(false);
+    let serving = tokio::spawn(server::serve_accounts(
+        server::ListenerConfig {
+            bind,
+            certificate: pem.clone(),
+            private_key: key,
+            stun: vec![],
+        },
+        db,
+        Some(internet::relay::Config {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            public_ip: "127.0.0.1".parse().unwrap(),
+            min_port: 52100,
+            max_port: 52227,
+        }),
+        stop,
+    ));
+    timeout(Duration::from_secs(4), async {
+        while tokio::net::TcpStream::connect(bind).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    manage(
+        &url,
+        Some(&pem),
+        OWNER,
+        PW,
+        Action::CreateAccount {
+            email: GUEST.into(),
+            password: PW.into(),
+            role: accounts::Role::Member,
+            permissions: Default::default(),
+        },
+    )
+    .await
+    .unwrap();
+    let gui = root.config("desktop");
+    let protected = root.config("protected");
+    let helper = root.config("helper");
+    let host_invite = enroll(&gui, &url, Some(&pem), OWNER, PW).await.unwrap();
+    let viewer_invite = enroll(&helper, &url, Some(&pem), GUEST, PW).await.unwrap();
+    let install = |cfg: &Config, inv: &Enrollment, host| {
+        enrollment::import(
+            &cfg.at("device-trust"),
+            inv,
+            enrollment::Publication::PreserveOrDefault("default"),
+            host,
+        )
+        .unwrap()
+    };
+    let host_service = install(
+        &protected,
+        &Enrollment::decode(&host_invite.encode().unwrap()).unwrap(),
+        true,
+    );
+    let host_gui = install(&gui, &host_invite, true);
+    let viewer_service = install(&helper, &viewer_invite, false);
+    let settings = |service: &Service| internet::Settings {
+        device: service.published_name.clone(),
+        server: service.address.clone(),
+        server_ca: service.certificate.clone(),
+        server_token: service.token_file.clone(),
+        device_auth: true,
+        ..Default::default()
+    };
+    let (approval, _requests) = mpsc::unbounded_channel();
+    let access = Arc::new(Access {
+        name: "Host".into(),
+        store: TrustStore::open(protected.at("device-trust")).unwrap(),
+        pairing: Arc::new(PairingControl::new(approval)),
+        sessions: Arc::new(SessionGate::default()),
+    });
+    assert_ne!(access.store.card("Host").id(), host_service.published_name);
+    let (hstop, rx) = watch::channel(false);
+    let (status, mut online) = watch::channel(EndpointStatus::Starting);
+    let (progress, _) = watch::channel(native::HostStatus::Starting);
+    let sharing = native::SharingConfig {
+        encoder_tuning: Default::default(),
+        session: None,
+        video_policy: None,
+        codec: native::VideoCodec::H264,
+        rate_control: Default::default(),
+        source: native::CaptureSource::Synthetic {
+            width: 320,
+            height: 180,
+            fps: 30,
+        },
+        fps: 30,
+        bitrate_kbps: 500,
+        encoder: native::EncoderPreference::Software,
+        session_limit: None,
+        allow_input: false,
+        audio: None,
+        clipboard: None,
+    };
+    let hosting = tokio::spawn(crate::device_internet::listen(
+        settings(&host_service),
+        protected.clone(),
+        sharing,
+        access.clone(),
+        rx,
+        status,
+        progress,
+        None,
+    ));
+    timeout(
+        Duration::from_secs(5),
+        online.wait_for(|s| *s == EndpointStatus::Ready),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let guest_endpoint = settings(&viewer_service).self_hosted().unwrap();
+    let host_id = &host_service.published_name;
+    assert!(self_hosted::directory(&guest_endpoint)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(self_hosted::join(&guest_endpoint, host_id).await.is_err());
+    let issued = assist(&host_gui, false).await.unwrap().password.unwrap();
+    let path = prepare_assist(&helper, &viewer_service, host_id, &issued).unwrap();
+    let mut session: internet::Settings =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    session.path_policy = internet::PathPolicy::RelayOnly;
+    let stats = Arc::new(crate::media::MediaStats::default());
+    stats.connection.request();
+    let (frames, mut observed) = crate::media::frame_channel();
+    let (_vstop, vrx) = watch::channel(false);
+    let mut viewer = tokio::spawn(internet::view(
+        session,
+        helper.clone(),
+        frames,
+        stats.clone(),
+        vrx,
+        None,
+    ));
+    timeout(Duration::from_secs(15), async {
+        while stats.decoded_total.load(Ordering::Relaxed) < 8
+            || !stats
+                .connection
+                .request()
+                .selected
+                .is_some_and(|path| path.relayed())
+        {
+            if viewer.is_finished() {
+                panic!(
+                    "assistance session ended before relayed video: {:?}",
+                    (&mut viewer).await
+                );
+            }
+            while observed.try_recv().is_ok() {}
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!path.exists());
+    assert!(assist(&host_gui, false).await.unwrap().busy);
+    let p = access
+        .peer_permissions(&viewer_service.published_name)
+        .unwrap()
+        .unwrap()
+        .1;
+    assert!(p.control && !p.details().manage_server && !p.details().clipboard);
+    assert!(access.store.peers().unwrap().is_empty());
+    manage(
+        &url,
+        Some(&pem),
+        GUEST,
+        PW,
+        Action::RevokeDevice {
+            device: viewer_service.published_name.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let _ = timeout(Duration::from_secs(12), viewer)
+        .await
+        .expect("revoking viewer must close even an established media session")
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        while !access.sessions.sessions().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let next = assist(&host_gui, false).await.unwrap();
+    assert!(!next.busy);
+    assert_ne!(next.password.unwrap(), issued);
+    assert!(self_hosted::directory(&guest_endpoint).await.is_err());
+    assert!(access
+        .peer_permissions(&viewer_service.published_name)
+        .unwrap()
+        .is_none());
+    assert!(TrustStore::open(helper.at("device-trust"))
+        .unwrap()
+        .peers()
+        .unwrap()
+        .is_empty());
+    hstop.send_replace(true);
+    hosting.await.unwrap();
+    service_stop.send_replace(true);
+    serving.await.unwrap().unwrap();
+}
+
+#[test]
+fn account_root_cannot_be_presented_as_a_bearer_to_another_endpoint() {
+    let root =
+        Directory(std::env::temp_dir().join(format!("eclipse-account-root-{}", Uuid::new_v4())));
+    let config = root.config("client");
+    let address = format!(
+        "wss://one.example.test/v1/signal?account={}",
+        "1".repeat(64)
+    );
+    let local = "ab".repeat(32);
+    let file = config.at("credential");
+    crate::private_file::write_atomic(&file, &credential_record(&address, &local).unwrap())
+        .unwrap();
+    let mut service = Endpoint {
+        url: address,
+        ca_file: None,
+        token_file: file,
+    };
+    assert_ne!(*wire_token(&service).unwrap(), local);
+    service.url = service.url.replace("one.example", "two.example");
+    assert!(wire_token(&service).is_err());
+    service.url = String::from("wss://one.example.test/v1/signal");
+    assert!(wire_token(&service).is_err());
+}

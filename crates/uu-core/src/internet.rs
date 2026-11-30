@@ -14,6 +14,7 @@ use zeroize::Zeroize;
 
 pub mod accounts;
 pub mod relay;
+pub mod account_client;
 pub mod self_hosted;
 pub mod community;
 pub mod server;
@@ -53,6 +54,8 @@ pub struct Settings {
     pub access_key: std::path::PathBuf,
     pub server_token: std::path::PathBuf,
     pub server_ca: Option<std::path::PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assist_ticket: Option<uuid::Uuid>,
     pub development_relay: bool,
     /// Old snapshots keep their explicit PSK behavior. New device routes use
     /// provider-independent public identity authentication instead.
@@ -150,7 +153,15 @@ pub async fn view(
         match &settings.provider {
             Provider::Plugin(id) => crate::plugins::registry().get(id)?.join(&config, &settings.device, settings.development_relay).await,
             Provider::SelfHosted => {
-                self_hosted::join(&settings.self_hosted()?, &settings.device).await
+                let server = settings.self_hosted()?;
+                match settings.assist_ticket {
+                    Some(ticket) => {
+                        ensure!(settings.device_auth && settings.profile.is_none(), "assistance requires a temporary device session");
+                        let password = account_client::take_ticket(&config, ticket, &server, &settings.device)?;
+                        self_hosted::join_assist(&server, &settings.device, &password).await
+                    }
+                    None => self_hosted::join(&server, &settings.device).await,
+                }
             }
         }
     };
@@ -232,6 +243,8 @@ impl Role {
 
 #[async_trait::async_trait]
 pub trait Transport: Send {
+    /// Set only by the authenticated self-hosted assistance handshake.
+    fn assistance_key(&self) -> Option<&[u8]> { None }
     async fn send(&mut self, message: Value) -> Result<()>;
     async fn receive(&mut self) -> Result<Value>;
     async fn close(&mut self);

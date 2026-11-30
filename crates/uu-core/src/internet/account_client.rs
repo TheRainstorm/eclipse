@@ -1,0 +1,417 @@
+//! Account control on the private WSS service. The device keeps its root secret
+//! locally. Only a separately derived bearer is disclosed to the VPS.
+use super::{
+    accounts::{Action, View},
+    enrollment::Enrollment,
+    self_hosted::{self, Config as Endpoint, Socket},
+    server::account::{enrollment_proof_message, ControlEvent, ControlRequest},
+};
+use crate::{
+    device_book::{Service, Store},
+    device_trust::TrustStore,
+    Config,
+};
+use anyhow::{bail, ensure, Context, Result};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use futures_util::{SinkExt, StreamExt};
+use hmac::{Hmac, Mac};
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::Message;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+pub fn device_id(address: &str) -> Option<String> {
+    let url = url::Url::parse(address).ok()?;
+    let id = url.query()?.strip_prefix("account=")?;
+    (url.scheme() == "wss" && url.path() == "/v1/signal" && valid_device(id)).then(|| id.to_owned())
+}
+
+fn valid_device(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn endpoint(address: &str, path: &str) -> Result<url::Url> {
+    let mut url = url::Url::parse(&super::enrollment::normalize_url(address)?)?;
+    ensure!(
+        matches!(url.path(), "/" | "/v1/account" | "/v1/signal")
+            && (url.query().is_none() || device_id(url.as_str()).is_some()),
+        "请填写 TURN 账号服务器地址"
+    );
+    url.set_path(path);
+    url.set_query(None);
+    Ok(url)
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalCredential {
+    endpoint: String,
+    root: Zeroizing<String>,
+}
+pub(super) fn credential_record(address: &str, root: &str) -> Result<Zeroizing<Vec<u8>>> {
+    Ok(Zeroizing::new(serde_json::to_vec(&LocalCredential {
+        endpoint: address.into(),
+        root: root.to_owned().into(),
+    })?))
+}
+pub(super) fn local_root(config: &Endpoint) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    if device_id(&config.url).is_none() {
+        return Ok(None);
+    }
+    let bytes = crate::device_trust::read_private(&config.token_file)?;
+    let local: LocalCredential = serde_json::from_slice(&bytes).context("账号凭据文件无效")?;
+    ensure!(
+        local.endpoint == config.url && local.root.len() == 64,
+        "设备凭据与账号服务器不匹配"
+    );
+    Ok(Some(Zeroizing::new(hex::decode(local.root.as_str())?)))
+}
+
+fn mac(root: &[u8], domain: &[u8], value: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    let mut h = Hmac::<Sha256>::new_from_slice(root)?;
+    h.update(domain);
+    h.update(value);
+    Ok(Zeroizing::new(h.finalize().into_bytes().to_vec()))
+}
+
+fn bearer(root: &[u8]) -> Result<Zeroizing<String>> {
+    Ok(Zeroizing::new(hex::encode(
+        mac(root, b"eclipse-account-wss-bearer-v1", b"")?.as_slice(),
+    )))
+}
+
+pub(super) fn wire_token(config: &Endpoint) -> Result<Zeroizing<String>> {
+    match local_root(config)? {
+        Some(root) => bearer(&root),
+        None => Ok(Zeroizing::new(super::server::read_token(
+            &config.token_file,
+        )?)),
+    }
+}
+
+async fn response(ws: &mut Socket) -> Result<ControlEvent> {
+    timeout(Duration::from_secs(20), async {
+        while let Some(frame) = ws.next().await {
+            match frame? {
+                Message::Text(text) => {
+                    let event = serde_json::from_str(&text).context("账号服务器响应无效")?;
+                    if let ControlEvent::Error { code } = event {
+                        bail!("账号服务器拒绝请求：{code}");
+                    }
+                    return Ok(event);
+                }
+                Message::Ping(data) => ws.send(Message::Pong(data)).await?,
+                Message::Pong(_) => {}
+                _ => break,
+            }
+        }
+        bail!("账号服务连接已结束")
+    })
+    .await
+    .context("账号服务器响应超时")?
+}
+
+async fn open(address: &str, ca: Option<&Path>, token: Option<&str>) -> Result<(Socket, String)> {
+    let url = endpoint(address, "/v1/account")?;
+    let mut ws = self_hosted::connect(url.as_str(), ca, token).await?;
+    match response(&mut ws).await? {
+        ControlEvent::Challenge { nonce } if nonce.len() <= 128 && nonce.len() >= 32 => {
+            Ok((ws, nonce))
+        }
+        _ => bail!("服务器不支持设备账号协议"),
+    }
+}
+
+async fn request(mut ws: Socket, body: ControlRequest) -> Result<ControlEvent> {
+    ws.send(Message::Text(serde_json::to_string(&body)?.into()))
+        .await?;
+    let reply = response(&mut ws).await;
+    let _ = timeout(Duration::from_secs(1), ws.close(None)).await;
+    reply
+}
+
+pub async fn manage(
+    address: &str,
+    ca: Option<&Path>,
+    email: &str,
+    password: &str,
+    action: Action,
+) -> Result<View> {
+    let (socket, _) = open(address, ca, None).await?;
+    match request(
+        socket,
+        ControlRequest::Manage {
+            email: email.into(),
+            password: password.into(),
+            action,
+        },
+    )
+    .await?
+    {
+        ControlEvent::Managed { view } => Ok(view),
+        _ => bail!("账号管理响应无效"),
+    }
+}
+
+pub async fn enroll(
+    config: &Config,
+    address: &str,
+    ca: Option<&Path>,
+    email: &str,
+    password: &str,
+) -> Result<Enrollment> {
+    register(config, address, ca, email, Some(password)).await
+}
+
+pub async fn claim(
+    config: &Config,
+    address: &str,
+    ca: Option<&Path>,
+    email: &str,
+) -> Result<Enrollment> {
+    register(config, address, ca, email, None).await
+}
+
+async fn register(
+    config: &Config,
+    address: &str,
+    ca: Option<&Path>,
+    email: &str,
+    password: Option<&str>,
+) -> Result<Enrollment> {
+    let pem = ca
+        .map(|path| {
+            ensure!(path.metadata()?.len() <= 64 * 1024, "连接服务证书过大");
+            Ok::<_, anyhow::Error>(std::fs::read_to_string(path)?)
+        })
+        .transpose()?;
+    let dir = config.at("device-trust");
+    let store = TrustStore::open(&dir)?;
+    let card = store.card(&Store::open(&dir)?.read()?.sharing.name);
+    let id = card.id();
+    let (socket, nonce) = open(address, ca, None).await?;
+    let mut secret = Zeroizing::new([0u8; 32]);
+    rand::rngs::OsRng.fill_bytes(&mut *secret);
+    let wire = bearer(secret.as_ref())?;
+    let proof = store.sign(&enrollment_proof_message(&nonce, email, &card, &wire));
+    let email = email.trim().to_string();
+    let req = match password {
+        Some(pw) => ControlRequest::Enroll {
+            email: email.clone(),
+            password: pw.into(),
+            card,
+            proof,
+            bearer: wire.to_string(),
+        },
+        None => ControlRequest::Claim {
+            email: email.clone(),
+            card,
+            proof,
+            bearer: wire.to_string(),
+        },
+    };
+    match request(socket, req).await? {
+        ControlEvent::Enrolled { token } if token == *wire => {}
+        _ => bail!("账号设备凭据登记失败"),
+    }
+    let mut url = endpoint(address, "/v1/signal")?;
+    url.set_query(Some(&format!("account={id}")));
+    Ok(Enrollment {
+        version: 2,
+        name: email.chars().take(64).collect(),
+        url: url.into(),
+        token: Zeroizing::new(hex::encode(secret.as_ref())),
+        ca: pem,
+    })
+}
+
+pub struct Assistance {
+    pub device: String,
+    pub password: Option<String>,
+    pub busy: bool,
+}
+
+pub(super) fn derive_assistance(root: &[u8], code: &str) -> Result<Zeroizing<Vec<u8>>> {
+    ensure!(valid_code(code), "远程协助口令格式无效");
+    let mut key = mac(root, b"eclipse-account-assistance-v1\0", code.as_bytes())?;
+    key.truncate(16);
+    Ok(key)
+}
+fn valid_code(code: &str) -> bool {
+    (6..=128).contains(&code.len())
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+pub(super) fn split_password(password: &str) -> Result<(&str, Zeroizing<Vec<u8>>)> {
+    let (code, extra) = password
+        .trim()
+        .split_once('.')
+        .context("请输入完整的本次远程协助密码")?;
+    ensure!(
+        valid_code(code) && extra.len() == 22,
+        "远程协助密码格式无效"
+    );
+    let key = Zeroizing::new(URL_SAFE_NO_PAD.decode(extra)?);
+    ensure!(key.len() == 16, "远程协助密码格式无效");
+    Ok((code, key))
+}
+
+pub async fn assist(service: &Service, rotate: bool) -> Result<Assistance> {
+    let endpoint = Endpoint {
+        url: service.address.clone(),
+        ca_file: service.certificate.clone(),
+        token_file: service.token_file.clone(),
+    };
+    let root = local_root(&endpoint)?.context("远程协助需要账号服务")?;
+    let token = bearer(&root)?;
+    let (socket, _) = open(&endpoint.url, endpoint.ca_file.as_deref(), Some(&token)).await?;
+    let req = if rotate {
+        ControlRequest::AssistRotate
+    } else {
+        ControlRequest::AssistStatus
+    };
+    let ControlEvent::Assist {
+        device,
+        password,
+        busy,
+    } = request(socket, req).await?
+    else {
+        bail!("远程协助响应无效")
+    };
+    ensure!(
+        Some(&device) == device_id(&endpoint.url).as_ref(),
+        "远程协助设备身份错误"
+    );
+    let password = password
+        .map(|code| {
+            let key = derive_assistance(&root, &code)?;
+            Ok::<_, anyhow::Error>(format!("{code}.{}", URL_SAFE_NO_PAD.encode(key.as_slice())))
+        })
+        .transpose()?;
+    Ok(Assistance {
+        device,
+        password,
+        busy,
+    })
+}
+
+#[derive(Serialize, Deserialize)]
+struct Ticket {
+    address: String,
+    device: String,
+    password: Zeroizing<String>,
+}
+
+const TICKET_LIFETIME: Duration = Duration::from_secs(600);
+
+/// A failed launcher owns only its private handoff, never a caller-supplied path.
+pub fn discard_assist(config: &Config, profile: &Path) {
+    let dir = config.at("turn-assist");
+    let Some(id) = profile
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .and_then(|s| Uuid::parse_str(s).ok())
+    else {
+        return;
+    };
+    if profile != dir.join(format!("{id}.json")) {
+        return;
+    }
+    let _ = std::fs::remove_file(dir.join(format!("{id}.ticket")));
+    let _ = std::fs::remove_file(profile);
+}
+fn expired(path: &Path) -> bool {
+    path.metadata()
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_none_or(|age| age > TICKET_LIFETIME)
+}
+
+/// Pass only a configuration path to the stream window. Its private ticket is
+/// bound to this service/device and consumed before connecting.
+pub fn prepare_assist(
+    config: &Config,
+    service: &Service,
+    device: &str,
+    password: &str,
+) -> Result<PathBuf> {
+    ensure!(
+        valid_device(device) && device_id(&service.address).is_some(),
+        "远程协助设备或服务器无效"
+    );
+    split_password(password)?;
+    let id = Uuid::new_v4();
+    let dir = config.at("turn-assist");
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path
+                .extension()
+                .is_some_and(|e| e == "ticket" || e == "json")
+                && expired(&path)
+            {
+                discard_assist(config, &path.with_extension("json"));
+            }
+        }
+    }
+    let settings = super::Settings {
+        server: service.address.clone(),
+        server_token: service.token_file.clone(),
+        server_ca: service.certificate.clone(),
+        device: device.into(),
+        device_auth: true,
+        assist_ticket: Some(id),
+        ..Default::default()
+    };
+    let ticket = Ticket {
+        address: service.address.clone(),
+        device: device.into(),
+        password: Zeroizing::new(password.trim().into()),
+    };
+    let profile = dir.join(format!("{id}.json"));
+    let secret = dir.join(format!("{id}.ticket"));
+    crate::private_file::write_atomic(&secret, &Zeroizing::new(serde_json::to_vec(&ticket)?))?;
+    if let Err(e) = crate::private_file::write_atomic(&profile, &serde_json::to_vec(&settings)?) {
+        let _ = std::fs::remove_file(&secret);
+        return Err(e.into());
+    }
+    Ok(profile)
+}
+
+pub(super) fn take_ticket(
+    config: &Config,
+    id: Uuid,
+    server: &Endpoint,
+    device: &str,
+) -> Result<Zeroizing<String>> {
+    let dir = config.at("turn-assist");
+    let path = dir.join(format!("{id}.ticket"));
+    if expired(&path) {
+        discard_assist(config, &dir.join(format!("{id}.json")));
+        bail!("远程协助启动凭据已过期，请重新输入密码");
+    }
+    let bytes = crate::device_trust::read_private(&path).context("请重新输入本次协助密码")?;
+    std::fs::remove_file(path)?;
+    let _ = std::fs::remove_file(dir.join(format!("{id}.json")));
+    let ticket: Ticket = serde_json::from_slice(&bytes)?;
+    ensure!(
+        ticket.address == server.url && ticket.device == device,
+        "协助凭据不匹配"
+    );
+    Ok(ticket.password)
+}
+
+#[cfg(test)]
+mod tests;

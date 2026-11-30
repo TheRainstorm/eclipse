@@ -80,6 +80,7 @@ pub(crate) async fn view_via(
     let store = crate::device_trust::TrustStore::open(config.at("device-trust"))?;
     let book = device_book::Store::open(config.at("device-trust"))?;
     let name = book.read()?.sharing.name;
+    let assistance = connection.transport.assistance_key().map(|key| zeroize::Zeroizing::new(key.to_vec()));
     let ice = connection.ice.clone();
     stats.connection.set_service(match entrance {
         ViewerEntrance::Internet(label) => label,
@@ -95,15 +96,13 @@ pub(crate) async fn view_via(
         _=cancelled(&mut stop)=>return Ok(()),
     };
     let result = async {
-        let authentication = device_auth::client(
-            &mut bootstrap.io,
-            &store,
-            &name,
-            &bootstrap.binding,
-            settings.expected_peer.as_deref(),
-            false,
-            &stats.pairing,
-        );
+        let authentication = async {
+            match assistance {
+                Some(key) => device_auth::assistance::authenticate(&mut bootstrap.io, &store, &name, &bootstrap.binding, &key, None).await,
+                None => device_auth::client(&mut bootstrap.io, &store, &name, &bootstrap.binding,
+                    settings.expected_peer.as_deref(), false, &stats.pairing).await,
+            }
+        };
         let remote=tokio::select! {result=authentication=>result?,_=cancelled(&mut stop)=>return Ok(())};
         if let Some(profile) = &settings.profile {
             book.bind(profile, &remote.device.id())?;
@@ -146,20 +145,21 @@ pub(crate) async fn serve_connection_with_permit(
     if first["payload"]["direct_only"] == true {
         connection.ice = connection.ice.with_path(crate::internet::PathPolicy::DirectOnly)?;
     }
+    let assistance = connection.transport.assistance_key().map(|key| zeroize::Zeroizing::new(key.to_vec()));
     let ice = connection.ice.clone();
     let mut bootstrap = tokio::select! {
         result=Bootstrap::host(connection,first)=>result?,
         _=cancelled(&mut stop)=>return Ok(native::HostReport::default()),
     };
     let result = async {
-        let authentication = device_auth::host(
-            &mut bootstrap.io,
-            &access.store,
-            &access.name,
-            &bootstrap.binding,
-            &access.pairing,
-            None,
-        );
+        let authentication = async {
+            match assistance {
+                Some(key) => device_auth::assistance::authenticate(&mut bootstrap.io, &access.store, &access.name,
+                    &bootstrap.binding, &key, Some(&access.pairing)).await,
+                None => device_auth::host(&mut bootstrap.io, &access.store, &access.name, &bootstrap.binding,
+                    &access.pairing, None).await,
+            }
+        };
         let mut authorized=tokio::select! {result=authentication=>result?,_=cancelled(&mut stop)=>return Ok(native::HostReport::default())};
         // A successful device proof leaves the bounded provisional population.
         // The session lease below owns media/revocation through full cleanup.

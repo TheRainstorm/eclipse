@@ -52,10 +52,13 @@ impl Enrollment {
         );
         let value: Self = serde_json::from_slice(&bytes).context("连接服务接入码内容无效")?;
         ensure!(
-            value.version == 1,
+            matches!(value.version, 1 | 2),
             "连接服务接入码版本不受支持，请更新 Eclipse"
         );
-        Self::new(value.name, value.url, value.token, value.ca)
+        let mut value = value;
+        value.url = normalize_url(&value.url)?;
+        value.validate()?;
+        Ok(value)
     }
     pub fn encode(&self) -> Result<Zeroizing<String>> {
         self.validate()?;
@@ -66,7 +69,7 @@ impl Enrollment {
     }
     fn validate(&self) -> Result<()> {
         ensure!(
-            self.version == 1,
+            matches!(self.version, 1 | 2),
             "连接服务接入码版本不受支持，请更新 Eclipse"
         );
         ensure!(
@@ -76,7 +79,11 @@ impl Enrollment {
             "连接服务名称应为1至64个字符"
         );
         let url = url::Url::parse(&normalize_url(&self.url)?)?;
-        super::server::groups::query_group(url.query().unwrap_or("")).context(GROUP_ERROR)?;
+        if self.version == 2 {
+            ensure!(super::account_client::device_id(url.as_str()).is_some(), "无效的账号设备凭据");
+        } else {
+            super::server::groups::query_group(url.query().unwrap_or("")).context(GROUP_ERROR)?;
+        }
         ensure!(
             self.token.len() == 64 && self.token.bytes().all(|b| b.is_ascii_hexdigit()),
             "连接服务访问令牌无效"
@@ -92,7 +99,7 @@ impl Enrollment {
         Ok(())
     }
 }
-fn normalize_url(address: &str) -> Result<String> {
+pub(super) fn normalize_url(address: &str) -> Result<String> {
     let address = address.trim();
     ensure!(
         !address.is_empty() && address.len() <= 2048,
@@ -189,7 +196,9 @@ pub fn import(
             .as_ref()
             .map(|s| s.id.clone())
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        let published_name = match publication {
+        let published_name = if invitation.version == 2 {
+            super::account_client::device_id(&address).context("无效的账号设备标识")?
+        } else { match publication {
             Publication::PreserveOrDefault(default) => previous
                 .as_ref()
                 .map(|s| s.published_name.as_str())
@@ -197,14 +206,25 @@ pub fn import(
                 .unwrap_or(default),
             Publication::Mirror(actual) => actual,
         }
-        .to_owned();
+        .to_owned() };
+        let record = if invitation.version == 2 {
+            Some(super::account_client::credential_record(&address, &invitation.token)?)
+        } else { None };
         let token_file = if let Some(service) = previous.as_ref().filter(|s| {
-            super::server::read_token(&s.token_file).ok().as_deref()
-                == Some(invitation.token.as_str())
+            match &record {
+                Some(bytes) => crate::device_trust::read_private(&s.token_file).ok().as_deref() == Some(bytes.as_ref()),
+                None => super::server::read_token(&s.token_file).ok().as_deref() == Some(invitation.token.as_str()),
+            }
         }) {
             service.token_file.clone()
         } else {
-            let path = store.store_service_credential(&id, &invitation.token)?;
+            let path = if let Some(bytes) = record {
+                let path = directory.join(format!("account-device-{id}-{}.json", uuid::Uuid::new_v4()));
+                crate::private_file::write_atomic(&path, &bytes)?;
+                path
+            } else {
+                store.store_service_credential(&id, &invitation.token)?
+            };
             created.push(path.clone());
             path
         };
