@@ -331,7 +331,7 @@ class LinuxPackageTests(unittest.TestCase):
         binaries = self.root / 'custom-target/x86_64-unknown-linux-gnu/release';binaries.mkdir(parents=True)
         for name in ('eclipse-cli', 'eclipse'):(binaries / name).write_bytes(('owned ' + name).encode())
         (self.root/'fixture-runtime.so').write_bytes(b'owned Vulkan runtime fixture')
-        for path in ['tools/linux/install.py', 'tools/linux/uninstall.py', 'tools/linux/README.txt', 'assets/branding/eclipse-512.png', *packager.LICENSES]:
+        for path in ['tools/linux/install.py', 'tools/linux/uninstall.py', 'tools/linux/README.txt', 'assets/branding/eclipse-512.png', 'assets/community.yaml', *packager.LICENSES]:
             target = self.root / path;target.parent.mkdir(parents=True, exist_ok=True);target.write_text(path)
         with patch.object(packager, 'ROOT', self.root), patch.object(packager, 'source_revision', return_value='a' * 40), patch.object(packager.subprocess, 'check_output', side_effect=lambda cmd,**kwargs:'host: x86_64-unknown-linux-gnu\n' if cmd[0]=='rustc' else metadata), patch.object(packager.subprocess, 'run'), patch.object(packager.pyrowave_runtime,'build',return_value=self.root/'fixture-runtime.so'), patch.object(packager.bundled_plugins,'stage') as stage, contextlib.redirect_stdout(io.StringIO()):packager.main([])
         self.assertEqual(stage.call_args.args[2:4], ('x86_64-unknown-linux-gnu',['vaapi']))
@@ -339,7 +339,7 @@ class LinuxPackageTests(unittest.TestCase):
         with tarfile.open(archives[0]) as archive:
             manifest = next(entry for entry in archive if entry.name.endswith('/version.json'))
             record = json.load(archive.extractfile(manifest))
-            self.assertEqual(set(record['sha256']), set([*installer.PAYLOAD,'uninstall.py',*self.runtime]))
+            self.assertEqual(set(record['sha256']), set([*installer.PAYLOAD,'uninstall.py','community.yaml',*self.runtime]))
             self.assertEqual(record['source_commit'], 'a' * 40)
             self.assertIn('intel-vpl', record['features'])
 

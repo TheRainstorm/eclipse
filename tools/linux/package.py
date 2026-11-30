@@ -125,10 +125,11 @@ def main(argv=None):
     shutil.copy2(ROOT / 'tools/linux/install.py', dest / 'install.py')
     shutil.copy2(ROOT / 'tools/linux/uninstall.py', dest / 'uninstall.py')
     shutil.copy2(ROOT / 'assets/branding/eclipse-512.png', dest / 'eclipse.png')
+    shutil.copy2(ROOT / 'assets/community.yaml', dest / 'community.yaml')
     for name in LICENSES: shutil.copy2(ROOT / name, dest / name)
     shutil.copy2(ROOT / 'tools/linux/README.txt', dest / 'README.txt')
-    files = {name: hashlib.sha256((dest / name).read_bytes()).hexdigest() for name in [*PAYLOAD,'uninstall.py',sdk.name,standard.name]}
-    manifest = {'format_version':4,'uninstaller':'uninstall.py','target':target,'plugin_sdk_id':sdk_metadata['sdk_id'],'plugin_runtime':[sdk.name,standard.name],'source_commit': revision, 'built_at_utc': datetime.now(timezone.utc).isoformat(), 'platform': f'linux-{platform.machine()}', 'features': FEATURES, 'build_glibc': platform.libc_ver(),'runtime_sources':{'pyrowave':pyrowave_runtime.LOCK}, 'sha256': files}
+    files = {name: hashlib.sha256((dest / name).read_bytes()).hexdigest() for name in [*PAYLOAD,'uninstall.py','community.yaml',sdk.name,standard.name]}
+    manifest = {'format_version':4,'uninstaller':'uninstall.py','community_bootstrap':'community.yaml','target':target,'plugin_sdk_id':sdk_metadata['sdk_id'],'plugin_runtime':[sdk.name,standard.name],'source_commit': revision, 'built_at_utc': datetime.now(timezone.utc).isoformat(), 'platform': f'linux-{platform.machine()}', 'features': FEATURES, 'build_glibc': platform.libc_ver(),'runtime_sources':{'pyrowave':pyrowave_runtime.LOCK}, 'sha256': files}
     (dest / 'version.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n')
     bundled_plugins.stage(dest, manifest, target, ['vaapi'], dest.parent.parent / 'plugins', sdk)
     (dest / 'version.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n')

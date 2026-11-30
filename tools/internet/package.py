@@ -24,7 +24,7 @@ SOURCES = ['Cargo.toml', 'Cargo.lock', 'rust-toolchain', 'rust-toolchain.toml', 
 PAYLOAD = ['eclipse-signal', 'LICENSE', 'LICENSE-MIT', 'LICENSE-APACHE',
            'THIRD-PARTY-NOTICES.txt', 'eclipse-signal.service', 'eclipse-turn.service',
            'coturn.conf.example', 'eclipse-accounts.service', 'eclipse-community.service', 'eclipse-community-mesh.service',
-           'turn-accounts.md']
+           'turn-accounts.md', 'community.yaml']
 
 
 def digest(path):
@@ -164,7 +164,8 @@ def main():
         staging.mkdir()
         files = {'eclipse-signal': binary, runtime.name: runtime}
         files.update({item: ROOT / item for item in PAYLOAD[1:5]})
-        files.update({item: ROOT / 'tools/internet' / item for item in PAYLOAD[5:] if item != 'turn-accounts.md'})
+        files.update({item: ROOT / 'tools/internet' / item for item in PAYLOAD[5:] if item not in ('turn-accounts.md', 'community.yaml')})
+        files['community.yaml'] = ROOT / 'assets/community.yaml'
         files['turn-accounts.md'] = ROOT / 'docs/guides/turn-accounts.md'
         for filename, path in files.items():
             shutil.copyfile(path, staging / filename)

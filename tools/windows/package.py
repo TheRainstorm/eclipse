@@ -51,7 +51,12 @@ def required_files(manifest):
                 or not re.fullmatch(r'std-[0-9a-f]+\.dll', runtime[1])
                 or not re.fullmatch(r'[0-9a-f]{64}', manifest.get('plugin_sdk_id', ''))):
             raise ValueError('无效的插件 SDK 运行库清单')
-        return (*(REQUIRED if version == 5 else V3_REQUIRED), *runtime, *bundled_plugins.files(manifest))
+        templates = ()
+        if 'community_bootstrap' in manifest:
+            if version != 5 or manifest['community_bootstrap'] != 'community.yaml':
+                raise ValueError('Invalid community bootstrap template')
+            templates = ('community.yaml',)
+        return (*(REQUIRED if version == 5 else V3_REQUIRED), *runtime, *templates, *bundled_plugins.files(manifest))
     return V3_REQUIRED if version == 3 else VPL_REQUIRED if version==2 else LEGACY_REQUIRED
 SOURCE_PATHS = ('crates', 'extensions/wallpaper-collects', 'tools/release', 'vendor', 'assets', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml',
                 '.cargo', 'tools/windows', 'tools/pyrowave','tools/licenses', 'licenses', *LICENSES)
@@ -193,17 +198,18 @@ def build_package(output, vpl_archive=None, rebuild=False):
             shutil.copy2(runtime_dll(compiler, filename), staging / filename)
         shutil.copy2(dispatcher, staging / 'libvpl.dll')
         shutil.copy2(pyrowave,staging/'libpyrowave-shared-1.dll')
+        shutil.copy2(ROOT / 'assets/community.yaml', staging / 'community.yaml')
         for filename in ('README.txt', 'install.ps1'):
             shutil.copy2(ROOT / 'tools/windows' / filename, staging / filename)
         for filename in LICENSES:
             shutil.copy2(ROOT / filename, staging / filename)
         for binary in staging.iterdir():
             if binary.suffix.lower() in ('.exe', '.dll'): plugin_sdk.strip_windows_binary(binary)
-        manifest = {'format_version': 5, 'service_profiles': 1, 'source_commit': revision, 'built_at_utc': datetime.now(timezone.utc).isoformat(),
+        manifest = {'format_version': 5, 'service_profiles': 1, 'community_bootstrap': 'community.yaml', 'source_commit': revision, 'built_at_utc': datetime.now(timezone.utc).isoformat(),
                     'target': TARGET,
                     'plugin_sdk_id': sdk_metadata['sdk_id'], 'plugin_runtime': [sdk.name, standard.name],
                     'runtime_sources': {'intel_vpl': vpl_runtime.COMMIT,'pyrowave':pyrowave_runtime.LOCK},
-                    'sha256': {filename: sha256(staging / filename) for filename in (*REQUIRED, sdk.name, standard.name)}}
+                    'sha256': {filename: sha256(staging / filename) for filename in (*REQUIRED, sdk.name, standard.name, 'community.yaml')}}
         (staging / 'version.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
         bundled_plugins.stage(staging, manifest, TARGET, [], output.parent / 'plugins', sdk, environment=environment)
         verify_imports(staging)

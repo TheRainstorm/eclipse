@@ -80,6 +80,10 @@ def required_files(manifest):
             or not re.fullmatch(r'[0-9a-f]{64}',manifest.get('plugin_sdk_id',''))):
             raise ValueError('Invalid plugin SDK runtime manifest')
         extra = []
+        if 'community_bootstrap' in manifest:
+            if version != 4 or manifest['community_bootstrap'] != 'community.yaml':
+                raise ValueError('Invalid community bootstrap template')
+            extra.append('community.yaml')
         if 'uninstaller' in manifest:
             if version != 4 or manifest['uninstaller'] != 'uninstall.py':
                 raise ValueError('Invalid Linux uninstaller entry')
