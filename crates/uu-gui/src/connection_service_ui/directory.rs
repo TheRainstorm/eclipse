@@ -83,6 +83,7 @@ impl Directory {
                                 server: service.address,
                                 server_token: service.token_file,
                                 server_ca: service.certificate,
+                                insecure_skip_verify: service.insecure_skip_verify,
                                 ..Default::default()
                             };
                             let result = match settings.self_hosted() {

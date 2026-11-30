@@ -9,6 +9,7 @@ pub(crate) struct Server {
     pub(crate) name: String,
     pub(crate) address: String,
     pub(crate) host_enabled: bool,
+    pub(crate) insecure_skip_verify: bool,
 }
 impl From<&uu_core::device_book::Service> for Server {
     fn from(service: &uu_core::device_book::Service) -> Self {
@@ -17,6 +18,7 @@ impl From<&uu_core::device_book::Service> for Server {
             name: service.name.clone(),
             address: service.address.clone(),
             host_enabled: service.host_enabled,
+            insecure_skip_verify: service.insecure_skip_verify,
         }
     }
 }
@@ -87,6 +89,7 @@ impl Servers {
                 address: address.clone(),
                 token_file: "fixture-unused-token".into(),
                 certificate: None,
+                insecure_skip_verify: false,
                 host_enabled: true,
                 published_name: "own-device-route-id".into(),
             };
@@ -297,6 +300,7 @@ impl Servers {
                                 ui.weak(uu_i18n::text(if uu_core::internet::account_client::device_id(&server.address).is_some() { "账号网络" } else { "设备组" }));
                                 ui.label(&server.name);
                             });
+                            super::certificate_status(ui, server.insecure_skip_verify);
                             if let Ok(url) = url::Url::parse(&server.address) {
                                 if let Ok(group) = uu_core::internet::server::groups::query_group(
                                     url.query().unwrap_or(""),
@@ -559,6 +563,34 @@ mod tests {
         assert!(h.painted.iter().any(|(s,_)|s=="领取设备授权并加入网络"));
         assert!(h.painted.iter().any(|(s,_)|s=="复制 ID"));
         assert!(!h.painted.iter().any(|(s,_)|s=="账号密码"));
+    }
+
+    #[test]
+    fn certificate_bypass_requires_local_opt_in_for_each_server() {
+        let mut h = FormHarness::new();
+        let visible = |h:&FormHarness,label:&str| h.painted.iter().any(|(s,_)|s == label);
+        h.state.join.open();
+        h.frame(vec![]);
+        h.frame(vec![]);
+        assert!(!visible(&h,super::super::CERTIFICATE_RISK));
+        h.click(super::super::SKIP_CERTIFICATE,0);
+        h.frame(vec![]);
+        assert!(visible(&h,super::super::CERTIFICATE_RISK));
+
+        h.click("账号网络",0);
+        h.frame(vec![]);
+        assert!(!visible(&h,super::super::CERTIFICATE_RISK));
+        assert!(!visible(&h,"服务器 CA 文件（自签名证书）"));
+        h.click(super::super::SKIP_CERTIFICATE,0);
+        h.frame(vec![]);
+        assert!(visible(&h,super::super::CERTIFICATE_RISK));
+        assert!(!visible(&h,"服务器 CA 文件（自签名证书）"));
+        h.click("已获设备授权",0);
+        h.frame(vec![]);
+        assert!(visible(&h,super::super::CERTIFICATE_RISK));
+        h.replace_alias("wss://","wss://second.example.test");
+        assert!(!visible(&h,super::super::CERTIFICATE_RISK));
+        assert!(!visible(&h,"服务器 CA 文件（自签名证书）"));
     }
 
     #[test]

@@ -2,7 +2,10 @@
 use super::{account_network::Network, enrollment, received};
 use crate::theme;
 use eframe::egui;
-use std::{path::Path, sync::mpsc};
+use std::{
+    path::{Path, PathBuf},
+    sync::mpsc,
+};
 use uu_core::{
     device_book::Store,
     internet::{
@@ -17,14 +20,16 @@ use zeroize::Zeroizing;
 #[derive(Clone, Default)]
 struct Login {
     origin: String,
-    certificate: String,
+    saved_ca: Option<PathBuf>,
+    insecure_skip_verify: bool,
     email: String,
     password: Zeroizing<String>,
 }
 impl Login {
     fn ca(&self) -> Option<&Path> {
-        let certificate = self.certificate.trim();
-        (!certificate.is_empty()).then(|| Path::new(certificate))
+        self.saved_ca
+            .as_deref()
+            .filter(|_| !self.insecure_skip_verify)
     }
 }
 
@@ -53,12 +58,9 @@ impl Account {
             management_only: true,
             login: Login {
                 origin: url::Url::parse(address)?.origin().ascii_serialization(),
-                certificate: service
-                    .certificate
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned(),
+                saved_ca: service.certificate,
                 email: service.name,
+                insecure_skip_verify: service.insecure_skip_verify,
                 password: Default::default(),
             },
             ..Default::default()
@@ -81,12 +83,13 @@ impl Account {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let result = runtime().and_then(|rt| {
-                rt.block_on(account_client::manage(
+                rt.block_on(account_client::manage_with_verification(
                     login.origin.trim(),
                     login.ca(),
                     login.email.trim(),
                     &login.password,
                     action,
+                    !login.insecure_skip_verify,
                 ))
             });
             let _ = tx.send(result.map_err(|e| format!("{e:#}")));
@@ -134,19 +137,26 @@ impl Account {
             } else {
                 if self.management_only {
                     ui.label(&self.login.origin);
+                    super::certificate_status(ui, self.login.insecure_skip_verify);
+                    if self.login.insecure_skip_verify {
+                        ui.colored_label(
+                            theme::palette(ui.visuals()).danger,
+                            text(super::CERTIFICATE_RISK),
+                        );
+                    }
                 } else {
                     ui.label(text("服务器地址"));
-                    ui.add(
-                        theme::Input::new(&mut self.login.origin)
-                            .hint_text("wss://")
-                            .desired_width(f32::INFINITY),
-                    );
-                    ui.label(text("服务器 CA 文件（自签名证书）"));
-                    ui.add(
-                        theme::Input::new(&mut self.login.certificate)
-                            .hint_text(text("使用系统信任的证书时留空"))
-                            .desired_width(f32::INFINITY),
-                    );
+                    if ui
+                        .add(
+                            theme::Input::new(&mut self.login.origin)
+                                .hint_text("wss://")
+                                .desired_width(f32::INFINITY),
+                        )
+                        .changed()
+                    {
+                        self.login.insecure_skip_verify = false;
+                    }
+                    super::certificate_choice(ui, &mut self.login.insecure_skip_verify);
                 }
                 if !self.management_only {
                     ui.horizontal_wrapped(|ui| {
@@ -246,28 +256,29 @@ impl Account {
         let (tx, rx) = mpsc::channel();
         let ctx = ui.ctx().clone();
         std::thread::spawn(move || {
-            let code = runtime()
+            let invitation = runtime()
                 .and_then(|rt| {
                     if guest {
-                        return rt.block_on(account_client::claim(
+                        return rt.block_on(account_client::claim_with_verification(
                             &config,
                             login.origin.trim(),
                             login.ca(),
                             login.email.trim(),
+                            !login.insecure_skip_verify,
                         ));
                     }
-                    rt.block_on(account_client::enroll(
+                    rt.block_on(account_client::enroll_with_verification(
                         &config,
                         login.origin.trim(),
                         login.ca(),
                         login.email.trim(),
                         &login.password,
+                        !login.insecure_skip_verify,
                     ))
                 })
-                .and_then(|enrollment| enrollment.encode())
                 .map_err(|e| format!("{e:#}"));
-            let result = code.and_then(|code| {
-                enrollment::join(&config, &code).map_err(|error| {
+            let result = invitation.and_then(|invitation| {
+                enrollment::join(&config, &invitation).map_err(|error| {
                     let retry = if guest {
                         "服务器已登记此设备。修复本机配置后，可在本机重新领取授权。"
                     } else {

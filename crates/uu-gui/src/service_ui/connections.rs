@@ -167,6 +167,7 @@ impl State {
                         name: entry.name.clone(),
                         address: entry.address.clone(),
                         host_enabled: entry.host_enabled,
+                        insecure_skip_verify: entry.insecure_skip_verify,
                     })
                     .collect()
             })
@@ -270,6 +271,7 @@ mod tests {
                         host_enabled: true,
                         token_configured: true,
                         certificate_configured: true,
+                        insecure_skip_verify: true,
                     }],
                 },
             }),
@@ -293,6 +295,7 @@ mod tests {
         assert_eq!(entry.name, "Private group");
         assert_eq!(entry.published_name, "internal-routing-id");
         assert!(!entry.host_enabled && entry.token_configured && entry.certificate_configured);
+        assert!(entry.insecure_skip_verify);
         assert!(token.is_none() && matches!(certificate, CertificateChange::Keep));
     }
 }

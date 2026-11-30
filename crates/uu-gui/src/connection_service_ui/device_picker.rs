@@ -11,6 +11,7 @@ struct Key {
     address: String,
     token: PathBuf,
     certificate: Option<PathBuf>,
+    insecure_skip_verify: bool,
     published: String,
 }
 impl From<&Service> for Key {
@@ -20,6 +21,7 @@ impl From<&Service> for Key {
             address: service.address.clone(),
             token: service.token_file.clone(),
             certificate: service.certificate.clone(),
+            insecure_skip_verify: service.insecure_skip_verify,
             published: service.published_name.clone(),
         }
     }
@@ -90,6 +92,7 @@ async fn run(
                 server: request.service.address.clone(),
                 server_token: request.service.token_file.clone(),
                 server_ca: request.service.certificate.clone(),
+                insecure_skip_verify: request.service.insecure_skip_verify,
                 ..Default::default()
             };
             let endpoint = settings.self_hosted()?;
@@ -367,6 +370,7 @@ mod tests {
             address: format!("wss://127.0.0.1:1/v1/signal?group={}", uuid::Uuid::new_v4()),
             token_file: "missing-generated-token".into(),
             certificate: None,
+            insecure_skip_verify: false,
             host_enabled: false,
             published_name: "owned-local-device".into(),
         }
@@ -428,6 +432,9 @@ mod tests {
         );
         selected = "same-device-id".into();
         assert!(picker.valid(Some(&second), &selected));
+        let mut changed_verification = second.clone();
+        changed_verification.insecure_skip_verify = true;
+        assert!(!picker.valid(Some(&changed_verification), &selected));
         let mut rotated = second.clone();
         rotated.token_file = "different-generated-token".into();
         assert!(

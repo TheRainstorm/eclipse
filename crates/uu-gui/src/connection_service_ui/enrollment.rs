@@ -51,6 +51,7 @@ pub(crate) struct Join {
     account_mode: bool,
     account: super::account::Account,
     code: Zeroizing<String>,
+    insecure_skip_verify: bool,
     error: String,
     notice: String,
     pending: Option<mpsc::Receiver<Result<Joined, String>>>,
@@ -91,6 +92,7 @@ impl Join {
     pub(crate) fn open(&mut self) {
         self.open = true;
         self.account_mode = false;
+        self.insecure_skip_verify = false;
         self.account = Default::default();
         self.error.clear();
     }
@@ -286,21 +288,29 @@ impl Join {
                     return;
                 }
                 ui.label(uu_i18n::text("粘贴管理员提供的接入码或链接"));
-                ui.add_enabled(
-                    self.pending.is_none(),
-                    crate::theme::Input::new(&mut *self.code)
-                        .password(true)
-                        .char_limit(128 * 1024)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("eclipse://connect/…"),
-                );
+                if ui
+                    .add_enabled(
+                        self.pending.is_none(),
+                        crate::theme::Input::new(&mut *self.code)
+                            .password(true)
+                            .char_limit(128 * 1024)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("eclipse://connect/…"),
+                    )
+                    .changed()
+                {
+                    self.insecure_skip_verify = false;
+                }
                 ui.weak(uu_i18n::text(
                     "加入后可互相发现设备；优先直连，需要时自动中转。桌面访问仍需配对授权。",
                 ));
                 if !self.error.is_empty() {
                     ui.colored_label(crate::theme::palette(ui.visuals()).danger, &self.error);
                 }
-                let parsed = Enrollment::decode(&self.code);
+                ui.add_enabled_ui(self.pending.is_none(), |ui| {
+                    super::certificate_choice(ui, &mut self.insecure_skip_verify)
+                });
+                let parsed = decode_for_join(&self.code, self.insecure_skip_verify);
                 if let Ok(value) = &parsed {
                     ui.horizontal(|ui| {
                         ui.weak(uu_i18n::text("设备组"));
@@ -322,13 +332,12 @@ impl Join {
                 {
                     match parsed {
                         Err(error) => self.error = uu_i18n::text(&error.to_string()).into(),
-                        Ok(_) => {
+                        Ok(invitation) => {
                             let config = config.unwrap().clone();
-                            let code = self.code.clone();
                             let context = ctx.clone();
                             let (send, receive) = mpsc::channel();
                             std::thread::spawn(move || {
-                                let _ = send.send(join(&config, &code));
+                                let _ = send.send(join(&config, &invitation));
                                 context.request_repaint();
                             });
                             self.pending = Some(receive);
@@ -345,9 +354,14 @@ impl Join {
         }
     }
 }
-pub(super) fn join(config: &Config, code: &str) -> Result<Joined, String> {
-    let invitation =
-        Enrollment::decode(code).map_err(|error| uu_i18n::text(&error.to_string()).to_owned())?;
+/// An invitation describes the remote service. The local operator chooses
+/// whether this particular installation verifies its certificate.
+fn decode_for_join(code: &str, insecure_skip_verify: bool) -> anyhow::Result<Enrollment> {
+    let mut invitation = Enrollment::decode(code)?;
+    invitation.insecure_skip_verify = insecure_skip_verify;
+    Ok(invitation)
+}
+pub(super) fn join(config: &Config, invitation: &Enrollment) -> Result<Joined, String> {
     let directory = config.at("device-trust");
     #[cfg(windows)]
     {
@@ -360,7 +374,7 @@ pub(super) fn join(config: &Config, code: &str) -> Result<Joined, String> {
             .block_on(uu_core::service_admin::windows::request_owner(
                 Request::Connections {
                     request: connections::Request::Import {
-                        invitation: Zeroizing::new(code.into()),
+                        invitation: invitation.encode().map_err(|e| e.to_string())?,
                     },
                 },
             ))
@@ -380,7 +394,7 @@ pub(super) fn join(config: &Config, code: &str) -> Result<Joined, String> {
             .ok_or_else(|| uu_i18n::text("主机没有确认导入结果，请刷新后重试。").to_owned())?;
         let service = uu_core::internet::enrollment::import(
             &directory,
-            &invitation,
+            invitation,
             Publication::Mirror(&imported.device),
             true,
         )
@@ -419,7 +433,7 @@ pub(super) fn join(config: &Config, code: &str) -> Result<Joined, String> {
         let device = trust.card(&name).id();
         let service = uu_core::internet::enrollment::import(
             &directory,
-            &invitation,
+            invitation,
             Publication::PreserveOrDefault(&device),
             true,
         )
@@ -557,6 +571,7 @@ mod tests {
             url: format!("wss://signal.example.invalid/v1/signal?account={client_id}"),
             token: Zeroizing::new("ab".repeat(32)),
             ca: Some(ca.into()),
+            insecure_skip_verify: true,
         };
         let request = Request::Import {
             invitation: invitation.encode().unwrap(),
@@ -585,6 +600,7 @@ mod tests {
             .unwrap();
         assert_eq!(mirrored.published_name, saved.published_name);
         assert_eq!(mirrored.address, saved.address);
+        assert!(mirrored.insecure_skip_verify && saved.insecure_skip_verify);
         assert_ne!(mirrored.token_file, saved.token_file);
         assert_eq!(
             std::fs::read(&mirrored.token_file).unwrap(),
@@ -597,6 +613,27 @@ mod tests {
         assert_eq!(TrustStore::open(&host).unwrap().card("Host").id(), host_id);
         std::fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn pasted_invitation_cannot_choose_certificate_policy_for_the_recipient() {
+        let mut invitation = Enrollment::new(
+            "Owned".into(),
+            uu_core::internet::enrollment::group_url("wss://example.test", &uuid::Uuid::new_v4())
+                .unwrap(),
+            Zeroizing::new("ab".repeat(32)),
+            None,
+        )
+        .unwrap();
+        invitation.insecure_skip_verify = true;
+        let code = invitation.encode().unwrap();
+        assert!(!decode_for_join(&code, false).unwrap().insecure_skip_verify);
+        invitation.insecure_skip_verify = false;
+        assert!(
+            decode_for_join(&invitation.encode().unwrap(), true)
+                .unwrap()
+                .insecure_skip_verify
+        );
+    }
+
     #[cfg(not(windows))]
     #[test]
     fn local_enrollment_publishes_the_saved_identity_and_reimport_does_not_request_restart() {
@@ -617,8 +654,6 @@ mod tests {
             Zeroizing::new("ab".repeat(32)),
             None,
         )
-        .unwrap()
-        .encode()
         .unwrap();
         let first = super::join(&config, &invitation).unwrap();
         assert!(first.activation == Activation::Deferred && first.service.host_enabled);
@@ -630,6 +665,17 @@ mod tests {
             .card("Fixture host")
             .id();
         assert_eq!(second.service.published_name, identity);
+        let mut restored = invitation.clone();
+        restored.insecure_skip_verify = true;
+        let changed = super::join(&config, &restored).unwrap();
+        assert!(changed.service.insecure_skip_verify && changed.activation == Activation::Deferred);
+        assert_eq!(changed.service.id, first.service.id);
+        let strict_again = super::join(&config, &invitation).unwrap();
+        assert_eq!(strict_again.service.id, first.service.id);
+        assert!(
+            !strict_again.service.insecure_skip_verify
+                && strict_again.activation == Activation::Deferred
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -1,4 +1,8 @@
 {
+  "不校验服务器证书": "Skip server certificate verification",
+  "校验服务器证书": "Verify server certificate",
+  "冒充此服务器的人可能获取你的账号密码和设备凭据。": "Someone impersonating this server could obtain your account password and device credentials.",
+  "重新加入此服务器可更改证书校验设置。": "Rejoin this server to change its certificate verification setting.",
   "服务器已登记此设备。修复本机配置后，可在本机重新领取授权。": "The server has registered this device. After correcting the local configuration, claim the approval again on this device.",
   "服务器已登记此设备。修复本机配置后，可在本机重新登录并加入网络。": "The server has registered this device. After correcting the local configuration, sign in and enroll again on this device.",
   "网络所有者邮箱": "Network owner email",
@@ -54,8 +58,6 @@
   "发起设备 ID": "Source device ID",
   "添加设备授权": "Allow device",
   "退出登录": "Sign out",
-  "服务器 CA 文件（自签名证书）": "Server CA file (self-signed certificates)",
-  "使用系统信任的证书时留空": "Leave blank for a system-trusted certificate",
   "账号邮箱": "Account email",
   "账号登录": "Account sign-in",
   "已获设备授权": "Preapproved device",

@@ -733,6 +733,7 @@ mod tests {
             address: "signal.example.invalid:8443".into(),
             token_file: "generated.token".into(),
             certificate: None,
+            insecure_skip_verify: false,
             host_enabled: false,
             published_name: "generated-host".into(),
         };
@@ -765,7 +766,7 @@ mod tests {
         let remote = "b".repeat(64);
         let service=Service {id:uuid::Uuid::new_v4().to_string(),name:"owner@example.test".into(),
             address:format!("wss://signal.example.invalid:9443/v1/signal?account={local}"),
-            token_file:"generated.token".into(), certificate:None,host_enabled:false,published_name:local};
+            token_file:"generated.token".into(), certificate:None,insecure_skip_verify:false,host_enabled:false,published_name:local};
         h.workspace.store.as_ref().unwrap().save_service(service).unwrap();
         h.workspace.refresh();
         h.workspace.new_device(None,None);
@@ -824,7 +825,7 @@ mod tests {
         h.workspace.servers = servers;
         h.workspace.book.services = rows.iter().map(|row| Service {
             id: row.id.clone(), name: row.name.clone(), address: row.address.clone(),
-            token_file: "fixture-unused-token".into(), certificate: None,
+            token_file: "fixture-unused-token".into(), certificate: None, insecure_skip_verify: row.insecure_skip_verify,
             host_enabled: false, published_name: "owned-device".into(),
         }).collect();
         h.workspace.providers = vec![uu_core::plugins::Descriptor { id: "generated-plugin", name: "Generated account service", version: "1" }];
@@ -1154,6 +1155,7 @@ impl Workspace {
                                         address: settings.server.clone(),
                                         token_file: settings.server_token.clone(),
                                         certificate: settings.server_ca.clone(),
+                                        insecure_skip_verify: settings.insecure_skip_verify,
                                         host_enabled: false,
                                         published_name: format!(
                                             "device-{}",
@@ -1771,7 +1773,7 @@ impl Workspace {
         self.servers = servers;
         self.book.services = rows.into_iter().map(|row| Service {
             id: row.id, name: row.name, address: row.address,
-            token_file: "fixture-unused-token".into(), certificate: None,
+            token_file: "fixture-unused-token".into(), certificate: None, insecure_skip_verify: row.insecure_skip_verify,
             host_enabled: row.host_enabled, published_name: "own-device-route-id".into(),
         }).collect();
         // This fixture retains the seeded in-memory directory and never loads

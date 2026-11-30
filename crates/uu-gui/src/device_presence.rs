@@ -94,7 +94,7 @@ async fn probe(config:Config,book:Book)->Results {
         let service=service.clone();let slots=slots.clone();
         tasks.spawn(async move {
             let Ok(_slot)=slots.acquire_owned().await else{return vec![];};
-            let settings=uu_core::internet::Settings{server:service.address,server_token:service.token_file,server_ca:service.certificate,..Default::default()};
+            let settings=uu_core::internet::Settings{server:service.address,server_token:service.token_file,server_ca:service.certificate,insecure_skip_verify:service.insecure_skip_verify,..Default::default()};
             let Ok(endpoint)=settings.self_hosted() else{return vec![];};
             let mut results=Vec::new();
             for chunk in targets.chunks(128) {
