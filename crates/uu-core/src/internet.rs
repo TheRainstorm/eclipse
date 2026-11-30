@@ -12,6 +12,7 @@ use std::{
 };
 use zeroize::Zeroize;
 
+pub mod accounts;
 pub mod self_hosted;
 pub mod community;
 pub mod server;
