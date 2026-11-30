@@ -1,4 +1,6 @@
 //! Self-hosted WSS provider. Uses the same authenticated native session as UU.
+mod tls;
+
 use super::{
     server::{ws_config, Event, Request},
     Connection, Transport,
@@ -24,6 +26,8 @@ pub struct Config {
     /// Trust a private certificate for deployments without a domain. Public
     /// certificates use the normal system/webpki trust path when omitted.
     pub ca_file: Option<PathBuf>,
+    /// Explicit opt-out for this endpoint only. WSS and TLS proof of key possession remain required.
+    pub insecure_skip_verify: bool,
 }
 impl Config {
     /// Check local inputs before saving a service. This makes no connection.
@@ -31,7 +35,7 @@ impl Config {
         let url=url::Url::parse(&self.url).context(uu_i18n::text("服务器地址格式无效"))?;
         ensure!(url.scheme()=="wss" && url.host_str().is_some() && url.username().is_empty() && url.password().is_none(),uu_i18n::text("服务器需要有效的 WSS 地址，访问凭据请单独填写"));
         let _=super::account_client::wire_token(self).context(uu_i18n::text("无法读取服务器访问凭据文件"))?;
-        if let Some(path)=&self.ca_file {
+        if let Some(path)=self.ca_file.as_ref().filter(|_| !self.insecure_skip_verify) {
             let mut roots=rustls::RootCertStore::empty();
             for cert in CertificateDer::pem_file_iter(path).context(uu_i18n::text("无法读取服务器证书"))? {roots.add(cert?)?;}
             ensure!(!roots.is_empty(),"{}", uu_i18n::format!("证书文件中没有有效的 PEM 证书"));
@@ -41,6 +45,12 @@ impl Config {
 }
 pub(super) type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 pub(super) async fn connect(url: &str, ca: Option<&std::path::Path>, token: Option<&str>) -> Result<Socket> {
+    connect_with_verification(url, ca, token, true).await
+}
+
+pub(super) async fn connect_with_verification(
+    url: &str, ca: Option<&std::path::Path>, token: Option<&str>, verify_certificate: bool,
+) -> Result<Socket> {
     crate::install_crypto_provider();
     let endpoint = url::Url::parse(url)?;
     ensure!(endpoint.scheme() == "wss" && endpoint.username().is_empty() && endpoint.password().is_none()
@@ -51,7 +61,9 @@ pub(super) async fn connect(url: &str, ca: Option<&std::path::Path>, token: Opti
         bearer.set_sensitive(true);
         http.headers_mut().insert("authorization", bearer);
     }
-    let connector = if let Some(ca) = ca {
+    let connector = if !verify_certificate {
+        Some(Connector::Rustls(Arc::new(tls::without_certificate_verification())))
+    } else if let Some(ca) = ca {
         let mut roots = rustls::RootCertStore::empty();
         for cert in CertificateDer::pem_file_iter(ca)? {
             roots.add(cert?)?;
@@ -76,7 +88,9 @@ pub(super) async fn connect(url: &str, ca: Option<&std::path::Path>, token: Opti
 }
 async fn open(config: &Config, request: Request) -> Result<Socket> {
     let token = super::account_client::wire_token(config)?;
-    let mut socket = connect(&config.url, config.ca_file.as_deref(), Some(&token)).await?;
+    let mut socket = connect_with_verification(
+        &config.url, config.ca_file.as_deref(), Some(&token), !config.insecure_skip_verify,
+    ).await?;
     socket
         .send(Message::Text(serde_json::to_string(&request)?.into()))
         .await?;
@@ -431,7 +445,7 @@ mod tests {
                     assert!(matches!(receive_request(&mut ws).await,Request::Signal{..}),"legacy hosts never receive Publish or new ICE fields");
                 }
             });
-            let config=Config{url:format!("wss://{address}/v1/signal"),token_file:token,ca_file:Some(ca)};
+            let config=Config{url:format!("wss://{address}/v1/signal"),token_file:token,ca_file:Some(ca),insecure_skip_verify:false};
             let mut listener=Listener::online_named(&config,"legacy-host","Named host").await.unwrap();
             let mut connection=timeout(Duration::from_secs(3),listener.accept()).await.unwrap().unwrap();
             assert!(connection.ice.configuration().ice_servers.is_empty());
@@ -463,7 +477,7 @@ mod tests {
         let serving=tokio::spawn(super::super::server::serve(super::super::server::Config {
             bind:address,certificate:ca_file.clone(),private_key:key_file,groups_file,stun:vec![],turn:None,
         },rx));
-        let config=Config{url:super::super::enrollment::group_url(&format!("wss://{address}/v1/signal"), &group_id).unwrap(),token_file,ca_file:Some(ca_file)};
+        let config=Config{url:super::super::enrollment::group_url(&format!("wss://{address}/v1/signal"), &group_id).unwrap(),token_file,ca_file:Some(ca_file),insecure_skip_verify:false};
         let mut a=timeout(Duration::from_secs(3),async {
             loop {match Listener::online_named(&config,"device-a","Generated A").await {
                 Ok(listener)=>break listener,Err(_)=>tokio::time::sleep(Duration::from_millis(10)).await,
@@ -531,7 +545,7 @@ mod tests {
                 },
             }}
         });
-        let mut listener=Listener::online(&Config{url:format!("wss://{address}/v1/signal"),token_file,ca_file:Some(ca_file)},"generated-host").await.unwrap();
+        let mut listener=Listener::online(&Config{url:format!("wss://{address}/v1/signal"),token_file,ca_file:Some(ca_file),insecure_skip_verify:false},"generated-host").await.unwrap();
         for n in 1..=5 {
             commands.send(Event::Connected{session:format!("session-{n}"),stun:vec![]}).await.unwrap();
         }
