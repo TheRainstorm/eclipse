@@ -54,6 +54,7 @@ impl AliasDraft {
 #[derive(Default)]
 pub(crate) struct Servers {
     join: Join,
+    assistance: super::assistance::Assistance,
     directory: Directory,
     labels: Labels,
     drafts: std::collections::HashMap<String, AliasDraft>,
@@ -322,6 +323,7 @@ impl Servers {
                         if ui.button(uu_i18n::text("管理账号网络")).clicked() {
                             self.join.open_account(config, &server.address);
                         }
+                        self.assistance.show(ui, config, &server.address);
                     }
                     if let Some(target) = self.directory.show_service(ui, config, &server.address) {
                         self.open = Some(target);

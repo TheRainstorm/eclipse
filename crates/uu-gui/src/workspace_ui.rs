@@ -88,6 +88,9 @@ struct DeviceEditor {
     address: String,
     device: String,
     service: String,
+    assistance: bool,
+    assist_id: String,
+    assist_password: zeroize::Zeroizing<String>,
 }
 #[derive(Clone)]
 struct ClientEditor {
@@ -756,6 +759,38 @@ mod tests {
             .any(|(s, _)| s.contains("配对文件") || s.contains("配对 key")));
     }
     #[test]
+    fn remote_assistance_starts_a_one_time_stream_without_saving_a_device() {
+        let mut h = Harness::new();
+        let local = "a".repeat(64);
+        let remote = "b".repeat(64);
+        let service=Service {id:uuid::Uuid::new_v4().to_string(),name:"owner@example.test".into(),
+            address:format!("wss://signal.example.invalid:9443/v1/signal?account={local}"),
+            token_file:"generated.token".into(), certificate:None,host_enabled:false,published_name:local};
+        h.workspace.store.as_ref().unwrap().save_service(service).unwrap();
+        h.workspace.refresh();
+        h.workspace.new_device(None,None);
+        h.workspace.editor.as_mut().unwrap().kind=2;
+        h.click("远程协助");
+        let password=format!("example-code.{}", "A".repeat(22));
+        {
+            let editor=h.workspace.editor.as_mut().unwrap();
+            editor.assist_id=remote.clone();
+            *editor.assist_password=password.clone();
+        }
+        h.frame(vec![]);
+        assert!(!h.texts.iter().any(|(s,_)|s=="仅保存"||s=="保存并连接"));
+        let actions=h.click("开始远程协助");
+        let [Action::OpenPrepared(target)]=actions.as_slice() else {panic!("assistance must open without creating a device");};
+        let crate::sessions::ConnectionTarget::NativeInternet(path)=&target.connection else {panic!("expected internet settings");};
+        let json=std::fs::read_to_string(path).unwrap();
+        assert!(!json.contains(&password));
+        let settings:uu_core::internet::Settings=serde_json::from_str(&json).unwrap();
+        assert_eq!(settings.device,remote);
+        assert!(settings.assist_ticket.is_some());
+        assert!(h.workspace.store.as_ref().unwrap().read().unwrap().devices.is_empty());
+    }
+
+    #[test]
     fn device_server_shortcut_keeps_the_draft_and_uses_the_management_entry() {
         let mut h = Harness::new();
         let sharing = h.workspace.book.sharing.clone();
@@ -1391,6 +1426,9 @@ impl Workspace {
             route,
             name: String::new(),
             kind: 0,
+            assistance: false,
+            assist_id: String::new(),
+            assist_password: Default::default(),
             provider:self.providers.first().map(|p|p.id.to_owned()).unwrap_or_default(),
             address: String::new(),
             device: String::new(),
@@ -2250,6 +2288,7 @@ impl Workspace {
             let mut connect = false;
             let mut cancel = false;
             let mut open_services = false;
+            let mut assist = false;
             egui::Window::new(if editor.profile.is_none() {
                 uu_i18n::text("添加设备")
             } else if editor.route.is_some() {
@@ -2261,7 +2300,9 @@ impl Workspace {
             .default_width(460.).default_pos(ctx.screen_rect().center() - egui::vec2(240., 200.))
             .show(ctx, |ui| {
                 if !editor.error.is_empty() { ui.colored_label(theme::palette(ui.visuals()).danger, &editor.error); }
-                field(ui, uu_i18n::text("设备名称（可选）"), &mut editor.name, uu_i18n::text("例如：工作电脑"));
+                if !editor.assistance {
+                    field(ui, uu_i18n::text("设备名称（可选）"), &mut editor.name, uu_i18n::text("例如：工作电脑"));
+                }
                 let previous = (editor.kind, editor.provider.clone());
                 ui.horizontal_wrapped(|ui| {
                     crate::theme::tab_value(ui,&mut editor.kind, 0, uu_i18n::text("IP 直连"));
@@ -2269,7 +2310,13 @@ impl Workspace {
                     for provider in &info.providers {if crate::theme::selectable_tab(ui,editor.kind==1&&editor.provider==provider.id,provider.name).clicked(){editor.kind=1;editor.provider=provider.id.into();}}
                     crate::theme::tab_value(ui,&mut editor.kind, 2, uu_i18n::text("TURN服务器"));
                 });
-                if previous != (editor.kind, editor.provider.clone()) { editor.device.clear(); self.device_picker.reset(); }
+                if previous != (editor.kind, editor.provider.clone()) {
+                    editor.device.clear();
+                    editor.assistance=false;
+                    editor.assist_id.clear();
+                    editor.assist_password=Default::default();
+                    self.device_picker.reset();
+                }
                 ui.add_space(12.);
                 match editor.kind {
                     0 => {
@@ -2281,6 +2328,7 @@ impl Workspace {
                         else {ui.weak(uu_i18n::text("请选择可用连接方式"));}
                     },
                     2 => {
+                        let before_service=editor.service.clone();
                         ui.label(uu_i18n::text("连接服务器"));
                         ui.horizontal(|ui| {
                             let label = self.book.services.iter().find(|service| service.id == editor.service)
@@ -2296,9 +2344,29 @@ impl Workspace {
                             if ui.add(crate::theme::secondary_button(uu_i18n::text("添加服务器"))).clicked() { open_services = true; }
                         });
                         let selected = self.book.services.iter().find(|service| service.id == editor.service).cloned();
-                        ui.add_space(8.); ui.label(uu_i18n::text("目标设备"));
-                        if let Some(name) = self.device_picker.show(ui, selected.as_ref(), &mut editor.device) {
-                            if editor.name.trim().is_empty() { editor.name = name; }
+                        if before_service!=editor.service {
+                            editor.assistance=false;
+                            editor.assist_id.clear();
+                            editor.assist_password=Default::default();
+                        }
+                        ui.add_space(8.);
+                        let account = selected.as_ref().is_some_and(|s| uu_core::internet::account_client::device_id(&s.address).is_some());
+                        if account && editor.profile.is_none() {
+                            ui.horizontal(|ui| {
+                                theme::tab_value(ui,&mut editor.assistance,false,uu_i18n::text("网络设备"));
+                                theme::tab_value(ui,&mut editor.assistance,true,uu_i18n::text("远程协助"));
+                            });
+                        } else { editor.assistance=false; }
+                        if editor.assistance {
+                            field(ui,uu_i18n::text("对方的协助 ID"),&mut editor.assist_id,"");
+                            ui.label(uu_i18n::text("临时密码"));
+                            ui.add(theme::Input::new(&mut *editor.assist_password).password(true).desired_width(f32::INFINITY));
+                        } else {
+                            editor.assist_password=Default::default();
+                            ui.label(uu_i18n::text("目标设备"));
+                            if let Some(name) = self.device_picker.show(ui, selected.as_ref(), &mut editor.device) {
+                                if editor.name.trim().is_empty() { editor.name = name; }
+                            }
                         }
                     },
                     4 => {
@@ -2308,6 +2376,15 @@ impl Workspace {
                             .hint_text(uu_i18n::text("粘贴被控电脑复制的社区设备码")));
                     },
                     _ => { ui.weak(uu_i18n::text("此连接方式需要安装所属插件后编辑")); },
+                }
+                if editor.assistance {
+                    ui.add_space(12.);
+                    ui.horizontal(|ui|{
+                        assist=ui.add_enabled(!editor.assist_id.trim().is_empty() && !editor.assist_password.trim().is_empty(),
+                            theme::primary_button(uu_i18n::text("开始远程协助"))).clicked();
+                        cancel=ui.button(uu_i18n::text("取消")).clicked();
+                    });
+                    return;
                 }
                 muted(ui,uu_i18n::text("首次连接时确认设备身份，以后不再重复配对。"));
                 ui.add_space(12.);
@@ -2323,6 +2400,19 @@ impl Workspace {
                 self.device_picker.reset();
                 self.suspended_editor = Some(editor);
                 actions.push(Action::OpenConnectionServices);
+            } else if assist {
+                let prepare=|| -> anyhow::Result<crate::sessions::StreamTarget> {
+                    let config=self.service_config.as_ref().ok_or_else(||anyhow::anyhow!("{}",uu_i18n::text("无法读取连接配置目录")))?;
+                    let service=self.book.services.iter().find(|s|s.id==editor.service)
+                        .ok_or_else(||anyhow::anyhow!("{}",uu_i18n::text("请选择服务器")))?;
+                    let path=uu_core::internet::account_client::prepare_assist(config,service,editor.assist_id.trim(),editor.assist_password.trim())?;
+                    Ok(crate::sessions::StreamTarget {connection:crate::sessions::ConnectionTarget::NativeInternet(path),
+                        alias:uu_i18n::text("远程协助").into(),view_only:false})
+                };
+                match prepare() {
+                    Ok(target)=>actions.push(Action::OpenPrepared(target)),
+                    Err(error)=>{editor.error=format!("{error:#}");self.editor=Some(editor);}
+                }
             } else if save {
                 match self.save_device(editor.clone()) {
                     Ok(id) => { if connect { actions.push(Action::Open(id, LaunchConfig::Selected)); } self.device_picker.reset(); },
@@ -2436,6 +2526,10 @@ impl super::App {
                 Action::Open(id, config) => self.open_device_profile(&id, &config),
                 Action::OpenPrepared(target) => {
                     if let Err(error) = std::env::current_exe().and_then(|exe| self.sessions.open(&exe, &target, self.platform.origin())) {
+                        if let (Some(config), crate::sessions::ConnectionTarget::NativeInternet(path)) =
+                            (self.config.as_ref(), &target.connection) {
+                            uu_core::internet::account_client::discard_assist(config, path);
+                        }
                         self.workspace.feedback.error(super::ui_feedback::Scope::Devices, error.to_string());
                     }
                 }
