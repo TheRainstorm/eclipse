@@ -26,8 +26,9 @@ use tokio_tungstenite::{
 };
 #[path = "groups.rs"]
 pub mod groups;
+pub mod account;
 pub use super::turn::Config as TurnConfig;
-use super::turn::Credentials;
+use super::{relay, turn::Credentials};
 use webrtc::ice_transport::ice_server::RTCIceServer;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -44,6 +45,7 @@ pub(crate) enum Request {
     Directory { version: u32 },
     Host { version: u32, device: String },
     Join { version: u32, device: String },
+    JoinAssist { version: u32, device: String, password: String },
     Signal { session: String, body: Value },
     Leave { session: String },
     Publish { name: String },
@@ -58,6 +60,7 @@ pub(crate) enum Event {
     Session { session: String, stun: Vec<String>, turn: Vec<RTCIceServer> },
     Signal { session: String, body: Value },
     Ended { session: String },
+    AssistSession { session: String, stun: Vec<String>, turn: Vec<RTCIceServer>, password: String },
     Error { code: String },
 }
 pub struct Config {
@@ -69,10 +72,35 @@ pub struct Config {
     pub turn: Option<TurnConfig>,
 }
 type Sender = mpsc::Sender<Event>;
+enum RelayProvider {
+    External(Credentials),
+    Managed(Arc<relay::Relay>),
+}
+impl RelayProvider {
+    fn issue(&self, session: &str, role: &str) -> Result<Vec<RTCIceServer>> {
+        match self {
+            Self::External(rest) => rest.issue(session, role),
+            Self::Managed(relay) => relay.issue(session, role),
+        }
+    }
+}
+
+// Owned by the route itself. Every removal path, including a failed second
+// credential issue, retires both roles and any live allocations.
+struct RelayLease {
+    relay: Arc<relay::Relay>,
+    session: String,
+}
+impl Drop for RelayLease {
+    fn drop(&mut self) { self.relay.revoke(&self.session); }
+}
+
 struct Viewer {
     id: uuid::Uuid,
     session: String,
     tx: Sender,
+    _lease: Option<RelayLease>,
+    account: Option<account::Binding>,
 }
 struct Host {
     id: uuid::Uuid,
@@ -81,6 +109,15 @@ struct Host {
     multiplexed: bool,
     version: u32,
     name: String,
+    account: Option<account::Binding>,
+    assist: Option<account::Assist>,
+}
+impl Host {
+    fn remove_session(&mut self, session: &str) -> Option<Viewer> {
+        let viewer = self.viewers.remove(session)?;
+        if let Some(assist) = &mut self.assist { assist.ended(session); }
+        Some(viewer)
+    }
 }
 #[derive(Default)]
 struct Rooms {
@@ -90,7 +127,7 @@ struct Rooms {
 struct State {
     rooms: Arc<Mutex<Rooms>>,
     stun: Vec<String>,
-    turn: Option<Arc<Credentials>>,
+    turn: Option<Arc<RelayProvider>>,
 }
 // Authentication chooses a namespace once. Every operation on the socket then
 // uses its independent Rooms, including directory, presence and media routing.
@@ -98,7 +135,7 @@ struct State {
 // without keeping removed, idle groups alive forever.
 struct GroupStates {
     stun: Vec<String>,
-    turn: Option<Arc<Credentials>>,
+    turn: Option<Arc<RelayProvider>>,
     rooms: Mutex<HashMap<uuid::Uuid, Weak<Mutex<Rooms>>>>,
 }
 impl GroupStates {
@@ -125,6 +162,14 @@ enum Membership {
     },
 }
 impl State {
+    fn contains_member(&self, member: &Membership) -> bool {
+        let rooms = self.rooms.lock().unwrap();
+        match member {
+            Membership::Host {device, id} => rooms.hosts.get(device).is_some_and(|host| host.id == *id),
+            Membership::Viewer {device, session, id} => rooms.hosts.get(device)
+                .and_then(|host| host.viewers.get(session)).is_some_and(|viewer| viewer.id == *id),
+        }
+    }
     fn directory(&self, version:u32)->Result<Vec<Device>> {
         ensure!(version==1,"unsupported_version");
         let rooms=self.rooms.lock().unwrap();
@@ -133,10 +178,15 @@ impl State {
         devices.sort_by(|a,b|a.name.cmp(&b.name).then_with(||a.device.cmp(&b.device)));
         Ok(devices)
     }
-    fn connected(&self, session:&str, modern:bool, role:&str)->Result<Event> {
-        Ok(if modern {Event::Session{session:session.into(),stun:self.stun.clone(),
-            turn:self.turn.as_ref().map(|t|t.issue(session,role)).transpose()?.unwrap_or_default()}}
-        else {Event::Connected{session:session.into(),stun:self.stun.clone()}})
+    fn connected(&self, session: &str, modern: bool, role: &str, assist: Option<&str>) -> Result<Event> {
+        let session = session.to_owned();
+        let stun = self.stun.clone();
+        if !modern && assist.is_none() { return Ok(Event::Connected { session, stun }); }
+        let turn = self.turn.as_ref().map(|provider| provider.issue(&session, role)).transpose()?.unwrap_or_default();
+        Ok(match assist {
+            Some(password) => Event::AssistSession { session, stun, turn, password: password.into() },
+            None => Event::Session { session, stun, turn },
+        })
     }
     fn presence(&self, version:u32,devices:&[String])->Result<Vec<String>> {
         ensure!(version==1 && !devices.is_empty() && devices.len()<=128,"invalid_probe");
@@ -144,8 +194,21 @@ impl State {
         let rooms=self.rooms.lock().unwrap();
         Ok(devices.iter().filter(|id|rooms.hosts.get(*id).is_some_and(|host|!host.tx.is_closed())).cloned().collect())
     }
+    #[cfg(test)]
     fn register(&self, request: Request, tx: Sender) -> Result<Membership> {
+        self.register_as(request, tx, None)
+    }
+    fn register_as(&self, request: Request, tx: Sender, account: Option<&account::Binding>) -> Result<Membership> {
+        let (request, password) = match request {
+            Request::JoinAssist {version, device, password} => {
+                ensure!(account.is_some() && version == 2, "assistance_denied");
+                (Request::Join {version, device}, Some(password))
+            }
+            request => (request, None),
+        };
         let mut rooms = self.rooms.lock().unwrap();
+        // Serialize registered grants with the active-route reconciliation after a policy write.
+        if let Some(binding) = account { binding.authorize_registration(&request, password.is_some())?; }
         match request {
             Request::Host { version, device } => {
                 validate_identity(version, &device, 3)?;
@@ -162,25 +225,45 @@ impl State {
                         multiplexed: version>=2,
                         version,
                         name: device.clone(),
+                        account: account.cloned(),
+                        assist: account.map(|_| account::Assist::new()),
                     },
                 );
                 Ok(Membership::Host { device, id })
             }
             Request::Join { version, device } => {
                 validate_identity(version, &device, 2)?;
-                let host = rooms.hosts.get_mut(&device).context("device_offline")?;
+                let unavailable = if password.is_some() {"assistance_denied"} else {"device_offline"};
+                let host = rooms.hosts.get_mut(&device).context(unavailable)?;
+                if let Some(binding) = &host.account { binding.verify().map_err(|_| anyhow::anyhow!(unavailable))?; }
+                if let Some(pass) = &password {
+                    let assist = host.assist.as_ref().context("assistance_denied")?;
+                    assist.verify(pass)?;
+                }
                 // v1 hosts opt into a single route; v2's session IDs allow
                 // independent viewers without a fixed per-host count limit.
                 ensure!(host.multiplexed || host.viewers.is_empty(), "device_busy");
                 let id = uuid::Uuid::new_v4();
                 let session = uuid::Uuid::new_v4().to_string();
                 let modern=host.version>=3 && version>=2;
-                host.tx.try_send(self.connected(&session,modern,"host")?)?;
-                tx.try_send(self.connected(&session,modern,"viewer")?)?;
+                // Reserve both event slots before issuing a grant or consuming its code.
+                let host_slot = host.tx.try_reserve()?;
+                let viewer_slot = tx.try_reserve()?;
+                let lease = match self.turn.as_deref() {
+                    Some(RelayProvider::Managed(relay)) => Some(RelayLease { relay:relay.clone(), session:session.clone() }),
+                    _ => None,
+                };
+                let to_host = self.connected(&session, modern, "host", password.as_deref())?;
+                let to_viewer = self.connected(&session, modern, "viewer", password.as_deref())?;
+                if password.is_some() { host.assist.as_mut().unwrap().claim(&session); }
+                host_slot.send(to_host);
+                viewer_slot.send(to_viewer);
                 host.viewers.insert(session.clone(), Viewer {
                     id,
                     session: session.clone(),
                     tx,
+                    _lease: lease,
+                    account: account.cloned(),
                 });
                 Ok(Membership::Viewer {
                     device,
@@ -230,14 +313,12 @@ impl State {
                 &host.tx
             }
         };
-        let leaving = body.is_none();
-        target.try_send(match body {
-            Some(body) => Event::Signal { session: session.clone(), body },
-            None => Event::Ended { session: session.clone() },
-        })?;
-        if leaving {
+        if let Some(body) = body {
+            target.try_send(Event::Signal {session, body})?;
+        } else {
+            notify_ended(target, session.clone());
             let device = match member { Membership::Host{device,..}|Membership::Viewer{device,..}=>device };
-            if let Some(host)=rooms.hosts.get_mut(device) { host.viewers.remove(&session); }
+            if let Some(host) = rooms.hosts.get_mut(device) { host.remove_session(&session); }
         }
         Ok(())
     }
@@ -248,7 +329,7 @@ impl State {
                 if rooms.hosts.get(device).is_some_and(|h| h.id == *id) {
                     if let Some(host) = rooms.hosts.remove(device) {
                         for viewer in host.viewers.into_values() {
-                            let _ = viewer.tx.try_send(Event::Ended { session: viewer.session });
+                            notify_ended(&viewer.tx, viewer.session);
                         }
                     }
                 }
@@ -261,13 +342,19 @@ impl State {
                 if let Some(host) = rooms.hosts.get_mut(device).filter(|h| {
                     h.viewers.get(session).is_some_and(|v| v.id == *id)
                 }) {
-                    host.viewers.remove(session);
-                    let _ = host.tx.try_send(Event::Ended {
-                        session: session.clone(),
-                    });
+                    host.remove_session(session);
+                    notify_ended(&host.tx, session.clone());
                 }
             }
         }
+    }
+}
+// Revocation and disconnect must reach the peer even when negotiation has filled
+// its outgoing queue. Admission already bounds how many sessions can be retired.
+fn notify_ended(target: &Sender, session: String) {
+    if let Err(mpsc::error::TrySendError::Full(event)) = target.try_send(Event::Ended { session }) {
+        let target = target.clone();
+        tokio::spawn(async move { let _ = target.send(event).await; });
     }
 }
 fn validate_identity(version: u32, device: &str, maximum: u32) -> Result<()> {
@@ -312,13 +399,57 @@ pub(crate) fn read_token(path: &std::path::Path) -> Result<String> {
     Ok(text.to_owned())
 }
 
-pub async fn serve(config: Config, mut stop: watch::Receiver<bool>) -> Result<()> {
-    crate::install_crypto_provider();
-    let stun = crate::direct_ice::InternetIce::new(config.stun)?
-        .urls()
-        .to_vec();
-    let turn=config.turn.map(Credentials::load).transpose()?.map(Arc::new);
+pub struct ListenerConfig {
+    pub bind: SocketAddr,
+    pub certificate: PathBuf,
+    pub private_key: PathBuf,
+    pub stun: Vec<String>,
+}
+
+enum Access {
+    Groups(Arc<groups::Access>, PathBuf),
+    Accounts(Arc<account::Service>),
+}
+
+enum Endpoint {
+    Group(uuid::Uuid),
+    Device(account::Binding),
+    Control(Option<account::Binding>),
+}
+
+pub async fn serve(config: Config, stop: watch::Receiver<bool>) -> Result<()> {
     let access = Arc::new(groups::Access::new(groups::Groups::load(&config.groups_file)?)?);
+    let turn = config.turn.map(Credentials::load).transpose()?.map(|rest| Arc::new(RelayProvider::External(rest)));
+    let listener = ListenerConfig {
+        bind: config.bind, certificate: config.certificate, private_key: config.private_key, stun: config.stun,
+    };
+    serve_listener(listener, Access::Groups(access, config.groups_file), turn, stop).await
+}
+
+pub async fn serve_accounts(
+    mut config: ListenerConfig, accounts_file: PathBuf, relay_config: Option<relay::Config>, stop: watch::Receiver<bool>,
+) -> Result<()> {
+    let service = account::Service::new(accounts_file)?;
+    let relay = match relay_config {
+        Some(relay_config) => {
+            let public_ip = relay_config.public_ip;
+            let relay = relay::Relay::start(relay_config).await?;
+            let url = format!("stun:{public_ip}:{}", relay.local_addr().port());
+            if !config.stun.contains(&url) { config.stun.push(url); }
+            Some(relay)
+        }
+        None => None,
+    };
+    let turn = relay.as_ref().map(|relay| Arc::new(RelayProvider::Managed(relay.clone())));
+    let result = serve_listener(config, Access::Accounts(Arc::new(service)), turn, stop).await;
+    if let Some(relay) = relay { let closed = relay.close().await; result.and(closed) } else { result }
+}
+
+async fn serve_listener(
+    config: ListenerConfig, access: Access, turn: Option<Arc<RelayProvider>>, mut stop: watch::Receiver<bool>,
+) -> Result<()> {
+    crate::install_crypto_provider();
+    let stun = crate::direct_ice::InternetIce::new(config.stun)?.urls().to_vec();
     let chain = CertificateDer::pem_file_iter(&config.certificate)?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let key = PrivateKeyDer::from_pem_file(&config.private_key)?;
@@ -335,12 +466,15 @@ pub async fn serve(config: Config, mut stop: watch::Receiver<bool>) -> Result<()
     });
     let slots = Arc::new(Semaphore::new(256));
     let mut tasks = tokio::task::JoinSet::new();
-    tasks.spawn(access.clone().reload(config.groups_file, stop.clone()));
+    if let Access::Groups(groups, path) = &access {
+        tasks.spawn(groups.clone().reload(path.clone(), stop.clone()));
+    }
+    let access = Arc::new(access);
     loop {
         tokio::select! {
             _=stop.changed()=>if *stop.borrow()||stop.has_changed().is_err(){break;},
             accepted=listener.accept()=>{
-                let (tcp,_)=accepted?;
+                let (tcp,peer)=accepted?;
                 let Ok(permit)=slots.clone().try_acquire_owned() else {continue};
                 let acceptor=acceptor.clone();let access=access.clone();let states=states.clone();
                 tasks.spawn(async move {
@@ -348,14 +482,23 @@ pub async fn serve(config: Config, mut stop: watch::Receiver<bool>) -> Result<()
                     let result=async {
                         tcp.set_nodelay(true)?;
                         let tls=timeout(Duration::from_secs(10),acceptor.accept(tcp)).await??;
-                        let mut group = None;
+                        let mut endpoint = None;
                         let ws=timeout(Duration::from_secs(10),accept_hdr_async_with_config(tls, |req:&HttpRequest,response:Response| {
-                            group = access.authenticate(req);
-                            if group.is_some() {Ok(response)} else {Err(tokio_tungstenite::tungstenite::http::Response::builder()
+                            endpoint = match &*access {
+                                Access::Groups(groups, _) => groups.authenticate(req).map(Endpoint::Group),
+                                Access::Accounts(service) => service.endpoint(req),
+                            };
+                            if endpoint.is_some() {Ok(response)} else {Err(tokio_tungstenite::tungstenite::http::Response::builder()
                                 .status(401).body(Some("unauthorized".into())).unwrap())}
                         },Some(ws_config()))).await??;
-                        let state = states.state(group.context("missing authenticated private group")?);
-                        handle(ws,state).await
+                        match endpoint.context("missing authenticated endpoint")? {
+                            Endpoint::Group(group) => handle(ws, states.state(group), None).await,
+                            Endpoint::Device(binding) => handle(ws, states.state(uuid::Uuid::nil()), Some(binding)).await,
+                            Endpoint::Control(binding) => {
+                                let Access::Accounts(service) = &*access else { anyhow::bail!("account endpoint disabled") };
+                                service.control(ws, states.state(uuid::Uuid::nil()), peer.ip(), binding).await
+                            }
+                        }
                     }.await;
                     if result.is_err(){tracing::debug!("signaling connection ended");}
                 });
@@ -371,6 +514,7 @@ pub async fn serve(config: Config, mut stop: watch::Receiver<bool>) -> Result<()
 async fn handle<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     mut ws: tokio_tungstenite::WebSocketStream<S>,
     state: State,
+    account: Option<account::Binding>,
 ) -> Result<()> {
     let first = timeout(Duration::from_secs(10), ws.next())
         .await?
@@ -380,23 +524,26 @@ async fn handle<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     // Authenticated metadata only: a probe never joins a room, consumes a host
     // session or wakes its desktop/capture/pairing paths.
     if let Request::Probe{version,devices}=&request {
-        let online=state.presence(*version,devices)?;
+        let mut online=state.presence(*version,devices)?;
+        if let Some(binding) = &account { let allowed = binding.targets()?; online.retain(|id| allowed.contains(id)); }
         ws.send(Message::Text(serde_json::to_string(&Event::Presence{online})?.into())).await?;
         let _=ws.close(None).await;
         return Ok(());
     }
     if let Request::Directory{version}=request {
-        let devices=state.directory(version)?;
+        let mut devices=state.directory(version)?;
+        if let Some(binding) = &account { let allowed = binding.targets()?; devices.retain(|item| allowed.contains(&item.device)); }
         ws.send(Message::Text(serde_json::to_string(&Event::Directory{devices})?.into())).await?;
         let _=ws.close(None).await;return Ok(());
     }
     let (tx, mut rx) = mpsc::channel(16);
-    let member = match state.register(request, tx) {
+    let assisted = matches!(request, Request::JoinAssist { .. });
+    let member = match state.register_as(request, tx, account.as_ref()) {
         Ok(member) => member,
         Err(error) => {
             ws.send(Message::Text(
                 serde_json::to_string(&Event::Error {
-                    code: error.to_string(),
+                    code: if account.is_some() { account::public_error(&error) } else { error.to_string() },
                 })?
                 .into(),
             ))
@@ -405,17 +552,25 @@ async fn handle<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         }
     };
     let guard = MemberGuard { state, member };
+    let mut recheck = interval(Duration::from_secs(1));
     let mut heartbeat = interval(Duration::from_secs(10));
     let mut seen = tokio::time::Instant::now();
     let mut signals = 0usize;
     let mut signal_window = tokio::time::Instant::now();
     loop {
         tokio::select! {
+            _=recheck.tick(), if account.is_some()=>{
+                ensure!(guard.state.contains_member(&guard.member), "retired account route");
+                account.as_ref().unwrap().check_member(&guard.member, assisted)?;
+            },
             _=heartbeat.tick()=>{
                 ensure!(seen.elapsed()<Duration::from_secs(35),"signaling heartbeat timed out");
-                ws.send(Message::Ping(Vec::new())).await?;
+                timeout(Duration::from_secs(5), ws.send(Message::Ping(Vec::new()))).await??;
             },
-            Some(event)=rx.recv()=>{ws.send(Message::Text(serde_json::to_string(&event)?.into())).await?;},
+            Some(event)=rx.recv()=>{
+                if let Some(binding) = &account { binding.check_member(&guard.member, assisted)?; }
+                timeout(Duration::from_secs(5), ws.send(Message::Text(serde_json::to_string(&event)?))).await??;
+            },
             message=ws.next()=>{
                 let message=message.context("signaling disconnected")??;seen=tokio::time::Instant::now();
                 match message {
@@ -424,6 +579,7 @@ async fn handle<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                         signals+=1;ensure!(signals<=32,"signaling negotiation limit exceeded");
                         let request=serde_json::from_str::<Request>(&text).map_err(|_|anyhow::anyhow!("invalid signal"))?;
                         let leave=matches!(request,Request::Leave{..});
+                        if let Some(binding) = &account { binding.check_member(&guard.member, assisted)?; }
                         guard.state.route(&guard.member,request)?;
                         if leave && matches!(guard.member,Membership::Viewer{..}) {break;}
                     },
@@ -681,3 +837,6 @@ mod tests {
         assert!(state.rooms.lock().unwrap().hosts.is_empty());
     }
 }
+
+#[cfg(test)]
+mod account_tests;

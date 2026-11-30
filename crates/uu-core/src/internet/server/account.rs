@@ -1,0 +1,469 @@
+//! Authenticated account control and device-bound signaling on the TLS listener.
+use super::{Endpoint, HttpRequest, Membership, Request, State};
+use crate::{
+    device_trust::PublicDevice,
+    internet::accounts::{AccessSnapshot, Action, Principal, Store, View},
+};
+use anyhow::{ensure, Context, Result};
+use futures_util::{SinkExt, StreamExt};
+use rand::{distributions::Alphanumeric, rngs::OsRng, Rng, RngCore};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    net::IpAddr,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use subtle::ConstantTimeEq;
+use tokio::{sync::Semaphore, time::timeout};
+use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
+use zeroize::Zeroizing;
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ControlRequest {
+    Enroll {
+        email: String,
+        password: String,
+        card: PublicDevice,
+        proof: String,
+        bearer: String,
+    },
+    Claim {
+        email: String,
+        card: PublicDevice,
+        proof: String,
+        bearer: String,
+    },
+    Manage {
+        email: String,
+        password: String,
+        action: Action,
+    },
+    AssistStatus,
+    AssistRotate,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ControlEvent {
+    Challenge {
+        nonce: String,
+    },
+    Enrolled {
+        token: String,
+    },
+    Managed {
+        view: View,
+    },
+    Assist {
+        device: String,
+        password: Option<String>,
+        busy: bool,
+    },
+    Error {
+        code: String,
+    },
+}
+
+/// The socket's random nonce binds enrollment and token replacement to this exchange.
+pub fn enrollment_proof_message(
+    nonce: &str,
+    email: &str,
+    card: &PublicDevice,
+    bearer: &str,
+) -> Vec<u8> {
+    format!(
+        "eclipse-account-enroll-v1\n{nonce}\n{}\n{}\n{bearer}",
+        email.trim().to_ascii_lowercase(),
+        card.id()
+    )
+    .into_bytes()
+}
+
+pub(super) struct Service {
+    store: Store,
+    attempts: Mutex<HashMap<String, (Instant, u8)>>,
+    password_workers: Arc<Semaphore>,
+}
+
+#[derive(Clone)]
+pub(super) struct Binding {
+    service: Arc<Service>,
+    token: Arc<Zeroizing<String>>,
+    device: String,
+}
+
+impl Binding {
+    fn principal(&self) -> Result<Principal> {
+        let principal = self.service.store.authenticate(&self.token)?;
+        ensure!(principal.device == self.device, "unauthorized");
+        Ok(principal)
+    }
+
+    fn current(&self, snapshot: &AccessSnapshot) -> Option<Principal> {
+        snapshot
+            .authenticate(&self.token)
+            .ok()
+            .filter(|who| who.device == self.device)
+    }
+
+    pub(super) fn verify(&self) -> Result<()> {
+        ensure!(self.principal()?.permissions.host, "hosting_denied");
+        Ok(())
+    }
+
+    pub(super) fn targets(&self) -> Result<Vec<String>> {
+        self.service.store.authorized_targets(&self.token)
+    }
+
+    pub(super) fn authorize_registration(&self, request: &Request, assisted: bool) -> Result<()> {
+        let snapshot = self.service.store.access_snapshot()?;
+        let who = self.current(&snapshot).context("unauthorized")?;
+        match request {
+            Request::Host { device, .. } => ensure!(
+                who.permissions.host && device == &who.device,
+                "hosting_denied"
+            ),
+            Request::Join { device, .. } => {
+                ensure!(
+                    who.permissions.connect && device != &who.device,
+                    "connection_denied"
+                );
+                if assisted {
+                    self.service.attempt(format!("assist:{}", who.device), 10)?;
+                } else {
+                    ensure!(snapshot.allowed(&who.device, device), "connection_denied");
+                }
+            }
+            _ => anyhow::bail!("registration_required"),
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_member(&self, member: &Membership, assisted: bool) -> Result<()> {
+        let snapshot = self.service.store.access_snapshot()?;
+        let who = self.current(&snapshot).context("unauthorized")?;
+        match member {
+            Membership::Host { device, .. } => ensure!(
+                who.permissions.host && device == &who.device,
+                "hosting_denied"
+            ),
+            Membership::Viewer { device, .. } => ensure!(
+                who.permissions.connect && (assisted || snapshot.allowed(&who.device, device)),
+                "connection_denied"
+            ),
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct Assist {
+    password: Zeroizing<String>,
+    session: Option<String>,
+}
+
+impl Assist {
+    pub(super) fn new() -> Self {
+        let password = OsRng
+            .sample_iter(Alphanumeric)
+            .take(12)
+            .map(char::from)
+            .collect::<String>();
+        Self {
+            password: password.into(),
+            session: None,
+        }
+    }
+
+    pub(super) fn verify(&self, presented: &str) -> Result<()> {
+        ensure!(
+            self.session.is_none() && self.password.as_bytes().ct_eq(presented.as_bytes()).into(),
+            "assistance_denied"
+        );
+        Ok(())
+    }
+
+    pub(super) fn claim(&mut self, session: &str) {
+        self.session = Some(session.to_owned());
+    }
+
+    pub(super) fn ended(&mut self, session: &str) {
+        if self.session.as_deref().is_none_or(|owner| owner == session) {
+            *self = Self::new();
+        }
+    }
+}
+
+impl Service {
+    pub(super) fn new(path: PathBuf) -> Result<Self> {
+        let store = Store::new(path);
+        store.validate()?;
+        Ok(Self {
+            store,
+            attempts: Mutex::default(),
+            password_workers: Arc::new(Semaphore::new(4)),
+        })
+    }
+
+    // Only failed or in-progress password operations cost a slot. A single source
+    // cannot keep a bounded worker busy with guesses while the listener is idle.
+    fn attempt(&self, key: String, limit: u8) -> Result<()> {
+        let mut entries = self.attempts.lock().unwrap();
+        entries.retain(|_, (start, _)| start.elapsed() < Duration::from_secs(60));
+        ensure!(
+            entries.len() < 4096 || entries.contains_key(&key),
+            "rate_limited"
+        );
+        let (_, count) = entries.entry(key).or_insert_with(|| (Instant::now(), 0));
+        ensure!(*count < limit, "rate_limited");
+        *count += 1;
+        Ok(())
+    }
+
+    pub(super) fn endpoint(self: &Arc<Self>, req: &HttpRequest) -> Option<Endpoint> {
+        let control = req.uri().path() == "/v1/account" && req.uri().query().is_none();
+        if !control && req.uri().path() != "/v1/signal" {
+            return None;
+        }
+        let header = req.headers().get("authorization");
+        if control && header.is_none() {
+            return Some(Endpoint::Control(None));
+        }
+        let token = header?.to_str().ok()?.strip_prefix("Bearer ")?;
+        if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let principal = self.store.authenticate(token).ok()?;
+        let binding = Binding {
+            service: self.clone(),
+            token: Arc::new(token.to_owned().into()),
+            device: principal.device,
+        };
+        if control {
+            return Some(Endpoint::Control(Some(binding)));
+        }
+        if req.uri().query()?.strip_prefix("account=")? != binding.device {
+            return None;
+        }
+        Some(Endpoint::Device(binding))
+    }
+
+    fn assist(
+        &self,
+        state: &State,
+        binding: Option<&Binding>,
+        rotate: bool,
+    ) -> Result<ControlEvent> {
+        let binding = binding.context("device_credential_required")?;
+        binding.verify()?;
+        let mut rooms = state.rooms.lock().unwrap();
+        let host = rooms
+            .hosts
+            .get_mut(&binding.device)
+            .context("device_offline")?;
+        host.account.as_ref().context("device_offline")?.verify()?;
+        let assist = host.assist.as_mut().context("device_offline")?;
+        let busy = assist.session.is_some();
+        if rotate {
+            ensure!(!busy, "assistance_busy");
+            *assist = Assist::new();
+        }
+        Ok(ControlEvent::Assist {
+            device: binding.device.clone(),
+            password: (!busy).then(|| assist.password.to_string()),
+            busy,
+        })
+    }
+
+    // The successful control response is a publication boundary: an authorization
+    // removed by this write must no longer own a route or relay allocation.
+    fn reconcile(&self, state: &State) {
+        let mut rooms = state.rooms.lock().unwrap();
+        let snapshot = self.store.access_snapshot().ok();
+        rooms.hosts.retain(|device, host| {
+            let can_host = snapshot
+                .as_ref()
+                .and_then(|s| host.account.as_ref()?.current(s))
+                .is_some_and(|p| p.permissions.host);
+            let expired: Vec<_> = host
+                .viewers
+                .iter()
+                .filter_map(|(session, viewer)| {
+                    let granted = can_host
+                        && snapshot.as_ref().is_some_and(|s| {
+                            let assisted = host
+                                .assist
+                                .as_ref()
+                                .and_then(|assist| assist.session.as_ref())
+                                == Some(session);
+                            viewer
+                                .account
+                                .as_ref()
+                                .and_then(|a| a.current(s))
+                                .is_some_and(|p| {
+                                    p.permissions.connect
+                                        && (assisted || s.allowed(&p.device, device))
+                                })
+                        });
+                    (!granted).then(|| session.clone())
+                })
+                .collect();
+            for session in expired {
+                if let Some(viewer) = host.remove_session(&session) {
+                    super::notify_ended(&host.tx, session.clone());
+                    super::notify_ended(&viewer.tx, session);
+                }
+            }
+            can_host
+        });
+    }
+
+    async fn dispatch(
+        self: &Arc<Self>,
+        request: ControlRequest,
+        nonce: String,
+        source: IpAddr,
+        state: &State,
+        binding: Option<&Binding>,
+    ) -> Result<ControlEvent> {
+        match request {
+            ControlRequest::AssistStatus => return self.assist(state, binding, false),
+            ControlRequest::AssistRotate => return self.assist(state, binding, true),
+            _ => {}
+        }
+        let changes_policy = !matches!(
+            &request,
+            ControlRequest::Manage {
+                action: Action::List,
+                ..
+            }
+        );
+        let key = format!("login:{source}");
+        self.attempt(key.clone(), 30)?;
+        let permit = self
+            .password_workers
+            .clone()
+            .try_acquire_owned()
+            .context("account_server_busy")?;
+        let service = self.clone();
+        let state = state.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let result = match request {
+                ControlRequest::Manage {
+                    email,
+                    password,
+                    action,
+                } => service
+                    .store
+                    .manage(&email, &password, action)
+                    .map(|view| ControlEvent::Managed { view }),
+                ControlRequest::Enroll {
+                    email,
+                    password,
+                    card,
+                    proof,
+                    bearer,
+                } => {
+                    verify_enrollment(&nonce, &email, &card, &proof, &bearer)?;
+                    service
+                        .store
+                        .enroll(&email, &password, &card.id(), &card.name, &bearer)
+                        .map(|token| ControlEvent::Enrolled { token })
+                }
+                ControlRequest::Claim {
+                    email,
+                    card,
+                    proof,
+                    bearer,
+                } => {
+                    verify_enrollment(&nonce, &email, &card, &proof, &bearer)?;
+                    service
+                        .store
+                        .claim(&email, &card.id(), &card.name, &bearer)
+                        .map(|token| ControlEvent::Enrolled { token })
+                }
+                _ => unreachable!(),
+            };
+            // A requester may close the socket while a durable update is running.
+            // Reconcile here so cancelling its response cannot skip the revocation.
+            if result.is_ok() && changes_policy {
+                service.reconcile(&state);
+            }
+            result
+        })
+        .await?;
+        if result.is_ok() {
+            if let Some((_, count)) = self.attempts.lock().unwrap().get_mut(&key) {
+                *count = count.saturating_sub(1);
+            }
+        }
+        result
+    }
+
+    pub(super) async fn control<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+        self: &Arc<Self>,
+        mut ws: WebSocketStream<S>,
+        state: State,
+        source: IpAddr,
+        binding: Option<Binding>,
+    ) -> Result<()> {
+        let mut random = [0; 32];
+        OsRng.fill_bytes(&mut random);
+        let nonce = hex::encode(random);
+        let reply = async {
+            ws.send(Message::Text(serde_json::to_string(
+                &ControlEvent::Challenge {
+                    nonce: nonce.clone(),
+                },
+            )?))
+            .await?;
+            let message = ws.next().await.context("closed before account request")??;
+            let text = message.to_text()?;
+            ensure!(text.len() <= 16 * 1024, "account_request_too_large");
+            let request = serde_json::from_str(text)
+                .map_err(|_| anyhow::anyhow!("invalid_account_request"))?;
+            let event = self
+                .dispatch(request, nonce, source, &state, binding.as_ref())
+                .await
+                .unwrap_or_else(|e| ControlEvent::Error {
+                    code: public_error(&e),
+                });
+            ws.send(Message::Text(serde_json::to_string(&event)?))
+                .await?;
+            ws.close(None).await?;
+            Ok::<(), anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(15), reply).await?
+    }
+}
+
+pub(super) fn public_error(error: &anyhow::Error) -> String {
+    // The store supplies fixed validation codes. Never echo paths or input from lower-level I/O errors.
+    let text = error.to_string();
+    if text.len() <= 80 && text.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
+        text
+    } else {
+        "account_request_denied".into()
+    }
+}
+
+fn verify_enrollment(
+    nonce: &str,
+    email: &str,
+    card: &PublicDevice,
+    proof: &str,
+    bearer: &str,
+) -> Result<()> {
+    ensure!(
+        bearer.len() == 64
+            && bearer
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "invalid_bearer"
+    );
+    card.verify(&enrollment_proof_message(nonce, email, card, bearer), proof)
+        .map_err(|_| anyhow::anyhow!("invalid_enrollment_proof"))
+}
