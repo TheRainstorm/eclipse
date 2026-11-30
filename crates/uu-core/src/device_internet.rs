@@ -247,7 +247,10 @@ impl Listener {
         let settings = match entrance {
             Entrance::Internet(settings) => settings,
             Entrance::Community(nodes) => return Ok(Self::Community(internet::community::Listener::online(nodes, access.store.clone()).await?)),
-            Entrance::CommunityMesh(seeds) => return Ok(Self::Community(internet::community::Listener::online_mesh(seeds, access.store.clone()).await?)),
+            Entrance::CommunityMesh(manual) => {
+                let seeds = internet::community::configured_seeds(config, manual)?;
+                return Ok(Self::Community(internet::community::Listener::online_mesh(&seeds, access.store.clone()).await?));
+            }
         };
         match &settings.provider {
             Provider::Plugin(id)=>Ok(Self::Plugin(crate::plugins::registry().get(id)?.listen(config,settings.development_relay).await?)),

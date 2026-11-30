@@ -116,7 +116,7 @@ fn prepare_inner(
         persistent || book.sharing.ip_enabled
             || !providers.is_empty()
             || !book.sharing.community_nodes.is_empty()
-            || !book.sharing.community_mesh.is_empty()
+            || book.sharing.mesh_enabled()
             || book.services.iter().any(|s| s.host_enabled),
         "{}", uu_i18n::format!("请先在连接服务中启用至少一个入口"));
     let owner = HostOwner::claim(&config.at("device-trust"))?;
@@ -201,7 +201,7 @@ fn prepare_inner(
         });
         Some(status)
     };
-    let community_mesh = if book.sharing.community_mesh.is_empty() {
+    let community_mesh = if !book.sharing.mesh_enabled() {
         None
     } else {
         let (status, state) = watch::channel(EndpointStatus::Starting);

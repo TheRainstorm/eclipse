@@ -5,6 +5,7 @@ use super::{
 };
 use crate::{device_trust::TrustStore, internet::Connection};
 use anyhow::{anyhow, bail, ensure, Context, Result};
+mod routes;
 use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
@@ -67,17 +68,6 @@ impl Target {
     }
 }
 
-// The most preferred three nodes for an inbox agree across independent
-// network views once peer exchange has exposed the same live endpoints.
-fn prioritize(points: &mut [mesh::Point], inbox: &[u8]) {
-    points.sort_by_cached_key(|point| {
-        let mut hash = Sha256::new();
-        hash.update(inbox);
-        hash.update(point.id().as_bytes());
-        hash.finalize()
-    });
-}
-
 pub(crate) async fn join(
     contact: &Contact,
     directory: &Path,
@@ -87,69 +77,188 @@ pub(crate) async fn join(
     if !contact.is_mesh() {
         return call(contact, contact.nodes.iter().cloned().map(Target::Legacy)).await;
     }
-    let initial = contact
-        .mesh
-        .iter()
-        .chain(seeds)
-        .cloned()
-        .chain(mesh::remembered(directory))
-        .collect();
-    let mut points = mesh::refresh(initial, Some(directory)).await;
+    let target = mesh::rendezvous_target(&unhex(&contact.inbox)?, &unhex(&contact.encryption_key)?);
+    // The hint list in a v2 contact can change without re-signing the device.
+    // Only locally authorized address scopes may supplement public entry points.
+    let initial = mesh::merge(
+        seeds.iter().cloned().chain(
+            contact
+                .mesh
+                .iter()
+                .filter(|point| mesh::admissible_hint(seeds, point))
+                .cloned(),
+        ),
+        24,
+    );
+    let mut previous = routes::last(directory, &target, seeds);
+    if let Some(point) = previous.as_ref() {
+        if let Ok(Ok(connection)) = timeout(
+            Duration::from_millis(1400),
+            call_one(contact, &Target::Mesh(point.clone())),
+        )
+        .await
+        {
+            return Ok(connection);
+        }
+    }
+    let points = mesh::find_nodes(initial.clone(), Some(directory), target).await;
     ensure!(
         !points.is_empty(),
         "{}",
         uu_i18n::text("没有可用的社区节点，请导入一个当前在线的节点码")
     );
-    prioritize(&mut points, contact.inbox.as_bytes());
-    timeout(
-        3 * CALL_TIMEOUT,
-        call(contact, points.into_iter().map(Target::Mesh)),
-    )
-    .await
-    .context(uu_i18n::text("等待社区节点响应超时"))?
+    // Only one Ring at a time, even if the DHT returned several replicas.
+    let attempt = async {
+        let mut last = anyhow!(uu_i18n::text("社区节点未能联系到被控设备"));
+        // A previous shortcut may have failed during a lease handover; give
+        // the freshly verified candidate a final chance after the alternatives.
+        let mut ranked = points;
+        if let Some(pos) = previous
+            .take()
+            .and_then(|p| ranked.iter().position(|n| *n == p))
+        {
+            let p = ranked.remove(pos);
+            ranked.push(p);
+        }
+        let mut tried = std::collections::HashSet::new();
+        for pass in 0..2 {
+            if pass == 1 {
+                // RC1 hosts elected their lease holders using an inbox hash, not
+                // XOR. An older host can therefore be outside the DHT shortlist.
+                ranked = mesh::refresh(initial.clone(), Some(directory)).await;
+                ranked.sort_by_cached_key(|p| {
+                    Sha256::new()
+                        .chain_update(contact.inbox.as_bytes())
+                        .chain_update(p.id().as_bytes())
+                        .finalize()
+                });
+            }
+            for point in ranked.drain(..) {
+                if !tried.insert((point.id().to_owned(), point.address)) {
+                    continue;
+                }
+                match timeout(
+                    CALL_TIMEOUT,
+                    call_one(contact, &Target::Mesh(point.clone())),
+                )
+                .await
+                {
+                    Ok(Ok(connection)) => {
+                        let dir = directory.to_owned();
+                        if let Err(error) = tokio::task::spawn_blocking(move || {
+                            routes::remember(&dir, target, point)
+                        })
+                        .await
+                        .map_err(anyhow::Error::from)
+                        .and_then(|r| r)
+                        {
+                            tracing::debug!(%error,"could not cache community rendezvous");
+                        }
+                        return Ok(connection);
+                    }
+                    Ok(Err(error)) => last = error,
+                    Err(_) => last = anyhow!(uu_i18n::text("等待社区节点响应超时")),
+                }
+            }
+        }
+        Err(last)
+    };
+    timeout(3 * CALL_TIMEOUT, attempt)
+        .await
+        .context(uu_i18n::text("等待社区节点响应超时"))?
 }
 
-async fn call(contact: &Contact, targets: impl IntoIterator<Item = Target>) -> Result<Connection> {
+async fn call_one(contact: &Contact, node: &Target) -> Result<Connection> {
     let host = PublicKey::from(unhex::<32>(&contact.encryption_key)?);
+    let mut socket = node
+        .open(&signal::Request::Call {
+            inbox: contact.inbox.clone(),
+        })
+        .await?;
+    match signal::read_control(&mut *socket, signal::MAX_CONTROL).await? {
+        signal::Reply::Ready { ticket } => Ok(Connection {
+            transport: Box::new(signal::Link::viewer(socket, unhex(&ticket)?, host)?),
+            session: ticket,
+            ice: node.ice()?,
+        }),
+        signal::Reply::Offline => bail!("{}", uu_i18n::text("社区节点未能联系到被控设备")),
+        signal::Reply::Busy => bail!("{}", uu_i18n::text("社区节点繁忙，请稍后重试")),
+    }
+}
+async fn call(contact: &Contact, targets: impl IntoIterator<Item = Target>) -> Result<Connection> {
     let mut last = anyhow!("社区直连节点不可用");
     for node in targets {
-        let result = timeout(CALL_TIMEOUT, async {
-            let mut socket = node
-                .open(&signal::Request::Call {
-                    inbox: contact.inbox.clone(),
-                })
-                .await?;
-            match signal::read_control(&mut *socket, signal::MAX_CONTROL).await? {
-                signal::Reply::Ready { ticket } => {
-                    let transport = signal::Link::viewer(socket, unhex(&ticket)?, host)?;
-                    Ok(Connection {
-                        transport: Box::new(transport),
-                        session: ticket,
-                        ice: node.ice()?,
-                    })
-                }
-                signal::Reply::Offline => bail!("{}", uu_i18n::text("社区节点未能联系到被控设备")),
-                signal::Reply::Busy => bail!("{}", uu_i18n::text("社区节点繁忙，请稍后重试")),
-            }
-        })
-        .await;
-        last = match result {
+        match timeout(CALL_TIMEOUT, call_one(contact, &node)).await {
             Ok(Ok(connection)) => return Ok(connection),
-            Ok(Err(error)) => error,
-            Err(_) => anyhow!(uu_i18n::text("等待社区节点响应超时")),
-        };
+            Ok(Err(error)) => last = error,
+            Err(_) => last = anyhow!(uu_i18n::text("等待社区节点响应超时")),
+        }
     }
     Err(last)
 }
 
+/// Prioritize the newly elected nodes. Fill spare slots with healthy existing
+/// leases when a partial lookup times out, keeping each survivor in its slot.
+fn reconcile_slots<T: Clone + PartialEq>(
+    slots: &mut [Option<T>],
+    mut desired: Vec<T>,
+    healthy: &[bool],
+) -> bool {
+    for (slot, ready) in slots.iter().zip(healthy) {
+        if desired.len() == slots.len() {
+            break;
+        }
+        if let Some(peer) = slot.as_ref().filter(|p| *ready && !desired.contains(p)) {
+            desired.push(peer.clone());
+        }
+    }
+    let mut changed = false;
+    for slot in slots.iter_mut() {
+        if slot.as_ref().is_some_and(|p| !desired.contains(p)) {
+            *slot = None;
+            changed = true;
+        }
+    }
+    for peer in desired {
+        if !slots.contains(&Some(peer.clone())) {
+            if let Some(slot) = slots.iter_mut().find(|p| p.is_none()) {
+                *slot = Some(peer);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+#[cfg(test)]
+mod election_tests {
+    use super::reconcile_slots;
+    #[test]
+    fn partial_lookup_admits_new_winner_without_disturbing_all_live_leases() {
+        let mut slots = [Some(1), Some(2), Some(3)];
+        assert!(reconcile_slots(&mut slots, vec![4], &[true, true, true]));
+        assert_eq!(slots, [Some(1), Some(2), Some(4)]);
+        assert!(!reconcile_slots(&mut slots, vec![], &[true, true, true]));
+        assert!(reconcile_slots(
+            &mut slots,
+            vec![5, 2, 4],
+            &[false, true, true]
+        ));
+        assert_eq!(slots, [Some(5), Some(2), Some(4)]);
+    }
+}
 struct Availability {
     online: Mutex<Vec<bool>>,
     state: watch::Sender<bool>,
+    lost: tokio::sync::Notify,
 }
 
 impl Availability {
     fn set(&self, index: usize, ready: bool) {
         let mut nodes = self.online.lock().unwrap();
+        if nodes[index] && !ready {
+            self.lost.notify_one();
+        }
         nodes[index] = ready;
         let any = nodes.iter().any(|&ready| ready);
         self.state.send_if_modified(|state| {
@@ -179,6 +288,7 @@ impl Listener {
         let available = Arc::new(Availability {
             online: Mutex::new(vec![false; nodes.len()]),
             state,
+            lost: Default::default(),
         });
         let pending = Arc::new(Semaphore::new(PENDING));
         let mut workers = JoinSet::new();
@@ -216,8 +326,15 @@ impl Listener {
     }
 
     pub(crate) async fn online_mesh(seeds: &[mesh::Point], store: TrustStore) -> Result<Self> {
-        mesh::validate_points(seeds)?;
-        ensure!(!seeds.is_empty(), "请先配置社区网络入口");
+        // Manual nodes and YAML bootstrap are each bounded independently.
+        ensure!(seeds.len() <= MAX_NODES * 2, "社区网络入口过多");
+        for point in seeds {
+            point.validate()?;
+        }
+        ensure!(
+            !seeds.is_empty() || !mesh::scoped_cache(store.directory(), seeds).is_empty(),
+            "请先配置社区网络入口"
+        );
         let directory = store.directory().to_owned();
         let identity =
             Arc::new(tokio::task::spawn_blocking(move || Identity::open(&store)).await??);
@@ -226,6 +343,7 @@ impl Listener {
         let available = Arc::new(Availability {
             online: Mutex::new(vec![false; MAX_NODES]),
             state,
+            lost: Default::default(),
         });
         let (chosen, slots) = watch::channel(vec![None::<mesh::Point>; MAX_NODES]);
         let pending = Arc::new(Semaphore::new(PENDING));
@@ -253,38 +371,15 @@ impl Listener {
             });
         }
         let seeds = seeds.to_vec();
-        let inbox = hex::encode(identity.inbox);
+        let target =
+            mesh::rendezvous_target(&identity.inbox, PublicKey::from(&*identity.seal).as_bytes());
         let mut health = ready.clone();
         workers.spawn(async move {
             loop {
-                let initial = mesh::remembered(&directory)
-                    .into_iter()
-                    .chain(seeds.iter().cloned())
-                    .collect();
-                let mut points = mesh::refresh(initial, Some(&directory)).await;
-                prioritize(&mut points, inbox.as_bytes());
+                let mut points = mesh::find_nodes(seeds.clone(), Some(&directory), target).await;
                 points.truncate(MAX_NODES);
-                // Do not replace another healthy slot when a single peer joins/leaves.
-                chosen.send_if_modified(|current| {
-                    let mut next = current.clone();
-                    for slot in &mut next {
-                        if slot.as_ref().is_some_and(|p| !points.contains(p)) {
-                            *slot = None;
-                        }
-                    }
-                    for point in points {
-                        if !next.iter().any(|slot| slot.as_ref() == Some(&point)) {
-                            if let Some(slot) = next.iter_mut().find(|slot| slot.is_none()) {
-                                *slot = Some(point);
-                            }
-                        }
-                    }
-                    if *current == next {
-                        return false;
-                    }
-                    *current = next;
-                    true
-                });
+                let healthy = available.online.lock().unwrap().clone();
+                chosen.send_if_modified(|current| reconcile_slots(current, points, &healthy));
                 let jitter = u64::from(u16::from_be_bytes(super::random())) % 3;
                 // Converge rapidly at startup and while offline. Avoid idle QUIC sessions.
                 if *health.borrow() {
@@ -294,6 +389,7 @@ impl Listener {
                     tokio::select! {
                         _ = tokio::time::sleep(Duration::from_secs(period + spread)) => {},
                         _ = health.wait_for(|ready| !*ready) => {},
+                        _ = available.lost.notified() => {},
                     }
                 } else {
                     tokio::time::sleep(Duration::from_secs(4 + jitter)).await;

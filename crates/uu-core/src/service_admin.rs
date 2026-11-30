@@ -29,6 +29,7 @@ pub enum Request {
     Endpoints,
     CommunityContact,
     CommunityMeshContact,
+    CommunityBootstrap { points: Vec<crate::internet::community::mesh::Point> },
     ConnectionHistory { revision: Option<u64> },
     ConfigurationSwitch { token: String, release: bool },
     Approve {

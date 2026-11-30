@@ -105,8 +105,11 @@ pub async fn view(
         Destination::Community { contact } => {
             let peer = contact.device.id();
             ensure!(expected.as_ref().is_none_or(|id| id == &peer), "社区设备码与已配对的设备身份不一致");
+            let seeds = if contact.is_mesh() {
+                crate::internet::community::configured_seeds(&config, &book.sharing.community_mesh)?
+            } else { Vec::new() };
             let connection = tokio::select! {
-                result=crate::internet::community::join(contact, store.directory(), &book.sharing.community_mesh)=>result?,
+                result=crate::internet::community::join(contact, store.directory(), &seeds)=>result?,
                 _=cancelled(&mut stop)=>return Ok(()),
             };
             let settings = Settings { expected_peer: Some(peer), profile: Some(launch.profile), ..Default::default() };

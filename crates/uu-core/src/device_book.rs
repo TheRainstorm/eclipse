@@ -68,6 +68,10 @@ pub struct Sharing {
     pub community_nodes: Vec<crate::internet::community::Node>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub community_mesh: Vec<crate::internet::community::mesh::Point>,
+    /// Older books enabled the mesh by saving a manual node. A new installation
+    /// can share using the editable bootstrap list without adding a node here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub community_mesh_enabled: Option<bool>,
     #[serde(flatten)]
     pub extensions: std::collections::BTreeMap<String,serde_json::Value>,
     pub ip_enabled: bool,
@@ -101,6 +105,7 @@ impl Default for Sharing {
             plugin_services: Vec::new(),
             community_nodes: Vec::new(),
             community_mesh: Vec::new(),
+            community_mesh_enabled: None,
             extensions: Default::default(),
             ip_enabled: true,
             ipv6_enabled: true,
@@ -110,6 +115,10 @@ impl Default for Sharing {
     }
 }
 impl Sharing {
+    pub fn mesh_enabled(&self) -> bool {
+        self.community_mesh_enabled.unwrap_or(!self.community_mesh.is_empty())
+    }
+
     pub fn audio_source(&self)->Option<native::AudioSource> {
         self.audio.then_some(if self.mute_host_audio {native::AudioSource::SystemMuted}else{native::AudioSource::System})
     }

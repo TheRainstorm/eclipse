@@ -304,6 +304,12 @@ async fn connection(
                 let restart = matches!(response, host_admin::Response::Saved { restart: true });
                 Ok((Response::Admin { response }, restart))
             }
+            Request::CommunityBootstrap { points } => {
+                let config = Paths::discover()?.runtime_config()?;
+                let yaml = uu_core::internet::community::bootstrap::to_yaml(&points)?;
+                config.write_data("community.yaml", &yaml)?;
+                Ok((Response::Applied, false))
+            }
             Request::CommunityContact | Request::CommunityMeshContact => {
                 let mesh = matches!(request, Request::CommunityMeshContact);
                 use uu_core::host_runtime::EndpointIdentity;
@@ -312,7 +318,7 @@ async fn connection(
                     endpoint.identity == identity
                         && matches!(*endpoint.state.borrow(), uu_core::device_internet::EndpointStatus::Ready)),
                     "社区节点尚未上线");
-                Ok((Response::CommunityContact { code: admin.begin_community_pairing(&access, mesh)? }, false))
+                Ok((Response::CommunityContact { code: admin.begin_community_pairing(&Paths::discover()?.runtime_config()?, &access, mesh)? }, false))
             }
             Request::ConnectionHistory { revision } => Ok((Response::ConnectionHistory {
                 snapshot: access.sessions.history.changed_since(revision),

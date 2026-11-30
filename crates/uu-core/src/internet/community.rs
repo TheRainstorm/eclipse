@@ -131,6 +131,22 @@ pub fn validate_nodes(nodes: &[Node]) -> Result<()> {
     Ok(())
 }
 
+/// Manual entry points and the profile's YAML seed this lookup. Live device
+/// registrations belong only to the recipients' elected rendezvous nodes.
+pub(crate) fn configured_seeds(config: &crate::Config, manual: &[mesh::Point]) -> Result<Vec<mesh::Point>> {
+    mesh::validate_points(manual)?;
+    let mut seeds = manual.to_vec();
+    for point in bootstrap::load(config)? {
+        if !seeds.iter().any(|old| old.id() == point.id()) { seeds.push(point); }
+    }
+    Ok(seeds)
+}
+
+pub fn community_mesh_contact(config: &crate::Config, access: &crate::shared_host::Access,
+                              sharing: &crate::device_book::Sharing) -> Result<String> {
+    ensure!(sharing.mesh_enabled(), "请先启用社区网络");
+    access.begin_mesh_pairing(&configured_seeds(config, &sharing.community_mesh)?)
+}
 /// A private contact address and a pinned device identity. Access is granted
 /// independently by the existing on-device pairing and permission checks.
 #[derive(Clone, Debug, Serialize, Deserialize)]

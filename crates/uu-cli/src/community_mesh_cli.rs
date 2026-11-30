@@ -123,6 +123,10 @@ pub async fn run(command: Command) -> Result<()> {
                 "Community node {} verified over UDP; STUN mapped address: {mapped}",
                 point.address
             );
+            match mesh::probe_routing(&point).await? {
+                Some(neighbors) => println!("DHT FIND_NODE verified; {} returned neighbors independently verified",neighbors.len()),
+                None => println!("Peer supports legacy v2 discovery only"),
+            }
             Ok(())
         }
     }
