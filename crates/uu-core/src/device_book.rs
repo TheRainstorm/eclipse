@@ -94,7 +94,7 @@ impl Default for Sharing {
             host_input: Default::default(),
             lock_after_stream: Default::default(),
             audio: true,
-            mute_host_audio: true,
+            mute_host_audio: false,
             clipboard: true,
             service_port: crate::native_discovery::SERVICE_PORT,
             discovery_port: crate::native_discovery::DISCOVERY_PORT,
@@ -1233,16 +1233,16 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
-    fn host_output_mute_defaults_on_for_older_settings_and_opt_out_survives_save() {
+    fn host_output_mute_defaults_off_and_explicit_opt_in_survives_save() {
         let mut old=serde_json::to_value(Sharing::default()).unwrap();
         old.as_object_mut().unwrap().remove("mute_host_audio");
         let mut sharing:Sharing=serde_json::from_value(old).unwrap();
-        assert!(sharing.mute_host_audio);
-        assert_eq!(sharing.native().audio,Some(native::AudioSource::SystemMuted));
-        sharing.mute_host_audio=false;
+        assert!(!sharing.mute_host_audio);
+        assert_eq!(sharing.native().audio,Some(native::AudioSource::System));
+        sharing.mute_host_audio=true;
         let restored:Sharing=serde_json::from_value(serde_json::to_value(&sharing).unwrap()).unwrap();
-        assert!(!restored.mute_host_audio);
-        assert_eq!(restored.native().audio,Some(native::AudioSource::System));
+        assert!(restored.mute_host_audio);
+        assert_eq!(restored.native().audio,Some(native::AudioSource::SystemMuted));
         sharing.audio=false;
         assert_eq!(sharing.native().audio,None);
     }

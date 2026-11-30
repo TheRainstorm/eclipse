@@ -54,6 +54,8 @@ enum Packet {
     ApplyDisplay { request:u64 },
     DisplaySelected { request:u64, accepted:bool, restart:bool },
     DisplayModeChanged,
+    PrivacyRequest { command: crate::remote_privacy::Command },
+    PrivacyState { reply: crate::remote_privacy::Reply },
     DisplayHdrSupported,
     DisplayHdrRequest { command: hdr::Command },
     DisplayHdrResponse { reply: hdr::Reply },
@@ -542,6 +544,7 @@ pub(crate) struct HostControl {
     session:Mutex<Option<crate::shared_host::SessionContext>>,
     server_managed:AtomicBool,
     admin_busy:AtomicBool,
+    privacy_busy:AtomicBool,
     displays:Mutex<Option<Arc<crate::native_displays::Host>>>,
     capture_monitor: std::sync::OnceLock<String>,
     #[cfg(windows)]
@@ -599,6 +602,23 @@ impl HostControl {
     fn desktop_status(&self) -> Option<crate::host_lock::Status> {
         let context = self.session.lock().unwrap().clone()?;
         context.access.sessions.desktop_status(Some(context.session_id.as_deref()?))
+    }
+    async fn remote_privacy(self: Arc<Self>, channel: Arc<RTCDataChannel>, command: crate::remote_privacy::Command) {
+        if self.privacy_busy.swap(true,Ordering::AcqRel) { return; }
+        struct Busy<'a>(&'a AtomicBool);
+        impl Drop for Busy<'_>{ fn drop(&mut self) { self.0.store(false,Ordering::Release); } }
+        let _busy=Busy(&self.privacy_busy);
+        let Some(context) = self.session.lock().unwrap().clone() else {return};
+        let result=tokio::task::spawn_blocking(move || {
+            let id=context.session_id.as_deref()?;
+            let gate=&context.access.sessions;
+            gate.privacy.command(id,command,||{
+                let manage=context.permissions.details().manage_server && context.access.peer_permissions(&context.peer)
+                    .ok().flatten().is_some_and(|(_,p)|p.details().manage_server);
+                gate.privacy_permission(id, &context.peer, manage)
+            })
+        }).await;
+        if let Ok(Some(reply))=result {let _=send(&channel,Packet::PrivacyState{reply}).await;}
     }
     async fn lock_desktop(self:Arc<Self>, channel:Arc<RTCDataChannel>, request:u64) {
         if self.admin_busy.swap(true,Ordering::AcqRel) {
@@ -756,7 +776,7 @@ impl HostControl {
             quality:Mutex::new(None),
             quality_state:Mutex::new(None),
             quality_error:Arc::default(),
-            session:Mutex::new(None),server_managed:AtomicBool::new(false),admin_busy:AtomicBool::new(false),
+            session:Mutex::new(None),server_managed:AtomicBool::new(false),admin_busy:AtomicBool::new(false),privacy_busy:AtomicBool::new(false),
             displays:Mutex::new(None),
             capture_monitor: Default::default(),
             #[cfg(windows)]
@@ -916,6 +936,7 @@ impl HostControl {
                 channel.on_open(Box::new(move || {
                     Box::pin(async move {
                         if let Some(channel) = open_channel.upgrade() {
+                            tokio::spawn(opened.clone().remote_privacy(channel.clone(), crate::remote_privacy::Command{id:0, operation:crate::remote_privacy::Operation::Inspect}));
                             if opened.desktop_status().is_some() {
                                 let _ = send(&channel, Packet::DesktopExitLockSupported).await;
                             }
@@ -938,6 +959,7 @@ impl HostControl {
                         };
                         if host.stopped.load(Ordering::Acquire){return;}
                         match packet {
+                            Some(Packet::PrivacyRequest{command}) if command.id!=0 => {tokio::spawn(host.clone().remote_privacy(channel.clone(),command));},
                             Some(Packet::LockDesktop{request})=>{tokio::spawn(host.clone().lock_desktop(channel.clone(),request));},
                             #[cfg(windows)]
                             Some(Packet::DisplayHdrRequest { command }) => {
@@ -1101,6 +1123,7 @@ impl HostControl {
 pub(crate) struct ViewerControl {
     desktop:mpsc::Receiver<crate::host_lock::Command>,
     hdr: mpsc::Receiver<hdr::Command>,
+    privacy: mpsc::Receiver<crate::remote_privacy::Command>,
     admin:mpsc::Receiver<crate::host_admin::Command>,
     gamepads:Option<crate::native_gamepad::Viewer>,
     media_epoch:u64,
@@ -1122,6 +1145,7 @@ impl ViewerControl {
         let admin=stats.host_admin.attach();
         let desktop=stats.desktop_lock.attach(&channel);
         let hdr = stats.remote_hdr.attach();
+        let privacy=stats.remote_privacy.attach();
         *stats.native_quality_applied.lock().unwrap()=None;
         stats.control_open.store(0,Ordering::Release);
         stats.server_managed.store(false,Ordering::Release);
@@ -1155,6 +1179,7 @@ impl ViewerControl {
             closed.host_admin.disconnect();
             closed.desktop_lock.retire();
             closed.remote_hdr.retire();
+            closed.remote_privacy.retire();
             closed.capabilities.enable(Capability::Input, false);
             closed
                 .native_input_available
@@ -1173,6 +1198,7 @@ impl ViewerControl {
                 Some(Packet::DesktopStatus{status})=>incoming.desktop_lock.status_received(status),
                 Some(Packet::DesktopExitLockSupported)=>incoming.desktop_lock.exit_lock_advertised(),
                 Some(Packet::DesktopLocked{request,error})=>incoming.desktop_lock.locked(request,error),
+                Some(Packet::PrivacyState{reply}) => incoming.remote_privacy.receive(reply),
                 Some(Packet::DisplayHdrSupported) => incoming.remote_hdr.advertise(),
                 Some(Packet::DisplayHdrResponse { reply }) => incoming.remote_hdr.receive(reply),
                 Some(Packet::SessionEndingAck)=>incoming.desktop_lock.ended(),
@@ -1254,6 +1280,7 @@ impl ViewerControl {
         Self {
             desktop,
             hdr,
+            privacy,
             admin,
             gamepads:None,
             media_epoch,
@@ -1330,6 +1357,7 @@ impl ViewerControl {
                 Some(command)=self.admin.recv()=>{
                     send(&self.channel,Packet::AdminRequest{request:command.id,command:command.request}).await?;
                 },
+                Some(command)=self.privacy.recv()=>{send(&self.channel,Packet::PrivacyRequest{command}).await?;},
                 Some(command)=self.hdr.recv()=>{
                     if let Err(error)=send(&self.channel,Packet::DisplayHdrRequest { command }).await {
                         self.stats.remote_hdr.receive(hdr::Reply { id: command.id, result: Err(error.to_string()) });
@@ -1372,6 +1400,7 @@ impl Drop for ViewerControl {
     fn drop(&mut self) {
         if self.stats.native_media_epoch.load(Ordering::Acquire)!=self.media_epoch{return;}
         self.stats.remote_hdr.retire();
+        self.stats.remote_privacy.retire();
         self.stats.capabilities.enable(Capability::Input, false);
         self.stats
             .native_input_available

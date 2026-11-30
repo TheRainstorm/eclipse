@@ -64,6 +64,7 @@ pub struct SessionGate {
     pub administration: Mutex<Option<Arc<crate::host_admin::Service>>>,
     pub history: crate::connection_history::History,
     pub(crate) desktop: crate::host_lock::State,
+    pub(crate) privacy: crate::remote_privacy::Host,
 }
 impl SessionGate {
     pub fn with_history(path: std::path::PathBuf) -> Self {
@@ -198,6 +199,12 @@ impl SessionGate {
         control.select_display(id)
     }
     pub(crate) fn configure_lock_policy(&self, policy: crate::host_lock::Policy) { self.desktop.configure(policy); }
+    pub(crate) fn privacy_permission(&self, id: &str, peer: &str, may_manage: bool) -> Option<bool> {
+        let sessions = self.active.lock().unwrap();
+        let active = sessions.get(id)?;
+        if active.peer != peer || *active.stop.borrow() { return None; }
+        Some(may_manage && active.record.connected_at.is_some() && active.control.as_ref().is_some_and(|c| c.keyboard_allowed()))
+    }
     pub(crate) fn desktop_status(&self, id: Option<&str>) -> Option<crate::host_lock::Status> {
         let active = self.active.lock().unwrap();
         let allowed = id.is_none() || id.and_then(|id|active.get(id)).and_then(|s|s.control.as_ref())
@@ -258,6 +265,8 @@ impl Drop for SessionLease { fn drop(&mut self) {
         self.gate.history.end(&mut active.record, successful);
         if sessions.is_empty() { self.gate.desktop.end(active.explicit_end, active.exit_lock, std::time::Instant::now()); }
     }
+    drop(sessions);
+    self.gate.privacy.release(&self.session);
 } }
 #[derive(Clone)]
 pub struct Access {

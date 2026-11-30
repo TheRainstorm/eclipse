@@ -208,6 +208,15 @@ async fn account_assistance_crosses_networks_decodes_then_retires_with_revocatio
     })
     .await
     .unwrap();
+    let privacy = stats
+        .remote_privacy
+        .snapshot()
+        .status
+        .expect("native session must advertise its privacy capabilities");
+    assert!(
+        !privacy.can_change && !privacy.screen_owned && !privacy.mute_owned,
+        "one-session assistance cannot change physical outputs with its keyboard permission alone"
+    );
     assert!(!path.exists());
     assert!(assist(&host_gui, false).await.unwrap().busy);
     let p = access
