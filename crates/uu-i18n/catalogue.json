@@ -2550,5 +2550,17 @@
   "至少选择一种 Wallhaven 分类和内容筛选": "Select at least one Wallhaven category and content filter.",
   "至少选择一种 Wallhaven 分类": "Select at least one Wallhaven category.",
   "至少选择 SFW 或 Sketchy": "Select SFW or Sketchy.",
-  "摄影使用 Lorem Picsum，二次元使用 Pipw；Wallhaven 使用公开搜索 API，可选择榜单、热门或最新及分类筛选；自定义 API 可填 JPEG / PNG / WebP 图片地址。首次无缓存时会加载一张，之后遵循刷新策略，失败保留已有壁纸；收藏按顺序轮换。": "Photography uses Lorem Picsum and Anime uses Pipw. Wallhaven uses its public search API and offers Toplist, Hot, or Latest plus category filters. Custom APIs may return JPEG, PNG, or WebP. An image is loaded if no cache exists; subsequent updates follow the refresh policy. Failures retain the existing image. Favorites rotate in order."
+  "摄影使用 Lorem Picsum，二次元使用 Pipw；Wallhaven 使用公开搜索 API，可选择榜单、热门或最新及分类筛选；自定义 API 可填 JPEG / PNG / WebP 图片地址。首次无缓存时会加载一张，之后遵循刷新策略，失败保留已有壁纸；收藏按顺序轮换。": "Photography uses Lorem Picsum and Anime uses Pipw. Wallhaven uses its public search API and offers Toplist, Hot, or Latest plus category filters. Custom APIs may return JPEG, PNG, or WebP. An image is loaded if no cache exists; subsequent updates follow the refresh policy. Failures retain the existing image. Favorites rotate in order.",
+  "当前连接未提供远端隐私控制": "Privacy controls are unavailable on this connection.",
+  "被控端不支持这项隐私功能": "The host does not support this privacy control.",
+  "正在等待被控端确认": "Waiting for the host to confirm.",
+  "当前会话无权启用远端隐私设置": "This session lacks permission to enable privacy controls.",
+  "其他会话已启用此功能。开启后，本次会话也会保持该状态。": "Another session is using this control. Turn it on to keep it active for this session too.",
+  "遮蔽被控端物理显示器，控制端继续显示串流画面。断开后释放本次请求。": "Blank the host’s physical screen while you view the stream. Disconnecting releases this session’s request.",
+  "静音被控端扬声器，控制端继续播放串流声音。断开后释放本次请求。": "Mute the host’s speakers while you hear the stream. Disconnecting releases this session’s request.",
+  "被控端屏幕黑屏": "Blank host screen",
+  "被控端扬声器静音": "Mute host speakers",
+  "其他会话已启用": "Active in another session",
+  "默认保留主机扬声器播放。启用后控制端仍可收听，最后一路声音串流结束后恢复；手动调整主机声音时以手动操作为准。": "Host speakers play by default. When muted, viewers still hear the stream. The host’s sound is restored when the last audio stream ends. Manual volume changes on the host take precedence.",
+  "本次请求仍在，主机效果已停止。可关闭后重试。": "This session still holds the request, but the host effect has stopped. Turn it off and try again."
 }

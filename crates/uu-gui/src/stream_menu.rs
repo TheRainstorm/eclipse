@@ -1032,6 +1032,7 @@ impl super::App {
                                             }
 
                                         }
+                                        self.remote_privacy_menu(ui);
                                         self.remote_lock_menu(ui);
                                     });
                                     }
