@@ -21,15 +21,14 @@ mod routing;
 #[cfg(test)]
 mod tests;
 
-pub(super) use discovery::{find_nodes, merge, refresh, remembered};
+pub(super) use discovery::{find_nodes, merge, refresh, remembered, scoped_cache};
 pub use node::{serve, Config};
 pub(super) use routing::rendezvous_target;
 
 pub(crate) fn contact_hints(directory: &Path, seeds: &[Point]) -> Vec<Point> {
     merge(
-        remembered(directory)
+        discovery::scoped_cache(directory, seeds)
             .into_iter()
-            .filter(|p| seeds.is_empty() || admissible_hint(seeds, p))
             .chain(seeds.iter().cloned()),
         MAX_NODES,
     )

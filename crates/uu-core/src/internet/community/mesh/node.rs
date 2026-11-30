@@ -130,10 +130,7 @@ impl Mesh {
     ) -> Result<()> {
         let mut tick = tokio::time::interval(Duration::from_secs(5));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut saved: Vec<_> = discovery::remembered(identity_dir)
-            .into_iter()
-            .filter(|p| super::admissible_hint(&self.anchors, p))
-            .collect();
+        let mut saved = discovery::scoped_cache(identity_dir, &self.anchors);
         let mut bootstrap_cursor = 0usize;
         loop {
             tick.tick().await;

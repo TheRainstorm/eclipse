@@ -185,10 +185,7 @@ pub(in crate::internet::community) async fn find_nodes(
         .filter(|p| p.validate().is_ok())
         .collect();
     if let Some(dir) = directory {
-        let cached = remembered(dir)
-            .into_iter()
-            .filter(|p| candidates.is_empty() || super::admissible_hint(&candidates, p))
-            .collect::<Vec<_>>();
+        let cached = scoped_cache(dir, &candidates);
         candidates.extend(cached);
     }
     let mut frontier: Vec<_> = merge(candidates, MAX_SHORTLIST);
@@ -292,6 +289,18 @@ pub(in crate::internet::community) fn remembered(directory: &Path) -> Vec<Point>
         tracing::debug!(%error, "ignoring unreadable community node cache");
         vec![]
     })
+}
+
+/// A successful past dial supplies a hint, not continued permission to
+/// publish or contact an internal address after its bootstrap scope is removed.
+pub(in crate::internet::community) fn scoped_cache(
+    directory: &Path,
+    configured: &[Point],
+) -> Vec<Point> {
+    remembered(directory)
+        .into_iter()
+        .filter(|point| super::admissible_hint(configured, point))
+        .collect()
 }
 
 pub(super) fn remember(directory: &Path, verified: &[Point]) -> Result<()> {

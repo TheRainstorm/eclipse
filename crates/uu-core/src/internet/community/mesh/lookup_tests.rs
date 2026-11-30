@@ -179,3 +179,37 @@ async fn find_node_withholds_unconfirmed_and_expired_reverse_announcements() {
     node.endpoint.close(0u32.into(), b"finished");
     origin.endpoint.close(0u32.into(), b"finished");
 }
+
+#[tokio::test]
+async fn a_removed_private_bootstrap_scope_cannot_be_reexported_or_dialed_from_cache() {
+    crate::install_crypto_provider();
+    let root =
+        Temp(std::env::temp_dir().join(format!("community-cache-scope-{}", uuid::Uuid::new_v4())));
+    let node = Node::new(root.0.join("old-root")).await;
+    let private = node.mesh.public.clone();
+    let cache = root.0.join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    discovery::remember(&cache, std::slice::from_ref(&private)).unwrap();
+    assert_eq!(
+        super::super::contact_hints(&cache, std::slice::from_ref(&private)),
+        vec![private.clone()]
+    );
+    assert!(super::super::contact_hints(&cache, &[]).is_empty());
+    assert!(discovery::find_nodes(vec![], Some(&cache), [4; 32])
+        .await
+        .is_empty());
+
+    let id = Identity::open(&root.0.join("new-identity")).unwrap();
+    // Only render hints here; the synthetic public endpoint is never contacted.
+    let global = id.point("8.8.8.8:42300".parse().unwrap()).unwrap();
+    discovery::remember(&cache, std::slice::from_ref(&global)).unwrap();
+    assert_eq!(
+        super::super::contact_hints(&cache, &[]),
+        vec![global.clone()]
+    );
+    assert_eq!(
+        super::super::contact_hints(&cache, std::slice::from_ref(&global)),
+        vec![global]
+    );
+    node.endpoint.close(0u32.into(), b"finished");
+}
