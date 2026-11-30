@@ -1641,7 +1641,7 @@
   "服务器访问令牌应为64位十六进制字符": "Server access token must contain 64 hexadecimal characters",
   "设备连接配置损坏，原文件已保留": "Device connection configuration is damaged. Original file preserved.",
   "设备与配置记录总量超过1 MiB，请先移除不再使用的记录": "Device and profile records exceed 1 MiB. Remove unused records first.",
-  "该服务器仍用于设备连接，请先移除对应的连接地址": "This server is still used by device connections. Remove their connection addresses first.",
+  "删除服务器及其关联地址；没有其他地址的设备也会从列表移除。": "Remove this server and its saved routes. Devices with no remaining routes will also be removed from the list.",
   "设备已合并，请刷新设备列表后重试": "Device merged. Refresh the device list and retry.",
   "设备身份刚刚更新，请重新打开设备详情后保存": "Device identity just changed. Reopen device details before saving.",
   "设备预览大小无效": "Invalid device preview size",

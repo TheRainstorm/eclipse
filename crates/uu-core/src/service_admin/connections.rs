@@ -1,6 +1,6 @@
 //! Service-owned self-hosted entrances. The GUI transfers credential contents;
 //! only the protected host chooses paths and writes its configuration.
-use crate::device_book::{Destination, Service, Store};
+use crate::device_book::{Service, Store};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -143,10 +143,7 @@ pub fn execute(directory: &Path, active: &[Service], request: Request) -> Result
         Request::Remove { revision: expected, id } => store.edit(|book| {
             ensure!(revision(&book.services)? == expected, "{}", uu_i18n::text("服务器配置已被其他窗口修改，请刷新后重试"));
             book.service(&id)?;
-            ensure!(!book.devices.iter().any(|p| p.redirect.is_none() && p.routes.iter()
-                .any(|r| matches!(&r.destination, Destination::Vps { service, .. } if service == &id))),
-                "{}", uu_i18n::text("该服务器仍用于设备连接，请先移除对应的连接地址"));
-            book.services.retain(|s| s.id != id);
+            book.remove_service(&id);
             Ok(())
         }),
     };
@@ -256,6 +253,13 @@ mod tests {
             .unwrap();
         assert!(second.restart_required);
         assert_eq!(std::fs::read_to_string(&old).unwrap(), "ab".repeat(32));
+        // The host's own saved device routes are cleaned in the same
+        // revision-checked operation as its server configuration.
+        let store = Store::open(&f.0).unwrap();
+        let profile = crate::device_book::Profile::new("Generated remote", crate::device_book::Destination::Vps {
+            service: second.entries[0].id.clone(), device: "generated-remote".into(),
+        });
+        store.save_device(profile.clone()).unwrap();
         let after = f
             .request(
                 &active,
@@ -266,6 +270,7 @@ mod tests {
             )
             .unwrap();
         assert!(after.entries.is_empty());
+        assert!(store.read().unwrap().device(&profile.id).is_err());
         assert!(old.exists());
     }
     #[test]

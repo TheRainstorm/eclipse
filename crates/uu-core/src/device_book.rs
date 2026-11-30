@@ -380,6 +380,37 @@ impl Book {
             .find(|p| p.id == id)
             .context(uu_i18n::text("请先配置连接服务器"))
     }
+    /// Remove a saved entrance and every route that depends on it in one book
+    /// transaction. Admitted stream snapshots keep their credential files.
+    pub fn remove_service(&mut self, id: &str) {
+        self.services.retain(|service| service.id != id);
+        self.retain_routes(|route| !matches!(&route.destination, Destination::Vps { service, .. } if service == id));
+    }
+
+    fn retain_routes(&mut self, mut retain: impl FnMut(&Route) -> bool) {
+        let mut empty = std::collections::HashSet::new();
+        for profile in &mut self.devices {
+            let previous_count = profile.routes.len();
+            profile.routes.retain(|route| retain(route));
+            if previous_count == profile.routes.len() || profile.redirect.is_some() {
+                continue;
+            }
+            if let Some(first) = profile.routes.first() {
+                if !profile.routes.iter().any(|route| route.id == profile.selected_route) {
+                    profile.selected_route = first.id.clone();
+                }
+            } else {
+                empty.insert(profile.id.clone());
+            }
+        }
+        // Redirects can form a chain after several device merges. Resolve them
+        // while the original canonical profiles still exist.
+        let removed: std::collections::HashSet<_> = self.devices.iter()
+            .filter(|profile| self.device(&profile.id).is_ok_and(|p| empty.contains(&p.id)))
+            .map(|profile| profile.id.clone())
+            .collect();
+        self.devices.retain(|profile| !removed.contains(&profile.id));
+    }
     fn validate(&self) -> Result<()> {
         ensure!(
             self.version == 5 && self.devices.len() <= 256 && self.services.len() <= 32,
@@ -735,13 +766,7 @@ impl Store {
     }
     pub fn remove_service(&self, id: &str) -> Result<()> {
         self.edit(|book| {
-            ensure!(
-                !book.devices.iter().any(|p| p.redirect.is_none()
-                    && p.routes.iter().any(
-                        |r| matches!(&r.destination,Destination::Vps{service,..} if service==id)
-                    )),
-                "{}", uu_i18n::format!("该服务器仍用于设备连接，请先移除对应的连接地址"));
-            book.services.retain(|s| s.id != id);
+            book.remove_service(id);
             Ok(())
         })
     }
@@ -1611,14 +1636,53 @@ mod tests {
         assert_eq!(book.device(&b.id).unwrap().id, a.id);
         assert_eq!(book.device(&a.id).unwrap().routes.len(), 2);
         assert_eq!(book.services[0].token_file, service.token_file);
-        assert!(
-            store.remove_service(&service.id).is_err(),
-            "a service referenced by a saved route cannot be removed"
-        );
+        store.remove_service(&service.id).unwrap();
+        let cleaned = store.read().unwrap();
+        assert!(cleaned.services.is_empty());
+        assert_eq!(cleaned.device(&a.id).unwrap().routes.len(), 1);
+        assert_eq!(cleaned.device(&b.id).unwrap().id, a.id);
         assert!(
             store.save_device(a).is_err(),
             "stale UI must not erase a freshly verified peer identity"
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn removing_a_server_reselects_remaining_routes_and_retires_empty_devices() {
+        let (root, store) = upsert_fixture();
+        let service = Service {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: "Generated service".into(),
+            address: "wss://service.example/v1/signal".into(),
+            insecure_skip_verify: false,
+            token_file: root.join("token"),
+            certificate: None,
+            host_enabled: false,
+            published_name: "generated-local".into(),
+        };
+        let route = || Destination::Vps { service: service.id.clone(), device: "generated-remote".into() };
+        let mut mixed = Profile::new("Mixed", route());
+        let survivor = Route::new(generated_ip(1));
+        mixed.routes.push(survivor.clone());
+        let only = Profile::new("Only entrance", route());
+        let mut redirected = Profile::new("First alias", generated_ip(2));
+        redirected.routes.clear();
+        redirected.redirect = Some(only.id.clone());
+        let mut secondary = Profile::new("Second alias", generated_ip(3));
+        secondary.routes.clear();
+        secondary.redirect = Some(redirected.id.clone());
+        store.edit(|book| {
+            book.services.push(service.clone());
+            book.devices.extend([mixed.clone(), only.clone(), redirected.clone(), secondary.clone()]);
+            Ok(())
+        }).unwrap();
+        store.remove_service(&service.id).unwrap();
+        let book = store.read().unwrap();
+        let profile = book.device(&mixed.id).unwrap();
+        assert_eq!(profile.selected_route, survivor.id);
+        assert_eq!(profile.routes.len(), 1);
+        assert!(book.devices.iter().all(|p| p.id == mixed.id));
+        assert!(book.services.is_empty());
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]

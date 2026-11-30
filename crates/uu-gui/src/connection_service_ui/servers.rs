@@ -231,6 +231,7 @@ impl Servers {
                                     enabled,
                                     crate::theme::secondary_button(uu_i18n::text("删除")).small(),
                                 )
+                                .on_hover_text(uu_i18n::text("删除服务器及其关联地址；没有其他地址的设备也会从列表移除。"))
                                 .clicked()
                             {
                                 action = Some(ServerAction::Remove {
