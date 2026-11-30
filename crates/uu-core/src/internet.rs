@@ -14,13 +14,14 @@ use zeroize::Zeroize;
 
 pub mod accounts;
 pub mod relay;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod account_client;
 pub mod self_hosted;
 pub mod community;
 pub mod server;
 pub mod stun;
 pub mod nat;
-pub mod turn;
 pub mod enrollment;
 pub use crate::direct_ice::PathPolicy;
 
@@ -70,15 +71,8 @@ pub struct Settings {
 }
 impl Settings {
     pub fn self_hosted(&self) -> Result<self_hosted::Config> {
-        ensure!(
-            !self.server.trim().is_empty(),
-            "{}", uu_i18n::format!("请填写连接服务器的 IP 和端口"));
-        let server = self.server.trim().trim_end_matches('/');
-        let url = if server.starts_with("wss://") {
-            server.to_owned()
-        } else {
-            format!("wss://{server}/v1/signal")
-        };
+        let url = enrollment::normalize_url(&self.server)?;
+        ensure!(account_client::device_id(&url).is_some(), "请先登录 TURN 账号服务器");
         Ok(self_hosted::Config {
             url,
             insecure_skip_verify: self.insecure_skip_verify,
@@ -597,7 +591,11 @@ mod tests {
         let root=Fixture(std::env::temp_dir().join(format!("eclipse-cancel-{}",uuid::Uuid::new_v4())));
         std::fs::create_dir(&root.0).unwrap();let key=root.0.join("key");AccessKey::create(&key).unwrap();
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let settings=Settings{server:listener.local_addr().unwrap().to_string(),device:"generated".into(),access_key:key.clone(),server_token:key,..Default::default()};
+        let id = "11".repeat(32);
+        let server = format!("wss://{}/v1/signal?account={id}", listener.local_addr().unwrap());
+        let token_file = root.0.join("account-credential.json");
+        crate::private_file::write_atomic(&token_file, &account_client::credential_record(&server, &"ab".repeat(32)).unwrap()).unwrap();
+        let settings=Settings{server,device:id,access_key:key,server_token:token_file,..Default::default()};
         let config=crate::Config{data_dir:root.0.clone(),state_dir:root.0.clone(),signaling_host:"unused.invalid".into()};
         let sharing=crate::native::SharingConfig{encoder_tuning:Default::default(),session:None,video_policy:None,codec:Default::default(),rate_control:Default::default(),source:crate::native::CaptureSource::Synthetic{width:320,height:180,fps:30},fps:30,bitrate_kbps:1200,encoder:crate::native::EncoderPreference::Software,session_limit:None,allow_input:false,audio:None,clipboard:None};
         let (stop,rx)=watch::channel(false);let task=tokio::spawn(host(settings,config,sharing,rx,None));
@@ -617,59 +615,21 @@ mod tests {
             std::env::temp_dir().join(format!("eclipse-signal-test-{}", uuid::Uuid::new_v4())),
         );
         std::fs::create_dir(&root.0).unwrap();
-        let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let cert = root.0.join("certificate.pem");
-        let key = root.0.join("private.pem");
-        let token = root.0.join("token");
-        std::fs::write(&cert, certificate.cert.pem()).unwrap();
-        std::fs::write(&key, certificate.key_pair.serialize_pem()).unwrap();
-        let group = server::groups::Group::new("Generated media group".into()).unwrap();
-        let group_id = group.id;
-        std::fs::write(&token, group.token.as_bytes()).unwrap();
-        let groups_file = root.0.join("groups.json");
-        server::groups::Groups { version: 1, groups: vec![group] }.save(&groups_file).unwrap();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        drop(listener);
-        let (stop, stop_rx) = watch::channel(false);
-        let service = tokio::spawn(server::serve(
-            server::Config {
-                turn: None,
-                bind: address,
-                certificate: cert.clone(),
-                private_key: key,
-                groups_file,
-                stun: vec![],
-            },
-            stop_rx,
-        ));
-        let config = self_hosted::Config {
-            insecure_skip_verify: false,
-            url: enrollment::group_url(&format!("wss://localhost:{}/v1/signal", address.port()), &group_id).unwrap(),
-            token_file: token,
-            ca_file: Some(cert),
-        };
-        let mut online = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                match self_hosted::Host::online(&config, "generated").await {
-                    Ok(host) => break host,
-                    Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
-                }
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(self_hosted::presence(&config,&["generated".into(),"absent".into()]).await.unwrap(),vec!["generated"]);
-        let viewer = self_hosted::join(&config, "generated").await.unwrap();
+        let lab = test_support::AccountLab::start(&root.0, None).await.unwrap();
+        let config = lab.enroll("Generated host").unwrap();
+        let viewer_config = lab.enroll("Generated viewer").unwrap();
+        let host_id = account_client::device_id(&config.url).unwrap();
+        let mut online = self_hosted::Host::online(&config, &host_id).await.unwrap();
+        let targets = vec![host_id.clone(), "22".repeat(32)];
+        assert_eq!(self_hosted::presence(&viewer_config, &targets).await.unwrap(), vec![host_id.clone()]);
+        let viewer = self_hosted::join(&viewer_config, &host_id).await.unwrap();
         let host = online.accept().await.unwrap();
         assert_eq!(viewer.session, host.session);
-        // A busy legacy host remains online and receives no extra connection.
-        assert_eq!(self_hosted::presence(&config,&["generated".into()]).await.unwrap(),vec!["generated"]);
+        assert_eq!(self_hosted::presence(&viewer_config, &targets).await.unwrap(), vec![host_id]);
         let (viewer, ice) = Authenticated::new(viewer, AccessKey([9; 32]), Role::Viewer);
         let (host, _) = Authenticated::new(host, AccessKey([9; 32]), Role::Host);
         generated_session(viewer, host, ice).await;
         online.close().await;
-        stop.send_replace(true);
-        service.await.unwrap().unwrap();
+        lab.close().await;
     }
 }

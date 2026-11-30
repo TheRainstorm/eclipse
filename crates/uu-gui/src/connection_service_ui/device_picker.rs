@@ -366,13 +366,13 @@ mod tests {
     fn service() -> Service {
         Service {
             id: uuid::Uuid::new_v4().to_string(),
-            name: "Generated group".into(),
-            address: format!("wss://127.0.0.1:1/v1/signal?group={}", uuid::Uuid::new_v4()),
+            name: "Generated account".into(),
+            address: format!("wss://127.0.0.1:1/v1/signal?account={}", "11".repeat(32)),
             token_file: "missing-generated-token".into(),
             certificate: None,
             insecure_skip_verify: false,
             host_enabled: false,
-            published_name: "owned-local-device".into(),
+            published_name: "11".repeat(32),
         }
     }
     fn device(id: &str) -> Device {
@@ -532,16 +532,18 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("eclipse-device-picker-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
-        let token = root.join("generated.token");
-        std::fs::write(&token, "ab".repeat(32)).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut first = service();
         first.address = format!(
-            "wss://127.0.0.1:{}/v1/signal?group={}",
+            "wss://127.0.0.1:{}/v1/signal?account={}",
             listener.local_addr().unwrap().port(),
-            uuid::Uuid::new_v4()
+            first.published_name
         );
-        first.token_file = token;
+        let enrollment = uu_core::internet::enrollment::Enrollment::new(
+            "Fixture account".into(), first.address.clone(),
+            zeroize::Zeroizing::new("ab".repeat(32)), None,
+        ).unwrap();
+        first.token_file = uu_core::internet::enrollment::import(&root, &enrollment, false).unwrap().token_file;
         let mut worker = Worker::new(egui::Context::default()).unwrap();
         worker.request.send_replace(Some(Request {
             epoch: 1,

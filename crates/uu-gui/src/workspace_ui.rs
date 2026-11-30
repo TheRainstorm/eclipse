@@ -772,12 +772,12 @@ mod tests {
         let service = Service {
             id: uuid::Uuid::new_v4().to_string(),
             name: "Generated server".into(),
-            address: "signal.example.invalid:8443".into(),
+            address: format!("wss://signal.example.invalid:8443/v1/signal?account={}", "11".repeat(32)),
             token_file: "generated.token".into(),
             certificate: None,
             insecure_skip_verify: false,
             host_enabled: false,
-            published_name: "generated-host".into(),
+            published_name: "11".repeat(32),
         };
         h.workspace
             .store
@@ -791,8 +791,8 @@ mod tests {
         let editor = h.workspace.editor.as_mut().unwrap();
         editor.kind = 2;
         editor.service = service.id.clone();
-        editor.device = "other-host".into();
-        h.workspace.device_picker.seed(&service, vec![uu_core::internet::self_hosted::Device { device: "other-host".into(), name: "Other host".into() }], &mut editor.device);
+        editor.device = "22".repeat(32);
+        h.workspace.device_picker.seed(&service, vec![uu_core::internet::self_hosted::Device { device: "22".repeat(32), name: "Other host".into() }], &mut editor.device);
         let actions = h.click("保存并连接");
         assert!(matches!(&actions[..],[Action::Open(opened, LaunchConfig::Selected)] if opened==&id));
         assert_eq!(h.workspace.book.device(&id).unwrap().routes.len(), 3);
@@ -868,7 +868,7 @@ mod tests {
         h.workspace.book.services = rows.iter().map(|row| Service {
             id: row.id.clone(), name: row.name.clone(), address: row.address.clone(),
             token_file: "fixture-unused-token".into(), certificate: None, insecure_skip_verify: row.insecure_skip_verify,
-            host_enabled: false, published_name: "owned-device".into(),
+            host_enabled: false, published_name: uu_core::internet::account_client::device_id(&row.address).unwrap(),
         }).collect();
         h.workspace.providers = vec![uu_core::plugins::Descriptor { id: "generated-plugin", name: "Generated account service", version: "1" }];
         let target = "opaque-generated-device-id-never-a-visible-name";
@@ -899,14 +899,15 @@ mod tests {
     }
     #[test]
     #[cfg(not(windows))]
-    fn server_addition_uses_one_invitation_form_without_exposing_routing_fields() {
+    fn server_addition_uses_account_form_without_exposing_manual_credentials() {
         let mut h = Harness::new();
         h.workspace.route.page = Page::Services;
         h.click("＋ 添加服务器");
         h.frame(Vec::new());
         assert!(h.workspace.servers.join_mut().is_open());
-        assert!(h.texts.iter().any(|(text, _)| text == "粘贴管理员提供的接入码或链接"));
-        for hidden in ["访问令牌", "服务器地址", "证书与高级设置", "本机在服务器的设备名称"] {
+        assert!(h.texts.iter().any(|(text, _)| text == "账号密码"));
+        assert!(!h.texts.iter().any(|(text,_)| text.contains("接入码")));
+        for hidden in ["访问令牌", "导入 CA 证书", "证书与高级设置", "本机在服务器的设备名称"] {
             assert!(!h.texts.iter().any(|(text, _)| text == hidden), "unexpected field: {hidden}");
         }
         assert!(h.workspace.book.services.is_empty());
@@ -1191,31 +1192,8 @@ impl Workspace {
                                 }
                             }
                             uu_core::internet::Provider::SelfHosted => {
-                                if !settings.server.trim().is_empty() {
-                                    let service = Service {
-                                        id: uuid::Uuid::new_v4().to_string(),
-                                        name: uu_i18n::text("已导入的服务器").into(),
-                                        address: settings.server.clone(),
-                                        token_file: settings.server_token.clone(),
-                                        certificate: settings.server_ca.clone(),
-                                        insecure_skip_verify: settings.insecure_skip_verify,
-                                        host_enabled: false,
-                                        published_name: format!(
-                                            "device-{}",
-                                            &trust.card("Eclipse").id()[..12]
-                                        ),
-                                    };
-                                    if !settings.device.is_empty() {
-                                        book.devices.push(Profile::new(
-                                            uu_i18n::text("服务器设备"),
-                                            Destination::Vps {
-                                                service: service.id.clone(),
-                                                device: settings.device.clone(),
-                                            },
-                                        ));
-                                    }
-                                    book.services.push(service);
-                                }
+                                // Device-group settings predate account enrollment.
+                                // The retired service must not be recreated during import.
                             }
                         }
                     }
@@ -1811,9 +1789,9 @@ impl Workspace {
         let (servers, rows) = crate::connection_service_ui::Servers::fixture();
         self.servers = servers;
         self.book.services = rows.into_iter().map(|row| Service {
-            id: row.id, name: row.name, address: row.address,
+            id: row.id, name: row.name, address: row.address.clone(),
             token_file: "fixture-unused-token".into(), certificate: None, insecure_skip_verify: row.insecure_skip_verify,
-            host_enabled: row.host_enabled, published_name: "own-device-route-id".into(),
+            host_enabled: row.host_enabled, published_name: uu_core::internet::account_client::device_id(&row.address).unwrap(),
         }).collect();
         // This fixture retains the seeded in-memory directory and never loads
         // the user's configuration or opens a signaling endpoint.
@@ -2391,8 +2369,7 @@ impl Workspace {
                             editor.assist_password=Default::default();
                         }
                         ui.add_space(8.);
-                        let account = selected.as_ref().is_some_and(|s| uu_core::internet::account_client::device_id(&s.address).is_some());
-                        if account && editor.profile.is_none() {
+                        if selected.is_some() && editor.profile.is_none() {
                             ui.horizontal(|ui| {
                                 theme::tab_value(ui,&mut editor.assistance,false,uu_i18n::text("网络设备"));
                                 theme::tab_value(ui,&mut editor.assistance,true,uu_i18n::text("远程协助"));

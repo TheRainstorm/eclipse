@@ -138,7 +138,7 @@ mod tests {
             .unwrap();
         let tls = tokio_rustls::TlsAcceptor::from(Arc::new(server));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("wss://{}/v1/signal", listener.local_addr().unwrap());
+        let url = format!("wss://{}/v1/signal?account={}", listener.local_addr().unwrap(), "11".repeat(32));
         let accepting = tokio::spawn(async move {
             let mut accepted = 0;
             for _ in 0..4 {
@@ -162,7 +162,7 @@ mod tests {
         let token_file = ca.with_extension("token");
         crate::private_file::write_atomic(
             &token_file,
-            hex::encode(rand::random::<[u8; 32]>()).as_bytes(),
+            &crate::internet::account_client::credential_record(&url, &hex::encode(rand::random::<[u8; 32]>())).unwrap(),
         )
         .unwrap();
         let mut endpoint = Config {

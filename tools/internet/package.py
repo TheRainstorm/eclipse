@@ -22,8 +22,7 @@ SOURCES = ['Cargo.toml', 'Cargo.lock', 'rust-toolchain', 'rust-toolchain.toml', 
            'crates', 'vendor', 'assets', 'tools/internet', 'tools/release/source.py', 'docs/guides/turn-accounts.md',
            'LICENSE', 'LICENSE-MIT', 'LICENSE-APACHE', 'THIRD-PARTY-NOTICES.txt']
 PAYLOAD = ['eclipse-signal', 'LICENSE', 'LICENSE-MIT', 'LICENSE-APACHE',
-           'THIRD-PARTY-NOTICES.txt', 'eclipse-signal.service', 'eclipse-turn.service',
-           'coturn.conf.example', 'eclipse-accounts.service', 'eclipse-community-mesh.service',
+           'THIRD-PARTY-NOTICES.txt', 'eclipse-accounts.service', 'eclipse-community-mesh.service',
            'turn-accounts.md', 'community.yaml']
 
 

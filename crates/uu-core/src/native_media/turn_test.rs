@@ -1,113 +1,66 @@
-//! Real coturn and WSS on owned loopback sockets. No desktop or firewall changes.
+//! Real account TURN and WSS on owned loopback sockets. No desktop or firewall changes.
 use super::*;
-use std::{path::PathBuf, process::{Child, Command, Stdio}};
+use std::path::PathBuf;
 use uu_media::{RawFrame, Timestamp, VideoEncoder};
 
-struct Fixture { child: Child, root: PathBuf }
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _=self.child.kill();let _=self.child.wait();let _=std::fs::remove_dir_all(&self.root);
-    }
-}
-async fn coturn() -> anyhow::Result<(Fixture,SocketAddr,PathBuf)> {
-    let executable=std::env::var_os("ECLIPSE_TEST_COTURN").context("set ECLIPSE_TEST_COTURN to an owned coturn executable")?;
-    let root=std::env::temp_dir().join(format!("eclipse-owned-coturn-{}",uuid::Uuid::new_v4()));
-    std::fs::create_dir(&root)?;
-    let reservation=std::net::UdpSocket::bind("127.0.0.1:0")?;let address=reservation.local_addr()?;drop(reservation);
-    let secret=uuid::Uuid::new_v4().simple().to_string();
-    let secret_file=root.join("turn-secret");crate::private_file::write_atomic(&secret_file,secret.as_bytes())?;
-    let configuration=format!("listening-ip=127.0.0.1\nrelay-ip=127.0.0.1\nlistening-port={}\nmin-port=53000\nmax-port=53127\nno-tcp\nno-tls\nno-dtls\nno-cli\nfingerprint\nuse-auth-secret\nstatic-auth-secret={secret}\nrealm=eclipse-owned\nallow-loopback-peers\nno-multicast-peers\nrelay-threads=0\nlog-file={}\nsimple-log\nno-stdout-log\npidfile={}\nuserdb={}\n",address.port(),root.join("coturn.log").display(),root.join("coturn.pid").display(),root.join("db.sqlite").display());
-    let file=root.join("coturn.conf");crate::private_file::write_atomic(&file,configuration.as_bytes())?;
-    let mut command=Command::new(executable);
-    command.arg("-c").arg(&file).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    if let Some(library)=std::env::var_os("ECLIPSE_TEST_COTURN_LIB") {
-        let mut paths=vec![PathBuf::from(library)];
-        if let Some(old)=std::env::var_os("LD_LIBRARY_PATH") {paths.extend(std::env::split_paths(&old));}
-        command.env("LD_LIBRARY_PATH",std::env::join_paths(paths)?);
-    }
-    let fixture=Fixture{child:command.spawn()?,root};
-    let socket=UdpSocket::bind("127.0.0.1:0").await?;
-    let mut binding=[0u8;20];binding[..2].copy_from_slice(&1u16.to_be_bytes());binding[4..8].copy_from_slice(&0x2112a442u32.to_be_bytes());
-    binding[8..].copy_from_slice(&uuid::Uuid::new_v4().as_bytes()[..12]);
-    timeout(Duration::from_secs(4),async {
-        let mut buffer=[0u8;1024];
-        loop {
-            socket.send_to(&binding,address).await?;
-            if let Ok(Ok((size,from)))=timeout(Duration::from_millis(100),socket.recv_from(&mut buffer)).await {
-                if from==address && size>=20 && buffer[..2]==[1,1] && buffer[8..20]==binding[8..] {break;}
-            }
-        }
-        Ok::<_,anyhow::Error>(())
-    }).await.context("owned coturn did not answer STUN")??;
-    Ok((fixture,address,secret_file))
-}
-
 #[tokio::test(flavor="multi_thread",worker_threads=4)]
-#[ignore = "requires explicit ECLIPSE_TEST_COTURN; uses only owned loopback services"]
-async fn owned_coturn_credentials_from_wss_choose_direct_then_relay_and_decode_video() {
-    crate::install_crypto_provider();
-    let (fixture,turn_address,secret_file)=coturn().await.unwrap();
-    let certificate=rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
-    let cert=fixture.root.join("cert.pem");let key=fixture.root.join("key.pem");let token=fixture.root.join("token");
-    crate::private_file::write_atomic(&cert,certificate.cert.pem().as_bytes()).unwrap();
-    crate::private_file::write_atomic(&key,certificate.key_pair.serialize_pem().as_bytes()).unwrap();
-    let group = crate::internet::server::groups::Group::new("Generated TURN group".into()).unwrap();
-    let group_id = group.id;
-    crate::private_file::write_atomic(&token, group.token.as_bytes()).unwrap();
-    let groups_file = fixture.root.join("groups.json");
-    crate::internet::server::groups::Groups { version: 1, groups: vec![group] }.save(&groups_file).unwrap();
-    let reservation=std::net::TcpListener::bind("127.0.0.1:0").unwrap();let address=reservation.local_addr().unwrap();drop(reservation);
-    let (stop,rx)=tokio::sync::watch::channel(false);
-    let serving=tokio::spawn(crate::internet::server::serve(crate::internet::server::Config {
-        bind:address,certificate:cert.clone(),private_key:key,groups_file,stun:vec![format!("stun:{turn_address}")],
-        turn:Some(crate::internet::server::TurnConfig{urls:vec![format!("turn:{turn_address}?transport=udp")],secret_file,credential_lifetime:Duration::from_secs(3600)}),
-    },rx));
-    let endpoint=crate::internet::self_hosted::Config{insecure_skip_verify:false,url:crate::internet::enrollment::group_url(&format!("wss://{address}/v1/signal"), &group_id).unwrap(),token_file:token,ca_file:Some(cert)};
-    let mut listener=timeout(Duration::from_secs(4),async {
-        loop {match crate::internet::self_hosted::Listener::online_named(&endpoint,"owned-host","Owned host").await {
-            Ok(listener)=>break listener,Err(_)=>tokio::time::sleep(Duration::from_millis(10)).await,
-        }}
-    }).await.unwrap();
+async fn account_turn_credentials_from_wss_choose_direct_then_relay_and_decode_video() {
+    let root = tempfile::tempdir().unwrap();
+    let lab = crate::internet::test_support::AccountLab::start(root.path(), Some(crate::internet::relay::Config {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        public_ip: "127.0.0.1".parse().unwrap(),
+        min_port: 53000,
+        max_port: 53127,
+    })).await.unwrap();
+    let host = lab.enroll("Owned host").unwrap();
+    let viewer = lab.enroll("Owned viewer").unwrap();
+    let host_id = crate::internet::account_client::device_id(&host.url).unwrap();
+    let mut listener = crate::internet::self_hosted::Listener::online_named(&host, &host_id, "Owned host").await.unwrap();
     for force_relay in [false,true] {
-        let mut viewer_connection=crate::internet::self_hosted::join(&endpoint,"owned-host").await.unwrap();
-        let mut host_connection=listener.accept().await.unwrap();
-        let result=generated_video(&mut host_connection,&mut viewer_connection,force_relay,16,12).await;
-        viewer_connection.transport.close().await;host_connection.transport.close().await;
-        let report=result.unwrap();
-        assert_eq!(report["path"]["direct"],!force_relay,"owned loopback ICE selection");
-        println!("owned WSS+coturn {report}");
+        let mut viewer_connection = crate::internet::self_hosted::join(&viewer, &host_id).await.unwrap();
+        let mut host_connection = listener.accept().await.unwrap();
+        let result = generated_video(&mut host_connection, &mut viewer_connection, force_relay, 16, 12).await;
+        viewer_connection.transport.close().await;
+        host_connection.transport.close().await;
+        let report = result.unwrap();
+        assert_eq!(report["path"]["direct"], !force_relay, "owned loopback ICE selection");
     }
-    listener.close().await;stop.send_replace(true);serving.await.unwrap().unwrap();
+    listener.close().await;
+    lab.close().await;
 }
 
 /// An explicit, reusable WAN acceptance probe. Both generated peers run in this
 /// process: All may choose same-machine host candidates, while Relay proves
 /// actual traffic traverses the supplied remote TURN service. It cannot prove
 /// two independent NATs can punch through. No desktop, input, audio or service
-/// configuration is opened or changed; only this probe's random room is closed.
+/// configuration is opened or changed; use two dedicated enrolled test devices.
 #[tokio::test(flavor="multi_thread",worker_threads=4)]
-#[ignore = "requires explicit ECLIPSE_TEST_SIGNAL_ENDPOINT and ECLIPSE_TEST_SIGNAL_TOKEN_FILE"]
+#[ignore = "requires two dedicated enrolled devices, ECLIPSE_TEST_SIGNAL_HOST and ECLIPSE_TEST_SIGNAL_VIEWER"]
 async fn remote_wss_turn_generated_media_probe() {
     crate::install_crypto_provider();
     #[derive(serde::Deserialize)]
-    struct Endpoint { url:String, ca_file:Option<PathBuf> }
-    let file=std::env::var_os("ECLIPSE_TEST_SIGNAL_ENDPOINT").expect("set endpoint JSON path");
-    let bytes=std::fs::read(&file).unwrap();assert!(bytes.len()<=64*1024,"endpoint configuration exceeds limit");
-    let configured:Endpoint=serde_json::from_slice(&bytes).expect("endpoint JSON needs url and optional ca_file");
-    let endpoint=crate::internet::self_hosted::Config {
-        insecure_skip_verify:false,
-        url:configured.url,
-        token_file:std::env::var_os("ECLIPSE_TEST_SIGNAL_TOKEN_FILE").expect("set token file path").into(),
-        ca_file:std::env::var_os("ECLIPSE_TEST_SIGNAL_CA_FILE").map(PathBuf::from).or(configured.ca_file),
-    };
-    endpoint.validate_local().unwrap();
-    let room=format!("generated-probe-{}",uuid::Uuid::new_v4().simple());
-    let mut listener=crate::internet::self_hosted::Listener::online_named(&endpoint,&room,"Generated acceptance probe").await.unwrap();
+    struct Endpoint { url: String, token_file: PathBuf, ca_file: Option<PathBuf>, #[serde(default)] insecure_skip_verify: bool }
+    fn endpoint(var: &str) -> crate::internet::self_hosted::Config {
+        let bytes = std::fs::read(std::env::var_os(var).expect("set endpoint JSON path")).unwrap();
+        assert!(bytes.len() <= 64 * 1024, "endpoint configuration exceeds limit");
+        let configured: Endpoint = serde_json::from_slice(&bytes).expect("endpoint JSON needs url, token_file and optional ca_file");
+        let config = crate::internet::self_hosted::Config {
+            url: configured.url, token_file: configured.token_file, ca_file: configured.ca_file,
+            insecure_skip_verify: configured.insecure_skip_verify,
+        };
+        config.validate_local().unwrap();
+        config
+    }
+    let host = endpoint("ECLIPSE_TEST_SIGNAL_HOST");
+    let viewer = endpoint("ECLIPSE_TEST_SIGNAL_VIEWER");
+    let room = crate::internet::account_client::device_id(&host.url).unwrap();
+    assert_ne!(crate::internet::account_client::device_id(&viewer.url).as_deref(), Some(room.as_str()));
+    let mut listener=crate::internet::self_hosted::Listener::online_named(&host,&room,"Generated acceptance probe").await.unwrap();
     let result=async {
-        let listed=crate::internet::self_hosted::directory(&endpoint).await.context("query remote authenticated directory")?;
+        let listed=crate::internet::self_hosted::directory(&viewer).await.context("query remote authenticated directory")?;
         ensure!(listed.iter().any(|device|device.device==room),"probe room missing from authenticated directory");
         for force_relay in [false,true] {
-            let mut viewer_connection=crate::internet::self_hosted::join(&endpoint,&room).await.context("join remote probe room")?;
+            let mut viewer_connection=crate::internet::self_hosted::join(&viewer,&room).await.context("join remote probe room")?;
             let mut host_connection=listener.accept().await.context("accept remote probe Session")?;
             let result=generated_video(&mut host_connection,&mut viewer_connection,force_relay,48,24).await;
             viewer_connection.transport.close().await;host_connection.transport.close().await;

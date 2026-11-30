@@ -8,9 +8,10 @@ use std::{sync::mpsc, time::Duration};
 use uu_core::device_book::Store;
 use uu_core::{
     device_book::Service,
-    internet::enrollment::{Enrollment, Publication},
+    internet::enrollment::Enrollment,
     Config,
 };
+#[cfg(test)]
 use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -48,10 +49,7 @@ fn activation_state(actual: &str, restart_required: bool, intended: &str) -> App
 #[derive(Default)]
 pub(crate) struct Join {
     open: bool,
-    account_mode: bool,
     account: super::account::Account,
-    code: Zeroizing<String>,
-    insecure_skip_verify: bool,
     error: String,
     notice: String,
     pending: Option<mpsc::Receiver<Result<Joined, String>>>,
@@ -91,14 +89,11 @@ impl Join {
     }
     pub(crate) fn open(&mut self) {
         self.open = true;
-        self.account_mode = false;
-        self.insecure_skip_verify = false;
         self.account = Default::default();
         self.error.clear();
     }
     pub(super) fn open_account(&mut self, config: Option<&Config>, address: &str) {
         self.open();
-        self.account_mode = true;
         match super::account::Account::for_service(config, address) {
             Ok(account) => self.account = account,
             Err(error) => {
@@ -134,7 +129,6 @@ impl Join {
                 Ok(joined) => {
                     let _ = joined.service;
                     self.open = false;
-                    self.code.clear();
                     self.account = Default::default();
                     self.error.clear();
                     self.changed = true;
@@ -242,7 +236,7 @@ impl Join {
             return;
         }
         let mut open = true;
-        let title = if self.account_mode && self.account.managing() {
+        let title = if self.account.managing() {
             "管理账号网络"
         } else {
             "添加服务器"
@@ -253,115 +247,22 @@ impl Join {
             .collapsible(false)
             .resizable(true)
             .vscroll(true)
-            .default_width(if self.account_mode { 540. } else { 440. })
+            .default_width(540.)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.add_enabled_ui(self.pending.is_none(), |ui| {
-                    ui.horizontal(|ui| {
-                        crate::theme::tab_value(
-                            ui,
-                            &mut self.account_mode,
-                            false,
-                            uu_i18n::text("接入码"),
-                        );
-                        if crate::theme::tab_value(
-                            ui,
-                            &mut self.account_mode,
-                            true,
-                            uu_i18n::text("账号网络"),
-                        )
-                        .clicked()
-                        {
-                            self.error.clear();
-                        }
-                    });
-                });
-                ui.separator();
-                if self.account_mode {
-                    if let Some(job) = self.account.show(ui, config, self.pending.is_some()) {
-                        self.pending = Some(job);
-                        self.error.clear();
-                    }
-                    if !self.error.is_empty() {
-                        ui.colored_label(crate::theme::palette(ui.visuals()).danger, &self.error);
-                    }
-                    return;
+                if let Some(job) = self.account.show(ui, config, self.pending.is_some()) {
+                    self.pending = Some(job);
+                    self.error.clear();
                 }
-                ui.label(uu_i18n::text("粘贴管理员提供的接入码或链接"));
-                if ui
-                    .add_enabled(
-                        self.pending.is_none(),
-                        crate::theme::Input::new(&mut *self.code)
-                            .password(true)
-                            .char_limit(128 * 1024)
-                            .desired_width(f32::INFINITY)
-                            .hint_text("eclipse://connect/…"),
-                    )
-                    .changed()
-                {
-                    self.insecure_skip_verify = false;
-                }
-                ui.weak(uu_i18n::text(
-                    "加入后可互相发现设备；优先直连，需要时自动中转。桌面访问仍需配对授权。",
-                ));
                 if !self.error.is_empty() {
                     ui.colored_label(crate::theme::palette(ui.visuals()).danger, &self.error);
-                }
-                ui.add_enabled_ui(self.pending.is_none(), |ui| {
-                    super::certificate_choice(ui, &mut self.insecure_skip_verify)
-                });
-                let parsed = decode_for_join(&self.code, self.insecure_skip_verify);
-                if let Ok(value) = &parsed {
-                    ui.horizontal(|ui| {
-                        ui.weak(uu_i18n::text("设备组"));
-                        ui.label(&value.name);
-                    });
-                    ui.weak(super::display_name(&Default::default(), &value.url));
-                }
-                if self.pending.is_some() {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(uu_i18n::text("正在加入连接服务…"));
-                    });
-                } else if ui
-                    .add_enabled(
-                        config.is_some() && !self.code.trim().is_empty(),
-                        crate::theme::primary_button(uu_i18n::text("加入并启用")),
-                    )
-                    .clicked()
-                {
-                    match parsed {
-                        Err(error) => self.error = uu_i18n::text(&error.to_string()).into(),
-                        Ok(invitation) => {
-                            let config = config.unwrap().clone();
-                            let context = ctx.clone();
-                            let (send, receive) = mpsc::channel();
-                            std::thread::spawn(move || {
-                                let _ = send.send(join(&config, &invitation));
-                                context.request_repaint();
-                            });
-                            self.pending = Some(receive);
-                            self.error.clear();
-                            self.notice.clear();
-                        }
-                    }
                 }
             });
         self.open = open && self.open;
         if !self.open {
             self.account = Default::default();
-            self.code.clear();
         }
     }
-}
-/// An invitation describes the remote service. The local operator chooses
-/// whether this particular installation verifies its certificate.
-fn decode_for_join(code: &str, insecure_skip_verify: bool) -> anyhow::Result<Enrollment> {
-    let mut invitation = Enrollment::decode(code)?;
-    // A pasted invitation supplies the destination, never a new trust anchor.
-    invitation.ca = None;
-    invitation.insecure_skip_verify = insecure_skip_verify;
-    Ok(invitation)
 }
 pub(super) fn join(config: &Config, invitation: &Enrollment) -> Result<Joined, String> {
     let directory = config.at("device-trust");
@@ -376,7 +277,7 @@ pub(super) fn join(config: &Config, invitation: &Enrollment) -> Result<Joined, S
             .block_on(uu_core::service_admin::windows::request_owner(
                 Request::Connections {
                     request: connections::Request::Import {
-                        invitation: invitation.encode().map_err(|e| e.to_string())?,
+                        enrollment: invitation.clone(),
                     },
                 },
             ))
@@ -389,17 +290,15 @@ pub(super) fn join(config: &Config, invitation: &Enrollment) -> Result<Joined, S
         let snapshot = match response {
             Response::Connections { snapshot } => snapshot,
             Response::Error { message } => return Err(message),
-            _ => return Err(uu_i18n::text("主机尚不支持接入码，请更新服务后重试。").into()),
+            _ => return Err(uu_i18n::text("主机未确认账号入网，请更新服务后重试。").into()),
         };
         let imported = snapshot
             .imported
             .ok_or_else(|| uu_i18n::text("主机没有确认导入结果，请刷新后重试。").to_owned())?;
-        let service = uu_core::internet::enrollment::import(
-            &directory,
-            invitation,
-            Publication::Mirror(&imported.device),
-            true,
-        )
+        if uu_core::internet::account_client::device_id(&invitation.url).as_deref() != Some(&imported.device) {
+            return Err("主机确认的账号设备标识不一致，请刷新配置后重试。".into());
+        }
+        let service = uu_core::internet::enrollment::import(&directory, invitation, true)
         .map_err(|error| {
             format!(
                 "{}：{error:#}",
@@ -426,19 +325,10 @@ pub(super) fn join(config: &Config, invitation: &Enrollment) -> Result<Joined, S
     }
     #[cfg(not(windows))]
     {
-        let trust =
-            uu_core::device_trust::TrustStore::open(&directory).map_err(|e| e.to_string())?;
         let book = Store::open(&directory)
             .and_then(|store| store.read())
             .map_err(|e| e.to_string())?;
-        let name = book.sharing.name;
-        let device = trust.card(&name).id();
-        let service = uu_core::internet::enrollment::import(
-            &directory,
-            invitation,
-            Publication::PreserveOrDefault(&device),
-            true,
-        )
+        let service = uu_core::internet::enrollment::import(&directory, invitation, true)
         .map_err(|e| format!("{e:#}"))?;
         let changed = !book.services.iter().any(|old| old == &service);
         Ok(Joined {
@@ -537,18 +427,16 @@ mod tests {
         assert_eq!(activation_state("first", false, "first"), Apply::Applied);
     }
     #[test]
-    fn lost_enrollment_worker_exposes_unknown_result_without_losing_the_pasted_code() {
+    fn lost_enrollment_worker_exposes_unknown_result_and_keeps_the_dialog_open() {
         let (send, receive) = mpsc::channel();
         let mut join = Join {
             open: true,
-            code: Zeroizing::new("owned fixture".into()),
             pending: Some(receive),
             ..Default::default()
         };
         drop(send);
         join.poll(&egui::Context::default());
         assert!(join.pending.is_none() && !join.error.is_empty());
-        assert_eq!(join.code.as_str(), "owned fixture");
         assert!(join.open && !join.deferred);
     }
     #[test]
@@ -568,7 +456,6 @@ mod tests {
         let ca =
             include_str!("../../../../vendor/webrtc-dtls/examples/certificates/server.pub.pem");
         let invitation = Enrollment {
-            version: 2,
             name: "desktop@example.test".into(),
             url: format!("wss://signal.example.invalid/v1/signal?account={client_id}"),
             token: Zeroizing::new("ab".repeat(32)),
@@ -576,7 +463,7 @@ mod tests {
             insecure_skip_verify: true,
         };
         let request = Request::Import {
-            invitation: invitation.encode().unwrap(),
+            enrollment: invitation.clone(),
         };
         let transmitted = serde_json::to_vec(&request).unwrap();
         let snapshot = execute(&host, &[], serde_json::from_slice(&transmitted).unwrap()).unwrap();
@@ -586,12 +473,7 @@ mod tests {
             .contains(invitation.token.as_str()));
         let imported = snapshot.imported.unwrap();
         assert_eq!(imported.device, client_id);
-        let mirrored = uu_core::internet::enrollment::import(
-            &client,
-            &invitation,
-            Publication::Mirror(&imported.device),
-            true,
-        )
+        let mirrored = uu_core::internet::enrollment::import(&client, &invitation, true)
         .unwrap();
         let saved = Store::open(&host)
             .unwrap()
@@ -615,28 +497,6 @@ mod tests {
         assert_eq!(TrustStore::open(&host).unwrap().card("Host").id(), host_id);
         std::fs::remove_dir_all(root).unwrap();
     }
-    #[test]
-    fn pasted_invitation_cannot_choose_certificate_policy_for_the_recipient() {
-        let mut invitation = Enrollment::new(
-            "Owned".into(),
-            uu_core::internet::enrollment::group_url("wss://example.test", &uuid::Uuid::new_v4())
-                .unwrap(),
-            Zeroizing::new("ab".repeat(32)),
-            Some(
-                include_str!("../../../../vendor/webrtc-dtls/examples/certificates/server.pub.pem")
-                    .into(),
-            ),
-        )
-        .unwrap();
-        invitation.insecure_skip_verify = true;
-        let code = invitation.encode().unwrap();
-        let strict = decode_for_join(&code, false).unwrap();
-        assert!(!strict.insecure_skip_verify && strict.ca.is_none());
-        invitation.insecure_skip_verify = false;
-        let skipped = decode_for_join(&invitation.encode().unwrap(), true).unwrap();
-        assert!(skipped.insecure_skip_verify && skipped.ca.is_none());
-    }
-
     #[cfg(not(windows))]
     #[test]
     fn local_enrollment_publishes_the_saved_identity_and_reimport_does_not_request_restart() {
@@ -649,11 +509,7 @@ mod tests {
         };
         let invitation = Enrollment::new(
             "Fixture service".into(),
-            uu_core::internet::enrollment::group_url(
-                "wss://signal.example/v1/signal",
-                &uuid::Uuid::new_v4(),
-            )
-            .unwrap(),
+            format!("wss://signal.example/v1/signal?account={}", "11".repeat(32)),
             Zeroizing::new("ab".repeat(32)),
             None,
         )
@@ -663,11 +519,7 @@ mod tests {
         let second = super::join(&config, &invitation).unwrap();
         assert!(second.activation == Activation::Applied);
         assert_eq!(first.service.id, second.service.id);
-        let identity = uu_core::device_trust::TrustStore::open(config.at("device-trust"))
-            .unwrap()
-            .card("Fixture host")
-            .id();
-        assert_eq!(second.service.published_name, identity);
+        assert_eq!(second.service.published_name, "11".repeat(32));
         let mut restored = invitation.clone();
         restored.insecure_skip_verify = true;
         let changed = super::join(&config, &restored).unwrap();

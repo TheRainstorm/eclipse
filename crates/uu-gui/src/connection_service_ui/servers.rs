@@ -75,23 +75,20 @@ impl Servers {
         let mut rows = Vec::new();
         let mut entries = std::collections::HashMap::new();
         let mut names = super::Names::new();
-        for (index, group_name, remote) in
+        for (index, network_name, remote) in
             [(1, "我的设备", "笔记本电脑"), (2, "工作设备", "办公室电脑")]
         {
-            let address = uu_core::internet::enrollment::group_url(
-                "wss://203.0.113.10:9443/v1/signal",
-                &uuid::Uuid::from_u128(index),
-            )
-            .unwrap();
+            let device_id = format!("{index:064x}");
+            let address = format!("wss://203.0.113.10:9443/v1/signal?account={device_id}");
             let service = Service {
                 id: uuid::Uuid::new_v4().to_string(),
-                name: group_name.into(),
+                name: network_name.into(),
                 address: address.clone(),
                 token_file: "fixture-unused-token".into(),
                 certificate: None,
                 insecure_skip_verify: false,
                 host_enabled: true,
-                published_name: "own-device-route-id".into(),
+                published_name: device_id.clone(),
             };
             let mut row = Server::from(&service);
             row.id = uuid::Uuid::new_v4().to_string();
@@ -99,11 +96,11 @@ impl Servers {
                 service.id.clone(),
                 Ok(vec![
                     uu_core::internet::self_hosted::Device {
-                        device: "own-device-route-id".into(),
+                        device: device_id.clone(),
                         name: "本机（不应显示）".into(),
                     },
                     uu_core::internet::self_hosted::Device {
-                        device: format!("remote-{index}-route-id"),
+                        device: format!("{:064x}", index + 10),
                         name: remote.into(),
                     },
                 ]),
@@ -192,7 +189,7 @@ impl Servers {
             }
             if servers.is_empty() {
                 ui.weak(uu_i18n::text(
-                    "使用账号加入设备网络，也可以粘贴已有设备组的接入码。",
+                    "使用账号加入设备网络，按账号网络权限发现可连接设备。",
                 ));
             }
             for server in servers {
@@ -274,7 +271,7 @@ impl Servers {
                                             )),
                                     )
                                     .on_hover_text(
-                                        uu_i18n::text("仅在本机显示，留空使用地址和设备组编号。"),
+                                        uu_i18n::text("仅在本机显示，留空使用服务器地址。"),
                                     );
                                 },
                             );
@@ -298,38 +295,15 @@ impl Servers {
                                 }
                             });
                             ui.horizontal_wrapped(|ui| {
-                                ui.weak(uu_i18n::text(if uu_core::internet::account_client::device_id(&server.address).is_some() { "账号网络" } else { "设备组" }));
+                                ui.weak(uu_i18n::text("账号网络"));
                                 ui.label(&server.name);
                             });
                             super::certificate_status(ui, server.insecure_skip_verify);
-                            if let Ok(url) = url::Url::parse(&server.address) {
-                                if let Ok(group) = uu_core::internet::server::groups::query_group(
-                                    url.query().unwrap_or(""),
-                                ) {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.weak("Group ID");
-                                        ui.monospace(group.to_string());
-                                        if ui
-                                            .add(
-                                                crate::theme::secondary_button(uu_i18n::text(
-                                                    "复制",
-                                                ))
-                                                .small(),
-                                            )
-                                            .clicked()
-                                        {
-                                            ui.ctx().copy_text(group.to_string());
-                                        }
-                                    });
-                                }
-                            }
                         });
-                    if uu_core::internet::account_client::device_id(&server.address).is_some() {
-                        if ui.button(uu_i18n::text("管理账号网络")).clicked() {
-                            self.join.open_account(config, &server.address);
-                        }
-                        self.assistance.show(ui, config, &server.address);
+                    if ui.button(uu_i18n::text("管理账号网络")).clicked() {
+                        self.join.open_account(config, &server.address);
                     }
+                    self.assistance.show(ui, config, &server.address);
                     if let Some(target) = self.directory.show_service(ui, config, &server.address) {
                         self.open = Some(target);
                     }
@@ -536,7 +510,7 @@ mod tests {
         assert!(state.directory.take_open().is_none());
     }
     #[test]
-    fn server_addition_uses_one_invitation_without_manual_credentials_or_route_fields() {
+    fn server_addition_uses_only_account_enrollment() {
         let mut state = Servers::default();
         state.join.open();
         let ctx = egui::Context::default();
@@ -544,7 +518,8 @@ mod tests {
         let _ = ctx.run(Default::default(), |ctx| state.dialogs(ctx, None));
         let labels = texts(ctx.run(Default::default(), |ctx| state.dialogs(ctx, None)));
         assert!(labels.iter().any(|label| label == "添加服务器"));
-        assert!(labels.iter().any(|label| label.contains("接入码")));
+        assert!(!labels.iter().any(|label| label.contains("接入码")));
+        assert!(labels.iter().any(|label| label == "账号密码"));
         assert!(!labels.iter().any(|label| matches!(
             label.as_str(),
             "访问令牌" | "证书与高级设置" | "本机在服务器的设备名称"
@@ -555,8 +530,6 @@ mod tests {
         let mut h = FormHarness::new();
         h.state.join.open();
         h.frame(vec![]);
-        h.frame(vec![]);
-        h.click("账号网络", 0);
         h.frame(vec![]);
         assert!(h.painted.iter().any(|(s,_)|s=="账号密码"));
         h.click("已获设备授权", 0);
@@ -578,13 +551,6 @@ mod tests {
         h.frame(vec![]);
         assert!(visible(&h,super::super::CERTIFICATE_RISK));
 
-        h.click("账号网络",0);
-        h.frame(vec![]);
-        assert!(!visible(&h,super::super::CERTIFICATE_RISK));
-        assert!(!visible(&h,"服务器 CA 文件（自签名证书）"));
-        h.click(super::super::SKIP_CERTIFICATE,0);
-        h.frame(vec![]);
-        assert!(visible(&h,super::super::CERTIFICATE_RISK));
         assert!(!visible(&h,"服务器 CA 文件（自签名证书）"));
         h.click("已获设备授权",0);
         h.frame(vec![]);

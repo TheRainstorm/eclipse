@@ -19,11 +19,11 @@ UU 连接步骤：
 
 UU 的 `2001` 表示被控设备不在线：先检查对方是否开始共享，不能仅凭错误推断账号不同或身份重复。跨账号能否加入仍取决于服务侧权限。
 
-自建服务在“连接服务 → TURN服务器”卡片中添加，两端粘贴同一接入码，然后在该服务器的在线设备中选择目标并配对。接入码统一保存地址、组凭据和必要的根证书，不需要手填发布 ID。添加设备时同样选择已保存的服务器与在线设备，多个设备可引用同一服务器配置；内部路由标识不作为设备名称展示。
+自建服务的客户端在「连接服务 → TURN服务器」登录账号，取得与本机入网设备身份及服务器地址绑定的凭据。目录按账号网络的方向授权过滤，设备配对独立进行。删除服务器时同步清理设备簿中的引用；其它路线和设备公钥授权不受影响。
 
-服务器地址支持 `主机:端口` 和完整 `wss://…/v1/signal` URL。新加入的服务默认使用系统证书信任。Windows 可通过本地计算机的受信任根存储信任自建 CA。用户可以仅对一项自建服务显式关闭服务器证书校验。证书验证服务器，原生公钥验证对端设备，两者分开。
+服务器地址允许指定域名或 IP 和端口。新加入的服务默认使用系统证书信任。Windows 可通过本地计算机的受信任根存储信任自建 CA。用户可以仅对一项自建服务显式关闭服务器证书校验。证书验证服务器，原生公钥验证对端设备，两者分开。
 
-旧 UU/VPS PSK 配置会导入目标和服务，但首次需要新版短码配对。新版 GUI 共享入口拒绝旧全局 PSK，防止其绕过逐设备撤销。原生两端请升级到同版。
+社区网络使用签名 DHT 查找和临时 QUIC 会合，不携带账号凭据，也不提供 TURN 中继。详细操作见[社区网络](../guides/community-direct.md)。
 
 ## 查看连接地址
 
@@ -36,42 +36,13 @@ UU 的 `2001` 表示被控设备不在线：先检查对方是否开始共享，
 
 详情显示的是双方媒体端点，不是 UU/自建信令服务器的地址，也不是 STUN 服务自身的地址。两端候选可能不完整；可用候选取决于当前网络及 ICE 服务。面板打开时约每秒刷新，地址不会加入自动诊断日志；分享复制内容前可自行隐藏地址。
 
-## 自建服务与协议兼容
+## 自建服务与协议
 
-`eclipse-signal` 是独立信令进程，不访问桌面；coturn 提供 STUN 与媒体中转。完整构建包、systemd、反向代理与云端端口配置见[连接服务部署](../guides/connection-service.md#管理员首次安装的资料)。
+`eclipse-signal` 是独立的账号信令与可撤销 UDP TURN 服务，不访问桌面。每台设备的账号入网凭据由自身公钥身份取得，常规信令使用派生的 bearer。服务器在目录、上线、会合和中继授权中使用同一份账号网络策略。撤销时终止不再允许的信令会话及其中继分配。协助仅授予本次会话的限定桌面权限。
 
-账号模式把设备公钥绑定到网络成员身份，目录、存在性查询、会合和中继按同一份网络策略授权。协助通过双端加密通道验证本次口令，获得的观看与输入授权在会话结束时释放。[账号网络](../guides/turn-accounts.md)
+客户端使用 Host v3 和 Join v2 信令，所有媒体会话按独立会话 ID 路由。控制面 `/v1/account` 与设备信令 `/v1/signal?account=设备ID` 属于同一账号实例。反向代理须透传 Authorization、原始查询参数和 WebSocket Upgrade；10 秒心跳要求空闲超时大于 35 秒。UDP 中继不能通过 HTTP 代理转发。
 
-在设备组模式中，每个用户使用独立设备组。WSS 地址必须带唯一的 `group` 编号，并提交该组凭据；服务端没有无组默认入口或跨组通用接入码。新主机用版本 3 注册，支持展示名称、在线目录及会话临时 ICE 凭据；仅在服务明确报告不支持时才降为版本 2 或版本 1。版本 2 已按会话路由，版本 1 只有单观看端。新观看端用版本 2 加入，双方都支持时才接收新会话配置，旧观看端仍收到原来的严格事件。它不是任意 WebRTC 客户端均可使用的通用信令协议。
-
-WSS 代理需透传 `Authorization` 和 WebSocket Upgrade，并将外部路径映射到 `/v1/signal`；默认心跳为 10 秒，代理空闲超时应大于 35 秒。STUN/TURN 是独立 UDP 服务，HTTP 反向代理不能代替开放 UDP。单独运行旧内置 STUN 仍可用于直连，但无法提供 TURN 中转。
-
-## 旧 PSK CLI 诊断
-
-以下保留旧预共享密钥协议，用于已有 CLI 诊断；不是新版 GUI 公钥授权的操作方式，不能用它连接新版共享入口。配置中的路径由使用者填写，组编号替换为管理员提供的实际 UUID；`my-group.token` 是该组的凭据文件：
-
-```json
-{
-  "provider": "self_hosted",
-  "server": "wss://signal.example:9443/v1/signal?group=组编号",
-  "device": "my-desktop",
-  "access_key": "access.key",
-  "server_token": "my-group.token",
-  "server_ca": "ca.pem",
-  "development_relay": false
-}
-```
-
-UU 配置将 `provider` 改为 `uu`，`device` 填目标 UU 编号，服务器字段不使用。主机使用本机正常登录身份，不使用该字段冒充目标主机。
-
-```sh
-eclipse-cli internet keygen --file access.key
-eclipse-cli internet host --settings connection.json --synthetic --width 640 --height 360 \
-  --synthetic-audio --encoder software --max-seconds 15
-eclipse-cli internet probe --settings connection.json --frames 120 --report metrics.json
-```
-
-真实屏幕共享去掉 `--synthetic`，按需显式启用 `--allow-input`、`--audio`、`--encoder auto`。硬件编码仍取决于平台构建和驱动，不因连接方式改变。
+部署见[账号网络](../guides/turn-accounts.md)。
 
 ## 验证边界
 

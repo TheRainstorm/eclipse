@@ -1,4 +1,4 @@
-//! Local aliases label an endpoint; invitation names continue to label its group.
+//! Local aliases belong to the enrolled account endpoint.
 use super::received;
 use eframe::egui;
 use std::{collections::HashMap, sync::mpsc};
@@ -6,14 +6,8 @@ use uu_core::Config;
 
 pub(crate) type Names = HashMap<String, String>;
 pub(crate) fn address_key(address: &str) -> String {
-    url::Url::parse(address)
-        .ok()
-        .and_then(|url| {
-            let group =
-                uu_core::internet::server::groups::query_group(url.query().unwrap_or("")).ok()?;
-            uu_core::internet::enrollment::group_url(address, &group).ok()
-        })
-        .unwrap_or_else(|| address.trim().to_owned())
+    url::Url::parse(address.trim()).map(String::from)
+        .unwrap_or_else(|_| address.trim().to_owned())
 }
 pub(crate) fn display_name(names: &Names, address: &str) -> String {
     if let Some(alias) = names
@@ -29,17 +23,14 @@ pub(crate) fn display_name(names: &Names, address: &str) -> String {
                 Some(port) => format!("{host}:{port}"),
                 None => host.to_string(),
             };
-            return match uu_core::internet::server::groups::query_group(url.query().unwrap_or("")) {
-                Ok(group) => format!("{host} · {}", &group.to_string()[..8]),
-                Err(_) => host,
-            };
+            return host;
         }
     }
     uu_i18n::text("连接服务器").into()
 }
 /// A route and an entrance describe the same configured service. Keep their
-/// presentation independent of the runtime endpoint's identity and group name.
-pub(crate) fn route_name(names: &Names, address: &str, group_name: &str) -> String {
+/// presentation independent of the runtime endpoint's identity and account name.
+pub(crate) fn route_name(names: &Names, address: &str, network_name: &str) -> String {
     let parsed = url::Url::parse(address)
         .or_else(|_| url::Url::parse(&format!("wss://{address}")));
     let location = parsed.as_ref().ok().and_then(|url| {
@@ -49,16 +40,12 @@ pub(crate) fn route_name(names: &Names, address: &str, group_name: &str) -> Stri
             None => format!("{}://{host}", url.scheme()),
         })
     }).unwrap_or_else(|| uu_i18n::text("连接服务器").into());
-    let group = if group_name.trim().is_empty() {
-        parsed.as_ref().ok().and_then(|url| {
-            uu_core::internet::server::groups::query_group(url.query().unwrap_or("")).ok()
-        }).map(|group| group.to_string()[..8].to_owned()).unwrap_or_default()
-    } else { group_name.trim().to_owned() };
+    let network = network_name.trim();
     let prefix = uu_i18n::text("TURN服务器");
     match names.get(&address_key(address)).filter(|alias| !alias.trim().is_empty()) {
-        Some(alias) if !group.is_empty() => format!("{prefix} · {alias} ({location} | {group})"),
+        Some(alias) if !network.is_empty() => format!("{prefix} · {alias} ({location} | {network})"),
         Some(alias) => format!("{prefix} · {alias} ({location})"),
-        None if !group.is_empty() => format!("{prefix} · {location} ({group})"),
+        None if !network.is_empty() => format!("{prefix} · {location} ({network})"),
         None => format!("{prefix} · {location}"),
     }
 }
@@ -213,16 +200,13 @@ impl Labels {
 mod tests {
     use super::*;
     #[test]
-    fn route_context_uses_group_identity_and_hides_url_credentials_and_query() {
-        let group = uuid::Uuid::new_v4();
-        let address = uu_core::internet::enrollment::group_url(
-            "wss://signal.example:9443/v1/signal?extra=private-context", &group,
-        ).unwrap();
+    fn route_context_uses_account_identity_and_hides_url_credentials_and_query() {
+        let address = format!("wss://signal.example:9443/v1/signal?account={}", "11".repeat(32));
         let mut names = Names::new();
         names.insert(address_key(&address), "家庭服务器".into());
         assert_eq!(route_name(&names, &address, "我的设备"), "TURN服务器 · 家庭服务器 (wss://signal.example:9443 | 我的设备)");
         assert_eq!(route_name(&Names::new(), &address, "我的设备"), "TURN服务器 · wss://signal.example:9443 (我的设备)");
-        let other = uu_core::internet::enrollment::group_url("wss://signal.example:9443/v1/signal", &uuid::Uuid::new_v4()).unwrap();
+        let other = format!("wss://signal.example:9443/v1/signal?account={}", "22".repeat(32));
         assert!(!route_name(&names, &other, "其他设备").contains("家庭服务器"));
         let ipv6 = route_name(&Names::new(), "wss://user:secret@[2001:db8::1]:9443/v1/signal?extra=hidden", "工作设备");
         assert_eq!(ipv6, "TURN服务器 · wss://[2001:db8::1]:9443 (工作设备)");
@@ -242,7 +226,7 @@ mod tests {
         }
     }
     #[test]
-    fn aliases_refresh_between_windows_and_preserve_other_groups() {
+    fn aliases_refresh_between_windows_and_preserve_other_accounts() {
         let root =
             std::env::temp_dir().join(format!("eclipse-server-aliases-{}", uuid::Uuid::new_v4()));
         let config = Config {
@@ -250,12 +234,9 @@ mod tests {
             state_dir: root.join("state"),
             signaling_host: String::new(),
         };
-        let endpoint = |group| {
-            uu_core::internet::enrollment::group_url("wss://203.0.113.10:9443/v1/signal", &group)
-                .unwrap()
-        };
-        let a = endpoint(uuid::Uuid::new_v4());
-        let b = endpoint(uuid::Uuid::new_v4());
+        let endpoint = |id: &str| format!("wss://203.0.113.10:9443/v1/signal?account={}", id.repeat(32));
+        let a = endpoint("11");
+        let b = endpoint("22");
         let ctx = egui::Context::default();
         let mut first = Labels::default();
         let mut second = Labels::default();

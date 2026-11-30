@@ -178,24 +178,20 @@ mod tests {
     }
     #[test]
     fn labels_use_the_active_route_and_keep_its_identity() {
-        let address = uu_core::internet::enrollment::group_url(
-            "wss://signal.example:9443/v1/signal",
-            &uuid::Uuid::new_v4(),
-        )
-        .unwrap();
+        let address = format!("wss://signal.example:9443/v1/signal?account={}", "11".repeat(32));
         let identity = EndpointIdentity::Server {
             id: "runtime-id".into(),
             address: address.clone(),
         };
         let snapshot = EndpointSnapshot {
             identity: identity.clone(),
-            name: "Runtime group".into(),
+            name: "Runtime account".into(),
             status: EndpointStatus::Ready,
         };
         let names = Names::from([(super::super::address_key(&address), "Local alias".into())]);
         let label = name(&snapshot, &names);
         assert!(label.contains("TURN服务器 · Local alias"));
-        assert!(label.contains("wss://signal.example:9443") && label.contains("Runtime group"));
+        assert!(label.contains("wss://signal.example:9443") && label.contains("Runtime account"));
         assert_eq!(snapshot.identity, identity);
     }
     #[test]

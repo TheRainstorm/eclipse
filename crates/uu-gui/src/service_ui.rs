@@ -2172,24 +2172,15 @@ mod tests {
         assert!(!h.has("已连接 0 个会话"));
     }
     #[test]
-    fn service_connection_form_queues_only_owner_rpc_and_keeps_failed_fields() {
+    fn service_connection_form_shows_only_account_enrollment() {
         let mut h = Harness::new();
-        h.click("连接服务");
-        h.click("＋");
-        h.click("保存服务器");
-        assert!(h.has("请填写服务器访问令牌"));
+        h.manager.service_connections.servers.join_mut().open();
+        let _ = h.ctx.run(Default::default(), |ctx| h.manager.service_connections.servers.dialogs(ctx, None));
+        let output = h.ctx.run(Default::default(), |ctx| h.manager.service_connections.servers.dialogs(ctx, None));
+        let labels = drawn_text(&output);
+        assert!(labels.contains("账号密码"));
+        assert!(!labels.contains("接入码") && !labels.contains("访问令牌"));
         assert!(matches!(h.jobs.try_recv(), Err(mpsc::TryRecvError::Empty)));
-        h.send
-            .send(Event::Connections {
-                completed: true,
-                result: Err("generated backend error".into()),
-            })
-            .unwrap();
-        h.frame(vec![]);
-        assert!(h.has("保存服务器"));
-        assert!(h.has("generated backend error"));
-        h.click("取消");
-        assert!(!h.has("保存服务器"));
     }
 
     #[test]

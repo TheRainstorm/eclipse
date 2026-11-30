@@ -193,40 +193,24 @@ async fn unified_device_wss_listener_republishes_and_reconnects_with_the_same_gr
     };
     let root = std::env::temp_dir().join(format!("eclipse-device-wss-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&root).unwrap();
-    let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let cert = root.join("certificate.pem");
-    let key = root.join("private.pem");
-    let token = root.join("token");
-    std::fs::write(&cert, certificate.cert.pem()).unwrap();
-    std::fs::write(&key, certificate.key_pair.serialize_pem()).unwrap();
-    let group = internet::server::groups::Group::new("Generated device group".into()).unwrap();
-    let group_id = group.id;
-    std::fs::write(&token, group.token.as_bytes()).unwrap();
-    let groups_file = root.join("groups.json");
-    internet::server::groups::Groups { version: 1, groups: vec![group] }.save(&groups_file).unwrap();
-    let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = reserved.local_addr().unwrap();
-    drop(reserved);
-    let (service_stop, service_rx) = watch::channel(false);
-    let service = tokio::spawn(internet::server::serve(
-        internet::server::Config {
-            turn: None,
-            bind: address,
-            certificate: cert.clone(),
-            private_key: key,
-            groups_file,
-            stun: vec![],
-        },
-        service_rx,
-    ));
+    let lab = internet::test_support::AccountLab::start(&root, None).await.unwrap();
+    let host_endpoint = lab.enroll("Generated host").unwrap();
+    let viewer_endpoint = lab.enroll("Generated viewer").unwrap();
+    let host_id = internet::account_client::device_id(&host_endpoint.url).unwrap();
     let settings = Settings {
         provider: Provider::SelfHosted,
         device_auth: true,
-        server: internet::enrollment::group_url(&format!("wss://localhost:{}/v1/signal", address.port()), &group_id).unwrap(),
-        server_ca: Some(cert),
-        server_token: token,
-        device: "generated-host".into(),
+        server: host_endpoint.url,
+        server_ca: host_endpoint.ca_file,
+        server_token: host_endpoint.token_file,
+        device: host_id,
         ..Default::default()
+    };
+    let viewer_settings = Settings {
+        server: viewer_endpoint.url,
+        server_token: viewer_endpoint.token_file,
+        server_ca: viewer_endpoint.ca_file,
+        ..settings.clone()
     };
     let cfg = |part: &str| crate::Config {
         data_dir: root.join(part),
@@ -284,7 +268,7 @@ async fn unified_device_wss_listener_republishes_and_reconnects_with_the_same_gr
             rejected.audio.output_enabled.store(false,Ordering::Release);
             let (frames,_received)=crate::media::frame_channel();
             let (_stop,rx)=watch::channel(false);
-            let result=tokio::time::timeout(Duration::from_secs(8),internet::view(settings.clone(),cfg("viewer"),frames,rejected.clone(),rx,None)).await.unwrap();
+            let result=tokio::time::timeout(Duration::from_secs(8),internet::view(viewer_settings.clone(),cfg("viewer"),frames,rejected.clone(),rx,None)).await.unwrap();
             assert!(result.is_err(),"a disabled host format must fail explicitly");
             assert_eq!(rejected.decoded_total.load(Ordering::Acquire),0);
             tokio::time::timeout(Duration::from_secs(3),async {
@@ -296,10 +280,10 @@ async fn unified_device_wss_listener_republishes_and_reconnects_with_the_same_gr
         let (frames, mut received) = crate::media::frame_channel();
         let (viewer_stop, viewer_rx) = watch::channel(false);
         let observed = stats.clone();
-        let viewer_settings = settings.clone();
+        let first_viewer_settings = viewer_settings.clone();
         let config = cfg("viewer");
         let viewing = tokio::spawn(async move {
-            internet::view(viewer_settings, config, frames, observed, viewer_rx, None).await
+            internet::view(first_viewer_settings, config, frames, observed, viewer_rx, None).await
         });
         if attempt == 0 {
             let request = tokio::time::timeout(Duration::from_secs(8), requests.recv())
@@ -332,7 +316,7 @@ async fn unified_device_wss_listener_republishes_and_reconnects_with_the_same_gr
         let second_stats=Arc::new(crate::media::MediaStats::default());second_stats.audio.output_enabled.store(false,Ordering::Release);
         let (second_frames,mut second_received)=crate::media::frame_channel();
         let (second_stop,second_rx)=watch::channel(false);
-        let second_settings=settings.clone();let second_cfg=cfg("viewer");let second_observed=second_stats.clone();
+        let second_settings=viewer_settings.clone();let second_cfg=cfg("viewer");let second_observed=second_stats.clone();
         let second=tokio::spawn(async move{internet::view(second_settings,second_cfg,second_frames,second_observed,second_rx,None).await});
         tokio::time::timeout(Duration::from_secs(12),async {
             while second_stats.decoded_total.load(Ordering::Acquire)<12 {
@@ -377,12 +361,7 @@ async fn unified_device_wss_listener_republishes_and_reconnects_with_the_same_gr
         .await
         .unwrap()
         .unwrap();
-    service_stop.send_replace(true);
-    tokio::time::timeout(Duration::from_secs(5), service)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    lab.close().await;
     std::fs::remove_dir_all(root).unwrap();
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

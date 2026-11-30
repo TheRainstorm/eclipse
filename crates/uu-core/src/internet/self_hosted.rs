@@ -1,4 +1,4 @@
-//! Self-hosted WSS provider. Uses the same authenticated native session as UU.
+//! Self-hosted account WSS provider for authenticated native sessions.
 mod tls;
 
 use super::{
@@ -126,8 +126,7 @@ pub async fn directory(config:&Config)->Result<Vec<Device>> {
     let mut socket=open(config,Request::Directory{version:1}).await?;
     let result=match receive(&mut socket).await? {
         Event::Directory{devices}=>{
-            ensure!(devices.len()<=128 && devices.iter().all(|d| !d.device.is_empty() && d.device.len()<=80
-                && d.device.bytes().all(|b|b.is_ascii_alphanumeric()||b"-_".contains(&b))
+            ensure!(devices.len()<=128 && devices.iter().all(|d| super::account_client::valid_device(&d.device)
                 && !d.name.trim().is_empty() && d.name.chars().count()<=64 && !d.name.chars().any(char::is_control)),"invalid device directory");
             Ok(devices)
         },
@@ -136,35 +135,28 @@ pub async fn directory(config:&Config)->Result<Vec<Device>> {
     let _=socket.close(None).await;result
 }
 async fn register(config:&Config,device:&str,name:&str)->Result<Socket> {
-    let mut version=3;
-    loop {
-        let mut socket=open(config,Request::Host{version,device:device.into()}).await?;
-        match receive(&mut socket).await? {
-            Event::Ready=>{
-                if version>=3 {
-                    let label: String=name.trim().chars().filter(|c|!c.is_control()).take(64).collect();
-                    let label=if label.is_empty(){device.chars().take(64).collect()}else{label};
-                    socket.send(Message::Text(serde_json::to_string(&Request::Publish{name:label})?.into())).await?;
-                }
-                return Ok(socket);
-            },
-            Event::Error{code} if version>1 && code=="unsupported_version"=>{let _=socket.close(None).await;version-=1;},
-            Event::Error{code}=>bail!("signaling registration rejected: {code}"),
-            _=>bail!("unexpected signaling registration response"),
+    ensure!(super::account_client::device_id(&config.url).as_deref() == Some(device), "host identity does not match account credential");
+    let mut socket = open(config, Request::Host { version: 3, device: device.into() }).await?;
+    match receive(&mut socket).await? {
+        Event::Ready => {
+            let label: String = name.trim().chars().filter(|c| !c.is_control()).take(64).collect();
+            let label = if label.is_empty() { device.to_owned() } else { label };
+            socket.send(Message::Text(serde_json::to_string(&Request::Publish { name: label })?.into())).await?;
+            Ok(socket)
         }
+        Event::Error { code } => bail!("signaling registration rejected: {code}"),
+        _ => bail!("unexpected signaling registration response"),
     }
 }
 fn session(event:Event)->Result<(String,crate::direct_ice::InternetIce)> {
     match event {
-        Event::Connected{session,stun}=>Ok((session,crate::direct_ice::InternetIce::new(stun)?)),
         Event::Session{session,stun,turn}=>Ok((session,crate::direct_ice::InternetIce::automatic(stun,turn)?)),
         Event::Error{code}=>bail!("signaling connection rejected: {code}"),
         _=>bail!("unexpected signaling session response"),
     }
 }
 /// Read presence using the service credential, without creating a viewer or
-/// asking the host to start a media/authentication session. Old servers fail
-/// this request; callers must display unknown rather than offline in that case.
+/// asking the host to start a media/authentication session.
 pub async fn presence(config:&Config,devices:&[String])->Result<Vec<String>> {
     ensure!(!devices.is_empty() && devices.len()<=128,"invalid presence query");
     let mut socket=open(config,Request::Probe{version:1,devices:devices.to_vec()}).await?;
@@ -189,7 +181,7 @@ impl Host {
             .context("host session already consumed")?;
         loop {
             match receive(socket).await? {
-                event @ (Event::Connected { .. } | Event::Session { .. }) => {
+                event @ Event::Session { .. } => {
                     let (session,ice)=session(event)?;
                     return Ok(Connection {
                         transport: Box::new(SelfTransport {
@@ -214,22 +206,8 @@ impl Host {
     }
 }
 pub async fn join(config: &Config, device: &str) -> Result<Connection> {
-    let mut version=2;
-    let (socket,event)=loop {
-      let mut socket = open(
-        config,
-        Request::Join {
-            version,
-            device: device.to_owned(),
-        },
-    )
-      .await?;
-      let event=receive(&mut socket).await?;
-      if matches!(&event,Event::Error{code}if version==2 && code=="unsupported_version") {
-          let _=socket.close(None).await;version=1;continue;
-      }
-      break (socket,event);
-    };
+    let mut socket = open(config, Request::Join { version: 2, device: device.to_owned() }).await?;
+    let event = receive(&mut socket).await?;
     let (session,ice)=session(event)?;
     Ok(Connection {
                 transport: Box::new(SelfTransport {
@@ -323,8 +301,6 @@ impl Listener {
         Self::online_named(config,device,device).await
     }
     pub async fn online_named(config:&Config,device:&str,name:&str)->Result<Self> {
-        // Version 2 opts a host into multiplexing. A v1 host is kept at one
-        // viewer by new servers, and an old server can explicitly decline v2.
         let mut socket = register(config,device,name).await?;
         let account_root = super::account_client::local_root(config)?;
         let (outgoing, mut requests) = tokio::sync::mpsc::channel::<Request>(128);
@@ -341,10 +317,9 @@ impl Listener {
                     },
                     event=receive(&mut socket)=>{
                         match event {
-                            Ok(event @ (Event::Connected{..} | Event::Session{..} | Event::AssistSession{..}))=>{
+                            Ok(event @ (Event::Session{..} | Event::AssistSession{..}))=>{
                                 let (session, ice, assistance) = if let Event::AssistSession { session, stun, turn, password } = event {
-                                    let Some(root) = &account_root else {break};
-                                    let Ok(key) = super::account_client::derive_assistance(root, &password) else {break};
+                                    let Ok(key) = super::account_client::derive_assistance(&account_root, &password) else {break};
                                     let Ok(ice) = crate::direct_ice::InternetIce::automatic(stun, turn) else {break};
                                     (session, ice, Some(key))
                                 } else {
@@ -423,80 +398,29 @@ impl Drop for RoutedTransport {
 mod tests {
     use super::*;
     #[tokio::test]
-    async fn modern_clients_downgrade_only_on_explicit_unsupported_version() {
-        for maximum in [1,2] {
-            crate::install_crypto_provider();
-            let root=std::env::temp_dir().join(format!("eclipse-wss-legacy-{}",uuid::Uuid::new_v4()));std::fs::create_dir(&root).unwrap();
-            let certificate=rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
-            let ca=root.join("ca.pem");let token=root.join("token");
-            std::fs::write(&ca,certificate.cert.pem()).unwrap();std::fs::write(&token,"00".repeat(32)).unwrap();
-            let tls=rustls::ServerConfig::builder().with_no_client_auth().with_single_cert(vec![certificate.cert.der().clone()],
-                rustls_pki_types::PrivatePkcs8KeyDer::from(certificate.key_pair.serialize_der()).into()).unwrap();
-            let acceptor=tokio_rustls::TlsAcceptor::from(Arc::new(tls));
-            let tcp=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let address=tcp.local_addr().unwrap();
-            let server=tokio::spawn(async move {
-                for expected in (maximum..=3).rev() {
-                    let (tcp,_)=tcp.accept().await.unwrap();
-                    let mut ws=tokio_tungstenite::accept_async(acceptor.accept(tcp).await.unwrap()).await.unwrap();
-                    let first=receive_request(&mut ws).await;
-                    assert!(matches!(first,Request::Host{version,..}if version==expected));
-                    if expected>maximum {
-                        ws.send(Message::Text(serde_json::to_string(&Event::Error{code:"unsupported_version".into()}).unwrap().into())).await.unwrap();continue;
-                    }
-                    ws.send(Message::Text(serde_json::to_string(&Event::Ready).unwrap().into())).await.unwrap();
-                    ws.send(Message::Text(serde_json::to_string(&Event::Connected{session:"legacy-session".into(),stun:vec![]}).unwrap().into())).await.unwrap();
-                    assert!(matches!(receive_request(&mut ws).await,Request::Signal{..}),"legacy hosts never receive Publish or new ICE fields");
-                }
-            });
-            let config=Config{url:format!("wss://{address}/v1/signal"),token_file:token,ca_file:Some(ca),insecure_skip_verify:false};
-            let mut listener=Listener::online_named(&config,"legacy-host","Named host").await.unwrap();
-            let mut connection=timeout(Duration::from_secs(3),listener.accept()).await.unwrap().unwrap();
-            assert!(connection.ice.configuration().ice_servers.is_empty());
-            connection.transport.send(serde_json::json!({"legacy":true})).await.unwrap();
-            timeout(Duration::from_secs(3),server).await.unwrap().unwrap();
-            listener.close().await;std::fs::remove_dir_all(root).unwrap();
-        }
-        async fn receive_request(ws:&mut WebSocketStream<tokio_rustls::server::TlsStream<TcpStream>>)->Request {
-            let message=timeout(Duration::from_secs(3),ws.next()).await.unwrap().unwrap().unwrap();
-            serde_json::from_str(message.to_text().unwrap()).unwrap()
-        }
-    }
-    #[tokio::test]
     async fn two_outbound_hosts_discover_and_connect_in_both_directions() {
         crate::install_crypto_provider();
         let root=std::env::temp_dir().join(format!("eclipse-wss-bidirectional-{}",uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
-        let certificate=rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
-        let ca_file=root.join("ca.pem");let key_file=root.join("key.pem");let token_file=root.join("token");
-        std::fs::write(&ca_file,certificate.cert.pem()).unwrap();
-        std::fs::write(&key_file,certificate.key_pair.serialize_pem()).unwrap();
-        let group = super::super::server::groups::Group::new("Generated bidirectional group".into()).unwrap();
-        let group_id = group.id;
-        std::fs::write(&token_file, group.token.as_bytes()).unwrap();
-        let groups_file = root.join("groups.json");
-        super::super::server::groups::Groups { version: 1, groups: vec![group] }.save(&groups_file).unwrap();
-        let reservation=std::net::TcpListener::bind("127.0.0.1:0").unwrap();let address=reservation.local_addr().unwrap();drop(reservation);
-        let (stop,rx)=tokio::sync::watch::channel(false);
-        let serving=tokio::spawn(super::super::server::serve(super::super::server::Config {
-            bind:address,certificate:ca_file.clone(),private_key:key_file,groups_file,stun:vec![],turn:None,
-        },rx));
-        let config=Config{url:super::super::enrollment::group_url(&format!("wss://{address}/v1/signal"), &group_id).unwrap(),token_file,ca_file:Some(ca_file),insecure_skip_verify:false};
-        let mut a=timeout(Duration::from_secs(3),async {
-            loop {match Listener::online_named(&config,"device-a","Generated A").await {
-                Ok(listener)=>break listener,Err(_)=>tokio::time::sleep(Duration::from_millis(10)).await,
-            }}
-        }).await.unwrap();
-        let mut b=Listener::online_named(&config,"device-b","Generated B").await.unwrap();
-        timeout(Duration::from_secs(3),async {
+        let lab = super::super::test_support::AccountLab::start(&root, None).await.unwrap();
+        let ca = lab.enroll("Generated A").unwrap();
+        let cb = lab.enroll("Generated B").unwrap();
+        let id_a = super::super::account_client::device_id(&ca.url).unwrap();
+        let id_b = super::super::account_client::device_id(&cb.url).unwrap();
+        let mut a = Listener::online_named(&ca, &id_a, "Generated A").await.unwrap();
+        let mut b = Listener::online_named(&cb, &id_b, "Generated B").await.unwrap();
+        timeout(Duration::from_secs(3), async {
             loop {
-                let devices=directory(&config).await.unwrap();
-                if devices.len()==2 && devices[0].name=="Generated A" && devices[1].name=="Generated B" {break;}
+                let av = directory(&ca).await.unwrap();
+                let bv = directory(&cb).await.unwrap();
+                if av.len() == 1 && av[0].device == id_b && av[0].name == "Generated B"
+                    && bv.len() == 1 && bv[0].device == id_a && bv[0].name == "Generated A" { break; }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         }).await.unwrap();
-        let mut b_to_a=join(&config,"device-a").await.unwrap();
+        let mut b_to_a=join(&cb,&id_a).await.unwrap();
         let mut at_a=a.accept().await.unwrap();
-        let mut a_to_b=join(&config,"device-b").await.unwrap();
+        let mut a_to_b=join(&ca,&id_b).await.unwrap();
         let mut at_b=b.accept().await.unwrap();
         for (viewer,host,marker) in [(&mut b_to_a,&mut at_a,1),(&mut a_to_b,&mut at_b,2)] {
             assert_eq!(viewer.session,host.session);
@@ -506,7 +430,7 @@ mod tests {
             assert_eq!(viewer.transport.receive().await.unwrap()["from_host"],marker);
             viewer.transport.close().await;host.transport.close().await;
         }
-        a.close().await;b.close().await;stop.send_replace(true);serving.await.unwrap().unwrap();
+        a.close().await;b.close().await;lab.close().await;
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -519,7 +443,6 @@ mod tests {
         let ca_file=root.join("ca.pem");
         let token_file=root.join("token");
         std::fs::write(&ca_file,certificate.cert.pem()).unwrap();
-        std::fs::write(&token_file,"00".repeat(32)).unwrap();
         let tls=rustls::ServerConfig::builder().with_no_client_auth().with_single_cert(
             vec![certificate.cert.der().clone()],
             rustls_pki_types::PrivatePkcs8KeyDer::from(certificate.key_pair.serialize_der()).into(),
@@ -527,6 +450,10 @@ mod tests {
         let acceptor=tokio_rustls::TlsAcceptor::from(Arc::new(tls));
         let tcp=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address=tcp.local_addr().unwrap();
+        let host_id = "11".repeat(32);
+        let url = format!("wss://{address}/v1/signal?account={host_id}");
+        crate::private_file::write_atomic(&token_file,
+            &super::super::account_client::credential_record(&url, &"ab".repeat(32)).unwrap()).unwrap();
         let (commands,mut events)=tokio::sync::mpsc::channel::<Event>(16);
         let (observed,mut requests)=tokio::sync::mpsc::channel::<Request>(16);
         let server=tokio::spawn(async move {
@@ -548,9 +475,9 @@ mod tests {
                 },
             }}
         });
-        let mut listener=Listener::online(&Config{url:format!("wss://{address}/v1/signal"),token_file,ca_file:Some(ca_file),insecure_skip_verify:false},"generated-host").await.unwrap();
+        let mut listener=Listener::online(&Config{url,token_file,ca_file:Some(ca_file),insecure_skip_verify:false},&host_id).await.unwrap();
         for n in 1..=5 {
-            commands.send(Event::Connected{session:format!("session-{n}"),stun:vec![]}).await.unwrap();
+            commands.send(Event::Session{session:format!("session-{n}"),stun:vec![],turn:vec![]}).await.unwrap();
         }
         timeout(Duration::from_secs(3),async {
             loop {if matches!(requests.recv().await,Some(Request::Leave{session}) if session=="session-5"){break;}}
@@ -562,7 +489,7 @@ mod tests {
             connections.push(connection);
         }
         for n in 6..=7 {
-            commands.send(Event::Connected{session:format!("session-{n}"),stun:vec![]}).await.unwrap();
+            commands.send(Event::Session{session:format!("session-{n}"),stun:vec![],turn:vec![]}).await.unwrap();
             connections.push(timeout(Duration::from_secs(3),listener.accept()).await.unwrap().unwrap());
         }
         assert_eq!(connections.len(),6);

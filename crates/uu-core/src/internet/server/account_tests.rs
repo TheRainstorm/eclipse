@@ -392,3 +392,50 @@ async fn account_wss_enforces_device_scope_rotates_assistance_and_revokes_active
     stop.send_replace(true);
     server.await.unwrap().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_account_endpoints_and_current_versions_are_accepted() {
+    use crate::internet::{account_client, self_hosted, test_support::AccountLab};
+    let root = tempfile::tempdir().unwrap();
+    let lab = AccountLab::start(root.path(), None).await.unwrap();
+    let host = lab.enroll("Host").unwrap();
+    let viewer = lab.enroll("Viewer").unwrap();
+    let id = account_client::device_id(&host.url).unwrap();
+    let token = account_client::wire_token(&host).unwrap();
+    let ca = host.ca_file.as_deref();
+    let mut retired = url::Url::parse(&host.url).unwrap();
+    retired.set_query(Some("group=00000000-0000-0000-0000-000000000001"));
+    assert!(connect(retired.as_str(), ca, Some(&token)).await.is_err());
+    retired.set_query(None);
+    assert!(connect(retired.as_str(), ca, Some(&token)).await.is_err());
+
+    let mut socket = connect(&host.url, ca, Some(&token)).await.unwrap();
+    send(&mut socket, &Request::Host { version: 2, device: id.clone() }).await;
+    assert!(matches!(receive::<Event>(&mut socket).await, Event::Error { code } if code == "unsupported_version"));
+    let mut listener = self_hosted::Listener::online_named(&host, &id, "Account host").await.unwrap();
+    let viewer_token = account_client::wire_token(&viewer).unwrap();
+    let mut retired_join = connect(&viewer.url, viewer.ca_file.as_deref(), Some(&viewer_token)).await.unwrap();
+    send(&mut retired_join, &Request::Join { version: 1, device: id.clone() }).await;
+    assert!(matches!(receive::<Event>(&mut retired_join).await, Event::Error { code } if code == "unsupported_version"));
+
+    let mut routes = Vec::new();
+    for marker in 0..6 {
+        let mut peer = self_hosted::join(&viewer, &id).await.unwrap();
+        let mut incoming = listener.accept().await.unwrap();
+        assert_eq!(peer.session, incoming.session);
+        incoming.transport.send(serde_json::json!({"route": marker})).await.unwrap();
+        assert_eq!(peer.transport.receive().await.unwrap()["route"], marker);
+        routes.push((peer, incoming));
+    }
+    let (mut first_viewer, mut first_host) = routes.remove(0);
+    first_viewer.transport.close().await;
+    first_host.transport.close().await;
+    for (marker, (peer, incoming)) in routes.iter_mut().enumerate() {
+        peer.transport.send(serde_json::json!({"remaining": marker})).await.unwrap();
+        assert_eq!(incoming.transport.receive().await.unwrap()["remaining"], marker);
+        peer.transport.close().await;
+        incoming.transport.close().await;
+    }
+    listener.close().await;
+    lab.close().await;
+}

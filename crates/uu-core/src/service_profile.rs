@@ -237,9 +237,18 @@ fn prepare_host_book(config:&crate::Config,source:&Path)->Result<()> {
     book.sharing = client.sharing;
     book.sharing.auto_start = false;
     for mut service in client.services.into_iter().filter(|s| s.host_enabled) {
+        // Copy the endpoint-bound credential as an opaque private record.
+        // A protected host may publish the enrolled account device even though
+        // its desktop trust key is a separate identity.
+        let endpoint = crate::internet::self_hosted::Config {
+            url: service.address.clone(), token_file: service.token_file.clone(),
+            ca_file: service.certificate.clone(), insecure_skip_verify: service.insecure_skip_verify,
+        };
+        endpoint.validate_local()?;
         let token = crate::device_trust::read_private(&service.token_file)?;
-        service.token_file =
-            store.store_service_credential(&service.id, std::str::from_utf8(&token)?)?;
+        let destination = source.join("device-trust").join(format!("account-device-{}-{}.json", service.id, uuid::Uuid::new_v4()));
+        crate::private_file::write_atomic(&destination, &token)?;
+        service.token_file = destination;
         if let Some(path) = &service.certificate {
             let bytes = crate::device_trust::read_private(path)?;
             let destination = source
@@ -431,10 +440,11 @@ mod tests {
         fs::create_dir_all(&target_trust).unwrap();
         let store = crate::device_book::Store::open(source.join("device-trust")).unwrap();
         let id = uuid::Uuid::new_v4().to_string();
-        let token = store.store_service_credential(&id,&"ab".repeat(32)).unwrap();
+        let address = format!("wss://signal.example:9443/v1/signal?account={}", "11".repeat(32));
+        let token = store.store_account_credential(&id,&address,&"ab".repeat(32)).unwrap();
         let filename=token.file_name().unwrap().to_owned();
-        store.save_service(crate::device_book::Service{id, name:"Fixture".into(),address:"signal.example:9443".into(),
-            token_file:token.clone(),certificate:None,host_enabled:true,published_name:"Fixture".into(),insecure_skip_verify:false}).unwrap();
+        store.save_service(crate::device_book::Service{id, name:"Fixture".into(),address:address.clone(),
+            token_file:token.clone(),certificate:None,host_enabled:true,published_name:"11".repeat(32),insecure_skip_verify:false}).unwrap();
         fs::copy(source.join(BOOK_YAML),stage.join(BOOK_YAML)).unwrap();
         fs::copy(&token,target_trust.join(&filename)).unwrap();
         rebase_copied_connections(&source,&stage,&final_path).unwrap();
@@ -442,6 +452,32 @@ mod tests {
         fs::rename(&stage,&copied).unwrap();
         let book=crate::device_book::Store::open(copied.join("device-trust")).unwrap().read().unwrap();
         assert_eq!(book.services[0].token_file,copied.join("device-trust").join(filename));
+    }
+
+    #[test]
+    fn initial_host_profile_copies_the_enrolled_account_credential() {
+        let root = tempfile::tempdir().unwrap();
+        let config = crate::Config::in_profile(root.path());
+        let client_trust = crate::device_trust::TrustStore::open(config.at("device-trust")).unwrap();
+        let id = client_trust.card("Desktop").id();
+        let enrollment = crate::internet::enrollment::Enrollment::new(
+            "fixture@example.test".into(),
+            format!("wss://signal.example/v1/signal?account={id}"),
+            zeroize::Zeroizing::new("ab".repeat(32)), None,
+        ).unwrap();
+        let client = crate::internet::enrollment::import(&config.at("device-trust"), &enrollment, true).unwrap();
+        prepare_host_book(&config, &config.at("server")).unwrap();
+        let protected = crate::device_book::Store::open(config.at("server/device-trust")).unwrap().read().unwrap();
+        let host = &protected.services[0];
+        assert_eq!(host.published_name, id);
+        assert_ne!(host.token_file, client.token_file);
+        assert_eq!(std::fs::read(&host.token_file).unwrap(), std::fs::read(&client.token_file).unwrap());
+        let identity = crate::device_trust::TrustStore::open(config.at("server/device-trust")).unwrap();
+        assert_ne!(identity.card("Host").id(), id);
+        crate::internet::self_hosted::Config {
+            url: host.address.clone(), token_file: host.token_file.clone(),
+            ca_file: host.certificate.clone(), insecure_skip_verify: host.insecure_skip_verify,
+        }.validate_local().unwrap();
     }
 
     #[test]
@@ -515,18 +551,19 @@ mod tests {
         assert_eq!(copied.card("Copied").id(), host.card("Server").id());
         let store = crate::device_book::Store::open(a.source().join("device-trust")).unwrap();
         let service_id = uuid::Uuid::new_v4().to_string();
+        let address = format!("wss://signal.example:8443/v1/signal?account={}", "11".repeat(32));
         let credential = store
-            .store_service_credential(&service_id, &"ab".repeat(32))
+            .store_account_credential(&service_id, &address, &"ab".repeat(32))
             .unwrap();
         let mut service = crate::device_book::Service {
             insecure_skip_verify:false,
             id: service_id,
             name: "Fixture".into(),
-            address: "signal.example:8443".into(),
+            address: address.clone(),
             token_file: credential,
             certificate: None,
             host_enabled: true,
-            published_name: "Fixture".into(),
+            published_name: "11".repeat(32),
         };
         store.save_service(service.clone()).unwrap();
         copy_data(&a.source(), &a.config(&root).data_dir).unwrap();
@@ -547,14 +584,14 @@ mod tests {
                 .unwrap();
             assert!(moved_book.services[0].token_file.starts_with(&moved));
             assert_eq!(
-                fs::read_to_string(&moved_book.services[0].token_file).unwrap(),
-                "ab".repeat(32)
+                fs::read(&moved_book.services[0].token_file).unwrap(),
+                crate::internet::account_client::credential_record(&address, &"ab".repeat(32)).unwrap().as_slice()
             );
             fs::rename(&moved, &destination).unwrap();
         };
         assert_movable();
         let legacy_credential = a.source().join("service-credentials/legacy-token");
-        crate::private_file::write_atomic(&legacy_credential, "ab".repeat(32).as_bytes()).unwrap();
+        crate::private_file::write_atomic(&legacy_credential, &crate::internet::account_client::credential_record(&address, &"ab".repeat(32)).unwrap()).unwrap();
         service.token_file = legacy_credential;
         store.save_service(service.clone()).unwrap();
         copy_data(&a.source(), &a.config(&root).data_dir).unwrap();

@@ -15,25 +15,6 @@ pub enum Command {
         #[arg(long)]
         file: PathBuf,
     },
-    /// Run the self-hosted TLS signaling service. Media is never forwarded.
-    Serve {
-        #[arg(long, default_value = "127.0.0.1:8443")]
-        bind: std::net::SocketAddr,
-        #[arg(long)]
-        certificate: PathBuf,
-        #[arg(long)]
-        private_key: PathBuf,
-        #[arg(long)]
-        groups_file: PathBuf,
-        #[arg(long)]
-        stun: Vec<String>,
-        #[arg(long, requires = "turn_secret_file")]
-        turn_url: Vec<String>,
-        #[arg(long, requires = "turn_url")]
-        turn_secret_file: Option<PathBuf>,
-        #[arg(long, default_value_t = 86400)]
-        turn_ttl_seconds: u64,
-    },
     /// Share a native source using an installed provider or self-hosted service.
     Host {
         #[command(flatten)]
@@ -96,34 +77,6 @@ pub async fn run(command: Command, config: uu_core::Config) -> Result<()> {
             internet::AccessKey::create(&file)?;
             println!("Private key created; transfer it to the intended device securely.");
             Ok(())
-        }
-        Command::Serve {
-            bind,
-            certificate,
-            private_key,
-            groups_file,
-            stun,
-            turn_url,
-            turn_secret_file,
-            turn_ttl_seconds,
-        } => {
-            let (stop, rx) = watch::channel(false);
-            let service = internet::server::serve(
-                internet::server::Config {
-                    bind,
-                    certificate,
-                    private_key,
-                    groups_file,
-                    stun,
-                    turn: if turn_url.is_empty() {None} else {Some(internet::server::TurnConfig {
-                        urls:turn_url,secret_file:turn_secret_file.context("--turn-url requires --turn-secret-file")?,
-                        credential_lifetime:Duration::from_secs(turn_ttl_seconds),
-                    })},
-                },
-                rx,
-            );
-            tokio::pin!(service);
-            tokio::select! {result=&mut service=>result,_=tokio::signal::ctrl_c()=>{stop.send_replace(true);service.await}}
         }
         Command::Host {
             video,

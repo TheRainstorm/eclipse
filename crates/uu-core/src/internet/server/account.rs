@@ -263,8 +263,8 @@ impl Service {
             .hosts
             .get_mut(&binding.device)
             .context("device_offline")?;
-        host.account.as_ref().context("device_offline")?.verify()?;
-        let assist = host.assist.as_mut().context("device_offline")?;
+        host.account.verify()?;
+        let assist = &mut host.assist;
         let busy = assist.session.is_some();
         if rotate {
             ensure!(!busy, "assistance_busy");
@@ -285,7 +285,7 @@ impl Service {
         rooms.hosts.retain(|device, host| {
             let can_host = snapshot
                 .as_ref()
-                .and_then(|s| host.account.as_ref()?.current(s))
+                .and_then(|s| host.account.current(s))
                 .is_some_and(|p| p.permissions.host);
             let expired: Vec<_> = host
                 .viewers
@@ -293,15 +293,10 @@ impl Service {
                 .filter_map(|(session, viewer)| {
                     let granted = can_host
                         && snapshot.as_ref().is_some_and(|s| {
-                            let assisted = host
-                                .assist
-                                .as_ref()
-                                .and_then(|assist| assist.session.as_ref())
-                                == Some(session);
+                            let assisted = host.assist.session.as_ref() == Some(session);
                             viewer
                                 .account
-                                .as_ref()
-                                .and_then(|a| a.current(s))
+                                .current(s)
                                 .is_some_and(|p| {
                                     p.permissions.connect
                                         && (assisted || s.allowed(&p.device, device))

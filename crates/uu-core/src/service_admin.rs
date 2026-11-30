@@ -280,7 +280,7 @@ mod tests {
     #[test]
     fn endpoint_wire_preserves_runtime_identity_and_typed_status() {
         use crate::{device_internet::EndpointStatus, host_runtime::{EndpointIdentity, EndpointSnapshot}};
-        let identity = EndpointIdentity::Server { id: "runtime-id".into(), address: "wss://signal.example:9443/v1/signal?group=runtime".into() };
+        let identity = EndpointIdentity::Server { id: "runtime-id".into(), address: format!("wss://signal.example:9443/v1/signal?account={}", "11".repeat(32)) };
         let snapshot = EndpointSnapshot { identity: identity.clone(), name: "Runtime group".into(), status: EndpointStatus::Error("generated failure".into()) };
         let response = Response::Endpoints { endpoints: vec![snapshot] };
         let encoded = serde_json::to_value(response).unwrap();

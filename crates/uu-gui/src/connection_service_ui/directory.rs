@@ -326,7 +326,7 @@ impl Directory {
             } else if self.local_read.is_some() {
                 "正在读取在线设备…"
             } else {
-                "本机尚未保存此服务器的连接配置，请重新导入接入码。"
+                "本机尚未保存此服务器的连接配置，请重新登录账号加入服务器。"
             }));
         }
         let mut requested = None;
@@ -529,8 +529,7 @@ mod tests {
             };
             let invitation = Enrollment::new(
                 "Fixture service".into(),
-                enrollment::group_url("wss://signal.example/v1/signal", &uuid::Uuid::new_v4())
-                    .unwrap(),
+                format!("wss://signal.example/v1/signal?account={}", "11".repeat(32)),
                 zeroize::Zeroizing::new("ab".repeat(32)),
                 None,
             )
@@ -538,7 +537,6 @@ mod tests {
             let service = enrollment::import(
                 &config.at("device-trust"),
                 &invitation,
-                enrollment::Publication::PreserveOrDefault("custom-room"),
                 true,
             )
             .unwrap();
@@ -575,11 +573,11 @@ mod tests {
             fixture.service.id.clone(),
             Ok(vec![
                 uu_core::internet::self_hosted::Device {
-                    device: "custom-room".into(),
+                    device: fixture.service.published_name.clone(),
                     name: "Own host".into(),
                 },
                 uu_core::internet::self_hosted::Device {
-                    device: "another-host".into(),
+                    device: "22".repeat(32),
                     name: "Other host".into(),
                 },
             ]),
@@ -632,7 +630,7 @@ mod tests {
         let context = egui::Context::default();
         let mut directory = Directory::default();
         let device = uu_core::internet::self_hosted::Device {
-            device: "frozen-remote".into(),
+            device: "33".repeat(32),
             name: "Frozen target".into(),
         };
         assert!(directory.start_open(
@@ -660,7 +658,7 @@ mod tests {
         assert_eq!(launch.profile, id);
         assert!(
             matches!(launch.route.destination, Destination::Vps { service, device }
-            if service == fixture.service.id && device == "frozen-remote")
+            if service == fixture.service.id && device == "33".repeat(32))
         );
         assert!(
             launch.client.is_some(),
@@ -690,7 +688,7 @@ mod tests {
             fixture.config.clone(),
             fixture.service.clone(),
             uu_core::internet::self_hosted::Device {
-                device: "frozen-remote".into(),
+                device: "33".repeat(32),
                 name: "Existing target".into()
             },
             context
@@ -712,7 +710,7 @@ mod tests {
         let first = save_device(
             &fixture.config,
             &fixture.service,
-            "remote-host",
+            &"44".repeat(32),
             "First label",
         )
         .unwrap();
@@ -727,7 +725,7 @@ mod tests {
         let second = save_device(
             &fixture.config,
             &fixture.service,
-            "remote-host",
+            &"44".repeat(32),
             "New online label",
         )
         .unwrap();
@@ -742,7 +740,7 @@ mod tests {
         let another_route = save_device(
             &fixture.config,
             &fixture.service,
-            "remote-second-route",
+            &"55".repeat(32),
             "Saved alias",
         )
         .unwrap();

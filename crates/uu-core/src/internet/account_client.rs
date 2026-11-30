@@ -30,10 +30,12 @@ use zeroize::Zeroizing;
 pub fn device_id(address: &str) -> Option<String> {
     let url = url::Url::parse(address).ok()?;
     let id = url.query()?.strip_prefix("account=")?;
-    (url.scheme() == "wss" && url.path() == "/v1/signal" && valid_device(id)).then(|| id.to_owned())
+    (url.scheme() == "wss" && url.host_str().is_some() && url.port() != Some(0)
+        && url.username().is_empty() && url.password().is_none() && url.fragment().is_none()
+        && url.path() == "/v1/signal" && valid_device(id)).then(|| id.to_owned())
 }
 
-fn valid_device(id: &str) -> bool {
+pub(crate) fn valid_device(id: &str) -> bool {
     id.len() == 64
         && id
             .bytes()
@@ -58,23 +60,23 @@ struct LocalCredential {
     endpoint: String,
     root: Zeroizing<String>,
 }
-pub(super) fn credential_record(address: &str, root: &str) -> Result<Zeroizing<Vec<u8>>> {
+pub(crate) fn credential_record(address: &str, root: &str) -> Result<Zeroizing<Vec<u8>>> {
+    ensure!(device_id(address).is_some() && root.len() == 64 && root.bytes().all(|b| b.is_ascii_hexdigit()),
+        "无效的账号设备凭据");
     Ok(Zeroizing::new(serde_json::to_vec(&LocalCredential {
         endpoint: address.into(),
         root: root.to_owned().into(),
     })?))
 }
-pub(super) fn local_root(config: &Endpoint) -> Result<Option<Zeroizing<Vec<u8>>>> {
-    if device_id(&config.url).is_none() {
-        return Ok(None);
-    }
+pub(super) fn local_root(config: &Endpoint) -> Result<Zeroizing<Vec<u8>>> {
+    ensure!(device_id(&config.url).is_some(), "请填写 TURN 账号服务器地址");
     let bytes = crate::device_trust::read_private(&config.token_file)?;
     let local: LocalCredential = serde_json::from_slice(&bytes).context("账号凭据文件无效")?;
     ensure!(
         local.endpoint == config.url && local.root.len() == 64,
         "设备凭据与账号服务器不匹配"
     );
-    Ok(Some(Zeroizing::new(hex::decode(local.root.as_str())?)))
+    Ok(Zeroizing::new(hex::decode(local.root.as_str())?))
 }
 
 fn mac(root: &[u8], domain: &[u8], value: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
@@ -91,12 +93,7 @@ fn bearer(root: &[u8]) -> Result<Zeroizing<String>> {
 }
 
 pub(super) fn wire_token(config: &Endpoint) -> Result<Zeroizing<String>> {
-    match local_root(config)? {
-        Some(root) => bearer(&root),
-        None => Ok(Zeroizing::new(super::server::read_token(
-            &config.token_file,
-        )?)),
-    }
+    bearer(&local_root(config)?)
 }
 
 async fn response(ws: &mut Socket) -> Result<ControlEvent> {
@@ -275,7 +272,6 @@ async fn register(
     let mut url = endpoint(address, "/v1/signal")?;
     url.set_query(Some(&format!("account={id}")));
     Ok(Enrollment {
-        version: 2,
         insecure_skip_verify: !verify_certificate,
         name: email.chars().take(64).collect(),
         url: url.into(),
@@ -323,7 +319,7 @@ pub async fn assist(service: &Service, rotate: bool) -> Result<Assistance> {
         insecure_skip_verify: service.insecure_skip_verify,
         token_file: service.token_file.clone(),
     };
-    let root = local_root(&endpoint)?.context("远程协助需要账号服务")?;
+    let root = local_root(&endpoint)?;
     let token = bearer(&root)?;
     let (socket, _) = open(
         &endpoint.url,

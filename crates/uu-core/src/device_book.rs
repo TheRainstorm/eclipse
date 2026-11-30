@@ -344,14 +344,8 @@ fn valid_name(name: &str) -> Result<()> {
         "{}", uu_i18n::format!("请输入有效的名称（最多64字）"));
     Ok(())
 }
-fn service_device(name: &str) -> Result<()> {
-    ensure!(
-        !name.is_empty()
-            && name.len() <= 80
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)),
-        "{}", uu_i18n::format!("服务器中的设备名称只能使用字母、数字、短横线或下划线（最多80字节）"));
+fn service_device(id: &str) -> Result<()> {
+    ensure!(crate::internet::account_client::valid_device(id), "无效的账号设备标识");
     Ok(())
 }
 impl Book {
@@ -421,7 +415,8 @@ impl Book {
                     && service.address.len() <= 2048
                     && !service.address.trim().is_empty(),
                 "{}", uu_i18n::format!("服务器地址或标识无效"));
-            service_device(&service.published_name)?;
+            ensure!(crate::internet::account_client::device_id(&service.address).as_deref() == Some(&service.published_name),
+                "无效的账号服务器设备标识");
             ensure!(
                 !service.token_file.as_os_str().is_empty(),
                 "{}", uu_i18n::format!("请选择服务器访问凭据文件"));
@@ -607,18 +602,12 @@ fn merge_profiles(book: &mut Book, current: usize, other: usize, unused: &mut Ve
     book.devices[current].redirect = Some(book.devices[other].id.clone());
 }
 impl Store {
-    pub fn store_service_credential(&self, id: &str, text: &str) -> Result<PathBuf> {
+    pub(crate) fn store_account_credential(&self, id: &str, address: &str, root: &str) -> Result<PathBuf> {
         valid_id(id)?;
-        let text = text.trim();
-        ensure!(
-            text.len() == 64 && hex::decode(text).is_ok(),
-            "{}", uu_i18n::format!("服务器访问令牌应为64位十六进制字符"));
+        let record = crate::internet::account_client::credential_record(address, root)?;
         // Existing stream snapshots retain their own credential version.
-        let path = self.directory.join(format!(
-            "service-access-{id}-{}.token",
-            uuid::Uuid::new_v4()
-        ));
-        crate::private_file::write_atomic(&path, text.as_bytes())?;
+        let path = self.directory.join(format!("account-device-{id}-{}.json", uuid::Uuid::new_v4()));
+        crate::private_file::write_atomic(&path, &record)?;
         Ok(path)
     }
     pub fn launch(&self, id: &str) -> Result<Launch> {
@@ -704,6 +693,17 @@ impl Store {
                     && raw["contact"]["nodes"].is_array()
                     && raw["contact"]["mesh"].as_array().is_none_or(Vec::is_empty))
         });
+        // Shared device-group credentials no longer designate an entrance.
+        // A malformed current account address is still an error, rather than
+        // an excuse to silently delete an unrelated account configuration.
+        let retired: Vec<_> = value.services.iter().filter(|service| {
+            !service.address.contains("account=") &&
+            url::Url::parse(&service.address).ok().is_none_or(|url|
+                !url.query_pairs().any(|(key, _)| key == "account"))
+        }).map(|service| service.id.clone()).collect();
+        for id in retired {
+            value.remove_service(&id);
+        }
         for service in &mut value.services {
             for file in std::iter::once(&mut service.token_file).chain(service.certificate.iter_mut()) {
                 if file.is_relative() {
@@ -724,6 +724,16 @@ impl Store {
         // Managed files move with the store. Callers and launch snapshots see
         // resolved paths; only the persistent record stores relative paths.
         // Explicit files outside the store keep their original location.
+        // Shared device-group credentials no longer designate an entrance.
+        // A malformed current account address is still an error, rather than
+        // an excuse to silently delete an unrelated account configuration.
+        let retired: Vec<_> = value.services.iter().filter(|service| {
+            url::Url::parse(&service.address).ok().is_none_or(|url|
+                !url.query_pairs().any(|(key, _)| key == "account"))
+        }).map(|service| service.id.clone()).collect();
+        for id in retired {
+            value.remove_service(&id);
+        }
         for service in &mut value.services {
             for file in std::iter::once(&mut service.token_file).chain(service.certificate.iter_mut()) {
                 if let Ok(relative) = file.strip_prefix(&self.directory) {
@@ -1172,6 +1182,37 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
+    fn retired_turn_group_drops_only_its_routes_and_preserves_current_accounts() {
+        let (root, store) = upsert_fixture();
+        let current = Service {
+            id: uuid::Uuid::new_v4().to_string(), name: "Current".into(),
+            address: format!("wss://example.test/v1/signal?account={}", "11".repeat(32)),
+            insecure_skip_verify: false, host_enabled: true, certificate: None,
+            token_file: root.join("current.json"), published_name: "11".repeat(32),
+        };
+        let retired = Service {
+            id: uuid::Uuid::new_v4().to_string(), name: "Retired".into(),
+            address: "wss://example.test/v1/signal?group=00000000-0000-0000-0000-000000000001".into(),
+            token_file: root.join("old.token"), published_name: "legacy-room".into(), ..current.clone()
+        };
+        let old_route = || Destination::Vps { service: retired.id.clone(), device: "room".into() };
+        let mut mixed = Profile::new("Multiple routes", old_route());
+        let remaining = Route::new(Destination::Vps { service: current.id.clone(), device: "22".repeat(32) });
+        mixed.routes.push(remaining.clone());
+        let old_only = Profile::new("Old only", old_route());
+        let mut book = Book::default();
+        book.services = vec![retired, current.clone()];
+        book.devices = vec![mixed.clone(), old_only.clone()];
+        crate::private_file::write_atomic(&root.join("connections.yaml"), &crate::config_file::encode(&book).unwrap()).unwrap();
+        let loaded = store.read().unwrap();
+        assert_eq!(loaded.services, vec![current]);
+        assert_eq!(loaded.device(&mixed.id).unwrap().selected_route, remaining.id);
+        assert!(loaded.device(&old_only.id).is_err());
+        store.edit(|_| Ok(())).unwrap();
+        assert!(!std::fs::read_to_string(root.join("connections.yaml")).unwrap().contains("?group="));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
     fn adding_same_route_or_unique_name_retains_profile_identity_order_and_preferences() {
         let (root,store)=upsert_fixture();
         let first=Profile::new("Another computer",generated_ip(1));
@@ -1203,8 +1244,8 @@ mod tests {
         let peer="ac".repeat(32);
         let id=store.upsert_device("Generated host",generated_ip(1),None).unwrap();
         store.bind(&id,&peer).unwrap();
-        let service=Service {insecure_skip_verify:false,id:uuid::Uuid::new_v4().to_string(),name:"Generated group".into(),address:"wss://signal.example:9443/v1/signal".into(),
-            token_file:"generated.token".into(),certificate:None,host_enabled:false,published_name:"generated-local".into()};
+        let service=Service {insecure_skip_verify:false,id:uuid::Uuid::new_v4().to_string(),name:"Generated account".into(),address:format!("wss://signal.example:9443/v1/signal?account={}", "11".repeat(32)),
+            token_file:"generated.token".into(),certificate:None,host_enabled:false,published_name:"11".repeat(32)};
         store.save_service(service.clone()).unwrap();
         let route=Destination::Vps {service:service.id,device:peer.clone()};
         let duplicate=Profile::new("Generated host",route.clone());
@@ -1598,23 +1639,23 @@ mod tests {
         let service = Service {insecure_skip_verify:false,
             id: uuid::Uuid::new_v4().to_string(),
             name: "Server".into(),
-            address: "signal.example:8443".into(),
+            address: format!("wss://signal.example:8443/v1/signal?account={}", "11".repeat(32)),
             token_file: root.join("server.token"),
             certificate: None,
             host_enabled: false,
-            published_name: "desktop".into(),
+            published_name: "11".repeat(32),
         };
         store.save_service(service.clone()).unwrap();
         let first = store
-            .store_service_credential(&service.id, &"ab".repeat(32))
+            .store_account_credential(&service.id, &service.address, &"ab".repeat(32))
             .unwrap();
         let next = store
-            .store_service_credential(&service.id, &"cd".repeat(32))
+            .store_account_credential(&service.id, &service.address, &"cd".repeat(32))
             .unwrap();
         assert_ne!(first, next);
         assert_eq!(
-            std::fs::read_to_string(first).unwrap(),
-            "ab".repeat(32),
+            std::fs::read(first).unwrap(),
+            crate::internet::account_client::credential_record(&service.address, &"ab".repeat(32)).unwrap().as_slice(),
             "editing a service cannot replace an existing launch credential"
         );
         assert!(Destination::Ip {
@@ -1635,7 +1676,7 @@ mod tests {
             "B",
             Destination::Vps {
                 service: service.id.clone(),
-                device: "generated-b".into(),
+                device: "bb".repeat(32),
             },
         );
         store.save_device(a.clone()).unwrap();
@@ -1687,14 +1728,14 @@ mod tests {
         let service = Service {
             id: uuid::Uuid::new_v4().to_string(),
             name: "Generated service".into(),
-            address: "wss://service.example/v1/signal".into(),
+            address: format!("wss://service.example/v1/signal?account={}", "11".repeat(32)),
             insecure_skip_verify: false,
             token_file: root.join("token"),
             certificate: None,
             host_enabled: false,
-            published_name: "generated-local".into(),
+            published_name: "11".repeat(32),
         };
-        let route = || Destination::Vps { service: service.id.clone(), device: "generated-remote".into() };
+        let route = || Destination::Vps { service: service.id.clone(), device: "22".repeat(32) };
         let mut mixed = Profile::new("Mixed", route());
         let survivor = Route::new(generated_ip(1));
         mixed.routes.push(survivor.clone());
@@ -1746,10 +1787,11 @@ mod tests {
         let moved = root.join("new/device-trust");
         let store = Store::open(&original).unwrap();
         let id = uuid::Uuid::new_v4().to_string();
-        let token = store.store_service_credential(&id, &"ab".repeat(32)).unwrap();
+        let address = format!("wss://signal.example:8443/v1/signal?account={}", "11".repeat(32));
+        let token = store.store_account_credential(&id, &address, &"ab".repeat(32)).unwrap();
         let external = root.join("external.pem");
-        let service = Service {insecure_skip_verify:false, id:id.clone(), name:"Generated".into(), address:"signal.example:8443".into(),
-            token_file:token.clone(), certificate:Some(external.clone()), host_enabled:false, published_name:"Generated".into() };
+        let service = Service {insecure_skip_verify:false, id:id.clone(), name:"Generated".into(), address,
+            token_file:token.clone(), certificate:Some(external.clone()), host_enabled:false, published_name:"11".repeat(32) };
         store.save_service(service).unwrap();
         let profile = Profile::new("Generated", Destination::Vps { service:id, device:"a".repeat(64) });
         store.save_device(profile.clone()).unwrap();
@@ -1761,7 +1803,7 @@ mod tests {
         let launch = relocated.launch(&profile.id).unwrap();
         let service = launch.service.unwrap();
         assert_eq!(service.token_file.parent(), Some(moved.as_path()));
-        assert_eq!(std::fs::read_to_string(&service.token_file).unwrap(), "ab".repeat(32));
+        assert_eq!(std::fs::read(&service.token_file).unwrap(), crate::internet::account_client::credential_record(&service.address, &"ab".repeat(32)).unwrap().as_slice());
         assert_eq!(service.certificate, Some(external), "user-selected external files must not be redirected");
         assert_eq!(Launch::read(&relocated.publish_launch(&profile.id).unwrap()).unwrap().service.unwrap().token_file, service.token_file);
         let mut invalid = persisted;

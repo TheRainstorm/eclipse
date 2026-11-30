@@ -96,14 +96,13 @@ async fn account_assistance_crosses_networks_decodes_then_retires_with_revocatio
         enrollment::import(
             &cfg.at("device-trust"),
             inv,
-            enrollment::Publication::PreserveOrDefault("default"),
             host,
         )
         .unwrap()
     };
     let host_service = install(
         &protected,
-        &Enrollment::decode(&host_invite.encode().unwrap()).unwrap(),
+        &serde_json::from_slice::<Enrollment>(&serde_json::to_vec(&host_invite).unwrap()).unwrap(),
         true,
     );
     let host_gui = install(&gui, &host_invite, true);

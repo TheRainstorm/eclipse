@@ -4,8 +4,6 @@ use clap::{Parser, Subcommand};
 use std::{net::SocketAddr, path::PathBuf};
 use tokio::sync::watch;
 
-#[path = "uu-signal/groups.rs"]
-mod groups;
 #[path = "../community_mesh_cli.rs"]
 mod community_mesh_cli;
 
@@ -20,10 +18,8 @@ struct Args {
     certificate: Option<PathBuf>,
     #[arg(long, required = true)]
     private_key: Option<PathBuf>,
-    #[arg(long, required_unless_present = "accounts_file", conflicts_with = "accounts_file")]
-    groups_file: Option<PathBuf>,
     /// Use account/device authentication and serve the account control endpoint.
-    #[arg(long, conflicts_with_all = ["turn_url", "turn_secret_file"])]
+    #[arg(long, required = true)]
     accounts_file: Option<PathBuf>,
     /// Public address of the account service's revocable UDP relay.
     #[arg(long, requires = "accounts_file")]
@@ -39,64 +35,19 @@ struct Args {
     stun: Vec<String>,
     #[arg(long)]
     stun_bind: Option<SocketAddr>,
-    #[arg(long, requires = "turn_secret_file")]
-    turn_url: Vec<String>,
-    #[arg(long, requires = "turn_url")]
-    turn_secret_file: Option<PathBuf>,
-    #[arg(long, default_value_t = 86400)]
-    turn_ttl_seconds: u64,
+
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn group_invitation_does_not_require_the_server_private_key_or_listener() {
-        let args = Args::try_parse_from([
-            "eclipse-signal",
-            "group",
-            "create",
-            "--file",
-            "groups.json",
-            "--name",
-            "Generated service",
-            "--url",
-            "wss://service.example:9443/v1/signal",
-        ])
-        .unwrap();
-        assert!(matches!(args.command, Some(Action::Group { .. })));
-        assert!(args.private_key.is_none() && args.certificate.is_none());
-    }
-    #[test]
-    fn turn_requires_matching_secret_and_urls() {
-        let base = [
-            "eclipse-signal",
-            "--certificate",
-            "cert",
-            "--private-key",
-            "key",
-            "--groups-file",
-            "groups.json",
-        ];
-        assert!(Args::try_parse_from(base).is_ok());
-        assert!(Args::try_parse_from(
-            base.into_iter()
-                .chain(["--turn-url", "turn:service.example:3478"])
-        )
-        .is_err());
-        assert!(Args::try_parse_from(base.into_iter().chain([
-            "--turn-url",
-            "turn:service.example:3478",
-            "--turn-secret-file",
-            "secret"
-        ]))
-        .is_ok());
-    }
-
-    #[test]
     fn account_mode_uses_a_device_registry_and_revocable_relay_only() {
         let base = ["eclipse-signal", "--certificate", "cert", "--private-key", "key", "--accounts-file", "accounts.json"];
         assert!(Args::try_parse_from(base).is_ok());
+        assert!(Args::try_parse_from(["eclipse-signal", "--certificate", "cert", "--private-key", "key"]).is_err());
+        assert!(Args::try_parse_from(["eclipse-signal", "group", "list"]).is_err());
+        assert!(Args::try_parse_from(["eclipse-signal", "community", "serve"]).is_err());
         assert!(Args::try_parse_from(base.into_iter().chain(["--relay-public-ip", "192.0.2.8"])).is_ok());
         assert!(Args::try_parse_from(base.into_iter().chain(["--groups-file", "groups.json"])).is_err());
         assert!(Args::try_parse_from(base.into_iter().chain(["--turn-url", "turn:example.test:3478", "--turn-secret-file", "secret"])).is_err());
@@ -112,11 +63,6 @@ enum Action {
         accounts_file: PathBuf,
         #[arg(long)]
         email: String,
-    },
-    /// Manage isolated private device groups on this server.
-    Group {
-        #[command(subcommand)]
-        command: groups::Command,
     },
     /// Run or advertise a direct-only volunteer node without an account database.
     Community {
@@ -164,21 +110,9 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     match args.command {
         Some(Action::BootstrapAdmin {accounts_file,email}) => return bootstrap_admin(accounts_file, &email),
-        Some(Action::Group { command }) => return groups::run(command),
         Some(Action::Community { command }) => return community(command).await,
         None => {}
     }
-    let turn = if args.turn_url.is_empty() {
-        None
-    } else {
-        Some(uu_core::internet::server::TurnConfig {
-            urls: args.turn_url,
-            secret_file: args
-                .turn_secret_file
-                .context("--turn-url requires --turn-secret-file")?,
-            credential_lifetime: std::time::Duration::from_secs(args.turn_ttl_seconds),
-        })
-    };
     let (stop, rx) = watch::channel(false);
     use uu_core::internet::server;
     let certificate = args.certificate.context("--certificate is required")?;
@@ -191,16 +125,9 @@ async fn main() -> Result<()> {
         max_port: args.relay_max_port,
     });
     let stun_bind = args.stun_bind.filter(|bind| relay.as_ref().is_none_or(|r| r.bind != *bind));
-    let service = async move {
-        if let Some(path) = args.accounts_file {
-            let listener = server::ListenerConfig {bind: args.bind, certificate, private_key, stun: args.stun};
-            server::serve_accounts(listener, path, relay, service_stop).await
-        } else {
-            let config = server::Config {bind: args.bind, certificate, private_key, stun: args.stun, turn,
-                groups_file: args.groups_file.context("--groups-file or --accounts-file is required")?};
-            server::serve(config, service_stop).await
-        }
-    };
+    let path = args.accounts_file.context("--accounts-file is required")?;
+    let listener = server::ListenerConfig {bind: args.bind, certificate, private_key, stun: args.stun};
+    let service = server::serve_accounts(listener, path, relay, service_stop);
     let stun = async {
         if let Some(bind) = stun_bind {
             uu_core::internet::stun::serve(bind, rx).await

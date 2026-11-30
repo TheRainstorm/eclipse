@@ -68,35 +68,27 @@ mod tests {
     use super::*;
     #[test]
     fn cleanup_checks_the_address_of_a_reimported_owner_instead_of_only_the_old_id() {
-        let address = uu_core::internet::enrollment::group_url(
-            "wss://203.0.113.10:9443/v1/signal",
-            &uuid::Uuid::new_v4(),
-        )
-        .unwrap();
+        let address = format!("wss://203.0.113.10:9443/v1/signal?account={}", uuid::Uuid::new_v4().simple().to_string().repeat(2));
         let mut snapshot = Snapshot {
             revision: "fresh".into(),
             entries: vec![uu_core::service_admin::connections::Entry {
                 id: "new-owner-entry".into(),
-                name: "Reimported group".into(),
-                address: address.replace("group=", "%67roup="),
+                name: "Reimported account".into(),
+                address: address.replacen("wss://", "WSS://", 1),
                 ..Default::default()
             }],
             restart_required: true,
             imported: None,
         };
         assert!(confirm_owner_absent(&snapshot, &address).is_err());
-        snapshot.entries[0].address = uu_core::internet::enrollment::group_url(
-            "wss://203.0.113.10:9443/v1/signal",
-            &uuid::Uuid::new_v4(),
-        )
-        .unwrap();
+        snapshot.entries[0].address = format!("wss://203.0.113.10:9443/v1/signal?account={}", uuid::Uuid::new_v4().simple().to_string().repeat(2));
         assert!(confirm_owner_absent(&snapshot, &address).is_ok());
     }
     #[test]
     fn removal_cleans_routes_and_keeps_other_servers_and_admitted_credentials() {
         use uu_core::{
             device_book::{Destination, Profile, Route},
-            internet::enrollment::{self, Enrollment, Publication},
+            internet::enrollment::{self, Enrollment},
         };
         let root =
             std::env::temp_dir().join(format!("eclipse-server-remove-{}", uuid::Uuid::new_v4()));
@@ -109,8 +101,7 @@ mod tests {
         let service = |name: &str| {
             let invitation = Enrollment::new(
                 name.into(),
-                enrollment::group_url("wss://203.0.113.10:9443/v1/signal", &uuid::Uuid::new_v4())
-                    .unwrap(),
+                format!("wss://203.0.113.10:9443/v1/signal?account={}", uuid::Uuid::new_v4().simple().to_string().repeat(2)),
                 zeroize::Zeroizing::new("ab".repeat(32)),
                 None,
             )
@@ -118,18 +109,17 @@ mod tests {
             enrollment::import(
                 &config.at("device-trust"),
                 &invitation,
-                Publication::PreserveOrDefault("own-host"),
                 true,
             )
             .unwrap()
         };
-        let first = service("First group");
-        let other = service("Other group");
+        let first = service("First account");
+        let other = service("Other account");
         let profile = Profile::new(
             "Saved device",
             Destination::Vps {
                 service: first.id.clone(),
-                device: "remote".into(),
+                device: "11".repeat(32),
             },
         );
         store
@@ -139,7 +129,7 @@ mod tests {
             })
             .unwrap();
         let mut mixed = Profile::new("Multiple routes", Destination::Vps {
-            service: first.id.clone(), device: "remote-2".into(),
+            service: first.id.clone(), device: "22".repeat(32),
         });
         let remaining = Route::new(Destination::Ip { address: "192.0.2.10".into(), legacy_device: None });
         mixed.routes.push(remaining.clone());
@@ -163,12 +153,12 @@ mod tests {
             first.token_file.is_file(),
             "existing Launch snapshots retain their credential version"
         );
-        let raced = service("Concurrent group");
+        let raced = service("Concurrent account");
         let raced_profile = Profile::new(
             "New reference",
             Destination::Vps {
                 service: raced.id.clone(),
-                device: "remote".into(),
+                device: "11".repeat(32),
             },
         );
         let receipt = remove(&config, &raced.address, || {

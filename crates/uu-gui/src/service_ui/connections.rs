@@ -1,5 +1,5 @@
 use super::*;
-use uu_core::service_admin::connections::{CertificateChange, Request as Command, Snapshot};
+use uu_core::service_admin::connections::{Request as Command, Snapshot};
 
 #[derive(Default)]
 pub(crate) struct State {
@@ -233,17 +233,11 @@ impl State {
         match action {
             crate::connection_service_ui::ServerAction::Remove { .. } => None,
             crate::connection_service_ui::ServerAction::SetEnabled { id, enabled } => {
-                let mut entry = snapshot
-                    .entries
-                    .iter()
-                    .find(|entry| entry.id == id)?
-                    .clone();
-                entry.host_enabled = enabled;
-                Some(Command::Save {
+                snapshot.entries.iter().find(|entry| entry.id == id)?;
+                Some(Command::SetEnabled {
                     revision: snapshot.revision.clone(),
-                    entry,
-                    token: None,
-                    certificate: CertificateChange::Keep,
+                    id,
+                    enabled,
                 })
             }
         }
@@ -265,9 +259,9 @@ mod tests {
                     restart_required: false,
                     entries: vec![uu_core::service_admin::connections::Entry {
                         id: "fixture-service".into(),
-                        name: "Private group".into(),
-                        address: "wss://signal.example/v1/signal".into(),
-                        published_name: "internal-routing-id".into(),
+                        name: "Account network".into(),
+                        address: format!("wss://signal.example/v1/signal?account={}", "11".repeat(32)),
+                        published_name: "11".repeat(32),
                         host_enabled: true,
                         token_configured: true,
                         certificate_configured: true,
@@ -282,20 +276,11 @@ mod tests {
                 enabled: false,
             })
             .unwrap();
-        let Command::Save {
-            revision,
-            entry,
-            token,
-            certificate,
-        } = command
-        else {
-            panic!("save");
+        let Command::SetEnabled { revision, id, enabled } = command else {
+            panic!("set enabled");
         };
         assert_eq!(revision, "fixture-revision");
-        assert_eq!(entry.name, "Private group");
-        assert_eq!(entry.published_name, "internal-routing-id");
-        assert!(!entry.host_enabled && entry.token_configured && entry.certificate_configured);
-        assert!(entry.insecure_skip_verify);
-        assert!(token.is_none() && matches!(certificate, CertificateChange::Keep));
+        assert_eq!(id, "fixture-service");
+        assert!(!enabled);
     }
 }
