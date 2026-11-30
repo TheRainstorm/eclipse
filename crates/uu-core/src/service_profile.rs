@@ -450,6 +450,7 @@ mod tests {
             .store_service_credential(&service_id, &"ab".repeat(32))
             .unwrap();
         let mut service = crate::device_book::Service {
+            insecure_skip_verify:false,
             id: service_id,
             name: "Fixture".into(),
             address: "signal.example:8443".into(),

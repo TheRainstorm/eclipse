@@ -92,6 +92,7 @@ pub async fn view(
                 provider: Provider::SelfHosted,
                 server: server.address.clone(),
                 device: device.clone(),
+                insecure_skip_verify: server.insecure_skip_verify,
                 server_token: server.token_file.clone(),
                 server_ca: server.certificate.clone(),
                 device_auth: true,

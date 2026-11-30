@@ -156,6 +156,8 @@ pub struct Service {
     pub id: String,
     pub name: String,
     pub address: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub insecure_skip_verify: bool,
     pub token_file: PathBuf,
     pub certificate: Option<PathBuf>,
     #[serde(default)]
@@ -1129,7 +1131,7 @@ mod tests {
         let peer="ac".repeat(32);
         let id=store.upsert_device("Generated host",generated_ip(1),None).unwrap();
         store.bind(&id,&peer).unwrap();
-        let service=Service {id:uuid::Uuid::new_v4().to_string(),name:"Generated group".into(),address:"wss://signal.example:9443/v1/signal".into(),
+        let service=Service {insecure_skip_verify:false,id:uuid::Uuid::new_v4().to_string(),name:"Generated group".into(),address:"wss://signal.example:9443/v1/signal".into(),
             token_file:"generated.token".into(),certificate:None,host_enabled:false,published_name:"generated-local".into()};
         store.save_service(service.clone()).unwrap();
         let route=Destination::Vps {service:service.id,device:peer.clone()};
@@ -1521,7 +1523,7 @@ mod tests {
     fn profiles_keep_distinct_routes_and_service_credentials_and_bind_only_verified_identity() {
         let root = std::env::temp_dir().join(format!("eclipse-book-{}", uuid::Uuid::new_v4()));
         let store = Store::open(&root).unwrap();
-        let service = Service {
+        let service = Service {insecure_skip_verify:false,
             id: uuid::Uuid::new_v4().to_string(),
             name: "Server".into(),
             address: "signal.example:8443".into(),
@@ -1635,7 +1637,7 @@ mod tests {
         let id = uuid::Uuid::new_v4().to_string();
         let token = store.store_service_credential(&id, &"ab".repeat(32)).unwrap();
         let external = root.join("external.pem");
-        let service = Service { id:id.clone(), name:"Generated".into(), address:"signal.example:8443".into(),
+        let service = Service {insecure_skip_verify:false, id:id.clone(), name:"Generated".into(), address:"signal.example:8443".into(),
             token_file:token.clone(), certificate:Some(external.clone()), host_enabled:false, published_name:"Generated".into() };
         store.save_service(service).unwrap();
         let profile = Profile::new("Generated", Destination::Vps { service:id, device:"a".repeat(64) });

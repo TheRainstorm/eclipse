@@ -62,7 +62,7 @@ async fn owned_coturn_credentials_from_wss_choose_direct_then_relay_and_decode_v
         bind:address,certificate:cert.clone(),private_key:key,groups_file,stun:vec![format!("stun:{turn_address}")],
         turn:Some(crate::internet::server::TurnConfig{urls:vec![format!("turn:{turn_address}?transport=udp")],secret_file,credential_lifetime:Duration::from_secs(3600)}),
     },rx));
-    let endpoint=crate::internet::self_hosted::Config{url:crate::internet::enrollment::group_url(&format!("wss://{address}/v1/signal"), &group_id).unwrap(),token_file:token,ca_file:Some(cert)};
+    let endpoint=crate::internet::self_hosted::Config{insecure_skip_verify:false,url:crate::internet::enrollment::group_url(&format!("wss://{address}/v1/signal"), &group_id).unwrap(),token_file:token,ca_file:Some(cert)};
     let mut listener=timeout(Duration::from_secs(4),async {
         loop {match crate::internet::self_hosted::Listener::online_named(&endpoint,"owned-host","Owned host").await {
             Ok(listener)=>break listener,Err(_)=>tokio::time::sleep(Duration::from_millis(10)).await,
@@ -95,6 +95,7 @@ async fn remote_wss_turn_generated_media_probe() {
     let bytes=std::fs::read(&file).unwrap();assert!(bytes.len()<=64*1024,"endpoint configuration exceeds limit");
     let configured:Endpoint=serde_json::from_slice(&bytes).expect("endpoint JSON needs url and optional ca_file");
     let endpoint=crate::internet::self_hosted::Config {
+        insecure_skip_verify:false,
         url:configured.url,
         token_file:std::env::var_os("ECLIPSE_TEST_SIGNAL_TOKEN_FILE").expect("set token file path").into(),
         ca_file:std::env::var_os("ECLIPSE_TEST_SIGNAL_CA_FILE").map(PathBuf::from).or(configured.ca_file),

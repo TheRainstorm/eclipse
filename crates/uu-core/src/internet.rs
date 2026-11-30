@@ -52,6 +52,8 @@ pub struct Settings {
     pub server: String,
     pub device: String,
     pub access_key: std::path::PathBuf,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub insecure_skip_verify: bool,
     pub server_token: std::path::PathBuf,
     pub server_ca: Option<std::path::PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -79,6 +81,7 @@ impl Settings {
         };
         Ok(self_hosted::Config {
             url,
+            insecure_skip_verify: self.insecure_skip_verify,
             token_file: self.server_token.clone(),
             ca_file: self.server_ca.clone(),
         })
@@ -641,6 +644,7 @@ mod tests {
             stop_rx,
         ));
         let config = self_hosted::Config {
+            insecure_skip_verify: false,
             url: enrollment::group_url(&format!("wss://localhost:{}/v1/signal", address.port()), &group_id).unwrap(),
             token_file: token,
             ca_file: Some(cert),

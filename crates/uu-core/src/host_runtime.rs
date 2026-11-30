@@ -184,6 +184,7 @@ fn prepare_inner(
                 device_auth: true,
                 server: service.address.clone(),
                 device: service.published_name.clone(),
+                insecure_skip_verify: service.insecure_skip_verify,
                 server_token: service.token_file.clone(),
                 server_ca: service.certificate.clone(),
                 ..Default::default()

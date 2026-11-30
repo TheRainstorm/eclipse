@@ -121,9 +121,15 @@ async fn response(ws: &mut Socket) -> Result<ControlEvent> {
     .context("账号服务器响应超时")?
 }
 
-async fn open(address: &str, ca: Option<&Path>, token: Option<&str>) -> Result<(Socket, String)> {
+async fn open(
+    address: &str,
+    ca: Option<&Path>,
+    token: Option<&str>,
+    verify_certificate: bool,
+) -> Result<(Socket, String)> {
     let url = endpoint(address, "/v1/account")?;
-    let mut ws = self_hosted::connect(url.as_str(), ca, token).await?;
+    let mut ws =
+        self_hosted::connect_with_verification(url.as_str(), ca, token, verify_certificate).await?;
     match response(&mut ws).await? {
         ControlEvent::Challenge { nonce } if nonce.len() <= 128 && nonce.len() >= 32 => {
             Ok((ws, nonce))
@@ -147,7 +153,18 @@ pub async fn manage(
     password: &str,
     action: Action,
 ) -> Result<View> {
-    let (socket, _) = open(address, ca, None).await?;
+    manage_with_verification(address, ca, email, password, action, true).await
+}
+
+pub async fn manage_with_verification(
+    address: &str,
+    ca: Option<&Path>,
+    email: &str,
+    password: &str,
+    action: Action,
+    verify_certificate: bool,
+) -> Result<View> {
+    let (socket, _) = open(address, ca, None, verify_certificate).await?;
     match request(
         socket,
         ControlRequest::Manage {
@@ -170,7 +187,26 @@ pub async fn enroll(
     email: &str,
     password: &str,
 ) -> Result<Enrollment> {
-    register(config, address, ca, email, Some(password)).await
+    enroll_with_verification(config, address, ca, email, password, true).await
+}
+
+pub async fn enroll_with_verification(
+    config: &Config,
+    address: &str,
+    ca: Option<&Path>,
+    email: &str,
+    password: &str,
+    verify_certificate: bool,
+) -> Result<Enrollment> {
+    register(
+        config,
+        address,
+        ca,
+        email,
+        Some(password),
+        verify_certificate,
+    )
+    .await
 }
 
 pub async fn claim(
@@ -179,7 +215,17 @@ pub async fn claim(
     ca: Option<&Path>,
     email: &str,
 ) -> Result<Enrollment> {
-    register(config, address, ca, email, None).await
+    claim_with_verification(config, address, ca, email, true).await
+}
+
+pub async fn claim_with_verification(
+    config: &Config,
+    address: &str,
+    ca: Option<&Path>,
+    email: &str,
+    verify_certificate: bool,
+) -> Result<Enrollment> {
+    register(config, address, ca, email, None, verify_certificate).await
 }
 
 async fn register(
@@ -188,8 +234,10 @@ async fn register(
     ca: Option<&Path>,
     email: &str,
     password: Option<&str>,
+    verify_certificate: bool,
 ) -> Result<Enrollment> {
     let pem = ca
+        .filter(|_| verify_certificate)
         .map(|path| {
             ensure!(path.metadata()?.len() <= 64 * 1024, "连接服务证书过大");
             Ok::<_, anyhow::Error>(std::fs::read_to_string(path)?)
@@ -199,7 +247,7 @@ async fn register(
     let store = TrustStore::open(&dir)?;
     let card = store.card(&Store::open(&dir)?.read()?.sharing.name);
     let id = card.id();
-    let (socket, nonce) = open(address, ca, None).await?;
+    let (socket, nonce) = open(address, ca, None, verify_certificate).await?;
     let mut secret = Zeroizing::new([0u8; 32]);
     rand::rngs::OsRng.fill_bytes(&mut *secret);
     let wire = bearer(secret.as_ref())?;
@@ -228,6 +276,7 @@ async fn register(
     url.set_query(Some(&format!("account={id}")));
     Ok(Enrollment {
         version: 2,
+        insecure_skip_verify: !verify_certificate,
         name: email.chars().take(64).collect(),
         url: url.into(),
         token: Zeroizing::new(hex::encode(secret.as_ref())),
@@ -271,11 +320,18 @@ pub async fn assist(service: &Service, rotate: bool) -> Result<Assistance> {
     let endpoint = Endpoint {
         url: service.address.clone(),
         ca_file: service.certificate.clone(),
+        insecure_skip_verify: service.insecure_skip_verify,
         token_file: service.token_file.clone(),
     };
     let root = local_root(&endpoint)?.context("远程协助需要账号服务")?;
     let token = bearer(&root)?;
-    let (socket, _) = open(&endpoint.url, endpoint.ca_file.as_deref(), Some(&token)).await?;
+    let (socket, _) = open(
+        &endpoint.url,
+        endpoint.ca_file.as_deref(),
+        Some(&token),
+        !endpoint.insecure_skip_verify,
+    )
+    .await?;
     let req = if rotate {
         ControlRequest::AssistRotate
     } else {
@@ -368,6 +424,7 @@ pub fn prepare_assist(
     }
     let settings = super::Settings {
         server: service.address.clone(),
+        insecure_skip_verify: service.insecure_skip_verify,
         server_token: service.token_file.clone(),
         server_ca: service.certificate.clone(),
         device: device.into(),

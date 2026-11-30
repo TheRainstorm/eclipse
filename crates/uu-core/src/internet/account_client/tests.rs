@@ -112,6 +112,7 @@ async fn account_assistance_crosses_networks_decodes_then_retires_with_revocatio
         device: service.published_name.clone(),
         server: service.address.clone(),
         server_ca: service.certificate.clone(),
+        insecure_skip_verify: service.insecure_skip_verify,
         server_token: service.token_file.clone(),
         device_auth: true,
         ..Default::default()
@@ -273,6 +274,7 @@ fn account_root_cannot_be_presented_as_a_bearer_to_another_endpoint() {
     let mut service = Endpoint {
         url: address,
         ca_file: None,
+        insecure_skip_verify: false,
         token_file: file,
     };
     assert_ne!(*wire_token(&service).unwrap(), local);

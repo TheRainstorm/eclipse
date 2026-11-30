@@ -46,6 +46,8 @@ pub struct Entry {
     pub published_name: String,
     pub host_enabled: bool,
     pub token_configured: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub insecure_skip_verify: bool,
     pub certificate_configured: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -83,6 +85,7 @@ fn snapshot(store: &Store, active: &[Service]) -> Result<Snapshot> {
                 published_name: s.published_name.clone(),
                 host_enabled: s.host_enabled,
                 token_configured: !s.token_file.as_os_str().is_empty(),
+                insecure_skip_verify: s.insecure_skip_verify,
                 certificate_configured: s.certificate.is_some(),
             })
             .collect(),
@@ -127,11 +130,11 @@ pub fn execute(directory: &Path, active: &[Service], request: Request) -> Result
             };
             let service = Service {
                 id, name: entry.name.trim().into(), address: entry.address.trim().into(),
-                token_file, certificate, host_enabled: entry.host_enabled,
+                insecure_skip_verify: entry.insecure_skip_verify, token_file, certificate, host_enabled: entry.host_enabled,
                 published_name: entry.published_name.trim().into(),
             };
             crate::internet::Settings { server: service.address.clone(),
-                server_token: service.token_file.clone(), server_ca: service.certificate.clone(),
+                insecure_skip_verify: service.insecure_skip_verify, server_token: service.token_file.clone(), server_ca: service.certificate.clone(),
                 ..Default::default() }.self_hosted()?.validate_local()?;
             if let Some(value) = book.services.iter_mut().find(|s| s.id == service.id) { *value = service; }
             else { book.services.push(service); }

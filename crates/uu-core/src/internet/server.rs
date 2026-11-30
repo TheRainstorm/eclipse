@@ -647,7 +647,7 @@ mod tests {
         let endpoint = |group: &groups::Group, suffix: &str| {
             let token_file = root.0.join(format!("token-{suffix}"));
             crate::private_file::write_atomic(&token_file, group.token.as_bytes()).unwrap();
-            self_hosted::Config { url: group_url(&base, &group.id).unwrap(), token_file, ca_file: Some(cert.clone()) }
+            self_hosted::Config { insecure_skip_verify:false, url: group_url(&base, &group.id).unwrap(), token_file, ca_file: Some(cert.clone()) }
         };
         let a = endpoint(&first, "first"); let b = endpoint(&second, "second");
         let (stop, receiver) = watch::channel(false);

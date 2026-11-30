@@ -18,6 +18,8 @@ pub struct Enrollment {
     pub version: u32,
     pub name: String,
     pub url: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub insecure_skip_verify: bool,
     pub token: Zeroizing<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ca: Option<String>,
@@ -31,6 +33,7 @@ impl Enrollment {
     ) -> Result<Self> {
         let value = Self {
             version: 1,
+            insecure_skip_verify: false,
             name: name.trim().into(),
             url: normalize_url(&url)?,
             token: Zeroizing::new(token.trim().into()),
@@ -245,6 +248,7 @@ pub fn import(
             None
         };
         let service = Service {
+            insecure_skip_verify: invitation.insecure_skip_verify,
             id,
             name: invitation.name.clone(),
             address: address.clone(),
