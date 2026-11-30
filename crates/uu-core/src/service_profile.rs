@@ -183,9 +183,15 @@ pub(crate) fn rebase_copied_connections(source: &Path, staging: &Path, destinati
     let Some(mut book)=config_file::read_private_with(&file,1024*1024,|format,bytes|{
         crate::device_book::Store::decode_at(&source.join("device-trust"),format,bytes)
     })? else {return Ok(())};
+    let trust = source.join("device-trust");
     for service in &mut book.services {
         for path in std::iter::once(&mut service.token_file).chain(service.certificate.iter_mut()) {
-            if let Ok(relative) = path.strip_prefix(source) { *path = destination.join(relative); }
+            if let Ok(relative) = path.strip_prefix(&trust) {
+                // Keep store-owned files portable for a subsequent raw copy.
+                *path = relative.to_path_buf();
+            } else if let Ok(relative) = path.strip_prefix(source) {
+                *path = destination.join(relative);
+            }
         }
     }
     crate::private_file::write_atomic(&file, &config_file::encode(&book)?)?;
@@ -415,6 +421,29 @@ pub fn copy_data(source: &Path, destination: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn relocated_yaml_keeps_store_owned_credentials_portable_across_another_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("old");
+        let stage = dir.path().join("stage");
+        let final_path = dir.path().join("final");
+        let target_trust=stage.join("device-trust");
+        fs::create_dir_all(&target_trust).unwrap();
+        let store = crate::device_book::Store::open(source.join("device-trust")).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let token = store.store_service_credential(&id,&"ab".repeat(32)).unwrap();
+        let filename=token.file_name().unwrap().to_owned();
+        store.save_service(crate::device_book::Service{id, name:"Fixture".into(),address:"signal.example:9443".into(),
+            token_file:token.clone(),certificate:None,host_enabled:true,published_name:"Fixture".into(),insecure_skip_verify:false}).unwrap();
+        fs::copy(source.join(BOOK_YAML),stage.join(BOOK_YAML)).unwrap();
+        fs::copy(&token,target_trust.join(&filename)).unwrap();
+        rebase_copied_connections(&source,&stage,&final_path).unwrap();
+        let copied=dir.path().join("another-location");
+        fs::rename(&stage,&copied).unwrap();
+        let book=crate::device_book::Store::open(copied.join("device-trust")).unwrap().read().unwrap();
+        assert_eq!(book.services[0].token_file,copied.join("device-trust").join(filename));
+    }
+
     #[test]
     fn bootstrap_mirror_validates_source_and_copies_explicit_empty() {
         let dir=tempfile::tempdir().unwrap();
