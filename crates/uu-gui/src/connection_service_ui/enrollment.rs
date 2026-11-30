@@ -358,6 +358,8 @@ impl Join {
 /// whether this particular installation verifies its certificate.
 fn decode_for_join(code: &str, insecure_skip_verify: bool) -> anyhow::Result<Enrollment> {
     let mut invitation = Enrollment::decode(code)?;
+    // A pasted invitation supplies the destination, never a new trust anchor.
+    invitation.ca = None;
     invitation.insecure_skip_verify = insecure_skip_verify;
     Ok(invitation)
 }
@@ -620,18 +622,19 @@ mod tests {
             uu_core::internet::enrollment::group_url("wss://example.test", &uuid::Uuid::new_v4())
                 .unwrap(),
             Zeroizing::new("ab".repeat(32)),
-            None,
+            Some(
+                include_str!("../../../../vendor/webrtc-dtls/examples/certificates/server.pub.pem")
+                    .into(),
+            ),
         )
         .unwrap();
         invitation.insecure_skip_verify = true;
         let code = invitation.encode().unwrap();
-        assert!(!decode_for_join(&code, false).unwrap().insecure_skip_verify);
+        let strict = decode_for_join(&code, false).unwrap();
+        assert!(!strict.insecure_skip_verify && strict.ca.is_none());
         invitation.insecure_skip_verify = false;
-        assert!(
-            decode_for_join(&invitation.encode().unwrap(), true)
-                .unwrap()
-                .insecure_skip_verify
-        );
+        let skipped = decode_for_join(&invitation.encode().unwrap(), true).unwrap();
+        assert!(skipped.insecure_skip_verify && skipped.ca.is_none());
     }
 
     #[cfg(not(windows))]
