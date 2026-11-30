@@ -1,9 +1,11 @@
 //! Volunteer server for the UDP-only community overlay. Rendezvous and
 //! media limits are shared with the existing WebSocket volunteer protocol.
 use super::{
-    discovery::{self, Found, Lookup},
-    quic, same_or_public, unix_now, validate_points, Identity, Point, Record, MAX_DISCOVERY,
-    MAX_HINTS, MAX_PEERS,
+    discovery::{self, FindNode, FindReply, Found, Lookup},
+    quic,
+    routing::{self, Key, Table},
+    same_or_public, unix_now, validate_points, Identity, Point, Record, MAX_DISCOVERY, MAX_HINTS,
+    MAX_PEERS,
 };
 use crate::internet::community::{server, signal, DatagramMode};
 use anyhow::{ensure, Result};
@@ -55,10 +57,9 @@ pub(super) fn bind_socket(
     }
 }
 
-#[derive(Default)]
 struct Peers {
     candidates: VecDeque<Record>,
-    confirmed: VecDeque<Record>,
+    table: Table,
 }
 
 fn replace(list: &mut VecDeque<Record>, record: Record) {
@@ -72,16 +73,11 @@ fn replace(list: &mut VecDeque<Record>, record: Record) {
 impl Peers {
     fn expire(&mut self, now: u64) {
         self.candidates.retain(|record| record.expires > now);
-        self.confirmed.retain(|record| record.expires > now);
+        self.table.expire(now);
     }
 
     fn hint(&mut self, record: Record, own: &Point) {
-        if record.point.id() != own.id()
-            && !self
-                .confirmed
-                .iter()
-                .any(|confirmed| confirmed.point == record.point)
-        {
+        if record.point.id() != own.id() && !self.table.contains(&record.point) {
             replace(&mut self.candidates, record);
         }
     }
@@ -90,6 +86,7 @@ impl Peers {
 struct Mesh {
     identity: Identity,
     public: Point,
+    anchors: Vec<Point>,
     peers: Mutex<Peers>,
 }
 impl Mesh {
@@ -97,23 +94,28 @@ impl Mesh {
         self.identity.record(self.public.clone())
     }
 
-    fn describe(&self, caller: SocketAddr, record: Option<Record>) -> Result<Found> {
+    fn describe(
+        &self,
+        caller: SocketAddr,
+        record: Option<Record>,
+        target: Option<Key>,
+    ) -> Result<Found> {
         let now = unix_now()?;
         let mut peers = self.peers.lock().unwrap();
         peers.expire(now);
         // A caller can only propose its own authenticated source for a
         // reverse check. Never direct probes at arbitrary request addresses.
-        if let Some(record) = record.filter(|r| r.point.address == caller && r.verify(now).is_ok())
-        {
+        if let Some(record) = record.filter(|r| {
+            r.point.address == caller
+                && super::admissible_hint(&self.anchors, &r.point)
+                && r.verify(now).is_ok()
+        }) {
             peers.hint(record, &self.public);
         }
-        let neighbors = peers
-            .confirmed
-            .iter()
-            .filter(|r| r.point.address != caller && same_or_public(caller, r.point.address))
-            .take(MAX_HINTS)
-            .cloned()
-            .collect();
+        let target = target.unwrap_or_else(|| routing::node_key(&self.public));
+        let neighbors = peers.table.nearest(&target, |p| {
+            p.address != caller && same_or_public(caller, p.address)
+        });
         Ok(Found {
             record: self.advertisement()?,
             neighbors,
@@ -128,11 +130,15 @@ impl Mesh {
     ) -> Result<()> {
         let mut tick = tokio::time::interval(Duration::from_secs(5));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut saved = discovery::remembered(identity_dir);
+        let mut saved: Vec<_> = discovery::remembered(identity_dir)
+            .into_iter()
+            .filter(|p| super::admissible_hint(&self.anchors, p))
+            .collect();
+        let mut bootstrap_cursor = 0usize;
         loop {
             tick.tick().await;
             let now = unix_now()?;
-            let candidates = {
+            let (candidates, target) = {
                 let mut peers = self.peers.lock().unwrap();
                 peers.expire(now);
                 // Round-robin candidates and confirmed nodes so a backlog or
@@ -143,23 +149,32 @@ impl Mesh {
                     targets.push(next.point.clone());
                     peers.candidates.push_back(next);
                 }
-                for _ in 0..2.min(peers.confirmed.len()) {
-                    let next = peers.confirmed.pop_back().unwrap();
-                    targets.push(next.point.clone());
-                    peers.confirmed.push_front(next);
-                }
-                discovery::merge(
-                    targets
-                        .into_iter()
-                        .chain(seeds.iter().chain(&saved).cloned())
+                let bootstrap = discovery::merge(
+                    seeds
+                        .iter()
+                        .chain(&saved)
+                        .cloned()
                         .filter(|point| point.id() != self.public.id()),
-                    MAX_HINTS,
-                )
+                    MAX_PEERS,
+                );
+                if !bootstrap.is_empty() {
+                    let count = bootstrap.len().min(2);
+                    for n in 0..count {
+                        targets.push(bootstrap[(bootstrap_cursor + n) % bootstrap.len()].clone());
+                    }
+                    bootstrap_cursor = (bootstrap_cursor + count) % bootstrap.len();
+                }
+                targets.extend(peers.table.oldest(MAX_HINTS - targets.len()));
+                let target = peers.table.refresh_target();
+                (discovery::merge(targets, MAX_HINTS), target)
             };
             let own = self.advertisement()?;
             let results = stream::iter(candidates.into_iter().map(|point| {
                 let own = own.clone();
-                async move { discovery::query(&point, Some(endpoint), Some(own)).await }
+                async move {
+                    let reply = discovery::find_at(&point, Some(endpoint), target, Some(own)).await;
+                    (point, reply)
+                }
             }))
             .buffer_unordered(3)
             .collect::<Vec<_>>()
@@ -167,12 +182,18 @@ impl Mesh {
             let mut verified = Vec::new();
             {
                 let mut peers = self.peers.lock().unwrap();
-                for reply in results.into_iter().flatten() {
+                let now = unix_now()?;
+                peers.expire(now);
+                for (point, reply) in results {
+                    let Ok(reply) = reply else {
+                        peers.table.missed(&point, now);
+                        continue;
+                    };
                     verified.push(reply.record.point.clone());
                     peers
                         .candidates
                         .retain(|candidate| candidate.point != reply.record.point);
-                    replace(&mut peers.confirmed, reply.record);
+                    peers.table.confirmed(reply.record);
                     for record in reply.neighbors {
                         peers.hint(record, &self.public);
                     }
@@ -197,6 +218,7 @@ impl Mesh {
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Query {
+    FindNode(FindNode),
     Discover(Lookup),
     Rendezvous(signal::Request),
 }
@@ -233,9 +255,15 @@ async fn accept(
                             Ok::<_, anyhow::Error>((wire, query))
                         }).await??;
                         match query {
+                            Query::FindNode(lookup) => {
+                                ensure!(lookup.find_node == 1, "unknown community FIND_NODE version");
+                                let target = super::unhex::<32>(&lookup.target)?;
+                                let reply = FindReply::new(target,mesh.describe(wire.remote(), lookup.record, Some(target))?);
+                                timeout(server::HANDSHAKE, server::finish_control(&mut wire, &reply)).await?
+                            }
                             Query::Discover(lookup) => {
                                 ensure!(lookup.discover == 2, "unknown community discovery version");
-                                let reply = mesh.describe(wire.remote(), lookup.record)?;
+                                let reply = mesh.describe(wire.remote(), lookup.record, None)?;
                                 timeout(server::HANDSHAKE, server::finish_control(&mut wire, &reply)).await?
                             }
                             Query::Rendezvous(request) => server::signaling(Box::new(wire), slot, request, udp, state, DatagramMode::Mesh).await,
@@ -281,10 +309,17 @@ pub async fn serve(config: Config, mut stop: watch::Receiver<bool>) -> Result<()
     let public = identity.point(config.advertise)?;
     let socket = bind_socket(config.bind, config.advertise)?;
     let (endpoint, udp, datagrams) = quic::listener(socket, identity.tls()?)?;
+    let table = Table::new(routing::node_key(&public));
+    let mut anchors = config.seeds.clone();
+    anchors.push(public.clone());
     let mesh = Arc::new(Mesh {
         identity,
         public,
-        peers: Mutex::default(),
+        anchors,
+        peers: Mutex::new(Peers {
+            table,
+            candidates: VecDeque::new(),
+        }),
     });
     let state = Arc::new(server::State::new(
         config.max_online,
@@ -301,3 +336,7 @@ pub async fn serve(config: Config, mut stop: watch::Receiver<bool>) -> Result<()
     let _ = timeout(Duration::from_secs(2), endpoint.wait_idle()).await;
     result
 }
+
+#[cfg(test)]
+#[path = "lookup_tests.rs"]
+mod lookup_tests;

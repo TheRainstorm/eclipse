@@ -17,16 +17,19 @@ use zeroize::Zeroizing;
 mod discovery;
 mod node;
 mod quic;
+mod routing;
 #[cfg(test)]
 mod tests;
 
-pub(super) use discovery::{merge, refresh, remembered};
+pub(super) use discovery::{find_nodes, merge, refresh, remembered};
 pub use node::{serve, Config};
+pub(super) use routing::rendezvous_target;
 
 pub(crate) fn contact_hints(directory: &Path, seeds: &[Point]) -> Vec<Point> {
     merge(
         remembered(directory)
             .into_iter()
+            .filter(|p| seeds.is_empty() || admissible_hint(seeds, p))
             .chain(seeds.iter().cloned()),
         MAX_NODES,
     )
@@ -48,7 +51,7 @@ const MAX_HINTS: usize = 8;
 const MAX_PEERS: usize = 24;
 const MAX_DISCOVERY: usize = 8 * 1024;
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Point {
     pub address: SocketAddr,
@@ -108,35 +111,65 @@ fn reachable_address(address: SocketAddr) -> bool {
         && !ip.is_unspecified()
         && !ip.is_multicast()
         && match address {
-            SocketAddr::V4(addr) => !addr.ip().is_broadcast(),
-            SocketAddr::V6(addr) => addr.ip().to_ipv4_mapped().is_none() && addr.scope_id() == 0,
+            SocketAddr::V4(addr) => {
+                !addr.ip().is_broadcast()
+                    && addr.ip().octets()[0] != 0
+                    && addr.ip().octets()[0] < 240
+            }
+            SocketAddr::V6(addr) => {
+                addr.ip().to_ipv4_mapped().is_none()
+                    && addr.scope_id() == 0
+                    && (addr.ip().is_loopback() || addr.ip().segments()[..6] != [0; 6])
+            }
         }
 }
 
 /// A public introducer cannot turn community lookup into access to a local
 /// address. Explicitly configured LAN and loopback nodes remain usable.
-fn scope(ip: IpAddr) -> u8 {
-    if ip.is_loopback() {
-        return 2;
-    }
+fn public_hint(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(ip)
-            if ip.is_private()
-                || ip.is_link_local()
-                || ip.octets()[0] == 0
-                || (ip.octets()[0] == 100 && (64..=127).contains(&ip.octets()[1])) =>
-        {
-            1
+        IpAddr::V4(ip) => {
+            crate::direct_ice::is_public_ipv4(ip) && ip.octets()[..3] != [192, 88, 99]
         }
-        IpAddr::V6(ip) if ip.is_unique_local() || ip.is_unicast_link_local() => 1,
-        _ => 0,
+        IpAddr::V6(ip) => {
+            let s = ip.segments();
+            // Only ordinary global unicast. Transition prefixes can embed an
+            // address outside the public scope of the peer that vouched for it.
+            s[0] & 0xe000 == 0x2000
+                && s[0] != 0x2002
+                && !(s[0] == 0x2001 && (s[1] < 0x0200 || s[1] == 0x0db8))
+                && !(s[0] == 0x3fff && s[1] & 0xf000 == 0)
+        }
     }
 }
 
 fn same_or_public(introducer: SocketAddr, target: SocketAddr) -> bool {
-    let scope = scope(target.ip());
-    scope == 0
-        || (scope == self::scope(introducer.ip()) && (scope != 2 || target.ip() == introducer.ip()))
+    if !reachable_address(target) {
+        return false;
+    }
+    let (origin, target) = (introducer.ip(), target.ip());
+    if public_hint(target) || origin == target {
+        return true;
+    }
+    // Explicit private bootstrap is supported on its own LAN. Never cross
+    // private subnets (or the loopback boundary) on the strength of a hint.
+    match (origin, target) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => {
+            a.is_private() && b.is_private() && a.octets()[..3] == b.octets()[..3]
+        }
+        (IpAddr::V6(a), IpAddr::V6(b)) => {
+            a.is_unique_local() && b.is_unique_local() && a.segments()[..4] == b.segments()[..4]
+        }
+        _ => false,
+    }
+}
+
+pub(in crate::internet::community) fn admissible_hint(configured: &[Point], point: &Point) -> bool {
+    point.validate().is_ok()
+        && (public_hint(point.address.ip())
+            || configured
+                .iter()
+                .any(|seed| same_or_public(seed.address, point.address)))
 }
 
 fn unix_now() -> Result<u64> {
@@ -254,6 +287,12 @@ impl Identity {
 /// endpoint other users can actually reach, not merely a local bind address.
 pub fn code(directory: &Path, address: SocketAddr) -> Result<String> {
     Identity::open(directory)?.point(address)?.encode()
+}
+
+/// `None` means the pinned endpoint proved v2 discovery only. `Some` contains
+/// the responding FIND_NODE peer's independently reverified neighbors.
+pub async fn probe_routing(point: &Point) -> Result<Option<Vec<Point>>> {
+    discovery::probe_routing(point).await
 }
 
 pub async fn probe(point: &Point) -> Result<SocketAddr> {

@@ -198,9 +198,11 @@ async fn same_device_code_streams_again_through_only_a_learned_node() {
     let initial =
         Contact::create_mesh(&access.store, &access.name, &[first.point.clone()]).unwrap();
     // Use a stable priority so the first call definitely reaches the seed.
-    let rank = |node: &Lab| {
-        Sha256::digest([initial.inbox.as_bytes(), node.point.id().as_bytes()].concat())
-    };
+    let target = routing::rendezvous_target(
+        &unhex(&initial.inbox).unwrap(),
+        &unhex(&initial.encryption_key).unwrap(),
+    );
+    let rank = |node: &Lab| routing::distance(&target, &routing::node_key(&node.point));
     let (seed, successor) = if rank(&first) <= rank(&second) {
         (first, second)
     } else {
@@ -239,6 +241,12 @@ async fn same_device_code_streams_again_through_only_a_learned_node() {
     let viewer = root.config("viewer");
     let viewer_dir = viewer.at("device-trust");
     let book = Store::open(viewer_dir.clone()).unwrap();
+    // Loopback is a deliberately configured local bootstrap in this fixture;
+    // mutable contact hints are never authority to dial an internal address.
+    let bootstrap = crate::internet::community::bootstrap::to_yaml(&[seed.point.clone()]).unwrap();
+    viewer
+        .write_data(crate::internet::community::bootstrap::FILE, &bootstrap)
+        .unwrap();
     let host_id = contact.device.id();
     let profile = book
         .upsert_device(

@@ -1,12 +1,16 @@
 //! Peer exchange contains node hints only. Cache admission requires a real
 //! handshake and a fresh self-signed advertisement from the pinned node.
+use super::routing::{distance, node_key, Key, ALPHA, K};
 use super::{quic, same_or_public, unix_now, Point, Record, MAX_DISCOVERY, MAX_HINTS, MAX_PEERS};
 use crate::internet::community::signal;
 use anyhow::{ensure, Result};
-use futures_util::{stream, StreamExt};
+use futures_util::{
+    stream::{self, FuturesUnordered},
+    StreamExt,
+};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, path::Path, time::Duration};
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at, Instant};
 
 const DISCOVER: Duration = Duration::from_millis(1400);
 const CACHE_NAME: &str = "community-peers-v2.json";
@@ -19,6 +23,17 @@ pub(super) struct Lookup {
     pub(super) record: Option<Record>,
 }
 
+/// FIND_NODE has no device presence, lookup history, or value storage. A v2-only
+/// peer closes this unknown control stream; it can still provide signed hints.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FindNode {
+    pub(super) find_node: u8,
+    pub(super) target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) record: Option<Record>,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Found {
@@ -26,12 +41,30 @@ pub(super) struct Found {
     pub(super) neighbors: Vec<Record>,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FindReply {
+    find_node: u8,
+    target: String,
+    nodes: Found,
+}
+
+impl FindReply {
+    pub(super) fn new(target: Key, nodes: Found) -> Self {
+        Self {
+            find_node: 1,
+            target: hex::encode(target),
+            nodes,
+        }
+    }
+}
+
 pub(super) async fn query(
     point: &Point,
     endpoint: Option<&quinn::Endpoint>,
     record: Option<Record>,
 ) -> Result<Found> {
-    let mut reply: Found = timeout(DISCOVER, async {
+    let reply: Found = timeout(DISCOVER, async {
         let mut stream = quic::Stream::dial(point, endpoint).await?;
         signal::send_control(
             &mut stream,
@@ -44,6 +77,10 @@ pub(super) async fn query(
         signal::read_control(&mut stream, MAX_DISCOVERY).await
     })
     .await??;
+    checked(point, reply)
+}
+
+fn checked(point: &Point, mut reply: Found) -> Result<Found> {
     let now = unix_now()?;
     reply.record.verify(now)?;
     ensure!(
@@ -60,6 +97,161 @@ pub(super) async fn query(
             && hint.verify(now).is_ok()
     });
     Ok(reply)
+}
+
+pub(super) async fn find_at(
+    point: &Point,
+    endpoint: Option<&quinn::Endpoint>,
+    target: Key,
+    record: Option<Record>,
+) -> Result<Found> {
+    find_exchange(point, endpoint, target, record)
+        .await
+        .map(|(found, _)| found)
+}
+
+async fn find_exchange(
+    point: &Point,
+    endpoint: Option<&quinn::Endpoint>,
+    target: Key,
+    record: Option<Record>,
+) -> Result<(Found, bool)> {
+    let request = FindNode {
+        find_node: 1,
+        target: hex::encode(target),
+        record: record.clone(),
+    };
+    // A failed initial pin/handshake is not a protocol negotiation. Only try
+    // the v2 request after reaching the configured QUIC peer.
+    let mut wire = timeout(DISCOVER, quic::Stream::dial(point, endpoint)).await??;
+    let exchange = timeout(DISCOVER, async {
+        signal::send_control(&mut wire, &request).await?;
+        signal::read_control::<FindReply>(&mut wire, MAX_DISCOVERY).await
+    })
+    .await;
+    drop(wire);
+    match exchange {
+        Ok(Ok(reply)) => {
+            ensure!(
+                reply.find_node == 1 && reply.target == request.target,
+                "mismatched community FIND_NODE response"
+            );
+            Ok((checked(point, reply.nodes)?, true))
+        }
+        _ => Ok((query(point, endpoint, record).await?, false)),
+    }
+}
+
+/// Probe protocol support with a random key, then dial returned endpoints
+/// independently so the result cannot confuse signed hearsay with liveness.
+pub(super) async fn probe_routing(point: &Point) -> Result<Option<Vec<Point>>> {
+    point.validate()?;
+    let (found, targeted) = find_exchange(point, None, rand::random(), None).await?;
+    if !targeted {
+        return Ok(None);
+    }
+    let points = merge(found.neighbors.into_iter().map(|r| r.point), K);
+    let mut replies = stream::iter(
+        points
+            .into_iter()
+            .map(|point| async move { query(&point, None, None).await }),
+    )
+    .buffer_unordered(ALPHA);
+    let deadline = Instant::now() + LOOKUP_DEADLINE;
+    let mut verified = Vec::new();
+    while let Ok(Some(reply)) = timeout_at(deadline, replies.next()).await {
+        if let Ok(reply) = reply {
+            verified.push(reply.record.point);
+        }
+    }
+    verified.sort_by_cached_key(node_key);
+    Ok(Some(verified))
+}
+
+const MAX_LOOKUP_QUERIES: usize = 24;
+const MAX_SHORTLIST: usize = 48;
+const LOOKUP_DEADLINE: Duration = Duration::from_millis(4500);
+
+/// Walk a target-specific shortlist with at most three independent handshakes
+/// outstanding. Third-party hints only enter the frontier, never the result.
+pub(in crate::internet::community) async fn find_nodes(
+    seeds: Vec<Point>,
+    directory: Option<&Path>,
+    target: Key,
+) -> Vec<Point> {
+    let mut candidates: Vec<_> = seeds
+        .into_iter()
+        .take(MAX_PEERS)
+        .filter(|p| p.validate().is_ok())
+        .collect();
+    if let Some(dir) = directory {
+        let cached = remembered(dir)
+            .into_iter()
+            .filter(|p| candidates.is_empty() || super::admissible_hint(&candidates, p))
+            .collect::<Vec<_>>();
+        candidates.extend(cached);
+    }
+    let mut frontier: Vec<_> = merge(candidates, MAX_SHORTLIST);
+    let mut visited = HashSet::new();
+    let mut verified: Vec<Point> = Vec::new();
+    let mut work = FuturesUnordered::new();
+    let deadline = Instant::now() + LOOKUP_DEADLINE;
+    loop {
+        // Give explicit seeds the first parallel wave, then select entirely by distance.
+        if !visited.is_empty() {
+            frontier.sort_by_cached_key(|p| distance(&target, &node_key(p)));
+        }
+        while work.len() < ALPHA && visited.len() < MAX_LOOKUP_QUERIES && !frontier.is_empty() {
+            let point = frontier.remove(0);
+            if verified.len() >= K
+                && distance(&target, &node_key(&point))
+                    >= distance(&target, &node_key(&verified[K - 1]))
+            {
+                break;
+            }
+            if !visited.insert(point.clone()) {
+                continue;
+            }
+            work.push(async move { find_at(&point, None, target, None).await });
+        }
+        let Ok(Some(reply)) = timeout_at(deadline, work.next()).await else {
+            break;
+        };
+        let Ok(reply) = reply else {
+            continue;
+        };
+        verified.retain(|p| p.id() != reply.record.point.id());
+        verified.push(reply.record.point);
+        verified.sort_by_cached_key(|p| distance(&target, &node_key(p)));
+        for hint in reply.neighbors {
+            let point = hint.point;
+            if !visited.contains(&point)
+                && !frontier.contains(&point)
+                && !verified.iter().any(|v| v.id() == point.id())
+            {
+                frontier.push(point);
+            }
+        }
+        frontier.sort_by_cached_key(|p| distance(&target, &node_key(p)));
+        frontier.truncate(MAX_SHORTLIST);
+    }
+    drop(work);
+    // Persist only pinned, verified node endpoints, never the private target.
+    if !verified.is_empty() {
+        if let Some(path) = directory {
+            let path = path.to_owned();
+            let records = verified.clone();
+            if let Err(error) = tokio::task::spawn_blocking(move || remember(&path, &records))
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r)
+            {
+                tracing::debug!(%error,"cannot update verified community route cache");
+            }
+        }
+    }
+    verified.truncate(K);
+    verified
 }
 
 pub(in crate::internet::community) fn merge(
