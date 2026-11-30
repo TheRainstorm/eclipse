@@ -14,7 +14,7 @@ use std::{
     rc::Rc,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Mutex, OnceLock,
+        Arc, Mutex, OnceLock, Weak,
     },
 };
 
@@ -162,6 +162,29 @@ struct Route {
     module: u32,
     users: usize,
 }
+// Capture monitors stay pinned. Only transitions of our own route on the
+// same Pulse server ask running captures to reopen the selected monitor.
+pub(super) fn watch(context: &Context) -> Result<Arc<AtomicU64>> {
+    static WATCHES: OnceLock<Mutex<HashMap<String, Weak<AtomicU64>>>> = OnceLock::new();
+    let server = context
+        .get_server()
+        .context("host audio server identity unavailable")?
+        .to_string();
+    let mut watches = WATCHES.get_or_init(Default::default).lock().unwrap();
+    watches.retain(|_, revision| revision.strong_count() > 0);
+    if let Some(revision) = watches.get(&server).and_then(Weak::upgrade) {
+        return Ok(revision);
+    }
+    let revision = Arc::new(AtomicU64::new(0));
+    watches.insert(server, Arc::downgrade(&revision));
+    Ok(revision)
+}
+// The owner changes the generation before moving streams or unloading their
+// monitor. A reader opening its replacement waits for that transition to end.
+pub(super) fn settled_revision(revision: &AtomicU64) -> u64 {
+    let _routes = registry().lock().unwrap();
+    revision.load(Ordering::Acquire)
+}
 fn registry() -> &'static Mutex<HashMap<String, Route>> {
     static ROUTES: OnceLock<Mutex<HashMap<String, Route>>> = OnceLock::new();
     ROUTES.get_or_init(Default::default)
@@ -193,6 +216,7 @@ impl Route {
     }
 }
 pub(super) struct Guard {
+    revision: Arc<AtomicU64>,
     connection: Connection,
     server: String,
     sink: String,
@@ -201,8 +225,18 @@ impl Guard {
     pub fn sink(&self) -> &str {
         &self.sink
     }
+    pub fn active(&mut self) -> Result<bool> {
+        let owned = registry()
+            .lock()
+            .unwrap()
+            .get(&self.server)
+            .map(|r| (r.index, Some(r.module)));
+        Ok(self.connection.default_sink()? == self.sink
+            && owned == Some(self.connection.sink(&self.sink)?))
+    }
     pub fn acquire(stop: &AtomicBool) -> Result<Self> {
         let mut connection = Connection::new(stop)?;
+        let revision = watch(&connection.context)?;
         let server = connection
             .context
             .get_server()
@@ -212,6 +246,7 @@ impl Guard {
         if let Some(route) = routes.get(&server).filter(|route| route.users == 0) {
             // A failed rollback remains one owned intent. Retrying audio must
             // never create another output while its cleanup is still pending.
+            revision.fetch_add(1, Ordering::Release);
             route
                 .restore(&mut connection)
                 .context("previous host audio output cleanup remains pending")?;
@@ -224,6 +259,7 @@ impl Guard {
             );
             route.users += 1;
             return Ok(Self {
+                revision,
                 connection,
                 server,
                 sink: route.sink.clone(),
@@ -255,6 +291,7 @@ impl Guard {
             module,
             users: 1,
         };
+        revision.fetch_add(1, Ordering::Release);
         let prepared = (|| -> Result<()> {
             ensure!(
                 connection.default_sink()? == route.original,
@@ -279,6 +316,7 @@ impl Guard {
         }
         routes.insert(server.clone(), route);
         Ok(Self {
+            revision,
             connection,
             server,
             sink,
@@ -293,6 +331,7 @@ impl Drop for Guard {
         };
         route.users -= 1;
         if route.users == 0 {
+            self.revision.fetch_add(1, Ordering::Release);
             match route.restore(&mut self.connection) {
                 Ok(()) => {
                     routes.remove(&self.server);

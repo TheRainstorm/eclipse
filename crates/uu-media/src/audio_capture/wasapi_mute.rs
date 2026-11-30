@@ -119,6 +119,12 @@ pub(super) struct Guard {
     endpoint: Output,
     lease: Option<Lease>,
 }
+impl Guard {
+    pub fn active(&mut self) -> Result<bool> {
+        let (current, _) = default_output()?;
+        Ok(self.endpoint.key == format!("wasapi:{current}") && self.endpoint.muted()?)
+    }
+}
 impl Drop for Guard {
     fn drop(&mut self) {
         if let Some(lease) = self.lease.take() {

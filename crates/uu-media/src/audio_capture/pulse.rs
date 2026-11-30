@@ -12,7 +12,10 @@ use pulse::{
 use std::{
     cell::RefCell,
     rc::Rc,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -21,6 +24,8 @@ pub(super) struct Capture {
     context: Context,
     mainloop: Mainloop,
     route: Option<super::pulse_route::Guard>,
+    revision: Arc<AtomicU64>,
+    selected_revision: u64,
 }
 pub(super) fn wait(
     mainloop: &mut Mainloop,
@@ -61,6 +66,8 @@ impl Capture {
         let route = mute_host
             .then(|| super::pulse_route::Guard::acquire(stop))
             .transpose()?;
+        let revision = super::pulse_route::watch(&context)?;
+        let selected_revision = super::pulse_route::settled_revision(&revision);
         let sink = Rc::new(RefCell::new(None));
         let result = sink.clone();
         let request = context.introspect().get_server_info(move |info| {
@@ -136,9 +143,21 @@ impl Capture {
             context,
             mainloop,
             route,
+            revision,
+            selected_revision,
         })
     }
     pub fn poll(&mut self) -> Result<Vec<Vec<f32>>> {
+        let result = self.poll_selected();
+        if self.selected_revision != self.revision.load(Ordering::Acquire) {
+            // Open the new output monitor before dropping the old one. A
+            // SystemMuted capture retains its lease throughout this switch.
+            *self = Self::new(&AtomicBool::new(false), self.route.is_some())?;
+            return self.poll_selected();
+        }
+        result
+    }
+    fn poll_selected(&mut self) -> Result<Vec<Vec<f32>>> {
         ensure!(
             self.mainloop.iterate(false).is_success(),
             "system audio event loop failed"

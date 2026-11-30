@@ -24,6 +24,9 @@ mod wasapi_mute;
 #[cfg(any(windows,test))]
 mod mute;
 
+mod speaker_mute;
+pub use speaker_mute::SpeakerMute;
+
 const RATE: u32 = 48_000;
 const FRAMES: usize = 480;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
