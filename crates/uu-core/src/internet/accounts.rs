@@ -297,23 +297,40 @@ impl Store {
         })
     }
 
+    /// Capture one committed policy revision for a batch of live-session checks.
+    /// Callers release the snapshot after that batch so later changes take effect.
+    pub fn access_snapshot(&self) -> Result<AccessSnapshot> {
+        let _guard = self.lock(false)?;
+        Ok(AccessSnapshot(self.read()?))
+    }
     pub fn authenticate(&self, token: &str) -> Result<Principal> {
-        self.query(|db| db.authenticate(token))
+        self.access_snapshot()?.authenticate(token)
     }
     pub fn allowed(&self, source: &str, target: &str) -> Result<bool> {
-        self.query(|db| Ok(db.allowed(source, target)))
+        Ok(self.access_snapshot()?.allowed(source, target))
     }
-    /// A directory read uses one snapshot for both the caller and its grants.
     pub fn authorized_targets(&self, token: &str) -> Result<Vec<String>> {
-        self.query(|db| {
-            let principal = db.authenticate(token)?;
-            Ok(db
-                .devices
-                .keys()
-                .filter(|t| db.allowed(&principal.device, t))
-                .cloned()
-                .collect())
-        })
+        self.access_snapshot()?.authorized_targets(token)
+    }
+}
+
+pub struct AccessSnapshot(Database);
+impl AccessSnapshot {
+    pub fn authenticate(&self, token: &str) -> Result<Principal> {
+        self.0.authenticate(token)
+    }
+    pub fn allowed(&self, source: &str, target: &str) -> bool {
+        self.0.allowed(source, target)
+    }
+    pub fn authorized_targets(&self, token: &str) -> Result<Vec<String>> {
+        let principal = self.authenticate(token)?;
+        Ok(self
+            .0
+            .devices
+            .keys()
+            .filter(|t| self.allowed(&principal.device, t))
+            .cloned()
+            .collect())
     }
 }
 fn check_device(device: &str, name: &str, bearer: &str) -> Result<()> {

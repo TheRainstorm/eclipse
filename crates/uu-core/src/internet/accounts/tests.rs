@@ -194,7 +194,11 @@ fn approved_guest_requires_target_device_and_revoke_never_revives_old_grants() {
         f.store.authorized_targets(&renewed).unwrap(),
         vec![key('a')]
     );
+    let before = f.store.access_snapshot().unwrap();
     valid(f.admin(Action::RevokeDevice { device: key('b') }));
+    let after = f.store.access_snapshot().unwrap();
+    assert!(before.allowed(&key('b'), &key('a')) && before.authenticate(&renewed).is_ok());
+    assert!(!after.allowed(&key('b'), &key('a')) && after.authenticate(&renewed).is_err());
     assert!(f.store.authenticate(&renewed).is_err());
     assert!(f
         .store
