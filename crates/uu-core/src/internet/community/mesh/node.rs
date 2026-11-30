@@ -253,9 +253,9 @@ async fn accept(
                         }).await??;
                         match query {
                             Query::FindNode(lookup) => {
-                                ensure!(lookup.find_node == 1, "unknown community FIND_NODE version");
-                                let target = super::unhex::<32>(&lookup.target)?;
-                                let reply = FindReply::new(target,mesh.describe(wire.remote(), lookup.record, Some(target))?);
+                                let (target,nonce) = lookup.parameters()?;
+                                let nodes = mesh.describe(wire.remote(), lookup.record, Some(target))?;
+                                let reply = FindReply::create(&mesh.identity,target,nonce,nodes,unix_now()?)?;
                                 timeout(server::HANDSHAKE, server::finish_control(&mut wire, &reply)).await?
                             }
                             Query::Discover(lookup) => {

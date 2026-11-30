@@ -44,18 +44,29 @@ impl Node {
                 };
                 let decoded: Result<Query> = signal::read_control(&mut wire, MAX_DISCOVERY).await;
                 let target = match decoded {
-                    Ok(Query::FindNode(find)) if !legacy => {
-                        Some(super::super::unhex::<32>(&find.target).unwrap())
-                    }
+                    Ok(Query::FindNode(find)) if !legacy => Some(find.parameters().unwrap()),
                     Ok(Query::Discover(_)) => {
                         old_calls.fetch_add(1, Ordering::Relaxed);
                         None
                     }
                     _ => continue,
                 };
-                let reply = mesh.describe(wire.remote(), None, target).unwrap();
-                if let Some(target) = target {
-                    let _ = server::finish_control(&mut wire, &FindReply::new(target, reply)).await;
+                let reply = mesh
+                    .describe(wire.remote(), None, target.map(|(key, _)| key))
+                    .unwrap();
+                if let Some((target, nonce)) = target {
+                    let _ = server::finish_control(
+                        &mut wire,
+                        &FindReply::create(
+                            &mesh.identity,
+                            target,
+                            nonce,
+                            reply,
+                            unix_now().unwrap(),
+                        )
+                        .unwrap(),
+                    )
+                    .await;
                 } else {
                     let _ = server::finish_control(&mut wire, &reply).await;
                 }

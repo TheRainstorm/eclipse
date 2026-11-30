@@ -191,7 +191,7 @@ impl Record {
     fn verify(&self, now: u64) -> Result<()> {
         self.point.validate()?;
         ensure!(
-            self.expires > now && self.expires <= now + 2 * RECORD_SECONDS,
+            self.expires > now && self.expires - now <= 2 * RECORD_SECONDS,
             "expired or future community node advertisement"
         );
         signature::verify(&self.point.key, &self.body()?, &self.signature)
@@ -201,8 +201,16 @@ impl Record {
 mod signature {
     use super::*;
     pub(super) fn verify(key: &str, body: &[u8], signature: &str) -> Result<()> {
+        verify_domain(key, ANNOUNCE, body, signature)
+    }
+    pub(super) fn verify_domain(
+        key: &str,
+        domain: &[u8],
+        body: &[u8],
+        signature: &str,
+    ) -> Result<()> {
         ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, unhex::<32>(key)?)
-            .verify(&[ANNOUNCE, body].concat(), &unhex::<64>(signature)?)
+            .verify(&[domain, body].concat(), &unhex::<64>(signature)?)
             .map_err(|_| anyhow::anyhow!("invalid community node signature"))
     }
 }
@@ -304,7 +312,7 @@ pub async fn probe(point: &Point) -> Result<SocketAddr> {
     .parse()?;
     let url = format!("stun:{}", point.address);
     let (_, report) = tokio::try_join!(
-        discovery::query(point, None, None),
+        discovery::find_at(point, None, rand::random(), None),
         crate::internet::nat::probe(vec![url], bind)
     )?;
     report
