@@ -156,23 +156,25 @@ impl Tabs {
     pub(super) fn audio_group(&self,target:&StreamTarget)->Option<Rc<crate::audio_controls::Group>> {
         self.audio_groups.borrow().get(&base_key(target)).cloned()
     }
-    pub fn navigate(&self, action: uu_core::hotkeys::Action) {
+    pub(super) fn navigation_target(&self, action: uu_core::hotkeys::Action) -> Option<Action> {
         use uu_core::hotkeys::Action as Command;
-        let Some(current)=self.groups.iter().position(|group|group.contains(self.active)) else {return;};
+        let current=self.groups.iter().position(|group|group.contains(self.active))?;
         let previous=matches!(action,Command::PreviousDisplay|Command::PreviousComputer);
-        let selection=match action {
+        match action {
             Command::PreviousComputer|Command::NextComputer if self.groups.len()>1 => {
                 Some(self.groups[adjacent(self.groups.len(),Some(current),previous)].activate())
             },
             Command::PreviousDisplay|Command::NextDisplay => {
                 let group=&self.groups[current];
-                if group.screens.len()<2 {return;}
+                if group.screens.len()<2 {return None;}
                 let selected=group.screens.iter().position(|screen|Some(screen.0)==group.selected);
                 Some(group.screen_action(group.screens[adjacent(group.screens.len(),selected,previous)].0))
             },
             _=>None,
-        };
-        if let Some(selection)=selection {self.actions.borrow_mut().push(selection);}
+        }
+    }
+    pub fn navigate(&self, action: uu_core::hotkeys::Action) {
+        if let Some(selection)=self.navigation_target(action) {self.actions.borrow_mut().push(selection);}
     }
     pub fn owns_input(&self, ctx: &egui::Context) -> bool {
         self.modal.get() || self.local_ui.get()

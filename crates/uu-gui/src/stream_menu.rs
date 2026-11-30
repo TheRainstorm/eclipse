@@ -566,6 +566,40 @@ impl super::App {
         ui.memory_mut(|m| m.close_popup());
     }
 
+    fn more_menu(&mut self, ui: &mut egui::Ui) {
+        use uu_core::hotkeys::Action;
+        let ctx=ui.ctx().clone();
+        let bindings=&self.preferences.hotkeys;
+        let mut requested=None;
+        if menu_toggle(ui,Action::Fullscreen.label(),self.fullscreen,&bindings.label(Action::Fullscreen)).clicked() {
+            requested=Some(Action::Fullscreen);
+        }
+        if menu_toggle(ui,Action::ToggleNested.label(),self.nested_passthrough,&bindings.label(Action::ToggleNested)).clicked() {
+            requested=Some(Action::ToggleNested);
+        }
+        if let Some(tabs)=&self.workspace_tabs {
+            for action in [Action::NextDisplay,Action::NextComputer] {
+                if tabs.navigation_target(action).is_some()
+                    && menu_row(ui,action.label(),None,false,false,&bindings.label(action),false).clicked() {
+                    requested=Some(action);
+                }
+            }
+        }
+        separator(ui);
+        let hud_changed=hud_toggle(ui,&mut self.hud,bindings);
+        if menu_toggle(ui,uu_i18n::text("隐藏悬浮入口"),!self.stream_menu.visible,&bindings.label(Action::Menu)).clicked() {
+            requested=Some(Action::Menu);
+        }
+        if hud_changed {self.persist_preferences();}
+        if let Some(action)=requested {
+            self.local_shortcut(action,&ctx);
+            if matches!(action,Action::NextDisplay|Action::NextComputer) {
+                self.stream_menu.open=false;
+                ctx.memory_mut(|m|m.close_popup());
+            }
+        }
+    }
+
     fn remote_hdr_menu(&mut self, ui: &mut egui::Ui) {
         let Some(handle) = self.controller.as_ref() else { return; };
         let ready = self.displays.ready() && !self.controller.closing();
@@ -1015,16 +1049,7 @@ impl super::App {
                                     }
                                     if menu_row(ui,uu_i18n::text("连接详情"),Some(Icon::Link),false,false,"",false).clicked(){self.open_connection_details();}
                                     if menu_row(ui,uu_i18n::text("串流设置"),Some(Icon::Settings),false,false,"",false).clicked(){self.open_stream_settings();}
-                                    side_submenu(ui, &mut blocked, Icon::Grid, uu_i18n::text("更多"), |ui| {
-                                        if hud_toggle(ui,&mut self.hud,&self.preferences.hotkeys) {self.persist_preferences();}
-                                        if menu_toggle(ui,uu_i18n::text("隐藏悬浮入口"),!self.stream_menu.visible,
-                                            &self.preferences.hotkeys.label(uu_core::hotkeys::Action::Menu)).clicked()
-                                        {
-                                            self.stream_menu.visible = !self.stream_menu.visible;
-                                            self.stream_menu.open = false;
-                                            ctx.memory_mut(|m| m.close_popup());
-                                        }
-                                    });
+                                    side_submenu(ui, &mut blocked, Icon::Grid, uu_i18n::text("更多"), |ui| self.more_menu(ui));
                                     separator(ui);
                                     ui.scope(|ui| {
                                         ui.visuals_mut().override_text_color=Some(super::theme::palette(ui.visuals()).danger);
