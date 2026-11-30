@@ -7,8 +7,9 @@
 ## 连接与配置
 
 - [设备连接、共享与授权](device-connection-and-trust.md)
+- [DHT 社区网络与 TURN 账号网络使用指南](dht-turn-network.md)
 - [社区直连与志愿节点](community-direct.md)
-- [连接服务：一步一步配置](connection-service.md)
+- [TURN 账号服务器：连接服务](connection-service.md)
 - [数据目录、便携模式与迁移](configuration-storage.md)
 - [客户端配置、服务端设置与连接服务](client-and-server-settings.md)
 - [运行时插件](plugins.md)

@@ -22,7 +22,7 @@ Eclipse 将多屏远程办公、游戏串流和主机共享管理放在同一个
 - **自己的公网连接服务**：WSS 设备目录、ICE / STUN 打洞、直连优先与 TURN/UDP 中转。面向 NAT / CGNAT 网络协商可用路径，无需两台电脑都暴露公网地址；UDP 完全受限的网络仍有边界。
 - **私人 TURN 账号网络**：通过邮箱和密码加入设备网络；支持分区方向控制、来宾授权、跨账号协助和可撤销中继。常规远程桌面仍需设备配对。
 
-[设备连接与授权](docs/guides/device-connection-and-trust.md) · [社区网络](docs/guides/community-direct.md) · [连接服务部署](docs/guides/connection-service.md)
+[设备连接与授权](docs/guides/device-connection-and-trust.md) · [DHT 与 TURN 网络使用指南](docs/guides/dht-turn-network.md) · [社区节点部署](docs/guides/community-direct.md) · [连接服务部署](docs/guides/connection-service.md)
 
 ### 多屏与工作区
 
