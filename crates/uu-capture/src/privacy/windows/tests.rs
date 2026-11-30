@@ -51,11 +51,27 @@ fn sample(hwnd: HWND, monitor: &crate::windows::Monitor, green: bool) -> Result<
             r > g.saturating_add(40) && r > b.saturating_add(40)
         }
     };
-    let c = dib_pixel(x, y)?.0;
-    ensure!(
-        majority(c as u8, (c >> 8) as u8, (c >> 16) as u8),
-        "GDI sample mismatch {c:08x}"
-    );
+    // Delivery through DWM may lag the initial show even after a flush.
+    let deadline = Instant::now() + Duration::from_millis(650);
+    loop {
+        let c = dib_pixel(x, y)?.0;
+        if majority(c as u8, (c >> 8) as u8, (c >> 16) as u8) {
+            break;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "GDI did not see the owned swatch"
+        );
+        paint(
+            hwnd,
+            if green {
+                COLORREF(0x0010e010)
+            } else {
+                COLORREF(0x000020ee)
+            },
+        );
+        thread::sleep(Duration::from_millis(16));
+    }
     let worker = thread::spawn(move || -> Result<bool> {
         let mut fresh = 0;
         let mut capture = DxgiCapture::open(&source)?;
