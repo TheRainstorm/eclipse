@@ -19,11 +19,12 @@ spec = importlib.util.spec_from_file_location('release_source', ROOT / 'tools/re
 source = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(source)
 SOURCES = ['Cargo.toml', 'Cargo.lock', 'rust-toolchain', 'rust-toolchain.toml', '.cargo',
-           'crates', 'vendor', 'assets', 'tools/internet', 'tools/release/source.py',
+           'crates', 'vendor', 'assets', 'tools/internet', 'tools/release/source.py', 'docs/guides/turn-accounts.md',
            'LICENSE', 'LICENSE-MIT', 'LICENSE-APACHE', 'THIRD-PARTY-NOTICES.txt']
 PAYLOAD = ['eclipse-signal', 'LICENSE', 'LICENSE-MIT', 'LICENSE-APACHE',
            'THIRD-PARTY-NOTICES.txt', 'eclipse-signal.service', 'eclipse-turn.service',
-           'coturn.conf.example', 'eclipse-community.service', 'eclipse-community-mesh.service']
+           'coturn.conf.example', 'eclipse-accounts.service', 'eclipse-community.service', 'eclipse-community-mesh.service',
+           'turn-accounts.md']
 
 
 def digest(path):
@@ -163,7 +164,8 @@ def main():
         staging.mkdir()
         files = {'eclipse-signal': binary, runtime.name: runtime}
         files.update({item: ROOT / item for item in PAYLOAD[1:5]})
-        files.update({item: ROOT / 'tools/internet' / item for item in PAYLOAD[5:]})
+        files.update({item: ROOT / 'tools/internet' / item for item in PAYLOAD[5:] if item != 'turn-accounts.md'})
+        files['turn-accounts.md'] = ROOT / 'docs/guides/turn-accounts.md'
         for filename, path in files.items():
             shutil.copyfile(path, staging / filename)
             (staging / filename).chmod(0o755 if filename == 'eclipse-signal' else 0o644)

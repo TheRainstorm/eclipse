@@ -1,0 +1,22 @@
+[Unit]
+Description=Eclipse private account networks and TURN relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=eclipse-signal
+Group=eclipse-signal
+EnvironmentFile=/etc/eclipse-signal/accounts.env
+ExecStart=/opt/eclipse-signal/current/eclipse-signal --accounts-file /var/lib/eclipse-signal/accounts.json --certificate /etc/eclipse-signal/server.pem --private-key /etc/eclipse-signal/server.key --bind ${SIGNAL_BIND} --relay-public-ip ${RELAY_PUBLIC_IP} --relay-bind ${RELAY_BIND} --relay-min-port ${RELAY_MIN_PORT} --relay-max-port ${RELAY_MAX_PORT}
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+StateDirectory=eclipse-signal
+WorkingDirectory=/var/lib/eclipse-signal
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
