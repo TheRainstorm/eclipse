@@ -32,6 +32,7 @@ pub(super) enum Job {
     Stop,
     HistoryRefresh,
     Rpc(Request),
+    SaveWithBootstrap { config: uu_core::Config, save: uu_core::host_admin::Request },
 }
 impl Job {
     /// Background refresh has no completion event; locking the whole service
@@ -99,6 +100,12 @@ impl Worker {
                         let result = control_owner(matches!(job, Job::Start))
                             .map(|_| Response::Applied)
                             .map_err(|e| format!("{e:#}"));
+                        let _ = send.send(Event::Done(result));
+                    }
+                    Ok(Job::SaveWithBootstrap { config, save }) => {
+                        let result = runtime.block_on(crate::connection_service_ui::community::save_with_bootstrap(
+                            &config, save, request_owner,
+                        )).map_err(|error| format!("{error:#}"));
                         let _ = send.send(Event::Done(result));
                     }
                     Ok(Job::Rpc(request)) => {

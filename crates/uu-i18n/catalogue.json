@@ -2562,5 +2562,11 @@
   "被控端扬声器静音": "Mute host speakers",
   "其他会话已启用": "Active in another session",
   "默认保留主机扬声器播放。启用后控制端仍可收听，最后一路声音串流结束后恢复；手动调整主机声音时以手动操作为准。": "Host speakers play by default. When muted, viewers still hear the stream. The host’s sound is restored when the last audio stream ends. Manual volume changes on the host take precedence.",
-  "本次请求仍在，主机效果已停止。可关闭后重试。": "This session still holds the request, but the host effect has stopped. Turn it off and try again."
+  "本次请求仍在，主机效果已停止。可关闭后重试。": "This session still holds the request, but the host effect has stopped. Turn it off and try again.",
+  "DHT 引导配置": "DHT bootstrap configuration",
+  "启用社区 DHT 共享": "Enable community DHT sharing",
+  "编辑 community.yaml 中的 bootstrap 列表后，保存并重启服务以更新本机共享。控制端在新连接时读取配置。": "Edit the bootstrap list in community.yaml, then save and restart sharing to apply it. The viewer reads it for each new connection.",
+  "备用节点码": "Additional node codes",
+  "后台未确认 DHT 引导配置，请更新后台后重试。": "The background host did not confirm the DHT bootstrap configuration. Update the host and try again.",
+  "引导配置已同步，请刷新确认共享设置。": "Bootstrap configuration was synced. Refresh to check the sharing settings."
 }

@@ -871,13 +871,18 @@ impl Manager {
         if self.snapshot.is_none() || self.busy {
             return;
         }
-        self.submit(Job::Rpc(Request::Admin {
-            request: host_admin::Request::Save {
-                revision: self.revision.clone(),
-                settings: self.draft.clone(),
-                restart,
-            },
-        }));
+        let save=host_admin::Request::Save{revision:self.revision.clone(),settings:self.draft.clone(),restart};
+        let mesh_changed=self.snapshot.as_ref().and_then(|s|s.server.as_ref()).is_some_and(|server|
+            self.draft.community_mesh_enabled != server.saved.community_mesh_enabled || self.draft.community_mesh != server.saved.community_mesh);
+        if self.draft.mesh_enabled() && (restart || (self.section==Section::Connections && mesh_changed)) {
+            let Some(config)=self.client_config.clone() else {
+                self.feedback.error(self.section.scope(),uu_i18n::text("当前配置不可用"));
+                return;
+            };
+            self.submit(Job::SaveWithBootstrap{config,save});
+        } else {
+            self.submit(Job::Rpc(Request::Admin{request:save}));
+        }
     }
     fn request_action(&mut self, action:Confirmation) {
         if self.busy || self.confirm.is_some() || self.deployment.is_some() {return;}
@@ -1123,7 +1128,7 @@ impl Manager {
                     use crate::connection_service_ui::community;
                     use uu_core::host_runtime::EndpointIdentity;
                     ui.weak(uu_i18n::text("社区节点只帮助设备直连。入口离线时会寻找已知的其他节点，不中转串流。"));
-                    let before = (self.draft.community_mesh.clone(), self.draft.community_nodes.clone());
+                    let before = (self.draft.community_mesh_enabled, self.draft.community_mesh.clone(), self.draft.community_nodes.clone());
                     let endpoints = self.endpoint_status.values.as_deref().unwrap_or(&[]);
                     let action = |ui: &mut egui::Ui, identity: EndpointIdentity| {
                         let endpoint = endpoints.iter().find(|endpoint| endpoint.identity == identity);
@@ -1134,7 +1139,7 @@ impl Manager {
                         ui.add_enabled(enabled && ready, crate::theme::secondary_button(
                             uu_i18n::text("复制设备码并允许配对"))).clicked()
                     };
-                    community::edit_mesh(ui, &mut self.draft.community_mesh, enabled);
+                    community::mesh_settings(ui,self.client_config.as_ref(),&mut self.draft.community_mesh,&mut self.draft.community_mesh_enabled,enabled);
                     let mesh = action(ui, EndpointIdentity::CommunityMesh);
                     let legacy = egui::CollapsingHeader::new(uu_i18n::text("旧版社区直连"))
                         .default_open(!self.draft.community_nodes.is_empty())
@@ -1142,7 +1147,7 @@ impl Manager {
                             community::edit_legacy(ui, &mut self.draft.community_nodes, enabled);
                             action(ui, EndpointIdentity::Community)
                         }).body_returned.unwrap_or_default();
-                    self.dirty |= before.0 != self.draft.community_mesh || before.1 != self.draft.community_nodes;
+                    self.dirty |= before != (self.draft.community_mesh_enabled, self.draft.community_mesh.clone(), self.draft.community_nodes.clone());
                     if mesh { self.submit(Job::Rpc(Request::CommunityMeshContact)); }
                     else if legacy { self.submit(Job::Rpc(Request::CommunityContact)); }
                 });
@@ -2194,6 +2199,19 @@ mod tests {
         assert!(!h.has("保存服务器"));
     }
 
+    #[test]
+    fn dht_save_in_connections_uses_the_local_profile_and_owner_worker() {
+        let mut h=Harness::new();
+        h.manager.section=Section::Connections;
+        h.manager.client_config=Some(uu_core::Config { data_dir:std::env::temp_dir().join("unused-dht-ui-profile"),
+            state_dir:std::env::temp_dir().join("unused-dht-ui-state"),signaling_host:String::new() });
+        h.click("启用社区 DHT 共享");
+        h.click("保存并重启服务");
+        let Ok(Job::SaveWithBootstrap {config,save:host_admin::Request::Save{settings,restart:true,..}})=h.jobs.try_recv()
+            else { panic!("expected synchronized DHT configuration before restarting"); };
+        assert_eq!(config.data_dir,h.manager.client_config.as_ref().unwrap().data_dir);
+        assert!(settings.mesh_enabled() && settings.community_mesh.is_empty());
+    }
     #[test]
     fn restart_with_no_streams_applies_from_the_current_settings_tab() {
         for section in [Section::Input,Section::AudioVideo,Section::Encoder,Section::Connections] {

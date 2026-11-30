@@ -311,7 +311,7 @@ fn receive<T>(rx: &mpsc::Receiver<Result<T, String>>) -> Option<Result<T, String
         }
     }
 }
-fn open_directory(path: &Path) -> io::Result<()> {
+pub(crate) fn open_directory(path: &Path) -> io::Result<()> {
     std::fs::create_dir_all(path)?;
     #[cfg(windows)]
     let mut command = Command::new("explorer.exe");

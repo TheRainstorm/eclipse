@@ -698,6 +698,48 @@ mod tests {
         assert!(!h.texts.iter().any(|(s,_)|s=="设备名称"));
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn dht_share_toggle_saves_without_manual_seeds_and_checks_edited_yaml_before_restart() {
+        let mut h=Harness::new();
+        h.workspace.route.page=Page::Services;
+        h.click("连接服务");
+        let config=h.workspace.service_config.clone().unwrap();
+        let path=config.at(uu_core::internet::community::bootstrap::FILE);
+        std::fs::write(&path,"bootstrap: []\n").unwrap();
+        h.click("启用社区 DHT 共享");
+        h.click("保存设置");
+        let store=h.workspace.store.as_ref().unwrap().clone();
+        assert_eq!(store.read().unwrap().sharing.community_mesh_enabled,Some(true));
+        assert!(store.read().unwrap().sharing.community_mesh.is_empty());
+        std::fs::write(&path,"bootstrap: [\n").unwrap();
+        let actions=h.click("保存并重启服务");
+        assert!(!actions.iter().any(|a|matches!(a,Action::StartSharing|Action::RestartSharing)));
+        assert!(h.workspace.feedback.text().contains("community.yaml"));
+        h.click("启用社区 DHT 共享");
+        h.click("保存设置");
+        assert_eq!(store.read().unwrap().sharing.community_mesh_enabled,Some(false));
+        assert_eq!(std::fs::read_to_string(path).unwrap(),"bootstrap: [\n");
+    }
+    #[test]
+    fn community_device_code_opens_its_pinned_profile_without_enabling_viewer_sharing() {
+        use uu_core::internet::community::{Contact,mesh};
+        let mut h=Harness::new();
+        let point=mesh::Point::parse(&mesh::code(&h.root.join("test-node"),"127.0.0.1:3480".parse().unwrap()).unwrap()).unwrap();
+        let owner=TrustStore::open(h.root.join("test-host")).unwrap();
+        let contact=Contact::create_mesh(&owner,"Fixture host",&[point]).unwrap();
+        let code=contact.encode().unwrap();
+        h.workspace.new_device(None,None);
+        h.click("社区网络");
+        h.workspace.editor.as_mut().unwrap().device=code.clone();
+        let actions=h.click("保存并连接");
+        let [Action::Open(id,LaunchConfig::Selected)]=actions.as_slice() else{panic!("expected the saved community route");};
+        let store=h.workspace.store.as_ref().unwrap();
+        let launch=store.launch(id).unwrap();
+        assert_eq!(launch.expected_peer,Some(contact.device.id()));
+        assert!(matches!(launch.route.destination,Destination::Community{contact} if contact.encode().unwrap()==code));
+        assert!(!store.read().unwrap().sharing.mesh_enabled());
+    }
     #[test]
     fn device_editor_retains_failed_input_and_saves_multiple_routes_without_duplicates_or_key_files(
     ) {
@@ -979,10 +1021,11 @@ mod tests {
     fn media_draft_does_not_restore_old_connection_ports_or_enable_flags() {
         let mut h=Harness::new();
         h.workspace.draft.audio=false;
-        h.workspace.update_connections(|s|{s.ip_enabled=false;s.ipv6_enabled=false;s.plugin_services=vec!["example-addon".into()];s.service_port=51001;s.discovery_port=51002;});
+        h.workspace.update_connections(|s|{s.ip_enabled=false;s.ipv6_enabled=false;s.plugin_services=vec!["example-addon".into()];s.community_mesh_enabled=Some(true);s.service_port=51001;s.discovery_port=51002;});
         assert!(h.workspace.save_sharing());
         assert!(!h.workspace.server_dirty());
         let book=h.workspace.store.as_ref().unwrap().read().unwrap();
+        assert_eq!(book.sharing.community_mesh_enabled,Some(true));
         assert!(!book.sharing.audio);
         assert!(!book.sharing.ip_enabled && book.sharing.plugin_services==vec!["example-addon".to_owned()]);
         assert!(!book.sharing.ipv6_enabled);
@@ -1395,11 +1438,7 @@ impl Workspace {
             .ok_or_else(|| anyhow::anyhow!("{}", uu_i18n::format!("设备配置不可用")))
             .and_then(|s| s.edit(|book| {
                 let mut media = self.draft.clone();
-                media.ip_enabled = book.sharing.ip_enabled;
-                media.ipv6_enabled = book.sharing.ipv6_enabled;
-                media.plugin_services = book.sharing.plugin_services.clone();
-                media.service_port = book.sharing.service_port;
-                media.discovery_port = book.sharing.discovery_port;
+                connection_settings::Draft::from(&book.sharing).apply_to(&mut media);
                 media.host_input = book.sharing.host_input;
                 book.sharing = media;
                 Ok(())
@@ -2376,6 +2415,7 @@ impl Workspace {
                         ui.add(egui::TextEdit::multiline(&mut editor.device).desired_rows(3)
                             .desired_width(f32::INFINITY).char_limit(16 * 1024)
                             .hint_text(uu_i18n::text("粘贴被控电脑复制的社区设备码")));
+                        crate::connection_service_ui::community::bootstrap_location(ui,self.service_config.as_ref());
                     },
                     _ => { ui.weak(uu_i18n::text("此连接方式需要安装所属插件后编辑")); },
                 }
