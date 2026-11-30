@@ -74,7 +74,10 @@ pub(super) async fn connect_with_verification(
                 .with_no_client_auth(),
         )))
     } else {
-        None
+        let roots = tokio::task::spawn_blocking(tls::system_roots).await??;
+        Some(Connector::Rustls(Arc::new(
+            rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth(),
+        )))
     };
     let (socket, _) = timeout(
         Duration::from_secs(15),
