@@ -13,6 +13,7 @@ pub mod frame_info;
 #[cfg(any(windows, test))]
 mod capture_diagnostics;
 mod pixels;
+pub mod privacy;
 pub mod scale;
 #[cfg(target_os = "linux")]
 pub mod portal;

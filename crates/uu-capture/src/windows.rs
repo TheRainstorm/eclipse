@@ -266,6 +266,10 @@ pub struct DxgiCapture {
     device: ID3D11Device,
 }
 impl DxgiCapture {
+    #[cfg(test)]
+    pub(crate) fn privacy_probe_frame(&mut self) -> Result<Option<RawFrame>, CaptureError> {
+        self.acquire(Some(Duration::from_millis(16)))
+    }
     pub fn open(source: &CaptureSource) -> Result<Self, CaptureError> {Self::open_hdr(source,false)}
     pub fn open_hdr(source: &CaptureSource,allow_hdr:bool) -> Result<Self,CaptureError> {
         // Enumeration and duplication must share physical DPI semantics. An
