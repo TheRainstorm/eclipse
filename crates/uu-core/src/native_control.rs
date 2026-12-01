@@ -27,6 +27,7 @@ use webrtc::{
 };
 
 const MAX_CONTROL: usize = 16 * 1024;
+pub(crate) const WEB_TEXT_ATTRIBUTE: &str = "x-eclipse-web-text-v1";
 const LEASE: Duration = Duration::from_secs(5);
 const KEYBOARD_MOUSE_IDLE: Duration = Duration::from_millis(500);
 const INPUT_QUEUE_CAPACITY: usize = 128;
@@ -62,6 +63,7 @@ enum Packet {
     Ping { sequence: u64 },
     Pong { sequence: u64 },
     RequestInput { enabled: bool },
+    TextInput { value: String },
     InputStatus { available: bool, enabled: bool },
     Input { event: InputCommand },
     Telemetry { version:u8, stages:crate::native_timing::HostSnapshot },
@@ -564,8 +566,23 @@ pub(crate) struct HostControl {
     input_limit: std::sync::atomic::AtomicU8,
     input_current: std::sync::atomic::AtomicU8,
     client_input_requested: AtomicBool,
+    web_text: AtomicBool,
 }
 impl HostControl {
+    pub(crate) fn negotiate_web_text(&self, requested: bool) -> bool {
+        let supported = requested && self.worker.as_ref().is_some_and(|worker| {
+            worker.state.text_supported.load(Ordering::Acquire)
+        });
+        self.web_text.store(supported, Ordering::Release);
+        supported
+    }
+
+    fn submit_web_text(&self, value: &str) -> bool {
+        self.web_text.load(Ordering::Acquire)
+            && !value.is_empty() && value.len() <= 1024
+            && !value.chars().any(char::is_control)
+            && self.worker.as_ref().is_some_and(|worker| worker.push_text(value))
+    }
     /// Metadata only, without waiting for the injector or its ownership lock.
     pub(crate) fn diagnostic_state(&self)->serde_json::Value {
         let Some(worker)=&self.worker else {return serde_json::json!({"supported":false});};
@@ -784,6 +801,7 @@ impl HostControl {
             pending_display:Mutex::new(None),
             control_channel: Mutex::default(),
             stopped:AtomicBool::new(false),
+            web_text:AtomicBool::new(false),
             closed:Notify::new(),
             timing,
             worker,
@@ -1052,6 +1070,11 @@ impl HostControl {
                                     .as_ref()
                                     .is_some_and(|worker| worker.push(event))
                                 {
+                                    let _ = send(&channel, host.status()).await;
+                                }
+                            }
+                            Some(Packet::TextInput { value }) => {
+                                if !host.submit_web_text(&value) {
                                     let _ = send(&channel, host.status()).await;
                                 }
                             }
@@ -1646,6 +1669,40 @@ mod tests {
         assert_eq!(worker.state.timing.snapshot().input.unwrap().samples,1);
         worker.stop().await;
     }
+    #[tokio::test]
+    async fn browser_text_obeys_negotiation_keyboard_permission_and_input_lease() {
+        struct TextFixture(Arc<Mutex<Vec<String>>>);
+        impl InputInjector for TextFixture {
+            fn inject(&mut self, _: uu_input::InputEvent) -> Result<(), uu_input::InputError> { Ok(()) }
+            fn release_all(&mut self) -> Result<(), uu_input::InputError> { Ok(()) }
+            fn supports_text(&self) -> bool { true }
+            fn text(&mut self, value: &str) -> Result<(), uu_input::InputError> {
+                self.0.lock().unwrap().push(value.into());
+                Ok(())
+            }
+        }
+        let texts = Arc::new(Mutex::new(Vec::new()));
+        let controls = HostControl::with_injector(true,
+            Some(uu_capture::DesktopRect { x: 0, y: 0, width: 640, height: 480 }),
+            None, Some(Box::new(TextFixture(texts.clone()))), Arc::default()).await;
+        controls.set_permissions(crate::device_trust::Permissions::CONTROL);
+        assert!(controls.negotiate_web_text(true));
+        assert!(!controls.submit_web_text("未获输入"));
+        let worker = controls.worker.as_ref().unwrap();
+        worker.request(true);
+        wait_for_grant(worker).await;
+        assert!(!controls.negotiate_web_text(false));
+        assert!(!controls.submit_web_text("未协商"));
+        assert!(controls.negotiate_web_text(true));
+        assert!(!controls.submit_web_text("控制\0字符"));
+        assert!(controls.submit_web_text("你好，屏幕"));
+        wait(|| !texts.lock().unwrap().is_empty()).await;
+        controls.set_permissions(crate::device_trust::Permissions::VIEW);
+        assert!(!controls.submit_web_text("已撤权"));
+        controls.stop().await;
+        assert_eq!(*texts.lock().unwrap(), ["你好，屏幕"]);
+    }
+
     #[tokio::test]
     async fn input_requires_a_grant_and_is_released_on_lease_expiry_and_shutdown() {
         let events = Arc::new(Mutex::new(Vec::new()));

@@ -4,6 +4,7 @@ import init, * as auth from "./generated/uu_web_protocol.js";
 
 const MAX_SIGNAL = 256 * 1024;
 const MAX_CONTROL = 16 * 1024;
+const TEXT_INPUT_ATTRIBUTE = "a=x-eclipse-web-text-v1:74727565";
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const initialized = init();
@@ -711,7 +712,9 @@ async function negotiateMedia(config, direct, authWire, options) {
     pc.addEventListener("track", (event) => options.onTrack?.(event.track));
     await pc.setLocalDescription(await pc.createOffer());
     await gathered(pc, signal);
-    authWire.send({ version: 1, sdp: offeredDescription(pc, direct) });
+    const offer = offeredDescription(pc, direct);
+    offer.sdp = offer.sdp.replace(/(^|\r\n)m=/, "$1" + TEXT_INPUT_ATTRIBUTE + "\r\nm=");
+    authWire.send({ version: 1, sdp: offer });
     const reply = await authWire.receive(130000, signal);
     if (reply.version === 1 && typeof reply.preparation_error === "string")
       throw new Error(reply.preparation_error.slice(0, 512));
@@ -719,7 +722,8 @@ async function negotiateMedia(config, direct, authWire, options) {
     await pc.setRemoteDescription(reply.sdp);
     await peerConnected(pc, signal);
     await dataOpen(control.endpoint, signal);
-    return { pc, control };
+    const textInput = reply.sdp.sdp.split(/\r?\n/).includes(TEXT_INPUT_ATTRIBUTE);
+    return { pc, control, textInput };
   } catch (error) {
     control?.close();
     pc.close();
@@ -733,6 +737,7 @@ class Session {
     authWire,
     pc,
     control,
+    textInput,
     session,
     identityResult,
     options,
@@ -745,6 +750,7 @@ class Session {
       authWire,
       pc,
       control,
+      textInput,
       session,
       permissions: identityResult.permissions,
       peer: identityResult.peer,
@@ -895,11 +901,14 @@ class Session {
     const permitted = [
       "request_input",
       "input",
+      "text_input",
       "privacy_request",
       "session_ending",
       "session_ending_with_lock",
     ];
     assert(permitted.includes(packet?.type), "此网页操作尚未支持");
+    if (packet.type === "text_input" && (!this.textInput || !this.permissions.control ||
+      (this.permissions.details && !this.permissions.details.keyboard))) return false;
     if (packet.type === "input" && packet.event?.type !== "release_all") {
       const d = this.permissions.details;
       const k = packet.event?.type === "key" ? "keyboard" : "mouse";
@@ -1073,7 +1082,7 @@ async function establish(
   rememberPeer,
 ) {
   const signal = options.signal;
-  let bootstrap, authWire, media, control;
+  let bootstrap, authWire, media, control, textInput;
   try {
     cancelled(signal);
     status(options, "signaling", "正在建立设备引导连接");
@@ -1125,7 +1134,7 @@ async function establish(
     assert(ready.stage === "media-ready", "主机尚未批准本次桌面会话");
     authWire.limit = MAX_SIGNAL;
     status(options, "connecting", "设备已授权，正在协商媒体");
-    ({ pc: media, control } = await negotiateMedia(config, direct, authWire, options));
+    ({ pc: media, control, textInput } = await negotiateMedia(config, direct, authWire, options));
     if (authWire.closed) throw authWire.error;
     status(options, "connected", "媒体连接已建立");
     return new Session(
@@ -1134,6 +1143,7 @@ async function establish(
       authWire,
       media,
       control,
+      textInput,
       session.session,
       result,
       options,

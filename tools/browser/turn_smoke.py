@@ -202,7 +202,7 @@ async def run(args):
                     assert (guest["second"]["width"],guest["second"]["height"])==(640,360),guest
                     await c.wait("document.querySelector('#enable-input').getAttribute('aria-pressed')==='true'",12)
                     assert await c.evaluate("!document.querySelector('#share-expiry').hidden && document.querySelector('#privacy').hidden")
-                    pointer_observer=subprocess.Popen(["stdbuf","-oL","xev","-root","-event","button"],
+                    pointer_observer=subprocess.Popen(["stdbuf","-oL","xev","-root","-event","button","-event","keyboard"],
                         env={**os.environ,**desktop.env},stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True)
                     await asyncio.sleep(.2)
                     center=await c.evaluate("""(()=>{const r=document.querySelector('#surface').getBoundingClientRect();
@@ -223,10 +223,16 @@ async def run(args):
                     await c.call("Input.dispatchTouchEvent",type="touchStart",touchPoints=[point])
                     await asyncio.sleep(.08)
                     await c.call("Input.dispatchTouchEvent",type="touchEnd",touchPoints=[])
+                    await c.evaluate("document.querySelector('#keyboard').click();true")
+                    await c.wait("document.activeElement===document.querySelector('#typing')")
+                    await c.call("Input.insertText",text="a")
                     await asyncio.sleep(.3)
+                    await c.evaluate("document.querySelector('#keyboard').click();true")
                     stop(pointer_observer)
                     events=pointer_observer.stdout.read()
                     assert events.count("ButtonPress event")==1 and events.count("ButtonRelease event")==1,"expected one click after the pinch"
+                    assert events.count("KeyPress event")==1 and events.count("KeyRelease event")==1 \
+                        and events.count("keysym 0x61, a")==2,"expected one soft-keyboard press and release"
                     position=subprocess.check_output(["xdotool","getmouselocation","--shell"],
                         env={**os.environ,**desktop.env},text=True,timeout=5)
                     actual=int(next(line.split("=")[1] for line in position.splitlines() if line.startswith("X=")))
@@ -278,6 +284,7 @@ async def run(args):
                 receipt={"account":"passed","link":"passed","guest_view_only":not args.controlled_link,"live_revoke":True,
                          "automatic_link_playback":True,"touch_to_isolated_desktop":args.controlled_link,
                          "pinch_and_transformed_touch":args.controlled_link,
+                         "soft_keyboard_hid_fallback":args.controlled_link,
                          "active_link_expiry":args.controlled_link,"layout_320px_and_landscape":True,
                          "immersive_fallback":True,
                          "without_webcrypto_ed25519":args.without_webcrypto_ed25519,

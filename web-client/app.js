@@ -329,6 +329,7 @@ function controls(s) {
   const canZoom = connected && s.playing && !s.switching;
   input.setViewReady(canZoom);
   el("zoom").disabled = !canZoom;
+  input.setTextReady(connected && Boolean(s.handle.textInput));
   input.setEnabled(active, keyboard, mouse);
   el("enable-input").disabled =
     !(keyboard || mouse) || s.switching || !s.inputState?.available || s.inputPending;
@@ -336,8 +337,10 @@ function controls(s) {
   el("input-options").hidden = !active || !mouse;
   el("keyboard").disabled = !active || !keyboard;
   if (!active || !keyboard) {
+    const wasTyping = !el("key-panel").hidden;
     el("key-panel").hidden = true;
     el("keyboard").setAttribute("aria-expanded", "false");
+    if (wasTyping) matchViewport();
   }
   el("control-state").textContent = active
     ? "可控制"

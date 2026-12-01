@@ -112,6 +112,7 @@ export function createInput({ surface, video, typing, keyPanel, send, note, zoom
   let enabled = false,
     keyboardAllowed = false,
     mouseAllowed = false,
+    textReady = false,
     mode = "direct",
     mouseMask = 0,
     mouseOwner = null,
@@ -213,9 +214,17 @@ export function createInput({ surface, video, typing, keyPanel, send, note, zoom
   function consumeText() {
     const value = typing.value;
     typing.value = "";
-    if (!enabled || !value) return;
+    if (!enabled || !keyboardAllowed || !value) return;
     const chars = Array.from(value);
-    if (chars.length > 64 || chars.some((ch) => !characters.has(ch))) {
+    const needsText = chars.some((ch) => !characters.has(ch));
+    if (needsText && textReady && !modifiers.size && !keys.size) {
+      if (new TextEncoder().encode(value).length <= 1024 && !/[\u0000-\u001f\u007f-\u009f]/.test(value)) {
+        if (send({ type: "text_input", value })) note("");
+        else note("主机暂不可接收文字输入。");
+      } else note("每次提交的文字太长或包含控制字符。");
+      return;
+    }
+    if (chars.length > 64 || needsText) {
       note("软键盘支持美式键位的英文字母、数字和标点，每次最多 64 个字符。");
       return;
     }
@@ -456,6 +465,10 @@ export function createInput({ surface, video, typing, keyPanel, send, note, zoom
       if (value !== viewReady) release();
       viewReady = value;
       surface.dataset.zoomable = value ? "true" : "false";
+    },
+    setTextReady(value) {
+      textReady = value;
+      typing.placeholder = value ? "输入文字，可使用手机输入法" : "输入英文字母、数字和标点";
     },
     toggleZoom() {
       if (!viewReady) return;

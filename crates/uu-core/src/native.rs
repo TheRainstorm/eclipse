@@ -540,6 +540,7 @@ async fn send_video(
     let typed_gamepads=crate::native_gamepad::typed_offered(&offer.sdp);
     let frame_trace=crate::frame_trace::offered(&offer.sdp);
     let video_e2e=crate::video_e2e::offered(&offer.sdp);
+    let web_text = crate::native_quality::get::<bool>(&offer.sdp, crate::native_control::WEB_TEXT_ATTRIBUTE)?.unwrap_or(false);
     let initial_request=crate::native_displays::InitialRequest::read(&offer.sdp)?;
     let preferred_initial = if initial_request.is_none() && displays.is_some() {
         crate::native_displays::preferred_initial_source(&offer.sdp)?
@@ -695,11 +696,13 @@ async fn send_video(
     controls.set_cursor(cursor);
     if let Some(displays)=&displays {displays.dimensions(width,height);}
     controls.set_displays(displays.clone());
+    let web_text = controls.negotiate_web_text(web_text);
     let virtuals_available=virtuals.is_some()&&config.session.as_ref().is_some_and(crate::native_virtual_display::Host::permitted);
     controls.set_virtual_displays(virtuals.filter(|_|virtuals_available));
     controls.attach(&peer.pc,peer.tasks.clone());
     let ice_started=Instant::now();
     let mut description=peer.description(false).await?;
+    if web_text { crate::native_quality::put(&mut description, crate::native_control::WEB_TEXT_ATTRIBUTE, &true)?; }
     if let Some(displays)=&displays {displays.add_names(&mut description)?;}
     if initial_supported {crate::native_displays::advertise_initial(&mut description)?;}
     if mode_renewal {crate::native_displays::advertise_mode_renewal(&mut description)?;}

@@ -334,7 +334,7 @@ body[data-session] .screen, body[data-share-view] .screen, .viewer:fullscreen .s
   aspect-ratio: auto;
 }
 body[data-session] .controls, .viewer:fullscreen .controls {
-  max-height: 33dvh;
+  max-height: calc(var(--visible-height, 100dvh) * .33);
   overflow-y: auto;
 }
 body[data-immersive] .site-header { display: none; }
