@@ -158,6 +158,7 @@ class JsonWire {
     this.closed = true;
     this.error = error;
     for (const waiter of this.waiters.splice(0)) waiter.reject(error);
+    this.onFailure?.(error);
   }
   async receive(timeout = 20000, signal) {
     cancelled(signal);
@@ -621,6 +622,22 @@ async function dataOpen(dc, signal) {
     signal,
   );
 }
+async function dataRetired(dc, signal) {
+  let retired;
+  try {
+    await deadline(new Promise((resolve) => {
+      retired = () => {
+        if (dc.readyState === "closing" || dc.readyState === "closed") resolve();
+      };
+      dc.addEventListener("closing", retired);
+      dc.addEventListener("close", retired);
+      retired();
+    }), 15000, signal, "被控端未完成显示器切换");
+  } finally {
+    dc.removeEventListener("closing", retired);
+    dc.removeEventListener("close", retired);
+  }
+}
 async function peerConnected(pc, signal) {
   if (pc.connectionState === "connected") return;
   let listener;
@@ -659,6 +676,35 @@ function videoPreferences(tx) {
   if (baseline.length) tx.setCodecPreferences(baseline);
   else if (h264.length) tx.setCodecPreferences(h264);
 }
+
+async function negotiateMedia(config, direct, authWire, options) {
+  const signal = options.signal;
+  cancelled(signal);
+  const pc = new RTCPeerConnection(config);
+  let control;
+  try {
+    const video = pc.addTransceiver("video", { direction: "recvonly" });
+    videoPreferences(video);
+    pc.addTransceiver("audio", { direction: "recvonly" });
+    control = new JsonWire(pc.createDataChannel("eclipse-control-v1", { ordered: true }), MAX_CONTROL);
+    pc.addEventListener("track", (event) => options.onTrack?.(event.track));
+    await pc.setLocalDescription(await pc.createOffer());
+    await gathered(pc, signal);
+    authWire.send({ version: 1, sdp: offeredDescription(pc, direct) });
+    const reply = await authWire.receive(130000, signal);
+    if (reply.version === 1 && typeof reply.preparation_error === "string")
+      throw new Error(reply.preparation_error.slice(0, 512));
+    assert(reply.version === 1 && reply.sdp?.type === "answer", "媒体协商响应无效");
+    await pc.setRemoteDescription(reply.sdp);
+    await peerConnected(pc, signal);
+    await dataOpen(control.endpoint, signal);
+    return { pc, control };
+  } catch (error) {
+    control?.close();
+    pc.close();
+    throw error;
+  }
+}
 class Session {
   constructor(
     wire,
@@ -669,6 +715,8 @@ class Session {
     session,
     identityResult,
     options,
+    config,
+    direct,
   ) {
     Object.assign(this, {
       wire,
@@ -680,9 +728,16 @@ class Session {
       permissions: identityResult.permissions,
       peer: identityResult.peer,
       options,
+      config,
+      direct,
     });
     this.closed = false;
     this.sequence = 0;
+    this.displayNext = 1;
+    this.displayChange = null;
+    this.switching = false;
+    this.catalog = null;
+    this.serverManaged = false;
     this.mediaStarted = false;
     this.privacyStatus = null;
     this.privacyNext = 1;
@@ -695,71 +750,124 @@ class Session {
       mute_speakers: true,
       ...options.privacy,
     };
-    this.ping = setInterval(() => {
-      try {
-        this.control.send({ type: "ping", sequence: ++this.sequence });
-      } catch (_) {
-        this.close();
-      }
-    }, 1000);
+    this.ping = setInterval(() => this.pingMedia(), 1000);
     this.aborted = () => this.close();
     options.signal?.addEventListener("abort", this.aborted, { once: true });
-    const failed = () => {
-      if (
-        ["failed", "closed"].includes(this.pc.connectionState) ||
-        ["failed", "closed"].includes(this.bootstrap.connectionState)
-      )
-        this.close();
-    };
-    this.pc.addEventListener("connectionstatechange", failed);
-    this.bootstrap.addEventListener("connectionstatechange", failed);
+    this.bootstrap.addEventListener("connectionstatechange", () => {
+      if (["failed", "closed"].includes(this.bootstrap.connectionState))
+        this.fail(new Error("设备认证通道已结束"));
+    });
+    this.authWire.onFailure = (error) => this.fail(error);
     this.watch();
+    this.watchMedia();
+  }
+  fail(error) {
+    if (this.closed) return;
+    try {
+      this.options.onError?.(error);
+    } finally {
+      this.close();
+    }
   }
   async watch() {
-    const provider = async () => {
-      try {
-        while (!this.closed) {
-          const event = await this.wire.receive(null, this.options.signal);
-          if (event.type === "ended" || event.type === "error")
-            throw new Error("主机或连接服务已结束本次会话");
-        }
-      } catch (error) {
-        if (!this.closed) {
-          this.options.onError?.(error);
-          this.close();
-        }
+    try {
+      while (!this.closed) {
+        const event = await this.wire.receive(null, this.options.signal);
+        if (event.type === "ended" || event.type === "error")
+          throw new Error("主机或连接服务已结束本次会话");
       }
+    } catch (error) {
+      this.fail(error);
+    }
+  }
+  pingMedia() {
+    if (this.closed || this.switching) return;
+    try {
+      this.control.send({ type: "ping", sequence: ++this.sequence });
+    } catch (error) {
+      this.fail(error);
+    }
+  }
+  async watchMedia() {
+    const { pc, control } = this;
+    const current = () => !this.closed && !this.switching && this.pc === pc;
+    const failed = () => {
+      if (current() && ["failed", "closed"].includes(pc.connectionState))
+        this.fail(new Error("媒体连接已结束"));
     };
-    const authFailure = async () => {
-      try {
-        await this.authWire.receive(null, this.options.signal);
-        if (!this.closed) throw new Error("远端媒体配置已变化，请重新连接");
-      } catch (error) {
-        if (!this.closed) {
-          this.options.onError?.(error);
-          this.close();
-        }
+    pc.addEventListener("connectionstatechange", failed);
+    try {
+      while (current()) {
+        const packet = await control.receive(10000, this.options.signal);
+        if (!current()) return;
+        if (packet.type === "privacy_state") this.onPrivacy(packet.reply);
+        if (packet.type === "server_managed") this.serverManaged = packet.managed === true;
+        if (packet.type === "displays") this.catalog = displayCatalog(packet.catalog);
+        if (packet.type === "display_selected") this.displaySelected(packet);
+        this.options.onControl?.(packet);
       }
-    };
-    const controls = async () => {
-      try {
-        while (!this.closed) {
-          const packet = await this.control.receive(10000, this.options.signal);
-          if (packet.type === "privacy_state") this.onPrivacy(packet.reply);
-          this.options.onControl?.(packet);
-        }
-      } catch (error) {
-        if (!this.closed) {
-          this.options.onError?.(error);
-          this.close();
-        }
+    } catch (error) {
+      if (current()) this.fail(error);
+    } finally {
+      pc.removeEventListener("connectionstatechange", failed);
+    }
+  }
+  selectDisplay(id) {
+    if (this.closed || this.displayChange || this.serverManaged || this.options.sharedLink ||
+        !this.catalog?.screens.some((screen) => screen.id === id)) return false;
+    const request = this.displayNext++;
+    this.displayChange = { request, id };
+    try {
+      this.control.send({ type: "select_display", request, id });
+    } catch (error) {
+      this.fail(error);
+      return false;
+    }
+    this.displayTimer = setTimeout(() => this.fail(new Error("等待切屏确认超时")), 10000);
+    return true;
+  }
+  displaySelected(packet) {
+    const change = this.displayChange;
+    if (change?.request !== packet.request) return;
+    clearTimeout(this.displayTimer);
+    if (packet.accepted === true && packet.restart === true) {
+      void this.replaceMedia(change);
+      return;
+    }
+    this.displayChange = null;
+    this.options.onDisplayChange?.(packet.accepted ? "ready" : "rejected", change.id);
+  }
+  async replaceMedia(change) {
+    this.switching = true;
+    const previous = { pc: this.pc, control: this.control };
+    try {
+      this.options.onDisplayChange?.("switching", change.id);
+      previous.control.send({ type: "input", event: { type: "release_all" } });
+      previous.control.send({ type: "apply_display", request: change.request });
+      await dataRetired(previous.control.endpoint, this.options.signal);
+      previous.control.close();
+      previous.pc.close();
+      const next = await negotiateMedia(this.config, this.direct, this.authWire, this.options);
+      if (this.closed) {
+        next.control.close();
+        next.pc.close();
+        return;
       }
-    };
-    // WSS and the authenticated bootstrap belong to the stream; neither may
-    // be discarded after receiving video. Receive timeouts are bounded.
-    void provider();
-    void authFailure();
-    void controls();
+      Object.assign(this, next);
+      clearTimeout(this.privacyTimer);
+      this.privacyPending = null;
+      this.privacyStatus = null;
+      this.privacyManual = [];
+      this.mediaStarted = false;
+      this.switching = false;
+      this.displayChange = null;
+      this.catalog = null;
+      void this.watchMedia();
+      this.options.onDisplayChange?.("ready", change.id);
+      this.pingMedia();
+    } catch (error) {
+      this.fail(error);
+    }
   }
   sendControl(packet) {
     if (this.closed) return false;
@@ -905,6 +1013,7 @@ class Session {
     this.closed = true;
     clearInterval(this.ping);
     clearTimeout(this.privacyTimer);
+    clearTimeout(this.displayTimer);
     this.options.signal?.removeEventListener("abort", this.aborted);
     try {
       this.control.send({ type: "input", event: { type: "release_all" } });
@@ -922,6 +1031,14 @@ class Session {
     this.wire.close();
     status(this.options, "closed", "会话已结束");
   }
+}
+
+function displayCatalog(value) {
+  if (!Array.isArray(value?.screens) || value.screens.length > 16 || !Number.isInteger(value.current_id))
+    return null;
+  const screens = value.screens.filter((s) => Number.isInteger(s?.id) &&
+    Number.isInteger(s.width) && Number.isInteger(s.height) && typeof s.display_name === "string");
+  return { current: value.current_id, screens };
 }
 
 async function establish(
@@ -987,26 +1104,8 @@ async function establish(
     assert(ready.stage === "media-ready", "主机尚未批准本次桌面会话");
     authWire.limit = MAX_SIGNAL;
     status(options, "connecting", "设备已授权，正在协商媒体");
-    media = new RTCPeerConnection(config);
-    const video = media.addTransceiver("video", { direction: "recvonly" });
-    videoPreferences(video);
-    media.addTransceiver("audio", { direction: "recvonly" });
-    control = new JsonWire(
-      media.createDataChannel("eclipse-control-v1", { ordered: true }),
-      MAX_CONTROL,
-    );
-    media.addEventListener("track", (e) => options.onTrack?.(e.track));
-    await media.setLocalDescription(await media.createOffer());
-    await gathered(media, signal);
-    authWire.send({ version: 1, sdp: offeredDescription(media, direct) });
-    const response = await authWire.receive(130000, signal);
-    assert(
-      response.version === 1 && response.sdp?.type === "answer",
-      "媒体协商响应无效",
-    );
-    await media.setRemoteDescription(response.sdp);
-    await peerConnected(media, signal);
-    await dataOpen(control.endpoint, signal);
+    ({ pc: media, control } = await negotiateMedia(config, direct, authWire, options));
+    if (authWire.closed) throw authWire.error;
     status(options, "connected", "媒体连接已建立");
     return new Session(
       wire,
@@ -1017,6 +1116,8 @@ async function establish(
       session.session,
       result,
       options,
+      config,
+      direct,
     );
   } catch (error) {
     try {
@@ -1292,7 +1393,7 @@ export async function connectLink(fragment, options = {}) {
       local,
       mediaHost,
       false,
-      options,
+      { ...options, sharedLink: true },
       key,
     );
   } catch (error) {

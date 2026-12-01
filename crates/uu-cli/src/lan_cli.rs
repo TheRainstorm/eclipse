@@ -51,6 +51,7 @@ pub enum Command {
         #[arg(long,requires="synthetic",default_value_t=720,value_parser=super::synthetic_dimension)]
         synthetic_height: u32,
         #[arg(long, conflicts_with = "synthetic")]
+        /// Use '*' to publish all available displays for session-level selection.
         monitor: Option<String>,
         #[arg(long, conflicts_with = "synthetic")]
         allow_input: bool,
@@ -155,10 +156,14 @@ pub async fn run(command: Command, dir: PathBuf) -> Result<()> {
                     height: synthetic_height,
                     fps,
                 }
-            } else if let Some(monitor) = monitor {
-                native::CaptureSource::Monitor(monitor)
             } else {
-                native::CaptureSource::Primary
+                match monitor {
+                    Some(monitor) if monitor == uu_core::native_displays::ALL_MONITORS => {
+                        native::CaptureSource::Desktop { initial_monitor: None }
+                    }
+                    Some(monitor) => native::CaptureSource::Monitor(monitor),
+                    None => native::CaptureSource::Primary,
+                }
             };
             host(lan::Config {encoder_tuning:video.encoder_tuning.unwrap_or_default(),video_policy:None,codec,rate_control,
                 name,

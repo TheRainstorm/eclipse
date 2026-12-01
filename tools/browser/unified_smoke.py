@@ -89,7 +89,7 @@ class PageHandler(http.server.SimpleHTTPRequestHandler):
 
 
 class Host:
-    def __init__(self, executable, tmp, cert, key, origin, desktop=None, lan_ws=False):
+    def __init__(self, executable, tmp, cert, key, origin, desktop=None, lan_ws=False, switch=False):
         profile=tmp/"host"
         dest=profile/"data/native-lan"
         dest.mkdir(parents=True)
@@ -115,6 +115,7 @@ class Host:
         if desktop:
             env.update(desktop.env)
             args.extend(["--allow-input"])
+            if switch:args.extend(["--monitor","*"])
         else:
             args.extend(["--synthetic","--synthetic-width","640","--synthetic-height","360"])
         self.p=subprocess.Popen(args,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
@@ -175,6 +176,34 @@ class FixtureDisplay:
     def close(self):stop(self.p)
 
 
+class FixtureOutputs:
+    """Two real Wayland capture outputs on a private compositor."""
+    def __init__(self, tmp):
+        runtime=tmp/"sway-runtime"
+        runtime.mkdir(mode=0o700)
+        cfg=runtime/"sway.conf"
+        cfg.write_text("output HEADLESS-1 mode 960x540 position 0 0 bg #cf2432 solid_color\n"
+                       "output HEADLESS-2 mode 640x360 position 960 0 bg #2851ca solid_color\n")
+        self.env={"XDG_RUNTIME_DIR":str(runtime),"XDG_SESSION_TYPE":"wayland","DISPLAY":""}
+        env={**os.environ,**self.env,"WLR_BACKENDS":"headless","WLR_RENDERER":"pixman","WLR_HEADLESS_OUTPUTS":"2"}
+        env.pop("WAYLAND_DISPLAY",None)
+        env.pop("SWAYSOCK",None)
+        self.p=subprocess.Popen(["sway","--config",str(cfg)],env=env,
+                                stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        try:
+            for _ in range(100):
+                socket=next((p for p in runtime.glob("wayland-*") if p.is_socket()),None)
+                if socket and any(runtime.glob("sway-ipc.*.sock")):
+                    self.env["WAYLAND_DISPLAY"]=socket.name
+                    break
+                if self.p.poll() is not None:raise RuntimeError("fixture Sway exited")
+                time.sleep(.05)
+            else:raise TimeoutError("fixture Sway did not create its Wayland socket")
+        except BaseException:
+            self.close();raise
+    def close(self):stop(self.p)
+
+
 async def run(args):
     args.output.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="eclipse-web-wss-fixture-") as name:
@@ -187,8 +216,9 @@ async def run(args):
         origin=f"https://127.0.0.1:{server.server_port}"
         desktop=host=browser=None
         try:
-            if args.desktop:desktop=FixtureDisplay()
-            host=Host(args.exe,tmp,cert,key,origin,desktop,args.lan_ws)
+            if args.switch_display:desktop=FixtureOutputs(tmp)
+            elif args.desktop:desktop=FixtureDisplay()
+            host=Host(args.exe,tmp,cert,key,origin,desktop,args.lan_ws,args.switch_display)
             # Reject a different site before any device/auth/desktop action.
             sslctx=ssl.create_default_context(cafile=str(cert))
             for scheme in (["wss", "ws"] if args.lan_ws else ["wss"]):
@@ -258,13 +288,26 @@ async def run(args):
                    time:v.currentTime,hash:Array.from(p).reduce((a,b)=>Math.imul(a^b,16777619)>>>0,2166136261),
                    center:Array.from(ctx.getImageData(16,9,1,1).data)};})()"""
                 first=await c.evaluate(sample)
-                if desktop:
+                if args.switch_display:
+                    first_size=[first["width"],first["height"]]
+                    assert first_size in ([960,540],[640,360]), first
+                    await c.wait("!document.querySelector('#display-select').hidden")
+                    await c.evaluate("""const menu=document.querySelector('#display-select');
+                        menu.value=[...menu.options].find(o=>o.value!==menu.value).value;
+                        menu.dispatchEvent(new Event('change'));true""")
+                    await c.wait("""document.querySelector('#connection-status').dataset.state==='streaming' &&
+                        document.querySelector('#remote-video').videoWidth!=="""+str(first_size[0]),60)
+                elif desktop:
                     assert first["center"][0]>first["center"][2]+50,first
                     desktop.color("#2266cc")
                 await asyncio.sleep(1.7)
                 second=await c.evaluate(sample)
-                assert second["frames"]>first["frames"]+5 and second["hash"]!=first["hash"],(first,second)
-                if desktop:assert second["center"][2]>second["center"][0]+50,second
+                if args.switch_display:
+                    assert sorted([first["width"],second["width"]])==[640,960],(first,second)
+                    assert second["hash"]!=first["hash"],(first,second)
+                else:
+                    assert second["frames"]>first["frames"]+5 and second["hash"]!=first["hash"],(first,second)
+                    if desktop:assert second["center"][2]>second["center"][0]+50,second
                 await c.screenshot(args.output/"stream-mobile.png")
                 await c.call("Emulation.setDeviceMetricsOverride",width=1440,height=900,deviceScaleFactor=1,mobile=False)
                 await asyncio.sleep(.3)
@@ -286,7 +329,8 @@ async def run(args):
                 record={"video":"passed","peer_approval":True,"foreign_origin_rejected":True,
                         "password_pairing_and_pinned_reconnect":args.lan_ws,
                         "wrong_password_and_changed_pin_rejected":args.lan_ws,
-                        "source":"isolated_xvfb" if desktop else "synthetic",
+                        "source":"isolated_sway" if args.switch_display else "isolated_xvfb" if desktop else "synthetic",
+                        "display_switch":args.switch_display,
                         "first":first,"second":second,"disconnect":"passed",
                         "frame_callback_withheld":args.withhold_frame_callback}
                 (args.output/"receipt.json").write_text(json.dumps(record,indent=2)+"\n")
@@ -307,6 +351,7 @@ if __name__=="__main__":
     p.add_argument("--chrome",default=shutil.which("google-chrome") or shutil.which("chromium"))
     p.add_argument("--output",type=Path,required=True)
     p.add_argument("--desktop",action="store_true")
+    p.add_argument("--switch-display",action="store_true")
     p.add_argument("--lan-ws",action="store_true")
     p.add_argument("--withhold-frame-callback",action="store_true")
     asyncio.run(run(p.parse_args()))

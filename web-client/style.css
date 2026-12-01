@@ -342,6 +342,17 @@ input::placeholder {
 .viewer-bar h2 {
   gap: 10px;
 }
+.viewer-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.viewer-tools select {
+  width: auto;
+  max-width: min(40vw, 250px);
+  min-height: 38px;
+}
 .monitor {
   width: 17px;
   height: 12px;

@@ -289,6 +289,7 @@ const privacyViews = {
 };
 function controls(s) {
   if (s !== current) return;
+  updateDisplays(s);
   const connected = Boolean(s.handle);
   const grant = s.handle?.permissions;
   const keyboard = Boolean(
@@ -299,13 +300,14 @@ function controls(s) {
   );
   const active = Boolean(
     (keyboard || mouse) &&
+      !s.switching &&
       s.inputWanted &&
       s.inputState?.available &&
       s.inputState.enabled,
   );
   input.setEnabled(active, keyboard, mouse);
   el("enable-input").disabled =
-    !(keyboard || mouse) || !s.inputState?.available || s.inputPending;
+    !(keyboard || mouse) || s.switching || !s.inputState?.available || s.inputPending;
   el("enable-input").setAttribute("aria-pressed", String(active));
   el("input-options").hidden = !active || !mouse;
   el("keyboard").disabled = !active || !keyboard;
@@ -359,6 +361,71 @@ function controls(s) {
                   : "关闭";
   }
 }
+const displaySelect = el("display-select");
+function updateDisplays(s) {
+  const handle = s?.handle;
+  const catalog = handle?.catalog;
+  displaySelect.hidden = !catalog || catalog.screens.length < 2 ||
+    handle.serverManaged || handle.options.sharedLink;
+  if (displaySelect.hidden) return;
+  const signature = JSON.stringify(catalog.screens);
+  if (displaySelect.dataset.catalog !== signature) {
+    displaySelect.replaceChildren(...catalog.screens.map((screen) => {
+      const option = document.createElement("option");
+      option.value = screen.id;
+      option.textContent = screen.display_name || `显示器 ${screen.id + 1}`;
+      return option;
+    }));
+    displaySelect.dataset.catalog = signature;
+  }
+  displaySelect.disabled = Boolean(handle.displayChange);
+  displaySelect.value = String(handle.displayChange?.id ?? catalog.current);
+}
+displaySelect.addEventListener("change", () => {
+  if (!current?.handle?.selectDisplay(Number(displaySelect.value)))
+    notice("主机当前无法切换到此显示器。");
+  updateDisplays(current);
+});
+
+function onDisplayChange(s, state) {
+  if (s !== current) return;
+  if (state === "switching") {
+    s.switching = true;
+    s.resumeInput = s.inputWanted;
+    s.inputWanted = false;
+    s.inputPending = false;
+    s.inputState = null;
+    s.privacy = null;
+    s.privacyPending = null;
+    s.mediaNotified = false;
+    s.needsTap = false;
+    s.hasFrame = false;
+    s.playing = false;
+    clearTimeout(s.frameTimer);
+    clearTimeout(s.inputTimer);
+    clearTimeout(s.privacyTimer);
+    if (s.frameCallback != null) video.cancelVideoFrameCallback(s.frameCallback);
+    s.frameCallback = null;
+    const previous = s.stream;
+    s.stream = null;
+    video.srcObject = null;
+    previous?.getTracks().forEach((track) => track.stop());
+    el("resolution").textContent = "";
+    el("placeholder").hidden = false;
+    el("play").hidden = true;
+    el("stage").textContent = "正在切换显示器";
+    status("connecting", "正在切换显示器");
+  } else if (state === "rejected") {
+    notice("主机未能切换显示器。请检查该显示器是否仍在线。");
+  } else if (s.switching) {
+    s.switching = false;
+    if (s.hasFrame) markFrame(s);
+    if (!s.playing && !s.needsTap) {
+      s.frameTimer = setTimeout(() => stop(s, "切换后未收到新显示器的画面。"), 30000);
+    }
+  }
+  controls(s);
+}
 function onControl(s, packet) {
   if (s !== current) return;
   if (packet.type === "input_status") {
@@ -371,6 +438,10 @@ function onControl(s, packet) {
       s.inputPending = false;
     }
     if (!packet.available) s.inputWanted = false;
+    if (s.resumeInput && packet.available && s.playing && !s.switching) {
+      s.resumeInput = false;
+      requestInput(s, true);
+    }
   } else if (packet.type === "privacy_state" && packet.reply?.status) {
     s.privacy = packet.reply.status;
     if (s.privacyPending?.id === packet.reply.id) {
@@ -405,10 +476,9 @@ for (const [kind, [button, , , ownership]] of Object.entries(privacyViews)) {
     }
   });
 }
-el("enable-input").addEventListener("click", () => {
-  const s = current;
-  if (!s?.handle || !s.inputState?.available || s.inputPending) return;
-  s.inputWanted = !(s.inputWanted && s.inputState.enabled);
+function requestInput(s, enabled) {
+  if (!s?.handle || !s.inputState?.available || s.inputPending || s.switching) return;
+  s.inputWanted = enabled;
   s.inputPending = true;
   controls(s);
   if (!send({ type: "request_input", enabled: s.inputWanted })) {
@@ -428,6 +498,10 @@ el("enable-input").addEventListener("click", () => {
     send({ type: "request_input", enabled: false });
     notice("主机未确认输入控制。");
   }, 8000);
+}
+el("enable-input").addEventListener("click", () => {
+  const s = current;
+  if (s) requestInput(s, !(s.inputWanted && s.inputState?.enabled));
 });
 el("keyboard").addEventListener("click", () => {
   const open = el("key-panel").hidden;
@@ -486,9 +560,9 @@ video.addEventListener("webkitbeginfullscreen", fullscreenUI);
 video.addEventListener("webkitendfullscreen", fullscreenUI);
 
 function markFrame(s) {
-  if (s !== current || !video.videoWidth || !video.videoHeight) return;
+  if (s !== current || !s.stream?.getVideoTracks().length || !video.videoWidth || !video.videoHeight) return;
   s.hasFrame = true;
-  if (!video.paused && !s.needsTap) {
+  if (!video.paused && !s.needsTap && !s.switching) {
     s.playing = true;
     clearTimeout(s.frameTimer);
     el("placeholder").hidden = true;
@@ -498,6 +572,10 @@ function markFrame(s) {
     if (s.handle && !s.mediaNotified) {
       s.mediaNotified = true;
       s.handle.mediaReady();
+    }
+    if (s.resumeInput && s.inputState?.available) {
+      s.resumeInput = false;
+      requestInput(s, true);
     }
   }
   fullscreenUI();
@@ -558,7 +636,7 @@ function onTrack(s, track) {
   track.addEventListener(
     "ended",
     () => {
-      if (s !== current || !s.stream.getTracks().includes(track)) return;
+      if (s !== current || !s.stream?.getTracks().includes(track)) return;
       if (track.kind === "video") stop(s, "", "主机已结束画面共享");
       else {
         s.stream.removeTrack(track);
@@ -648,6 +726,7 @@ function stop(s, error = "", message = "已断开") {
   el("typing").value = "";
   el("privacy").open = false;
   delete document.body.dataset.session;
+  updateDisplays(null);
   if (document.fullscreenElement === viewer)
     document.exitFullscreen().catch(() => {});
   else if (video.webkitDisplayingFullscreen) video.webkitExitFullscreen();
@@ -749,6 +828,7 @@ async function connect(name, factory, lan = false) {
       },
       onTrack: (track) => onTrack(s, track),
       onControl: (packet) => onControl(s, packet),
+      onDisplayChange: (state) => onDisplayChange(s, state),
       onError: (error) => stop(s, readable(error)),
     };
     pairingPassword = undefined;
