@@ -1,5 +1,6 @@
-//! The management session and its password live only as long as the dialog.
-use super::{account_network::Network, enrollment, received};
+//! Management authentication is scoped to the dialog. Only a successful,
+//! explicitly remembered login may write its password to the system vault.
+use super::{account_network::Network, enrollment, received, remembered_login::Remembered};
 use crate::theme;
 use eframe::egui;
 use std::{
@@ -36,14 +37,19 @@ impl Login {
 #[derive(Default)]
 pub(super) struct Account {
     login: Login,
+    remembered: Remembered,
     view: Option<View>,
     network: Network,
     guest: bool,
     management_only: bool,
     local_id: Option<String>,
     new_password: Option<Zeroizing<String>>,
-    job: Option<mpsc::Receiver<Result<View, String>>>,
+    job: Option<mpsc::Receiver<Result<Managed, String>>>,
     error: String,
+}
+struct Managed {
+    view: View,
+    remembered: Option<Result<bool, String>>,
 }
 impl Account {
     pub(super) fn for_service(config: Option<&Config>, address: &str) -> anyhow::Result<Self> {
@@ -69,8 +75,12 @@ impl Account {
     pub(super) fn managing(&self) -> bool {
         self.management_only || self.view.is_some()
     }
+    pub(super) fn busy(&self) -> bool {
+        self.job.is_some() || self.remembered.mutating()
+    }
     fn manage(&mut self, ctx: &egui::Context, action: Action) {
         let login = self.login.clone();
+        let authenticating = self.view.is_none() && matches!(&action, Action::List);
         self.new_password = match &action {
             Action::SetPassword { email, password }
                 if email.eq_ignore_ascii_case(login.email.trim()) =>
@@ -79,6 +89,11 @@ impl Account {
             }
             _ => None,
         };
+        let replacing = self.new_password.is_some();
+        let replacement = self.new_password.clone();
+        let remember = if authenticating || replacing {
+            self.remembered.save_request()
+        } else { None };
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -91,6 +106,13 @@ impl Account {
                     action,
                     !login.insecure_skip_verify,
                 ))
+            });
+            let result = result.map(|view| {
+                let remembered = remember.map(|request| request.authenticated(
+                    replacement.as_ref().map_or(login.password.as_str(), |value| value.as_str()),
+                    replacing,
+                ));
+                Managed { view, remembered }
             });
             let _ = tx.send(result.map_err(|e| format!("{e:#}")));
             ctx.request_repaint();
@@ -108,9 +130,12 @@ impl Account {
         if let Some(result) = received(&self.job) {
             self.job = None;
             match result.and_then(|r| r) {
-                Ok(view) => {
+                Ok(Managed { view, remembered }) => {
                     if let Some(password) = self.new_password.take() {
                         self.login.password = password;
+                    }
+                    if let Some(result) = remembered {
+                        self.remembered.finish_save(result);
                     }
                     self.view = Some(view);
                     self.error.clear();
@@ -121,10 +146,12 @@ impl Account {
                 }
             }
         }
+        self.remembered.sync(config, &self.login.origin, &self.login.email,
+            self.guest, &mut self.login.password, ui.ctx());
         let mut enroll = false;
         let mut request = None;
         let mut logout = false;
-        let busy = joining || self.job.is_some();
+        let busy = joining || self.busy();
         ui.add_enabled_ui(!busy, |ui| {
             if let Some(view) = &self.view {
                 ui.horizontal_wrapped(|ui| {
@@ -133,6 +160,7 @@ impl Account {
                     logout = ui.button(text("退出登录")).clicked();
                 });
                 super::certificate_choice(ui, &mut self.login.insecure_skip_verify);
+                self.remembered.show(ui, true, &mut self.login.password);
                 ui.separator();
                 request = self.network.show(ui, view);
             } else {
@@ -164,6 +192,8 @@ impl Account {
                     "账号邮箱"
                 }));
                 ui.add(theme::Input::new(&mut self.login.email).desired_width(f32::INFINITY));
+                self.remembered.sync(config, &self.login.origin, &self.login.email,
+                    self.guest, &mut self.login.password, ui.ctx());
                 if self.guest {
                     if self.local_id.is_none() {
                         if let Some(config) = config {
@@ -198,14 +228,20 @@ impl Account {
                     return;
                 }
                 ui.label(text("账号密码"));
-                ui.add(
+                let response = ui.add(
                     theme::Input::new(&mut *self.login.password)
                         .password(true)
                         .desired_width(f32::INFINITY),
                 );
+                super::clear_password_history(&response);
+                if response.changed() {
+                    self.remembered.password_edited();
+                }
+                self.remembered.show(ui, false, &mut self.login.password);
                 let ready = !self.login.origin.trim().is_empty()
                     && !self.login.email.trim().is_empty()
-                    && !self.login.password.is_empty();
+                    && !self.login.password.is_empty()
+                    && !self.remembered.mutating();
                 ui.horizontal_wrapped(|ui| {
                     if !self.management_only {
                         enroll = ui
@@ -233,13 +269,13 @@ impl Account {
             ui.colored_label(theme::palette(ui.visuals()).danger, &self.error);
         }
         if logout {
-            self.login.password = Default::default();
+            self.remembered.logout(&mut self.login.password);
             self.login.insecure_skip_verify = false;
             self.view = None;
             self.network = Default::default();
             self.error.clear();
         }
-        if let Some(action) = request {
+        if let Some(action) = request.filter(|_| !self.remembered.mutating()) {
             self.manage(ui.ctx(), action);
         }
         if !enroll {
@@ -248,6 +284,7 @@ impl Account {
         let config = config?.clone();
         let login = self.login.clone();
         let guest = self.guest;
+        let remember = if guest { None } else { self.remembered.save_request() };
         let (tx, rx) = mpsc::channel();
         let ctx = ui.ctx().clone();
         std::thread::spawn(move || {
@@ -281,6 +318,13 @@ impl Account {
                     };
                     format!("{error}\n{}", text(retry))
                 })
+            }).map(|mut joined| {
+                if let Some(request) = remember {
+                    if let Err(error) = request.authenticated(&login.password, false) {
+                        joined.credential_notice = Some(uu_i18n::format!("未能记住登录凭据：{error}"));
+                    }
+                }
+                joined
             });
             let _ = tx.send(result);
             ctx.request_repaint();
@@ -298,6 +342,26 @@ pub(super) fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn password_widgets_do_not_retain_undo_history() {
+        let context = egui::Context::default();
+        let mut password = Zeroizing::new("fixture password".to_owned());
+        let _ = context.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let response = ui.add(theme::Input::new(&mut password).password(true));
+                let mut state = egui::TextEdit::load_state(ctx, response.id).unwrap();
+                let mut history = state.undoer();
+                let empty = (egui::text::CCursorRange::default(), String::new());
+                history.add_undo(&(egui::text::CCursorRange::default(), "fixture history".into()));
+                assert!(history.has_undo(&empty));
+                state.set_undoer(history);
+                egui::TextEdit::store_state(ctx, response.id, state);
+                super::super::clear_password_history(&response);
+                let history = egui::TextEdit::load_state(ctx, response.id).unwrap().undoer();
+                assert!(!history.has_undo(&empty) && !history.has_redo(&empty) && !history.is_in_flux());
+            });
+        });
+    }
     #[test]
     fn management_login_starts_strict_even_when_the_device_entrance_skips_verification() {
         let root = std::env::temp_dir().join(format!("eclipse-account-ui-{}", uuid::Uuid::new_v4()));

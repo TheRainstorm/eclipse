@@ -161,7 +161,8 @@ impl Network {
                     ui.strong(&form.email);
                 }
                 ui.label(text("新密码"));
-                ui.add(egui::TextEdit::singleline(&mut *form.password).password(true));
+                let response = ui.add(egui::TextEdit::singleline(&mut *form.password).password(true));
+                super::clear_password_history(&response);
                 if admin {
                     ui.checkbox(&mut form.admin, text("管理员"));
                     if !form.create {

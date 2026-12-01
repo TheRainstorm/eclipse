@@ -22,6 +22,7 @@ enum Activation {
 pub(super) struct Joined {
     service: Service,
     activation: Activation,
+    pub(super) credential_notice: Option<String>,
     #[cfg(windows)]
     intent: Option<String>,
 }
@@ -52,6 +53,7 @@ pub(crate) struct Join {
     account: super::account::Account,
     error: String,
     notice: String,
+    credential_notice: String,
     pending: Option<mpsc::Receiver<Result<Joined, String>>>,
     #[cfg(windows)]
     retry: Option<mpsc::Receiver<(String, Result<Apply, String>)>>,
@@ -88,11 +90,18 @@ impl Join {
         self.restore = Some(receive);
     }
     pub(crate) fn open(&mut self) {
+        if self.pending.is_some() || self.account.busy() {
+            return;
+        }
         self.open = true;
         self.account = Default::default();
         self.error.clear();
+        self.credential_notice.clear();
     }
     pub(super) fn open_account(&mut self, config: Option<&Config>, address: &str) {
+        if self.pending.is_some() || self.account.busy() {
+            return;
+        }
         self.open();
         match super::account::Account::for_service(config, address) {
             Ok(account) => self.account = account,
@@ -144,6 +153,7 @@ impl Join {
                         "已加入连接服务，本机共享已启用。"
                     })
                     .into();
+                    self.credential_notice = joined.credential_notice.unwrap_or_default();
                 }
                 Err(error) => self.error = error,
             }
@@ -224,6 +234,9 @@ impl Join {
         if !self.notice.is_empty() {
             ui.weak(&self.notice);
         }
+        if !self.credential_notice.is_empty() {
+            ui.colored_label(crate::theme::palette(ui.visuals()).danger, &self.credential_notice);
+        }
         if !self.error.is_empty() && !self.open {
             ui.colored_label(crate::theme::palette(ui.visuals()).danger, &self.error);
         }
@@ -258,7 +271,9 @@ impl Join {
                     ui.colored_label(crate::theme::palette(ui.visuals()).danger, &self.error);
                 }
             });
-        self.open = open && self.open;
+        // Do not discard a pending credential change or its result merely
+        // because the user clicked the close button during a vault operation.
+        self.open = self.open && (open || self.account.busy() || self.pending.is_some());
         if !self.open {
             self.account = Default::default();
         }
@@ -321,6 +336,7 @@ pub(super) fn join(config: &Config, invitation: &Enrollment) -> Result<Joined, S
             service,
             activation,
             intent,
+            credential_notice: None,
         })
     }
     #[cfg(not(windows))]
@@ -333,6 +349,7 @@ pub(super) fn join(config: &Config, invitation: &Enrollment) -> Result<Joined, S
         let changed = !book.services.iter().any(|old| old.same_saved_configuration(&service));
         Ok(Joined {
             service,
+            credential_notice: None,
             activation: if changed {
                 Activation::Deferred
             } else {

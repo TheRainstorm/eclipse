@@ -1,4 +1,12 @@
 {
+  "未能记住登录凭据：{error}": "Could not remember the login credential: {error}",
+  "未能忘记登录凭据：{error}": "Could not forget the login credential: {error}",
+  "无法读取已记住的登录凭据：{error}": "Cannot read the remembered login credential: {error}",
+  "无法读取记住登录凭据状态：{error:#}": "Cannot read the remembered login status: {error:#}",
+  "正在处理系统登录凭据…": "Working with the system credential vault…",
+  "记住的密码可用于本机再次登录管理网络。": "A remembered password can be used to sign in to network management again on this computer.",
+  "仅在此电脑的当前配置中记住账号密码。取消勾选可忘记已保存的密码；退出登录不会自动忘记已勾选的凭据。": "Remember the account password only for this configuration on this computer. Uncheck to forget it; signing out does not forget an explicitly remembered credential.",
+  "记住登录凭据": "Remember login credentials",
   "后台已确认，但本机临时证书校验选择同步失败：{error:#}": "The background host confirmed the change, but mirroring the temporary certificate choice failed: {error:#}",
   "本次运行的证书校验选择已更新。": "Updated the certificate verification choice for this run.",
   "此服务器的后续信令连接不会验证服务器身份。": "Subsequent signaling connections to this server will not verify its identity.",

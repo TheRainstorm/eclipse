@@ -531,6 +531,7 @@ mod tests {
         assert!(labels.iter().any(|label| label == "添加服务器"));
         assert!(!labels.iter().any(|label| label.contains("接入码")));
         assert!(labels.iter().any(|label| label == "账号密码"));
+        assert!(labels.iter().any(|label| label == "记住登录凭据"));
         assert!(!labels.iter().any(|label| matches!(
             label.as_str(),
             "访问令牌" | "证书与高级设置" | "本机在服务器的设备名称"
@@ -543,11 +544,13 @@ mod tests {
         h.frame(vec![]);
         h.frame(vec![]);
         assert!(h.painted.iter().any(|(s,_)|s=="账号密码"));
+        assert!(h.painted.iter().any(|(s,_)|s=="记住登录凭据"));
         h.click("已获设备授权", 0);
         h.frame(vec![]);
         assert!(h.painted.iter().any(|(s,_)|s=="领取设备授权并加入网络"));
         assert!(h.painted.iter().any(|(s,_)|s=="复制 ID"));
         assert!(!h.painted.iter().any(|(s,_)|s=="账号密码"));
+        assert!(!h.painted.iter().any(|(s,_)|s=="记住登录凭据"));
     }
 
     #[test]

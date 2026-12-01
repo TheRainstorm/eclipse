@@ -351,7 +351,7 @@ fn id_valid(v: &str) -> bool {
         && v.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
-fn normalize_email(input: &str) -> Result<String> {
+pub(super) fn normalize_email(input: &str) -> Result<String> {
     let value = input.trim().to_ascii_lowercase();
     let (local, domain) = value.split_once('@').context("invalid email")?;
     ensure!(

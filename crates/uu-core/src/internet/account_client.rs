@@ -54,6 +54,15 @@ fn endpoint(address: &str, path: &str) -> Result<url::Url> {
     Ok(url)
 }
 
+/// The credential-vault namespace must follow exactly the same address and
+/// account normalization as authentication itself.
+pub fn login_identity(address: &str, email: &str) -> Result<(String, String)> {
+    Ok((
+        endpoint(address, "/v1/account")?.origin().ascii_serialization(),
+        super::accounts::normalize_email(email)?,
+    ))
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LocalCredential {
