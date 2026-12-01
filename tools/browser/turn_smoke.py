@@ -202,6 +202,27 @@ async def run(args):
                 else:
                     assert await c.evaluate("document.querySelector('#enable-input').disabled")
                 await c.screenshot(args.output/"link-mobile.png")
+                for width,height in [(320,640),(844,390)]:
+                    await c.call("Emulation.setDeviceMetricsOverride",width=width,height=height,
+                                 deviceScaleFactor=1,mobile=True,screenOrientation={
+                                     "type":"portraitPrimary" if height>width else "landscapePrimary",
+                                     "angle":0 if height>width else 90,
+                                 })
+                    layout="""(()=>{const screen=document.querySelector('#surface').getBoundingClientRect();
+                        const end=document.querySelector('#disconnect').getBoundingClientRect();
+                        return {stage:screen.height,right:end.right,bottom:end.bottom,width:innerWidth,height:innerHeight,
+                            scrollWidth:document.documentElement.scrollWidth,scrollHeight:document.documentElement.scrollHeight};})()"""
+                    try:
+                        await c.wait(f"""((m)=>m.stage>120 && m.right<=m.width && m.bottom<=m.height &&
+                            m.scrollWidth<=m.width && m.scrollHeight<=m.height+1)({layout})""",5)
+                    except RuntimeError as error:
+                        raise AssertionError(await c.evaluate(layout)) from error
+                await c.screenshot(args.output/"link-landscape.png")
+                await c.evaluate("""document.querySelector('#viewer').requestFullscreen=()=>Promise.reject(new Error('fixture'));
+                    document.querySelector('#fullscreen').click();true""")
+                await c.wait("document.body.dataset.immersive==='true'")
+                await c.evaluate("document.querySelector('#fullscreen').click();true")
+                await c.wait("!document.body.dataset.immersive")
                 # Revocation must end a live media path, not only prevent
                 # subsequent use of the invitation.
                 (fixture/"revoke").touch()
@@ -221,7 +242,8 @@ async def run(args):
                     await c.wait("document.querySelector('#connection-status').dataset.state==='error'",15)
                 receipt={"account":"passed","link":"passed","guest_view_only":not args.controlled_link,"live_revoke":True,
                          "automatic_link_playback":True,"touch_to_isolated_desktop":args.controlled_link,
-                         "active_link_expiry":args.controlled_link,
+                         "active_link_expiry":args.controlled_link,"layout_320px_and_landscape":True,
+                         "immersive_fallback":True,
                          "replay_rejected":True,"foreign_origin_rejected":True,"normal":normal,"guest":guest}
                 (args.output/"receipt.json").write_text(json.dumps(receipt,indent=2)+"\n")
                 print(json.dumps(receipt))

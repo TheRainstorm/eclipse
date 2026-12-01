@@ -6,9 +6,11 @@
       name="viewport"
       content="width=device-width,initial-scale=1,viewport-fit=cover"
     />
-    <meta name="theme-color" content="#0e1a20" />
+    <meta name="theme-color" content="#10151d" />
     <meta name="color-scheme" content="dark" />
     <meta name="referrer" content="no-referrer" />
+    <meta property="og:title" content="Eclipse 屏幕分享" />
+    <meta property="og:description" content="打开链接，进入分享者授权的远程屏幕。" />
     <meta
       http-equiv="Content-Security-Policy"
       content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' wss: ws:; media-src 'self' blob:; img-src 'self' data:; style-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'"
@@ -18,42 +20,33 @@
     <script type="module" src="./app.js"></script>
   </head>
   <body>
-    <header>
+    <header class="site-header">
       <div class="shell mast">
         <div class="brand">
-          <i aria-hidden="true"></i><b>Eclipse</b><span>日蚀</span>
+          <i aria-hidden="true"></i><b>Eclipse</b><span>远程桌面</span>
         </div>
-        <span class="edition">浏览器客户端</span>
-      </div>
-    </header>
-    <main class="shell">
-      <div class="intro">
-        <h1>远程桌面</h1>
-        <div
-          id="connection-status"
-          class="status"
-          data-state="ready"
-          role="status"
-          aria-live="polite"
-        >
+        <div id="connection-status" class="status" data-state="ready" role="status">
           <i aria-hidden="true"></i><span id="status-text">未连接</span>
         </div>
       </div>
+    </header>
+    <main class="shell">
+      <p id="notice" class="notice" role="alert" hidden></p>
       <div class="layout">
-        <section class="card connect" aria-labelledby="connect-title">
-          <h2 id="connect-title">连接设备</h2>
+        <section class="card connect" id="connect-panel" aria-labelledby="connect-title">
+          <h1 id="connect-title">连接设备</h1>
           <div id="routes" class="routes" role="group" aria-label="连接方式">
-            <button type="button" data-route="ip" aria-pressed="true">
-              IP 直连
-            </button>
-            <button type="button" data-route="turn" aria-pressed="false">
+            <button type="button" data-route="turn" aria-pressed="true">
               TURN 账号
+            </button>
+            <button type="button" data-route="ip" aria-pressed="false">
+              IP 直连
             </button>
             <button type="button" data-route="link" aria-pressed="false">
               共享链接
             </button>
           </div>
-          <form id="ip-form" autocomplete="off">
+          <form id="ip-form" autocomplete="off" hidden>
             <label for="address">主机地址</label>
             <input
               id="address"
@@ -70,11 +63,14 @@
               <label for="lan-password">主机配对密码</label>
               <input id="lan-password" type="password" autocomplete="off" />
               <p class="hint">首次连接时填写。已配对设备可留空。</p>
-              <label class="check"><input id="lan-repair" type="checkbox" />重新配对已更换的主机</label>
+              <details id="lan-advanced">
+                <summary>更换过主机？</summary>
+                <label class="check"><input id="lan-repair" type="checkbox" />重新配对已更换的主机</label>
+              </details>
             </div>
             <button class="primary" type="submit">连接主机</button>
           </form>
-          <form id="turn-form" hidden>
+          <form id="turn-form">
             <label for="server">TURN 服务器</label>
             <input
               id="server"
@@ -106,6 +102,7 @@
               首次登录会在此账号下登记本浏览器，可在网络管理中撤销。
             </p>
             <button class="primary" type="submit">登录并查看设备</button>
+            <button id="cancel-login" class="secondary" type="button" hidden>取消登录</button>
           </form>
           <div id="directory" hidden>
             <div class="section-bar">
@@ -148,18 +145,6 @@
               ><input id="pair-password" type="password" autocomplete="off" />
             </div>
           </details>
-          <div id="pairing" class="pairing" hidden>
-            <h3>在主机上批准</h3>
-            <p id="pair-hint" class="hint"></p>
-            <output id="pair-pin" aria-label="配对码"></output>
-          </div>
-          <div id="session-actions" hidden>
-            <p id="peer-name" class="peer-name"></p>
-            <button id="disconnect" class="secondary" type="button">
-              断开连接
-            </button>
-          </div>
-          <p id="notice" class="notice" role="alert" hidden></p>
           <noscript
             ><p class="notice">
               请启用 JavaScript，以便接收 WebRTC 串流。
@@ -169,11 +154,14 @@
         <section class="card viewer" id="viewer" aria-labelledby="viewer-title">
           <div class="viewer-bar">
             <h2 id="viewer-title">
-              <i class="monitor" aria-hidden="true"></i>设备画面
+              <i class="monitor" aria-hidden="true"></i><span id="peer-name">远端画面</span>
             </h2>
             <div class="viewer-tools">
               <select id="display-select" aria-label="切换显示器" hidden></select>
               <button id="fullscreen" type="button" class="tool" hidden>全屏</button>
+              <div id="session-actions" hidden>
+                <button id="disconnect" class="tool danger" type="button">断开</button>
+              </div>
             </div>
           </div>
           <div
@@ -191,15 +179,23 @@
             <div class="placeholder" id="placeholder">
               <div class="orbit" aria-hidden="true"><i></i></div>
               <p id="stage">等待设备连接</p>
+              <div id="pairing" class="pairing" hidden>
+                <output id="pair-pin" aria-label="配对码"></output>
+                <p id="pair-hint" class="hint"></p>
+              </div>
               <button id="play" class="secondary" type="button" hidden>
                 播放画面
               </button>
+              <a href="./" id="return-home" class="secondary" hidden>返回连接页</a>
             </div>
           </div>
           <div class="meta">
             <span id="control-state">未连接</span
             ><span id="share-expiry" hidden></span>
-            <output id="resolution" aria-label="实际视频分辨率"></output>
+            <div class="stream-stats">
+              <output id="net-route" aria-label="当前网络路径" hidden></output>
+              <output id="resolution" aria-label="实际视频分辨率"></output>
+            </div>
           </div>
           <div class="controls" id="session-controls" hidden>
             <div class="toolbar" role="group" aria-label="本次串流操作">

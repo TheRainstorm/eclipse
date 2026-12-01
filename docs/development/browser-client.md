@@ -1,15 +1,17 @@
 # 浏览器控制端的实现与验证
 
-控制端由 `web-client/` 中的静态网页和一个 Rust/WASM 模块组成。浏览器连接原生主机的普通 IP 共享入口，或通过账号服务器选择设备、领取临时只读授权。三个入口复用原生引导、媒体和权限协议。构建、部署及用户操作见[浏览器控制端指南](../guides/browser-controller.md)。
+控制端由 `web-client/` 中的静态网页和一个 Rust/WASM 模块组成。浏览器连接原生主机的普通 IP 共享入口，或通过账号服务器选择设备、领取限时授权。三个入口复用原生引导、媒体和权限协议。构建、部署及用户操作见[浏览器控制端指南](../guides/browser-controller.md)。
 
 ## 实现职责
 
 | 组件 | 负责的事情 |
 |---|---|
-| `web-client/app.js` | 连接表单、配对码、方向目录、临时链接确认、视频首帧、播放手势以及由主机确认的权限和隐私状态。 |
+| `web-client/app.js` | 连接表单、配对码、方向目录、分享自动领取、视频首帧、显示器切换、连接路径和由主机确认的输入状态。 |
 | `web-client/input.js` | 把可见视频区域映射到远端坐标，处理鼠标、触屏、触摸板和 USB HID 键盘输入。失焦、取消和断开时释放本次持有的输入。 |
-| `web-client/protocol.js` | 打开 WSS、驱动设备认证、建立两条原生浏览器 RTCPeerConnection、接收媒体轨道并处理 DataChannel。 |
+| `web-client/protocol.js` | 打开 WSS 或局域网 WS、驱动设备认证、建立引导及媒体 RTCPeerConnection、换屏时更新媒体并处理 DataChannel。 |
 | `crates/uu-proto` 与 `crates/uu-web-protocol` | 共用设备证明、挑战及会合的规范字节、SPAKE2 和确认标签。浏览器通过 WebCrypto 使用设备密钥签名，WebRTC 实现负责解码。 |
+
+界面沿用一套状态与色彩规则。蓝灰提供上下层区分，浅薄荷色用于主操作及已确认的连接，琥珀色用于等待或到期，结束会话使用低饱和红色。连接时画面占据主视区，手机竖屏和横屏共用触控工具条。控件保留文字、焦点和状态，让操作含义不取决于配色。样式整理参考 Stitch 以视觉层级、语义色彩和组件角色描述界面的方法。[Stitch Skills](https://github.com/google-labs-code/stitch-skills)
 
 普通浏览器设备密钥按站点与连接范围保存。支持时，IndexedDB 可保存不可导出的私钥；不可用时，新浏览器会话需再次建立设备身份。TURN 账号密码只用于本次登记。受邀浏览器使用临时身份，分享片段从地址栏移除后只保存在内存。网页不会向账号服务发送端到端分享密钥。传输和授权的完整顺序见[统一 WSS 架构](../architecture/unified-signaling.md)。
 

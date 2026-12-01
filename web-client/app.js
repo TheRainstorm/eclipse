@@ -5,7 +5,7 @@ const video = el("remote-video"),
   surface = el("surface"),
   viewer = el("viewer");
 const routeButtons = [...document.querySelectorAll("[data-route]")];
-let route = "ip",
+let route = "turn",
   current = null,
   account = null,
   accountLife = null,
@@ -28,6 +28,8 @@ function status(state, label) {
 function notice(message = "") {
   el("notice").textContent = message;
   el("notice").hidden = !message;
+  if (route === "ip" && message.includes("主机身份已变更"))
+    el("lan-advanced").open = true;
 }
 function readable(error) {
   const text = typeof error === "string" ? error : error?.message;
@@ -50,12 +52,15 @@ async function api() {
 function routeUI() {
   const busy = Boolean(current),
     loggingIn = Boolean(login);
+  const sharing = document.body.hasAttribute("data-share-view");
   let lan = false;
   try {
     lan = Boolean(protocol?.ipEndpoint(el("address").value).startsWith("ws:"));
   } catch (_) { /* The user is still editing the address. */ }
   el("lan-options").hidden = !lan;
   el("ip-hint").hidden = lan;
+  el("connect-panel").hidden = busy || sharing;
+  el("return-home").hidden = busy || !sharing;
   el("routes").hidden = busy;
   for (const b of routeButtons)
     b.setAttribute("aria-pressed", String(route === b.dataset.route));
@@ -66,8 +71,9 @@ function routeUI() {
     busy || route === "link" || (route === "ip" && lan) || (route === "turn" && !account);
   el("link-form").hidden = busy || route !== "link";
   el("paste-link").hidden = Boolean(incomingLink);
-  el("session-actions").hidden = !busy && !loggingIn;
-  el("disconnect").textContent = current?.handle ? "断开连接" : "取消连接";
+  el("session-actions").hidden = !busy;
+  el("disconnect").textContent = current?.handle ? "断开" : "取消";
+  el("cancel-login").hidden = !loggingIn;
   el("turn-form").querySelector("[type=submit]").disabled =
     loggingIn || !supported;
   el("session-controls").hidden = !current?.handle;
@@ -325,10 +331,10 @@ function controls(s) {
     el("keyboard").setAttribute("aria-expanded", "false");
   }
   el("control-state").textContent = active
-    ? "可控制输入"
+    ? "可控制"
     : s.inputPending
       ? "等待输入授权"
-      : "仅观看";
+      : !s.handle ? "连接中" : "仅观看";
   el("sound").disabled =
     !connected ||
     !s.stream
@@ -521,7 +527,17 @@ el("keyboard").addEventListener("click", () => {
     input.release();
     surface.focus();
   }
+  matchViewport();
 });
+function matchViewport() {
+  const viewport = window.visualViewport;
+  const root = document.documentElement.style;
+  if (current && !el("key-panel").hidden && viewport?.scale === 1)
+    root.setProperty("--visible-height", Math.round(viewport.height) + "px");
+  else
+    root.removeProperty("--visible-height");
+}
+window.visualViewport?.addEventListener("resize", matchViewport);
 for (const mode of ["direct", "trackpad"])
   el(mode).addEventListener("click", () => {
     input.setMode(mode);
@@ -544,29 +560,51 @@ el("sound").addEventListener("click", async () => {
 });
 
 function fullscreenUI() {
-  const active =
-    document.fullscreenElement === viewer || video.webkitDisplayingFullscreen;
-  const available =
-    (document.fullscreenEnabled && viewer.requestFullscreen) ||
-    video.webkitEnterFullscreen;
-  el("fullscreen").hidden = !(active || (current?.hasFrame && available));
-  el("fullscreen").textContent = active ? "退出全屏" : "全屏";
+  const active = document.fullscreenElement === viewer || document.body.hasAttribute("data-immersive");
+  const button = el("fullscreen");
+  button.hidden = !(active || current?.playing);
+  button.textContent = active ? "退出全屏" : "全屏";
+  button.setAttribute("aria-pressed", String(active));
 }
 el("fullscreen").addEventListener("click", async () => {
-  try {
-    if (document.fullscreenElement === viewer) await document.exitFullscreen();
-    else if (video.webkitDisplayingFullscreen) video.webkitExitFullscreen();
-    else if (document.fullscreenEnabled && viewer.requestFullscreen)
-      await viewer.requestFullscreen();
-    else video.webkitEnterFullscreen();
-  } catch {
-    notice("浏览器未允许切换全屏。");
+  if (document.fullscreenElement === viewer) {
+    await document.exitFullscreen().catch(() => {});
+  } else if (document.body.hasAttribute("data-immersive")) {
+    delete document.body.dataset.immersive;
+  } else if (document.fullscreenEnabled && viewer.requestFullscreen) {
+    try { await viewer.requestFullscreen(); }
+    catch (_) { if (current) document.body.dataset.immersive = "true"; }
+  } else {
+    document.body.dataset.immersive = "true";
   }
   fullscreenUI();
 });
 document.addEventListener("fullscreenchange", fullscreenUI);
-video.addEventListener("webkitbeginfullscreen", fullscreenUI);
-video.addEventListener("webkitendfullscreen", fullscreenUI);
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && document.body.hasAttribute("data-immersive")) {
+    delete document.body.dataset.immersive;
+    fullscreenUI();
+  }
+});
+
+async function refreshNetwork(s) {
+  if (s !== current || !s.playing || s.statsBusy || s.switching) return;
+  s.statsBusy = true;
+  try {
+    const stats = await s.handle.stats();
+    if (s !== current || !s.playing || s.switching || !stats.path) return;
+    const route = el("net-route");
+    route.dataset.path = stats.path;
+    route.textContent = stats.path === "relay" ? "中继" : "直连";
+    route.hidden = false;
+    const fps = stats.fps ? " · " + Math.round(stats.fps) + " fps" : "";
+    el("resolution").textContent = video.videoWidth + " × " + video.videoHeight + fps;
+  } catch (_) {
+    // Stats availability varies by browser and does not affect playback.
+  } finally {
+    s.statsBusy = false;
+  }
+}
 
 function markFrame(s) {
   if (s !== current || !s.stream?.getVideoTracks().length || !video.videoWidth || !video.videoHeight) return;
@@ -715,7 +753,9 @@ function stop(s, error = "", message = "已断开") {
   clearTimeout(s.inputTimer);
   clearTimeout(s.privacyTimer);
   clearInterval(s.shareClock);
+  clearInterval(s.statsLoop);
   el("share-expiry").hidden = true;
+  el("net-route").hidden = true;
   if (s.frameCallback != null) video.cancelVideoFrameCallback(s.frameCallback);
   try {
     s.handle?.close()?.catch?.(() => {});
@@ -724,7 +764,7 @@ function stop(s, error = "", message = "已断开") {
   video.muted = true;
   video.srcObject = null;
   s.stream?.getTracks().forEach((t) => t.stop());
-  el("peer-name").textContent = "";
+  el("peer-name").textContent = "远端画面";
   el("pairing").hidden = true;
   el("pair-pin").textContent = "";
   el("pair-hint").textContent = "";
@@ -737,10 +777,11 @@ function stop(s, error = "", message = "已断开") {
   el("typing").value = "";
   el("privacy").open = false;
   delete document.body.dataset.session;
+  delete document.body.dataset.immersive;
+  matchViewport();
   updateDisplays(null);
   if (document.fullscreenElement === viewer)
     document.exitFullscreen().catch(() => {});
-  else if (video.webkitDisplayingFullscreen) video.webkitExitFullscreen();
   if (incomingLink) chooseRoute("link");
   const expired = s.share?.expires && s.share.expires <= Date.now();
   status(error ? "error" : "closed", expired ? "分享已到期" : error ? "连接失败" : message);
@@ -750,7 +791,9 @@ function stop(s, error = "", message = "已断开") {
 }
 el("disconnect").addEventListener("click", () => {
   if (current) stop(current);
-  else if (login) {
+});
+el("cancel-login").addEventListener("click", () => {
+  if (login) {
     closeAccount();
     status("closed", "已取消");
     notice();
@@ -866,6 +909,7 @@ async function connect(name, factory, lan = false, share = null) {
       return;
     }
     s.handle = handle;
+    s.statsLoop = setInterval(() => void refreshNetwork(s), 1500);
     if (handle.peer?.name) el("peer-name").textContent = handle.peer.name;
     s.resumeInput = Boolean(share && handle.permissions.control);
     el("pairing").hidden = true;
@@ -913,6 +957,7 @@ function openShare() {
   let fragment = incomingLink;
   incomingLink = "";
   const details = shareDetails(fragment);
+  document.body.dataset.shareView = "true";
   connect("临时共享", (options, sdk) => {
     const result = sdk.connectLink(fragment, options);
     fragment = "";
@@ -945,6 +990,10 @@ window.addEventListener("pagehide", () => {
 });
 if (!supported) {
   closeAccount();
+  if (incomingLink) {
+    document.body.dataset.shareView = "true";
+    el("stage").textContent = "请用系统浏览器打开原链接";
+  }
   status("error", "无法连接");
   notice(incomingLink
     ? "此浏览器无法播放分享。请在微信消息中将原链接用系统浏览器打开。"
