@@ -90,7 +90,7 @@ class PageHandler(http.server.SimpleHTTPRequestHandler):
 
 
 class Host:
-    def __init__(self, executable, tmp, cert, key, origin, desktop=None, lan_ws=False, switch=False):
+    def __init__(self, executable, tmp, cert, key, origin, desktop=None, lan_ws=False, switch=False, bind="127.0.0.1"):
         profile=tmp/"host"
         dest=profile/"data/native-lan"
         dest.mkdir(parents=True)
@@ -112,7 +112,7 @@ class Host:
                 permissions=dict(view=True,control=bool(desktop)))))
         (dest/"wss.yaml").write_text(policy)
         env=os.environ.copy();env["ECLIPSE_PROFILE_DIR"]=str(profile)
-        args=[str(executable),"lan","host","--bind","127.0.0.1:0","--fps","30","--bitrate-kbps","1500","--encoder","software"]
+        args=[str(executable),"lan","host","--bind",f"{bind}:0","--fps","30","--bitrate-kbps","1500","--encoder","software"]
         if desktop:
             env.update(desktop.env)
             args.extend(["--allow-input"])
@@ -226,10 +226,12 @@ async def run(args):
         try:
             if args.switch_display:desktop=FixtureOutputs(tmp)
             elif args.desktop:desktop=FixtureDisplay(tmp)
-            host=Host(args.exe,tmp,cert,key,origin,desktop,args.lan_ws,args.switch_display)
+            host=Host(args.exe,tmp,cert,key,origin,desktop,args.lan_ws,args.switch_display,
+                      args.public_origin_lan_address or "127.0.0.1")
             # Reject a different site before any device/auth/desktop action.
             sslctx=ssl.create_default_context(cafile=str(cert))
-            for scheme in (["wss", "ws"] if args.lan_ws else ["wss"]):
+            schemes=["ws"] if args.public_origin_lan_address else ["wss", "ws"] if args.lan_ws else ["wss"]
+            for scheme in schemes:
                 for rejected in (["https://unrelated.example.test", None] if scheme=="ws" else ["https://unrelated.example.test"]):
                     kwargs={"ssl":sslctx} if scheme=="wss" else {}
                     try:
@@ -238,9 +240,14 @@ async def run(args):
                             raise AssertionError("untrusted site upgraded")
                     except websockets.exceptions.InvalidHandshake:pass
             profile=tmp/"chrome"
-            browser=subprocess.Popen([args.chrome,"--headless=new","--no-proxy-server","--disable-dev-shm-usage",
+            chrome=[args.chrome,"--headless=new","--no-proxy-server","--disable-dev-shm-usage",
                 "--password-store=basic","--remote-debugging-port=0","--ignore-certificate-errors-spki-list="+pin,
-                "--user-data-dir="+str(profile),"about:blank"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                "--user-data-dir="+str(profile)]
+            if args.public_origin_lan_address:
+                # Mark the HTTPS page's address space public while keeping all
+                # browser permission and mixed-content checks enabled.
+                chrome.append(f"--ip-address-space-overrides=127.0.0.1:{server.server_port}=public")
+            browser=subprocess.Popen([*chrome,"about:blank"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
             active=profile/"DevToolsActivePort"
             for _ in range(150):
                 if active.exists():break
@@ -271,6 +278,14 @@ async def run(args):
                     address.dispatchEvent(new Event('input'));true""")
                 if args.lan_ws:
                     await c.wait("!document.querySelector('#lan-options').hidden")
+                    if args.public_origin_lan_address:
+                        permission={"name":"local-network"}
+                        await c.call("Browser.setPermission",permission=permission,setting="denied",origin=origin)
+                        await c.evaluate("document.querySelector('#lan-password').value="+json.dumps(host.password)
+                            +";document.querySelector('#ip-form').requestSubmit();true")
+                        await c.wait("document.querySelector('#notice').textContent.includes('本地网络权限')",18)
+                        assert await c.evaluate("!document.querySelector('#remote-video').srcObject")
+                        await c.call("Browser.setPermission",permission=permission,setting="granted",origin=origin)
                     await c.evaluate("""document.querySelector('#lan-password').value='incorrect fixture password';
                         document.querySelector('#ip-form').requestSubmit();true""")
                     await c.wait("!document.querySelector('#notice').hidden && !document.querySelector('#ip-form').hidden",35)
@@ -337,6 +352,7 @@ async def run(args):
                 record={"video":"passed","peer_approval":True,"foreign_origin_rejected":True,
                         "password_pairing_and_pinned_reconnect":args.lan_ws,
                         "wrong_password_and_changed_pin_rejected":args.lan_ws,
+                        "public_origin_local_network_permission":bool(args.public_origin_lan_address),
                         "source":"isolated_sway" if args.switch_display else "isolated_xvfb" if desktop else "synthetic",
                         "display_switch":args.switch_display,
                         "first":first,"second":second,"disconnect":"passed",
@@ -361,5 +377,9 @@ if __name__=="__main__":
     p.add_argument("--desktop",action="store_true")
     p.add_argument("--switch-display",action="store_true")
     p.add_argument("--lan-ws",action="store_true")
+    p.add_argument("--public-origin-lan-address",help="test browser local-network permission using a private IPv4 of this test machine")
     p.add_argument("--withhold-frame-callback",action="store_true")
-    asyncio.run(run(p.parse_args()))
+    args=p.parse_args()
+    if args.public_origin_lan_address and not args.lan_ws:
+        p.error("--public-origin-lan-address requires --lan-ws")
+    asyncio.run(run(args))
