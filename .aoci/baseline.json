@@ -1,13 +1,13 @@
 {
   "version": 1,
   "created_at": "2026-10-27T21:14:34Z",
-  "updated_at": "2026-12-01T14:37:52Z",
+  "updated_at": "2026-12-01T16:25:19Z",
   "files": {
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "15c2ef050cede016214feb26050845842fafed8a9b83f960585393f170b8841d",
-      "size": 184028,
-      "normalized_sha256": "15c2ef050cede016214feb26050845842fafed8a9b83f960585393f170b8841d"
+      "sha256": "413973cb02545f5fc639703a8d0df2e3d45e11eb9faac0f78cb9b56a1e0a2797",
+      "size": 184196,
+      "normalized_sha256": "413973cb02545f5fc639703a8d0df2e3d45e11eb9faac0f78cb9b56a1e0a2797"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -905,9 +905,9 @@
     },
     "crates/uu-core/src/native_video.rs": {
       "role": "index",
-      "sha256": "94354b65ea56c951d2ca28f5f5ecd9b49daa19308b9fced87b892f65d39f9a4c",
-      "size": 6105,
-      "normalized_sha256": "94354b65ea56c951d2ca28f5f5ecd9b49daa19308b9fced87b892f65d39f9a4c"
+      "sha256": "df0b4485285ee4b9625ef221401fa463e73f9bbcd3e6ec819e501a5f48fee4a1",
+      "size": 10282,
+      "normalized_sha256": "df0b4485285ee4b9625ef221401fa463e73f9bbcd3e6ec819e501a5f48fee4a1"
     },
     "crates/uu-core/src/native_virtual_display.rs": {
       "role": "index",
