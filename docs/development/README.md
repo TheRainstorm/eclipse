@@ -14,3 +14,7 @@
 
 - [后台连接与切屏探测](session-probe.md)
 - [开源实现参考索引](reference-index.md)
+
+## 新功能开发设计
+
+- [浏览器客户端：设计与开发阶段](browser-client.md)（0.25.1 后开发，非正式版功能）
