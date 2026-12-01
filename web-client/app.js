@@ -1,0 +1,802 @@
+import { createInput } from "./input.js";
+
+const el = (id) => document.getElementById(id);
+const video = el("remote-video"),
+  surface = el("surface"),
+  viewer = el("viewer");
+const routeButtons = [...document.querySelectorAll("[data-route]")];
+let route = "ip",
+  current = null,
+  account = null,
+  accountLife = null,
+  login = null,
+  protocol = null;
+let incomingLink = location.hash;
+if (incomingLink)
+  history.replaceState(history.state, "", location.pathname + location.search);
+const supported =
+  location.protocol === "https:" &&
+  window.isSecureContext &&
+  "RTCPeerConnection" in window &&
+  "MediaStream" in window &&
+  "WebSocket" in window;
+
+function status(state, label) {
+  el("connection-status").dataset.state = state;
+  el("status-text").textContent = label;
+}
+function notice(message = "") {
+  el("notice").textContent = message;
+  el("notice").hidden = !message;
+}
+function readable(error) {
+  const text = typeof error === "string" ? error : error?.message;
+  return (text || "连接未完成，请检查主机、网络及授权。")
+    .replace(/#[^\s]*/g, "#…")
+    .replace(/(wss?:\/\/)[^\s/@]+@/gi, "$1…@")
+    .replace(/((?:secret|key|token|password)=)[^&\s]+/gi, "$1…")
+    .replace(/[a-f\d]{64,}/gi, "…")
+    .slice(0, 300);
+}
+async function api() {
+  if (!supported)
+    throw Error("请使用支持 WebRTC 的浏览器，通过可信 HTTPS 网站打开控制端。");
+  try {
+    return (protocol ||= await import("./protocol.js"));
+  } catch {
+    throw Error("无法加载连接模块，请检查网页和配套协议资源是否完整。");
+  }
+}
+function routeUI() {
+  const busy = Boolean(current),
+    loggingIn = Boolean(login);
+  el("routes").hidden = busy;
+  for (const b of routeButtons)
+    b.setAttribute("aria-pressed", String(route === b.dataset.route));
+  el("ip-form").hidden = busy || route !== "ip";
+  el("turn-form").hidden = busy || route !== "turn" || Boolean(account);
+  el("directory").hidden = busy || route !== "turn" || !account;
+  el("pair-options").hidden =
+    busy || route === "link" || (route === "turn" && !account);
+  el("link-form").hidden = busy || route !== "link";
+  el("paste-link").hidden = Boolean(incomingLink);
+  el("session-actions").hidden = !busy && !loggingIn;
+  el("disconnect").textContent = current?.handle ? "断开连接" : "取消连接";
+  el("turn-form").querySelector("[type=submit]").disabled =
+    loggingIn || !supported;
+  el("session-controls").hidden = !current?.handle;
+}
+function closeAccount() {
+  login?.abort();
+  login = null;
+  accountLife?.abort();
+  accountLife = null;
+  account?.close?.();
+  account = null;
+  el("devices").replaceChildren();
+  el("password").value = "";
+}
+function chooseRoute(next) {
+  if (current) return;
+  if (next !== "turn") closeAccount();
+  if (next !== "link") incomingLink = "";
+  el("pair-password").value = "";
+  route = next;
+  notice();
+  status("ready", "未连接");
+  routeUI();
+}
+for (const b of routeButtons)
+  b.addEventListener("click", () => chooseRoute(b.dataset.route));
+
+el("pair-method").addEventListener("change", () => {
+  el("pair-password-row").hidden = el("pair-method").value !== "password";
+  el("pair-password").value = "";
+});
+function shareDetails(raw) {
+  const params = new URLSearchParams(raw.replace(/^#/, ""));
+  let endpoint;
+  try {
+    endpoint = new URL(params.get("server"));
+  } catch {
+    throw Error("共享链接中的服务器地址无效。");
+  }
+  const target = params.get("target");
+  if (
+    endpoint.protocol !== "wss:" ||
+    endpoint.username ||
+    endpoint.password ||
+    !target ||
+    !params.get("id") ||
+    !params.get("secret") ||
+    !params.get("key")
+  ) {
+    throw Error("共享链接不完整，请从主机重新获取。");
+  }
+  return {
+    server: endpoint.host,
+    target:
+      target.length > 18
+        ? target.slice(0, 12) + "…" + target.slice(-4)
+        : target,
+  };
+}
+function confirmLink(raw) {
+  const { server, target } = shareDetails(raw);
+  incomingLink = raw;
+  if (!current) chooseRoute("link");
+  else notice("已收到新的共享链接。结束本次连接后即可查看并确认。");
+  el("link-hint").textContent =
+    "服务器 " + server + "，目标设备 " + target + "。确认后开始连接。";
+}
+if (incomingLink) {
+  try {
+    confirmLink(incomingLink);
+  } catch (error) {
+    incomingLink = "";
+    chooseRoute("link");
+    notice(readable(error));
+  }
+}
+window.addEventListener("hashchange", () => {
+  const hash = location.hash;
+  if (!hash) return;
+  history.replaceState(history.state, "", location.pathname + location.search);
+  try {
+    confirmLink(hash);
+  } catch (error) {
+    notice(readable(error));
+  }
+});
+function renderDirectory(owner, devices) {
+  if (owner !== account) return;
+  const list = el("devices");
+  list.replaceChildren();
+  for (const device of Array.isArray(devices) ? devices : []) {
+    if (typeof device.device !== "string") continue;
+    const name = device.name || device.device.slice(0, 12);
+    const li = document.createElement("li"),
+      b = document.createElement("button");
+    b.type = "button";
+    b.textContent = name;
+    b.title = device.device;
+    b.addEventListener("click", () => {
+      if (account === owner)
+        connect(name, (options) => owner.connect(device.device, options));
+    });
+    li.append(b);
+    list.append(li);
+  }
+  if (!list.children.length) {
+    const li = document.createElement("li"),
+      p = document.createElement("p");
+    p.textContent = "目前没有可连接的在线设备。";
+    li.append(p);
+    list.append(li);
+  }
+}
+el("turn-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  if (login || current || account) return;
+  const pending = new AbortController();
+  login = pending;
+  const server = el("server").value.trim(),
+    email = el("email").value.trim();
+  let password = el("password").value;
+  el("password").value = "";
+  status("connecting", "登录中");
+  notice();
+  routeUI();
+  try {
+    const sdk = await api();
+    if (pending.signal.aborted) return;
+    const result = sdk.loginTurn(server, email, password, {
+      signal: pending.signal,
+    });
+    password = "";
+    const owner = await result;
+    if (login !== pending) {
+      owner.close?.();
+      return;
+    }
+    account = owner;
+    accountLife = pending;
+    renderDirectory(owner, owner.devices);
+    status("ready", "已登录");
+  } catch (error) {
+    if (login === pending) {
+      notice(readable(error));
+      status("error", "登录失败");
+    }
+  } finally {
+    password = "";
+    if (login === pending) login = null;
+    routeUI();
+  }
+});
+el("refresh").addEventListener("click", async () => {
+  const owner = account;
+  if (!owner) return;
+  el("refresh").disabled = true;
+  try {
+    const devices = await owner.refresh();
+    renderDirectory(owner, devices ?? owner.devices);
+  } catch (error) {
+    if (owner === account) notice(readable(error));
+  } finally {
+    el("refresh").disabled = false;
+  }
+});
+el("logout").addEventListener("click", () => {
+  closeAccount();
+  chooseRoute("turn");
+});
+
+function send(packet) {
+  const s = current;
+  if (!s?.handle || s.closing) return;
+  try {
+    const result = s.handle.sendControl(packet);
+    result?.catch?.((error) => {
+      if (current === s) stop(s, readable(error));
+    });
+    return result !== false;
+  } catch (error) {
+    stop(s, readable(error));
+  }
+}
+const input = createInput({
+  surface,
+  video,
+  typing: el("typing"),
+  keyPanel: el("special-keys"),
+  send,
+  note: (message) => {
+    el("key-note").textContent = message || "修饰键作用于下一次按键。";
+  },
+});
+const privacyViews = {
+  screen: [
+    "blank-screen",
+    "screen-state",
+    "screen_supported",
+    "screen_owned",
+    "screen_active",
+  ],
+  speaker: [
+    "mute-host",
+    "speaker-state",
+    "mute_supported",
+    "mute_owned",
+    "mute_active",
+  ],
+};
+function controls(s) {
+  if (s !== current) return;
+  const connected = Boolean(s.handle);
+  const grant = s.handle?.permissions;
+  const keyboard = Boolean(
+    grant?.control && (!grant.details || grant.details.keyboard),
+  );
+  const mouse = Boolean(
+    grant?.control && (!grant.details || grant.details.mouse),
+  );
+  const active = Boolean(
+    (keyboard || mouse) &&
+      s.inputWanted &&
+      s.inputState?.available &&
+      s.inputState.enabled,
+  );
+  input.setEnabled(active, keyboard, mouse);
+  el("enable-input").disabled =
+    !(keyboard || mouse) || !s.inputState?.available || s.inputPending;
+  el("enable-input").setAttribute("aria-pressed", String(active));
+  el("input-options").hidden = !active || !mouse;
+  el("keyboard").disabled = !active || !keyboard;
+  if (!active || !keyboard) {
+    el("key-panel").hidden = true;
+    el("keyboard").setAttribute("aria-expanded", "false");
+  }
+  el("control-state").textContent = active
+    ? "可控制输入"
+    : s.inputPending
+      ? "等待输入授权"
+      : "仅观看";
+  el("sound").disabled =
+    !connected ||
+    !s.stream
+      ?.getAudioTracks()
+      .some((t) => t.readyState === "live" && !t.muted);
+  el("sound").setAttribute("aria-pressed", String(!video.muted));
+  el("sound").textContent = video.muted ? "播放声音" : "关闭本地声音";
+  for (const [
+    kind,
+    [button, label, support, ownership, effect],
+  ] of Object.entries(privacyViews)) {
+    const p = s.privacy,
+      owned = Boolean(p?.[ownership]);
+    const supported = Boolean(
+      p?.[support] && (kind !== "speaker" || p.mute_preserves_stream),
+    );
+    el(button).setAttribute("aria-pressed", String(owned));
+    el(button).disabled =
+      !connected ||
+      !!s.privacyPending ||
+      !(owned || (supported && p.can_change && grant?.control));
+    el(label).textContent =
+      s.privacyPending?.kind === kind
+        ? "等待主机确认"
+        : !p
+          ? "主机未提供状态"
+          : owned
+            ? p[effect]
+              ? "本次已启用"
+              : "主机效果已停止"
+            : !supported
+              ? kind === "speaker"
+                ? "未提供独立外放静音"
+                : "主机不支持"
+              : !p.can_change || !grant?.control
+                ? "当前会话无权限"
+                : p[effect]
+                  ? "其他会话已启用"
+                  : "关闭";
+  }
+}
+function onControl(s, packet) {
+  if (s !== current) return;
+  if (packet.type === "input_status") {
+    s.inputState = packet;
+    if (
+      s.inputPending &&
+      (!packet.available || packet.enabled === s.inputWanted)
+    ) {
+      clearTimeout(s.inputTimer);
+      s.inputPending = false;
+    }
+    if (!packet.available) s.inputWanted = false;
+  } else if (packet.type === "privacy_state" && packet.reply?.status) {
+    s.privacy = packet.reply.status;
+    if (s.privacyPending?.id === packet.reply.id) {
+      s.privacyPending = null;
+      clearTimeout(s.privacyTimer);
+    }
+    if (packet.reply.error) notice(readable(packet.reply.error));
+  }
+  controls(s);
+}
+for (const [kind, [button, , , ownership]] of Object.entries(privacyViews)) {
+  el(button).addEventListener("click", () => {
+    const s = current;
+    if (!s?.handle || !s.privacy || el(button).disabled) return;
+    try {
+      const id = s.handle.setPrivacy(kind, !s.privacy[ownership]);
+      if (id == null) {
+        notice("主机暂时不能接受这个请求，请稍后再试。");
+        return;
+      }
+      s.privacyPending = { id, kind };
+      controls(s);
+      s.privacyTimer = setTimeout(() => {
+        if (s === current && s.privacyPending?.id === id) {
+          s.privacyPending = null;
+          controls(s);
+          notice("主机未确认这项隐私设置。");
+        }
+      }, 10000);
+    } catch (error) {
+      notice(readable(error));
+    }
+  });
+}
+el("enable-input").addEventListener("click", () => {
+  const s = current;
+  if (!s?.handle || !s.inputState?.available || s.inputPending) return;
+  s.inputWanted = !(s.inputWanted && s.inputState.enabled);
+  s.inputPending = true;
+  controls(s);
+  if (!send({ type: "request_input", enabled: s.inputWanted })) {
+    s.inputPending = false;
+    s.inputWanted = false;
+    if (current === s) {
+      controls(s);
+      notice("输入请求未发送，请检查当前授权和连接。");
+    }
+    return;
+  }
+  s.inputTimer = setTimeout(() => {
+    if (s !== current || !s.inputPending) return;
+    s.inputPending = false;
+    s.inputWanted = false;
+    controls(s);
+    send({ type: "request_input", enabled: false });
+    notice("主机未确认输入控制。");
+  }, 8000);
+});
+el("keyboard").addEventListener("click", () => {
+  const open = el("key-panel").hidden;
+  el("key-panel").hidden = !open;
+  el("keyboard").setAttribute("aria-expanded", String(open));
+  if (open) el("typing").focus();
+  else {
+    input.release();
+    surface.focus();
+  }
+});
+for (const mode of ["direct", "trackpad"])
+  el(mode).addEventListener("click", () => {
+    input.setMode(mode);
+    for (const value of ["direct", "trackpad"])
+      el(value).setAttribute("aria-pressed", String(value === mode));
+  });
+el("sound").addEventListener("click", async () => {
+  const s = current;
+  if (!s?.stream?.getAudioTracks().length) return;
+  video.muted = !video.muted;
+  try {
+    await video.play();
+  } catch {
+    if (s === current) {
+      video.muted = true;
+      notice("浏览器未允许声音播放，请重试。");
+    }
+  }
+  if (s === current) controls(s);
+});
+
+function fullscreenUI() {
+  const active =
+    document.fullscreenElement === viewer || video.webkitDisplayingFullscreen;
+  const available =
+    (document.fullscreenEnabled && viewer.requestFullscreen) ||
+    video.webkitEnterFullscreen;
+  el("fullscreen").hidden = !(active || (current?.hasFrame && available));
+  el("fullscreen").textContent = active ? "退出全屏" : "全屏";
+}
+el("fullscreen").addEventListener("click", async () => {
+  try {
+    if (document.fullscreenElement === viewer) await document.exitFullscreen();
+    else if (video.webkitDisplayingFullscreen) video.webkitExitFullscreen();
+    else if (document.fullscreenEnabled && viewer.requestFullscreen)
+      await viewer.requestFullscreen();
+    else video.webkitEnterFullscreen();
+  } catch {
+    notice("浏览器未允许切换全屏。");
+  }
+  fullscreenUI();
+});
+document.addEventListener("fullscreenchange", fullscreenUI);
+video.addEventListener("webkitbeginfullscreen", fullscreenUI);
+video.addEventListener("webkitendfullscreen", fullscreenUI);
+
+function markFrame(s) {
+  if (s !== current || !video.videoWidth || !video.videoHeight) return;
+  s.hasFrame = true;
+  if (!video.paused && !s.needsTap) {
+    s.playing = true;
+    clearTimeout(s.frameTimer);
+    el("placeholder").hidden = true;
+    el("play").hidden = true;
+    el("resolution").textContent = video.videoWidth + " × " + video.videoHeight;
+    status("streaming", "正在串流");
+    if (s.handle && !s.mediaNotified) {
+      s.mediaNotified = true;
+      s.handle.mediaReady();
+    }
+  }
+  fullscreenUI();
+}
+function waitForPlay(s) {
+  if (s !== current) return;
+  clearTimeout(s.frameTimer);
+  s.needsTap = true;
+  s.playing = false;
+  el("placeholder").hidden = false;
+  el("play").hidden = false;
+  el("stage").textContent = "画面已就绪，点击播放";
+  status("awaiting-play", "等待播放");
+}
+async function play(s) {
+  if (s !== current) return;
+  try {
+    await video.play();
+    if (s !== current) return;
+    s.needsTap = false;
+    if (s.hasFrame) markFrame(s);
+    else {
+      el("play").hidden = true;
+      el("stage").textContent = "等待视频首帧";
+    }
+  } catch (error) {
+    if (s !== current) return;
+    if (error.name === "NotAllowedError") waitForPlay(s);
+    else stop(s, "浏览器未能播放主机发送的视频。");
+  }
+}
+el("play").addEventListener("click", () => {
+  if (current) play(current);
+});
+
+function onTrack(s, track) {
+  if (s !== current || s.life.signal.aborted) return;
+  if (
+    !["video", "audio"].includes(track?.kind) ||
+    s.stream?.getTracks().includes(track)
+  )
+    return;
+  if (!s.stream) {
+    s.stream = new MediaStream();
+    video.srcObject = s.stream;
+  }
+  const previous = s.stream.getTracks().find((t) => t.kind === track.kind);
+  if (previous) s.stream.removeTrack(previous);
+  s.stream.addTrack(track);
+  if (track.kind === "audio") {
+    for (const event of ["mute", "unmute"])
+      track.addEventListener(event, () => controls(s), {
+        signal: s.life.signal,
+      });
+  }
+  track.addEventListener(
+    "ended",
+    () => {
+      if (s !== current || !s.stream.getTracks().includes(track)) return;
+      if (track.kind === "video") stop(s, "", "主机已结束画面共享");
+      else {
+        s.stream.removeTrack(track);
+        controls(s);
+      }
+    },
+    { signal: s.life.signal },
+  );
+  if (track.kind === "video") {
+    s.hasFrame = false;
+    s.playing = false;
+    if (s.frameCallback != null)
+      video.cancelVideoFrameCallback(s.frameCallback);
+    if (video.requestVideoFrameCallback) {
+      s.frameCallback = video.requestVideoFrameCallback(() => {
+        s.frameCallback = null;
+        markFrame(s);
+      });
+    }
+    play(s);
+  }
+  controls(s);
+}
+function watchVideo(s) {
+  const listen = (event, handler) =>
+    video.addEventListener(event, handler, { signal: s.life.signal });
+  if (!video.requestVideoFrameCallback) {
+    const frame = () => {
+      if (video.readyState >= 2 && video.currentTime > 0 && !video.paused)
+        markFrame(s);
+    };
+    listen("playing", frame);
+    listen("timeupdate", frame);
+  }
+  listen("resize", () => {
+    if (s.hasFrame) markFrame(s);
+  });
+  listen("pause", () => {
+    if (s.hasFrame && video.paused) waitForPlay(s);
+  });
+  listen("error", () => stop(s, "远程视频解码失败。"));
+}
+function stop(s, error = "", message = "已断开") {
+  if (!s || current !== s || s.closing) return;
+  s.closing = true;
+  // A live channel can release immediately. Both peers also retire all input on close.
+  if (s.inputWanted && s.inputState?.enabled) {
+    try {
+      s.handle
+        ?.sendControl({ type: "input", event: { type: "release_all" } })
+        ?.catch?.(() => {});
+    } catch {}
+  }
+  input.setEnabled(false);
+  input.release();
+  current = null;
+  s.life.abort();
+  clearTimeout(s.frameTimer);
+  clearTimeout(s.inputTimer);
+  clearTimeout(s.privacyTimer);
+  if (s.frameCallback != null) video.cancelVideoFrameCallback(s.frameCallback);
+  try {
+    s.handle?.close()?.catch?.(() => {});
+  } catch {}
+  video.pause();
+  video.muted = true;
+  video.srcObject = null;
+  s.stream?.getTracks().forEach((t) => t.stop());
+  el("peer-name").textContent = "";
+  el("pairing").hidden = true;
+  el("pair-pin").textContent = "";
+  el("pair-hint").textContent = "";
+  el("resolution").textContent = "";
+  el("stage").textContent = "等待设备连接";
+  el("control-state").textContent = "未连接";
+  el("placeholder").hidden = false;
+  el("play").hidden = true;
+  el("key-panel").hidden = true;
+  el("typing").value = "";
+  el("privacy").open = false;
+  delete document.body.dataset.session;
+  if (document.fullscreenElement === viewer)
+    document.exitFullscreen().catch(() => {});
+  else if (video.webkitDisplayingFullscreen) video.webkitExitFullscreen();
+  if (incomingLink) chooseRoute("link");
+  status(error ? "error" : "closed", error ? "连接失败" : message);
+  notice(error);
+  routeUI();
+  fullscreenUI();
+}
+el("disconnect").addEventListener("click", () => {
+  if (current) stop(current);
+  else if (login) {
+    closeAccount();
+    status("closed", "已取消");
+    notice();
+    routeUI();
+  }
+});
+const stages = {
+  connecting: "连接信令服务",
+  authenticating: "验证设备身份",
+  pairing: "等待主机批准",
+  gathering: "正在收集网络路径",
+  negotiating: "协商串流",
+  connected: "等待视频首帧",
+};
+async function connect(name, factory) {
+  if (current) return;
+  const s = {
+    life: new AbortController(),
+    inputWanted: false,
+    inputPending: false,
+    mediaNotified: false,
+    needsTap: false,
+    hasFrame: false,
+    playing: false,
+    closing: false,
+  };
+  current = s;
+  document.body.dataset.session = "active";
+  notice();
+  el("peer-name").textContent = name;
+  el("stage").textContent = "连接信令服务";
+  el("control-state").textContent = "等待主机";
+  el("pairing").hidden = true;
+  const pairingMethod = route === "link" ? undefined : el("pair-method").value;
+  let pairingPassword =
+    pairingMethod === "password" ? el("pair-password").value : undefined;
+  el("pair-password").value = "";
+  el("link-value").value = "";
+  el("password").value = "";
+  status("connecting", "连接中");
+  routeUI();
+  watchVideo(s);
+  try {
+    const sdk = await api();
+    if (current !== s) return;
+    const options = {
+      pairingMethod,
+      pairingPassword,
+      signal: s.life.signal,
+      privacy: { blank_screen: false, mute_speakers: true },
+      onStatus(state, detail) {
+        if (current !== s) return;
+        if (state === "closed") {
+          stop(s, "", "连接已结束");
+          return;
+        }
+        if (state === "error" || state === "failed") {
+          stop(s, readable(detail));
+          return;
+        }
+        if (!s.playing && !s.needsTap) {
+          el("stage").textContent =
+            typeof detail === "string"
+              ? readable(detail)
+              : stages[state] || "正在建立连接";
+        }
+      },
+      onPairing(request) {
+        if (current !== s) return;
+        if (!request) {
+          el("pairing").hidden = true;
+          el("pair-pin").textContent = "";
+          el("pair-hint").textContent = "";
+          return;
+        }
+        if (request.kind !== "pin") return;
+        el("pairing").hidden = false;
+        el("pair-pin").textContent = String(request.pin);
+        el("pair-hint").textContent =
+          "在 " + (request.deviceName || "被控端") + " 上输入此配对码。";
+        status("pairing", "等待配对");
+      },
+      onTrack: (track) => onTrack(s, track),
+      onControl: (packet) => onControl(s, packet),
+      onError: (error) => stop(s, readable(error)),
+    };
+    pairingPassword = undefined;
+    let handle;
+    try {
+      handle = await factory(options, sdk);
+    } finally {
+      options.pairingPassword = undefined;
+    }
+    if (current !== s) {
+      handle.close();
+      return;
+    }
+    s.handle = handle;
+    el("pairing").hidden = true;
+    el("pair-pin").textContent = "";
+    el("pair-hint").textContent = "";
+    if (!s.needsTap && !s.playing) {
+      status("connecting", "等待画面");
+      el("stage").textContent = "等待视频首帧";
+      s.frameTimer = setTimeout(
+        () => stop(s, "媒体已连接，但没有收到可播放的视频帧。"),
+        30000,
+      );
+    }
+    controls(s);
+    routeUI();
+    if (s.hasFrame) markFrame(s);
+  } catch (error) {
+    if (current === s) stop(s, readable(error));
+  } finally {
+    pairingPassword = undefined;
+  }
+}
+el("ip-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const address = el("address").value.trim();
+  if (!address) return;
+  let host;
+  try {
+    host = new URL(address.includes("://") ? address : "wss://" + address).host;
+  } catch {
+    notice("请输入有效的主机名或 IP 地址。");
+    return;
+  }
+  connect(host, (options, sdk) => sdk.connectIP(address, options));
+});
+el("link-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  if (!incomingLink) {
+    const value = el("link-value").value.trim();
+    el("link-value").value = "";
+    try {
+      const raw = value.startsWith("#") ? value : new URL(value).hash;
+      confirmLink(raw);
+    } catch (error) {
+      notice(readable(error));
+    }
+    return;
+  }
+  let fragment = incomingLink;
+  incomingLink = "";
+  const { server, target } = shareDetails(fragment);
+  connect(target + " · " + server, (options, sdk) => {
+    const result = sdk.connectLink(fragment, options);
+    fragment = "";
+    return result;
+  });
+});
+window.addEventListener("pagehide", () => {
+  incomingLink = "";
+  if (current) stop(current);
+  closeAccount();
+});
+if (!supported) {
+  closeAccount();
+  status("error", "无法连接");
+  notice("需要支持 WebRTC 的浏览器与可信 HTTPS 网站。");
+  for (const button of document.querySelectorAll("form button"))
+    button.disabled = true;
+}
+routeUI();

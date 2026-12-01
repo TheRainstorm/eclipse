@@ -1,0 +1,304 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width,initial-scale=1,viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#0e1a20" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="referrer" content="no-referrer" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' wss:; media-src 'self' blob:; img-src 'self' data:; style-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'"
+    />
+    <title>远程桌面 · Eclipse 日蚀</title>
+    <link rel="stylesheet" href="./style.css" />
+    <script type="module" src="./app.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="shell mast">
+        <div class="brand">
+          <i aria-hidden="true"></i><b>Eclipse</b><span>日蚀</span>
+        </div>
+        <span class="edition">浏览器客户端</span>
+      </div>
+    </header>
+    <main class="shell">
+      <div class="intro">
+        <h1>远程桌面</h1>
+        <div
+          id="connection-status"
+          class="status"
+          data-state="ready"
+          role="status"
+          aria-live="polite"
+        >
+          <i aria-hidden="true"></i><span id="status-text">未连接</span>
+        </div>
+      </div>
+      <div class="layout">
+        <section class="card connect" aria-labelledby="connect-title">
+          <h2 id="connect-title">连接设备</h2>
+          <div id="routes" class="routes" role="group" aria-label="连接方式">
+            <button type="button" data-route="ip" aria-pressed="true">
+              IP 直连
+            </button>
+            <button type="button" data-route="turn" aria-pressed="false">
+              TURN 账号
+            </button>
+            <button type="button" data-route="link" aria-pressed="false">
+              共享链接
+            </button>
+          </div>
+          <form id="ip-form" autocomplete="off">
+            <label for="address">主机地址</label>
+            <input
+              id="address"
+              type="text"
+              inputmode="url"
+              autocomplete="off"
+              autocapitalize="none"
+              spellcheck="false"
+              required
+              placeholder="主机名或 IP:端口"
+            />
+            <p class="hint">
+              填写主机的 WSS 信令地址。首次连接需要在主机上批准配对。
+            </p>
+            <button class="primary" type="submit">连接主机</button>
+          </form>
+          <form id="turn-form" hidden>
+            <label for="server">TURN 服务器</label>
+            <input
+              id="server"
+              type="text"
+              inputmode="url"
+              required
+              autocomplete="off"
+              autocapitalize="none"
+              spellcheck="false"
+              placeholder="wss://服务器:端口"
+            />
+            <label for="email">账号邮箱</label
+            ><input
+              id="email"
+              type="email"
+              autocomplete="username"
+              required
+              autocapitalize="none"
+              spellcheck="false"
+            />
+            <label for="password">账号密码</label
+            ><input
+              id="password"
+              type="password"
+              autocomplete="current-password"
+              required
+            />
+            <p class="hint">
+              首次登录会在此账号下登记本浏览器，可在网络管理中撤销。
+            </p>
+            <button class="primary" type="submit">登录并查看设备</button>
+          </form>
+          <div id="directory" hidden>
+            <div class="section-bar">
+              <h3>可连接设备</h3>
+              <button id="refresh" class="text-button" type="button">
+                刷新
+              </button>
+            </div>
+            <ul id="devices"></ul>
+            <button id="logout" class="secondary" type="button">
+              退出账号
+            </button>
+          </div>
+          <form id="link-form" autocomplete="off" hidden>
+            <div id="paste-link">
+              <label for="link-value">临时共享链接</label
+              ><input
+                id="link-value"
+                type="password"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="粘贴主机生成的完整链接"
+              />
+            </div>
+            <p id="link-hint" class="hint">
+              确认后将向链接指定的设备申请本次连接。
+            </p>
+            <button class="primary" type="submit">确认连接</button>
+          </form>
+          <details id="pair-options">
+            <summary>配对方式</summary>
+            <label for="pair-method">首次连接</label
+            ><select id="pair-method">
+              <option value="temporary_code">临时配对码 · 仅本次</option>
+              <option value="code">设备配对码 · 保留授权</option>
+              <option value="password">主机配对密码</option>
+            </select>
+            <div id="pair-password-row" hidden>
+              <label for="pair-password">主机配对密码</label
+              ><input id="pair-password" type="password" autocomplete="off" />
+            </div>
+          </details>
+          <div id="pairing" class="pairing" hidden>
+            <h3>在主机上批准</h3>
+            <p id="pair-hint" class="hint"></p>
+            <output id="pair-pin" aria-label="配对码"></output>
+          </div>
+          <div id="session-actions" hidden>
+            <p id="peer-name" class="peer-name"></p>
+            <button id="disconnect" class="secondary" type="button">
+              断开连接
+            </button>
+          </div>
+          <p id="notice" class="notice" role="alert" hidden></p>
+          <noscript
+            ><p class="notice">
+              请启用 JavaScript，以便接收 WebRTC 串流。
+            </p></noscript
+          >
+        </section>
+        <section class="card viewer" id="viewer" aria-labelledby="viewer-title">
+          <div class="viewer-bar">
+            <h2 id="viewer-title">
+              <i class="monitor" aria-hidden="true"></i>设备画面
+            </h2>
+            <button id="fullscreen" type="button" class="tool" hidden>
+              全屏
+            </button>
+          </div>
+          <div
+            class="screen"
+            id="surface"
+            tabindex="0"
+            aria-label="远程画面，获得控制后可在此使用键盘和指针"
+          >
+            <video
+              id="remote-video"
+              playsinline
+              muted
+              aria-label="远程设备视频"
+            ></video>
+            <div class="placeholder" id="placeholder">
+              <div class="orbit" aria-hidden="true"><i></i></div>
+              <p id="stage">等待设备连接</p>
+              <button id="play" class="secondary" type="button" hidden>
+                播放画面
+              </button>
+            </div>
+          </div>
+          <div class="meta">
+            <span id="control-state">未连接</span
+            ><output id="resolution" aria-label="实际视频分辨率"></output>
+          </div>
+          <div class="controls" id="session-controls" hidden>
+            <div class="toolbar" role="group" aria-label="本次串流操作">
+              <button
+                id="enable-input"
+                class="tool"
+                type="button"
+                aria-pressed="false"
+                disabled
+              >
+                控制输入
+              </button>
+              <button
+                id="sound"
+                class="tool"
+                type="button"
+                aria-pressed="false"
+                disabled
+              >
+                播放声音
+              </button>
+              <button
+                id="keyboard"
+                class="tool"
+                type="button"
+                aria-expanded="false"
+                disabled
+              >
+                键盘
+              </button>
+            </div>
+            <div id="input-options" hidden>
+              <div class="toolbar" role="group" aria-label="触控方式">
+                <span>触控方式</span
+                ><button
+                  class="tool"
+                  id="direct"
+                  type="button"
+                  aria-pressed="true"
+                >
+                  触屏</button
+                ><button
+                  class="tool"
+                  id="trackpad"
+                  type="button"
+                  aria-pressed="false"
+                >
+                  触摸板
+                </button>
+              </div>
+              <p class="hint" id="gesture-hint">
+                轻点点击，按住后移动可拖动，双指滑动可滚动。
+              </p>
+            </div>
+            <div id="key-panel" hidden>
+              <label for="typing">键盘输入</label
+              ><input
+                id="typing"
+                type="text"
+                inputmode="text"
+                autocapitalize="none"
+                autocomplete="off"
+                autocorrect="off"
+                spellcheck="false"
+                placeholder="输入英文字母、数字和标点"
+              />
+              <div
+                id="special-keys"
+                class="toolbar"
+                role="group"
+                aria-label="远端按键"
+              ></div>
+              <p id="key-note" class="hint" aria-live="polite">
+                修饰键作用于下一次按键。
+              </p>
+            </div>
+            <details id="privacy">
+              <summary>被控端隐私</summary>
+              <div class="privacy-item">
+                <button
+                  type="button"
+                  id="blank-screen"
+                  class="tool"
+                  aria-pressed="false"
+                  disabled
+                >
+                  屏幕黑屏</button
+                ><span id="screen-state"></span>
+              </div>
+              <div class="privacy-item">
+                <button
+                  type="button"
+                  id="mute-host"
+                  class="tool"
+                  aria-pressed="false"
+                  disabled
+                >
+                  扬声器静音</button
+                ><span id="speaker-state"></span>
+              </div>
+              <p class="hint">主机静音只影响外放。断开后释放本会话的请求。</p>
+            </details>
+          </div>
+        </section>
+      </div>
+    </main>
+  </body>
+</html>
