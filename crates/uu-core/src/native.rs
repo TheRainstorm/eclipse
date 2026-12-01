@@ -343,7 +343,7 @@ impl Drop for ViewerLifetime {
     }
 }
 
-struct ClipboardLifetime(Option<Arc<crate::clipboard::Clipboard>>);
+pub(crate) struct ClipboardLifetime(pub(crate) Option<Arc<crate::clipboard::Clipboard>>);
 impl Drop for ClipboardLifetime {fn drop(&mut self){if let Some(c)=&self.0{crate::native_clipboard::stop(c);}}}
 
 async fn cancelled(stop: &mut watch::Receiver<bool>) {
@@ -908,13 +908,12 @@ async fn view_session(invitation:&Invitation,frames:FrameSender,stats:Arc<MediaS
         _=cancelled(&mut stop)=>return Ok(()),
     };
     let local_ip = stream.get_ref().0.local_addr()?.ip();
-    let advertised_ip = invitation.observed_client_ip().unwrap_or(local_ip);
     let peer_ip = stream.get_ref().0.peer_addr()?.ip();
     let mut signaling = TlsSignaling { stream, peer: peer_ip };
     let result=loop {
         let frames=frames.renew();
         stats.native_media_epoch.store(frames.generation(),Ordering::Release);
-        let mut peer=NativePeer::new_with_advertised(local_ip,advertised_ip,Some(stats.clone()),false).await?;
+        let mut peer=NativePeer::new(local_ip,Some(stats.clone()),false).await?;
         let result=tokio::select! {
             result=receive_session(&mut peer,&mut signaling,frames,stats.clone(),input)=>result,
             _=cancelled(&mut stop)=>{peer.diagnostics.exit("stop_requested");stats.desktop_lock.ending().await;Ok(ViewOutcome::Ended)},

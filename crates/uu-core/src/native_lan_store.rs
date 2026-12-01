@@ -1,6 +1,5 @@
 //! Private LAN identities and paired-device storage, independent of vendor accounts.
 use anyhow::{ensure, Context, Result};
-use rand::{rngs::OsRng, RngCore};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -8,7 +7,6 @@ use std::{
     io::{Read, Write},
     path::Path,
 };
-use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
 pub(crate) const TLS_NAME: &str = "eclipse.local";
@@ -52,12 +50,6 @@ fn valid_name(name: &str) -> bool {
 fn valid_id(id: &str) -> bool {
     id.len() <= 36 && uuid::Uuid::parse_str(id).is_ok()
 }
-pub(crate) fn fresh_token() -> Vec<u8> {
-    let mut token = vec![0; 32];
-    OsRng.fill_bytes(&mut token);
-    token
-}
-
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Identity {
@@ -123,97 +115,6 @@ impl Identity {
         );
         Ok(identity)
     }
-    pub fn fingerprint(&self) -> String {
-        hex::encode(Sha256::digest(&self.certificate))
-    }
-}
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AuthorizedClient {
-    pub id: String,
-    pub name: String,
-    token_hash: [u8; 32],
-}
-impl fmt::Debug for AuthorizedClient {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AuthorizedClient")
-            .field("id", &self.id)
-            .field("name", &self.name)
-            .finish()
-    }
-}
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Grants {
-    version: u8,
-    server_id: String,
-    pub clients: Vec<AuthorizedClient>,
-}
-impl Grants {
-    pub fn open(path: &Path, server_id: &str) -> Result<Self> {
-        if !path.try_exists()? {
-            return Ok(Self {
-                version: 1,
-                server_id: server_id.into(),
-                clients: Vec::new(),
-            });
-        }
-        let value: Self = read(path)?;
-        ensure!(
-            value.version == 1
-                && value.server_id == server_id
-                && value.clients.len() <= 64
-                && value
-                    .clients
-                    .iter()
-                    .all(|p| valid_id(&p.id) && valid_name(&p.name)),
-            "invalid LAN authorization list; original file was preserved"
-        );
-        Ok(value)
-    }
-    pub fn authorize(&mut self, path: &Path, id: &str, name: &str, token: &[u8]) -> Result<()> {
-        ensure!(
-            valid_id(id) && valid_name(name) && token.len() == 32,
-            "invalid paired client"
-        );
-        let old = self.clients.clone();
-        let hash = Sha256::digest(token).into();
-        if let Some(peer) = self.clients.iter_mut().find(|p| p.id == id) {
-            peer.name = name.into();
-            peer.token_hash = hash;
-        } else {
-            ensure!(self.clients.len() < 64, "paired-client limit reached");
-            self.clients.push(AuthorizedClient {
-                id: id.into(),
-                name: name.into(),
-                token_hash: hash,
-            });
-        }
-        if let Err(error) = save(path, self) {
-            self.clients = old;
-            return Err(error);
-        }
-        Ok(())
-    }
-    pub fn accepts(&self, id: &str, token: &[u8]) -> bool {
-        token.len() == 32
-            && self
-                .clients
-                .iter()
-                .find(|p| p.id == id)
-                .is_some_and(|peer| {
-                    bool::from(peer.token_hash.ct_eq(Sha256::digest(token).as_slice()))
-                })
-    }
-    pub fn revoke(&mut self, path: &Path, id: &str) -> Result<()> {
-        let old = self.clients.clone();
-        self.clients.retain(|p| p.id != id);
-        if let Err(error) = save(path, self) {
-            self.clients = old;
-            return Err(error);
-        }
-        Ok(())
-    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -223,7 +124,10 @@ pub struct Device {
     pub name: String,
     pub endpoint: String,
     pub certificate: Vec<u8>,
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
     pub(crate) token: Vec<u8>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub peer_id:Option<String>,
 }
 impl Drop for Device {
     fn drop(&mut self) {
@@ -250,7 +154,7 @@ impl Device {
             && crate::native_discovery::endpoint(&self.endpoint).is_ok()
             && !self.certificate.is_empty()
             && self.certificate.len() <= 8192
-            && self.token.len() == 32
+            && match &self.peer_id {Some(id)=>id.len()==64 && id.bytes().all(|b|b.is_ascii_hexdigit()) && self.token.is_empty(), None=>self.token.len()==32}
     }
 }
 #[derive(Serialize, Deserialize)]
@@ -319,7 +223,8 @@ impl Devices {
         ensure!(device.validate(), "invalid paired device");
         if let Some(existing) = self.paired(&device.id) {
             ensure!(
-                existing.certificate == device.certificate,
+                existing.certificate == device.certificate
+                    && existing.peer_id.as_ref().is_none_or(|id| device.peer_id.as_ref() == Some(id)),
                 "server identity changed; explicitly forget the old device before pairing again"
             );
         }
@@ -394,31 +299,12 @@ mod tests {
         let a = Identity::open(&p).unwrap();
         let b = Identity::open(&p).unwrap();
         assert_eq!(a.id, b.id);
-        assert_eq!(a.fingerprint(), b.fingerprint());
+        assert_eq!(a.certificate, b.certificate);
         assert!(!format!("{a:?}").contains(&format!("{:?}", a.key)));
         fs::write(&p, b"damaged-private-fixture").unwrap();
         let e = Identity::open(&p).unwrap_err().to_string();
         assert!(!e.contains("damaged-private-fixture"));
         assert_eq!(fs::read(p).unwrap(), b"damaged-private-fixture");
-    }
-    #[test]
-    fn random_client_authorization_is_persistent_revocable_and_not_a_public_fingerprint() {
-        let f = Fixture::new();
-        let path = f.0.join("grants.json");
-        let server = uuid::Uuid::new_v4().to_string();
-        let client = uuid::Uuid::new_v4().to_string();
-        let token = fresh_token();
-        let mut grants = Grants::open(&path, &server).unwrap();
-        grants
-            .authorize(&path, &client, "Generated client", &token)
-            .unwrap();
-        assert!(grants.accepts(&client, &token));
-        assert!(!grants.accepts(&client, &fresh_token()));
-        assert!(!grants.accepts(&client, &token[..31]));
-        let mut grants = Grants::open(&path, &server).unwrap();
-        assert!(grants.accepts(&client, &token));
-        grants.revoke(&path, &client).unwrap();
-        assert!(!grants.accepts(&client, &token));
     }
     #[test]
     fn paired_device_certificate_changes_require_explicit_forget_and_tokens_are_private() {
@@ -431,7 +317,8 @@ mod tests {
             name: "Generated server".into(),
             endpoint: "127.0.0.1:47998".into(),
             certificate: vec![1, 2, 3],
-            token: fresh_token(),
+            token: vec![0x4b; 32],
+            peer_id: None,
         };
         assert!(!format!("{device:?}").contains(&format!("{:?}", device.token)));
         devices.remember(&p, device.clone()).unwrap();

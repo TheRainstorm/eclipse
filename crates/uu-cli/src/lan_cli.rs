@@ -95,8 +95,8 @@ pub async fn run(command: Command, dir: PathBuf) -> Result<()> {
         Command::Pair { endpoint } => {
             let mut book = Devices::open(&path)?;
             let (progress, mut codes) = mpsc::unbounded_channel();
-            let client_id = book.client_id.clone();
-            let pairing = lan::pair(&endpoint, &client_id, "Eclipse CLI", progress);
+            let trust_dir = dir.join("device-trust");
+            let pairing = lan::pair(&endpoint, &trust_dir, "Eclipse CLI", progress);
             tokio::pin!(pairing);
             let device = loop {
                 tokio::select! {
@@ -121,8 +121,8 @@ pub async fn run(command: Command, dir: PathBuf) -> Result<()> {
             );
             let book = Devices::open(&path)?;
             let device = book.paired(&id).context("device is not paired")?;
-            let invitation = lan::connect(device, &book.client_id).await?;
-            super::native_cli::probe_invitation(
+            let invitation = lan::connect(device, &dir.join("device-trust")).await?;
+            super::native_cli::probe_ip(
                 invitation,
                 frames,
                 timeout_seconds,
@@ -181,6 +181,7 @@ pub async fn run(command: Command, dir: PathBuf) -> Result<()> {
 async fn host(config: lan::Config) -> Result<()> {
     let (stop, rx) = watch::channel(false);
     let (events, mut incoming) = mpsc::unbounded_channel();
+    let permission=if config.allow_input{uu_core::device_trust::Permissions::CONTROL}else{uu_core::device_trust::Permissions::VIEW};
     let (server, handle) = lan::Server::bind(config, rx, events).await?;
     println!("LAN server listening on {}", server.address()?);
     println!("Commands: pair | code <8 digits from client> | deny | close-pairing | revoke <client-id> | disconnect | stop");
@@ -206,7 +207,7 @@ async fn host(config: lan::Config) -> Result<()> {
             result=&mut serving=>return result.context("LAN server task failed")?,
             event=incoming.recv()=>match event {
                 Some(lan::Event::Pairing(request))=>{
-                    println!("Pairing requested by {:?}; read the client code and enter: code <8 digits>",request.client_name);
+                    println!("Pairing requested by {:?}; read the client code and enter: code <8 digits>",request.device.name);
                     pending=Some(request);
                 }
                 Some(lan::Event::PairingEnded(id))=>{if pending.as_ref().is_some_and(|p|p.id==id){pending=None;println!("Pairing request ended");}}
@@ -228,11 +229,11 @@ async fn host(config: lan::Config) -> Result<()> {
                     "close-pairing"=>handle.close_pairing(),
                     "code"=>{
                         let code:String=value.chars().filter(|c|c.is_ascii_digit()).collect();
-                        if pending.as_ref().is_some_and(|p|code.len()==8&&p.code.replace(' ',"")==code){
-                            let _=pending.take().unwrap().decision.send(true);
-                        }else{eprintln!("Pairing code does not match; no authorization granted");}
+                        if code.len()==8 {
+                            if let Some(p)=pending.take(){let approval=uu_core::device_auth::PairApproval::new(&code,permission)?;let _=p.respond.send(Some(approval));}
+                        } else {eprintln!("Enter the eight-digit code shown by the viewer");}
                     }
-                    "deny"=>{if let Some(request)=pending.take(){let _=request.decision.send(false);}}
+                    "deny"=>{if let Some(request)=pending.take(){let _=request.respond.send(None);}}
                     "disconnect"=>{handle.stop_session();println!("Disconnect requested; server remains available");}
                     "revoke"=>{match handle.revoke(value.trim()){Ok(())=>println!("Device authorization revoked"),Err(error)=>eprintln!("Cannot revoke device: {error}")}}
                     "stop"=>break Ok(()),

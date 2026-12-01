@@ -561,7 +561,7 @@ impl HostUi {
                 .resizable(false)
                 .default_width(420.)
                 .show(ctx, |ui| {
-                    ui.label(uu_i18n::format!("{} 希望连接本机", pending.request.client_name));
+                    ui.label(uu_i18n::format!("{} 希望连接本机", pending.request.device.name));
                     ui.add_space(8.);
                     ui.label(uu_i18n::text("请在发起连接的设备查看配对码，并在这里输入："));
                     ui.add(
@@ -574,19 +574,8 @@ impl HostUi {
                         .chars()
                         .filter(char::is_ascii_digit)
                         .collect();
-                    let expected: String = pending
-                        .request
-                        .code
-                        .chars()
-                        .filter(char::is_ascii_digit)
-                        .collect();
-                    let matches = entered == expected;
-                    if entered.len() == 8 && !matches {
-                        ui.colored_label(
-                            super::theme::palette(ui.visuals()).danger,
-                            uu_i18n::text("号码不匹配，请核对发起连接的设备。"),
-                        );
-                    }
+                    // The viewer's PIN is verified end-to-end by device_auth.
+                    let matches = entered.len()==8;
                     ui.horizontal(|ui| {
                         if ui
                             .add_enabled(matches, crate::theme::secondary_button(uu_i18n::text("允许配对")))
@@ -602,7 +591,9 @@ impl HostUi {
         }
         if let Some(allowed) = decision {
             let pending = self.pending.remove(0);
-            if pending.request.decision.send(allowed).is_err() {
+            let permission=if self.input {uu_core::device_trust::Permissions::CONTROL}else{uu_core::device_trust::Permissions::VIEW};
+            let approval=allowed.then(||uu_core::device_auth::PairApproval::new(&pending.entered,permission)).transpose();
+            if approval.is_err() || pending.request.respond.send(approval.unwrap_or(None)).is_err() {
                 self.notice = uu_i18n::text("配对请求已结束，请从客户端重试。").into();
             }
         }

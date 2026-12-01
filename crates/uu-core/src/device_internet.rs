@@ -126,16 +126,30 @@ pub async fn serve_connection(
 }
 
 pub(crate) async fn serve_connection_with_permit(
-    mut connection: Connection,
-    mut sharing: SharingConfig,
+    connection: Connection,
+    sharing: SharingConfig,
     access: &Access,
-    mut stop: watch::Receiver<bool>,
+    stop: watch::Receiver<bool>,
     status: Option<watch::Sender<HostStatus>>,
     clipboard: Option<crate::native_lan::ClipboardFactory>,
     pending_authentication: Option<OwnedSemaphorePermit>,
 ) -> Result<native::HostReport> {
+    serve_authenticated_connection(connection,sharing,access,stop,status,clipboard,pending_authentication,None).await
+}
+pub(crate) async fn serve_ip_connection(
+    connection:Connection,sharing:SharingConfig,access:&Access,stop:watch::Receiver<bool>,
+    status:Option<watch::Sender<HostStatus>>,clipboard:Option<crate::native_lan::ClipboardFactory>,
+    permit:OwnedSemaphorePermit,admitted:tokio::sync::oneshot::Sender<String>,
+)->Result<native::HostReport>{
+    serve_authenticated_connection(connection,sharing,access,stop,status,clipboard,Some(permit),Some(admitted)).await
+}
+async fn serve_authenticated_connection(
+    mut connection:Connection,mut sharing:SharingConfig,access:&Access,mut stop:watch::Receiver<bool>,
+    status:Option<watch::Sender<HostStatus>>,clipboard:Option<crate::native_lan::ClipboardFactory>,
+    pending_authentication:Option<OwnedSemaphorePermit>,admitted:Option<tokio::sync::oneshot::Sender<String>>,
+)->Result<native::HostReport>{
     let first = tokio::select! {
-        result=connection.transport.receive()=>result?,
+        result=tokio::time::timeout(Duration::from_secs(20), connection.transport.receive())=>result.context("initial device signaling timed out")??,
         _=cancelled(&mut stop)=>{connection.transport.close().await;return Ok(native::HostReport::default());},
     };
     ensure!(
@@ -162,24 +176,39 @@ pub(crate) async fn serve_connection_with_permit(
         let mut authorized=tokio::select! {result=authentication=>result?,_=cancelled(&mut stop)=>return Ok(native::HostReport::default())};
         // A successful device proof leaves the bounded provisional population.
         // The session lease below owns media/revocation through full cleanup.
-        drop(pending_authentication);
         let peer = authorized.device.id();
         let lease=match access.claim_authenticated(&mut authorized) {Ok(lease)=>lease,Err(error)=>{bootstrap.reject_media().await;return Err(error);}};
-        lease.source(crate::connection_history::Source::Internet, None);
+        if let Some(route)=ice.ip_route{lease.source(crate::connection_history::Source::Ip,Some(route.peer));}
+        else{lease.source(crate::connection_history::Source::Internet,None);}
+        if let Some(admitted)=admitted{let _=admitted.send(peer.clone());}
         let cancellation = access.cancellation(&lease, &peer, Some(authorized.permissions), stop);
         let defaults=access.sessions.administration.lock().unwrap().as_ref().map(|admin|admin.defaults());
+        if ice.ip_route.is_some_and(|r|r.pair_only) {
+            use crate::device_auth::AuthIo;
+            AuthIo::send(&mut bootstrap.io,serde_json::json!({"stage":"paired"})).await?;
+            let ack=tokio::time::timeout(Duration::from_secs(5),AuthIo::receive(&mut bootstrap.io)).await??;
+            ensure!(ack==serde_json::json!({"stage":"paired-ack"}),"invalid IP pairing receipt");
+            return Ok(native::HostReport::default());
+        }
+        drop(pending_authentication);
         if let Some(defaults)=&defaults {sharing=defaults.native();}
         sharing.allow_input &= authorized.permissions.control;
         sharing.session=Some(crate::shared_host::SessionContext{access:Arc::new(access.clone()),peer:peer.clone(),permissions:authorized.permissions,session_id:Some(lease.id().to_owned())});
-        let clipboard=if defaults.as_ref().is_none_or(|settings|settings.clipboard) {clipboard}else{None};
+        let clipboard=if authorized.permissions.details().clipboard && defaults.as_ref().is_none_or(|settings|settings.clipboard) {clipboard}else{None};
         if let Some(factory) = clipboard {
-            sharing.clipboard = Some(factory(&uuid::Uuid::new_v4().to_string())?);
+            match factory(lease.id()) {
+                Ok(state) => sharing.clipboard = Some(state),
+                Err(error) => { bootstrap.reject_media().await; return Err(error); }
+            }
         }
         bootstrap.ready(true).await?;
         let (progress,mut observe)=watch::channel(HostStatus::Starting);
         let mut disconnected=bootstrap.closed_signal();
         let serving = native::serve_direct_with_authority(
+        // The media owner takes the backend only after this final send succeeds.
+        let mut pending_clipboard = native::ClipboardLifetime(sharing.clipboard.take());
             &mut bootstrap, &ice, sharing, cancellation.receiver.clone(), Some(progress), access.sessions.input.clone(),
+        sharing.clipboard = pending_clipboard.0.take();
         );
         tokio::pin!(serving);
         let mut observing=true;

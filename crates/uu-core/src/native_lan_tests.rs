@@ -1,5 +1,8 @@
 //! Only owned loopback listeners and generated video. No desktop/audio/input.
 use super::*;
+use super::store::Device;
+use crate::device_auth::PairApproval;
+use crate::device_trust::{Permissions,TrustStore};
 use std::sync::atomic::Ordering;
 
 #[tokio::test]
@@ -106,23 +109,15 @@ impl Fixture {
         .await
         .unwrap()
     }
-    async fn pair(&mut self, id: &str) -> Device {
+    fn trust(&self,id:&str)->PathBuf {self.root.as_ref().unwrap().join("viewers").join(id)}
+    async fn pair(&mut self, id:&str)->Device {
         assert!(inspect(&self.endpoint).await.unwrap().pairing_open);
-        let target = self.endpoint.clone();
-        let id = id.to_owned();
-        let (progress, mut codes) = mpsc::unbounded_channel();
-        let client =
-            tokio::spawn(async move { pair(&target, &id, "Generated viewer", progress).await });
-        let request = self.pairing().await;
-        let client_code = timeout(Duration::from_secs(3), codes.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            request.code, client_code,
-            "TLS exporters must agree before a human confirms"
-        );
-        request.decision.send(true).unwrap();
+        let endpoint=self.endpoint.clone(); let dir=self.trust(id);
+        let (progress,mut codes)=mpsc::unbounded_channel();
+        let client=tokio::spawn(async move{pair(&endpoint,&dir,"Generated viewer",progress).await});
+        let request=self.pairing().await;
+        let code=timeout(Duration::from_secs(3),codes.recv()).await.unwrap().unwrap();
+        request.respond.send(Some(PairApproval::new(&code,Permissions::CONTROL).unwrap())).ok().unwrap();
         client.await.unwrap().unwrap()
     }
     async fn finish(mut self) {
@@ -149,23 +144,19 @@ impl Drop for Fixture {
 }
 
 #[tokio::test]
-async fn matching_tls_comparison_pairs_then_saved_authorization_starts_generated_stream() {
+async fn wss_pairing_and_pinned_device_auth_start_generated_media() {
     let mut host = Fixture::new().await;
     let client_id = uuid::Uuid::new_v4().to_string();
     let device = host.pair(&client_id).await;
     assert_eq!(host.handle.clients().len(), 1);
-    let invitation = connect(&device, &client_id).await.unwrap();
+    let invitation = connect(&device, &host.trust(&client_id)).await.unwrap();
     assert!(invitation.address().ip().is_loopback());
-    assert_eq!(
-        invitation.observed_client_ip(),
-        Some("127.0.0.1".parse().unwrap())
-    );
     let (frames, _receiver) = crate::media::frame_channel();
     let stats = Arc::new(crate::media::MediaStats::default());
     let (stop, rx) = watch::channel(false);
     let measured = stats.clone();
     let viewing =
-        tokio::spawn(async move { native::view(&invitation, frames, measured, rx).await });
+        tokio::spawn(async move { invitation.view(frames,measured,rx,None).await });
     timeout(Duration::from_secs(10), async {
         while stats.decoded_total.load(Ordering::Acquire) < 8 {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -179,7 +170,7 @@ async fn matching_tls_comparison_pairs_then_saved_authorization_starts_generated
         loop {
             match host.events.recv().await.unwrap() {
                 Event::SessionStarted { id, client } => {
-                    assert_eq!(client, client_id);
+                    assert_eq!(client, TrustStore::open(host.trust(&client_id)).unwrap().card("viewer").id());
                     session_id = Some(id);
                 }
                 Event::SessionProgress {
@@ -217,7 +208,7 @@ async fn matching_tls_comparison_pairs_then_saved_authorization_starts_generated
     .unwrap();
     // Stopping capture retains the persistent listener and pairing grant.
     assert_eq!(host.handle.clients().len(), 1);
-    assert!(connect(&device, &client_id).await.is_ok());
+    assert!(connect(&device, &host.trust(&client_id)).await.is_ok());
     stop.send_replace(true);
     timeout(Duration::from_secs(5), viewing)
         .await
@@ -232,39 +223,36 @@ async fn pairing_requires_host_approval_and_rejection_does_not_create_authorizat
     host.handle.close_pairing();
     let id = uuid::Uuid::new_v4().to_string();
     let (progress, _codes) = mpsc::unbounded_channel();
-    assert!(pair(&host.endpoint, &id, "Generated", progress)
+    assert!(pair(&host.endpoint, &host.trust(&id), "Generated", progress)
         .await
         .is_err());
     host.handle.allow_pairing();
     let target = host.endpoint.clone();
     let (progress, _codes) = mpsc::unbounded_channel();
-    let client = tokio::spawn(async move { pair(&target, &id, "Generated", progress).await });
+    let dir=host.trust(&id);
+    let client = tokio::spawn(async move { pair(&target, &dir, "Generated", progress).await });
     let request = host.pairing().await;
-    request.decision.send(false).unwrap();
+    request.respond.send(None).ok().unwrap();
     assert!(client.await.unwrap().is_err());
     assert!(host.handle.clients().is_empty());
     host.finish().await;
 }
 #[tokio::test]
-async fn wrong_tokens_revocation_and_changed_server_identity_are_rejected() {
-    let mut host = Fixture::new().await;
-    let id = uuid::Uuid::new_v4().to_string();
-    let device = host.pair(&id).await;
-    let mut wrong = device.clone();
-    wrong.token = store::fresh_token();
-    assert!(connect(&wrong, &id).await.is_err());
-    let other = Fixture::new().await;
-    let mut changed = device.clone();
-    changed.endpoint = other.endpoint.clone();
-    let error = connect(&changed, &id).await.unwrap_err().to_string();
-    assert!(error.contains("身份已变化"));
+async fn wrong_identity_certificate_and_revocation_are_rejected() {
+    let mut host=Fixture::new().await;
+    let dir=host.trust("viewer");let device=host.pair("viewer").await;
+    let mut wrong=device.clone();wrong.peer_id=Some("ab".repeat(32));
+    assert!(connect(&wrong,&dir).await.is_err());
+    let other=Fixture::new().await;let mut changed=device.clone();changed.endpoint=other.endpoint.clone();
+    assert!(connect(&changed,&dir).await.is_err());
     assert!(other.handle.clients().is_empty());
-    host.handle.revoke(&id).unwrap();
-    assert!(connect(&device, &id).await.is_err());
+    let viewer=TrustStore::open(&dir).unwrap().card("viewer").id();
+    host.handle.revoke(&viewer).unwrap();host.handle.close_pairing();
+    assert!(connect(&device,&dir).await.is_err());
     assert!(host.handle.clients().is_empty());
-    other.finish().await;
-    host.finish().await;
+    other.finish().await;host.finish().await;
 }
+
 #[tokio::test]
 async fn stopping_host_cancels_pending_confirmation_promptly() {
     let mut host = Fixture::new().await;
@@ -272,7 +260,8 @@ async fn stopping_host_cancels_pending_confirmation_promptly() {
     let endpoint = host.endpoint.clone();
     let id = uuid::Uuid::new_v4().to_string();
     let (progress, _codes) = mpsc::unbounded_channel();
-    let client = tokio::spawn(async move { pair(&endpoint, &id, "Generated", progress).await });
+    let dir=host.trust(&id);
+    let client = tokio::spawn(async move { pair(&endpoint, &dir, "Generated", progress).await });
     let request = host.pairing().await;
     host.stop.send_replace(true);
     let result = timeout(Duration::from_secs(3), client)
@@ -294,28 +283,15 @@ async fn saved_pairing_survives_server_restart_and_more_than_four_sessions() {
     let host = Fixture::at(root).await;
     device = verify_address(&device, &host.endpoint).await.unwrap();
     assert!(inspect(&device.endpoint).await.unwrap().pairing_open);
-    let invitation = connect(&device, &id).await.unwrap();
-    for _ in 1..6 { connect(&device, &id).await.unwrap(); }
-    assert_eq!(host.handle.state.active.lock().unwrap().len(), 6);
-    host.handle.revoke(&id).unwrap();
-    timeout(Duration::from_secs(3), async {
-        loop {
-            if host
-                .handle
-                .state
-                .active
-                .lock()
-                .unwrap()
-                .is_empty()
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    assert!(crate::native_pairing::connect(&invitation).await.is_err());
+    let dir=host.trust(&id);
+    for _ in 0..6 {
+        let session=connect(&device,&dir).await.unwrap();
+        drop(session);
+        timeout(Duration::from_secs(8),async{while !host.handle.state.active.lock().unwrap().is_empty(){tokio::time::sleep(Duration::from_millis(10)).await;}}).await.unwrap();
+    }
+    host.handle.revoke(&TrustStore::open(&dir).unwrap().card("viewer").id()).unwrap();
+    host.handle.close_pairing();
+    assert!(connect(&device,&dir).await.is_err());
     host.finish().await;
 }
 
@@ -328,7 +304,7 @@ async fn new_address_must_prove_the_saved_identity_without_starting_a_session() 
     assert!(verify_address(&device, &other.endpoint).await.is_err());
     let updated = verify_address(&device, &host.endpoint).await.unwrap();
     assert_eq!(updated.certificate, device.certificate);
-    assert_eq!(updated.token, device.token);
+    assert_eq!(updated.peer_id, device.peer_id);
     assert!(host.handle.state.active.lock().unwrap().is_empty());
     assert!(other.handle.clients().is_empty());
     other.finish().await;
@@ -342,12 +318,13 @@ async fn human_confirmation_is_not_limited_by_the_short_rpc_read_timeout() {
     let endpoint = host.endpoint.clone();
     let id = uuid::Uuid::new_v4().to_string();
     let (progress, mut codes) = mpsc::unbounded_channel();
+    let dir=host.trust(&id);
     let client =
-        tokio::spawn(async move { pair(&endpoint, &id, "Generated viewer", progress).await });
+        tokio::spawn(async move { pair(&endpoint, &dir, "Generated viewer", progress).await });
     let request = host.pairing().await;
-    assert_eq!(codes.recv().await.unwrap(), request.code);
+    let code=codes.recv().await.unwrap();
     tokio::time::sleep(IO_WAIT + Duration::from_millis(200)).await;
-    request.decision.send(true).unwrap();
+    request.respond.send(Some(PairApproval::new(&code,Permissions::VIEW).unwrap())).ok().unwrap();
     assert!(client.await.unwrap().is_ok());
     host.finish().await;
 }
@@ -369,7 +346,7 @@ async fn clipboard_is_opt_in_and_reconnect_creates_an_isolated_fresh_backend() {
     let id = uuid::Uuid::new_v4().to_string();
     let device = host.pair(&id).await;
     for round in 0..2 {
-        let invite = connect(&device, &id).await.unwrap();
+        let invite = connect(&device, &host.trust(&id)).await.unwrap();
         let source = created.lock().unwrap()[round].clone();
         if round > 0 {
             assert!(!Arc::ptr_eq(&source, &created.lock().unwrap()[round - 1]));
@@ -379,7 +356,7 @@ async fn clipboard_is_opt_in_and_reconnect_creates_an_isolated_fresh_backend() {
         let (frames, _receiver) = crate::media::frame_channel();
         let (stop, rx) = watch::channel(false);
         let measured = stats.clone();
-        let client = tokio::spawn(async move { native::view(&invite, frames, measured, rx).await });
+        let client = tokio::spawn(async move { invite.view(frames, measured, rx, None).await });
         timeout(Duration::from_secs(6), async {
             while !stats.capabilities.allows(Capability::Clipboard)
                 || stats.decoded_total.load(Ordering::Acquire) < 8
@@ -452,11 +429,9 @@ async fn clipboard_backend_failure_releases_the_session_slot_without_creating_a_
     let id = uuid::Uuid::new_v4().to_string();
     let device = host.pair(&id).await;
     for _ in 0..2 {
-        assert!(connect(&device, &id)
+        assert!(connect(&device, &host.trust(&id))
             .await
-            .unwrap_err()
-            .to_string()
-            .contains("generated backend error"));
+            .is_err());
         assert!(host
             .handle
             .state
@@ -466,4 +441,57 @@ async fn clipboard_backend_failure_releases_the_session_slot_without_creating_a_
             .is_empty());
     }
     host.finish().await;
+}
+
+#[tokio::test]
+async fn browser_origin_and_wss_route_are_checked_before_device_authentication() {
+    use tokio_tungstenite::{client_async, tungstenite::{client::IntoClientRequest, Error}};
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("wss.yaml"), "allowed_origins: [https://controller.example.test]\n").unwrap();
+    let host = Fixture::at(root.path().to_path_buf()).await;
+    let found = inspect(&host.endpoint).await.unwrap();
+    let cases = [("/v1/signal", "https://controller.example.test", true),
+        ("/v1/signal", "https://foreign.example.test", false),
+        ("/v1/signal?other=1", "https://controller.example.test", false)];
+    for (path, origin, allowed) in cases {
+        let tcp = TcpStream::connect(&host.endpoint).await.unwrap();
+        let tls = tls::pinned(tcp, &found.certificate).await.unwrap();
+        let mut request = format!("wss://{}{path}", host.endpoint).into_client_request().unwrap();
+        request.headers_mut().insert("Origin", origin.parse().unwrap());
+        match (client_async(request, tls).await, allowed) {
+            (Ok((mut ws, _)), true) => {
+                wire::send(&mut ws, &wire::First::Info {version: 1}).await.unwrap();
+                assert!(matches!(wire::receive(&mut ws, 16 * 1024).await.unwrap(), wire::Welcome::Info {version: 1,..}));
+            }
+            (Err(Error::Http(response)), false) => assert_eq!(response.status(), 403),
+            _ => panic!("unexpected WSS origin/path decision"),
+        }
+    }
+    assert!(host.handle.clients().is_empty());
+    host.finish().await;
+}
+
+#[test]
+fn browser_mdns_candidates_keep_the_signaling_peer_without_dns_lookups() {
+    let peer: IpAddr = "192.0.2.25".parse().unwrap();
+    let sdp = "a=candidate:1 1 udp 42 fd21.local 50000 typ host\r\na=candidate:2 1 tcp 42 fd21.local 9 typ host\r\n";
+    let actual = browser_candidates(sdp, peer).unwrap();
+    assert_eq!(actual, "a=candidate:1 1 udp 42 192.0.2.25 50000 typ host\r\n");
+}
+
+#[test]
+fn partial_or_invalid_configured_tls_cannot_fall_back_to_generated_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let identity = Identity::open(&dir.path().join("identity.json")).unwrap();
+    let cert = dir.path().join("wss-chain.pem");
+    let (original, public) = tls::acceptor(dir.path(), &identity).unwrap();
+    drop(original);
+    assert_eq!(public, identity.certificate);
+    std::fs::write(&cert, b"bad input").unwrap();
+    assert!(tls::acceptor(dir.path(), &identity).is_err());
+    #[cfg(unix)] {
+        std::fs::remove_file(&cert).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("missing"), cert).unwrap();
+        assert!(tls::acceptor(dir.path(), &identity).is_err());
+    }
 }

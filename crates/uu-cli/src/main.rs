@@ -191,7 +191,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Native LAN host; desktop input requires an explicit --allow-input.
+    /// Diagnostic file-invitation host. Use `lan host` for normal IP sharing.
     NativeHost {
         #[command(flatten)]
         video:NativeVideoOptions,
@@ -238,7 +238,7 @@ enum Command {
         #[arg(long)]
         client_quality: bool,
     },
-    /// Decode native video without saving pictures or opening a GUI.
+    /// Decode a diagnostic file-invitation stream without saving pictures or opening a GUI.
     NativeProbe {
         /// Explicit native codec selection; PyroWave requires the pinned runtime on both peers.
         #[arg(long,value_enum)]

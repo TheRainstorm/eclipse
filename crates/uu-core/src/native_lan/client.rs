@@ -1,0 +1,297 @@
+use super::*;
+use crate::{
+    device_auth::{AuthIo, PairingDisplay},
+    device_channel::Bootstrap,
+    device_trust::{PublicDevice, TrustStore},
+    direct_ice::{InternetIce, IpRoute},
+    media::{FrameSender, MediaStats},
+};
+use tokio_tungstenite::{client_async_with_config, WebSocketStream};
+type Client = WebSocketStream<tokio_rustls::client::TlsStream<TcpStream>>;
+pub struct Found {
+    pub info: ServerInfo,
+    pub address: SocketAddr,
+    pub certificate: Vec<u8>,
+    pub pairing_open: bool,
+    pub device: PublicDevice,
+}
+async fn open(socket: TcpStream, certificate: &[u8]) -> Result<(Client, IpRoute)> {
+    let address = socket.peer_addr()?;
+    let stream = tls::pinned(socket, certificate).await?;
+    let tcp = stream.get_ref().0;
+    let route = IpRoute {
+        local: tcp.local_addr()?.ip(),
+        peer: tcp.peer_addr()?.ip(),
+        browser: false,
+        pair_only: false,
+    };
+    let (ws, _) = client_async_with_config(
+        format!("wss://{address}{}", wire::PATH),
+        stream,
+        Some(wire::limits()),
+    )
+    .await?;
+    Ok((ws, route))
+}
+async fn inspect_pinned(endpoint: &str, pin: Option<&[u8]>) -> Result<Found> {
+    let endpoint = crate::native_discovery::endpoint(endpoint)?;
+    timeout(IO_WAIT, async {
+        let (socket, certificate) = match pin {
+            Some(cert) => (TcpStream::connect(&endpoint).await?, cert.to_vec()),
+            None => {
+                let (address, cert) = tls::observe(&endpoint).await?;
+                (TcpStream::connect(address).await?, cert)
+            }
+        };
+        let address = socket.peer_addr()?;
+        let (mut ws, _) = open(socket, &certificate).await?;
+        wire::send(&mut ws, &wire::First::Info { version: 1 }).await?;
+        let wire::Welcome::Info {
+            version: 1,
+            server,
+            device,
+            pairing_open,
+        } = wire::receive(&mut ws, 16 * 1024).await?
+        else {
+            anyhow::bail!("unexpected IP host information")
+        };
+        server.validate()?;
+        device.validate()?;
+        ensure!(
+            server.fingerprint == hex::encode(Sha256::digest(&certificate)),
+            "IP server certificate does not match its reported fingerprint"
+        );
+        Ok(Found {
+            info: server,
+            address,
+            certificate,
+            pairing_open,
+            device,
+        })
+    })
+    .await
+    .context("IP WSS inspection timed out")?
+}
+pub async fn inspect(endpoint: &str) -> Result<Found> {
+    inspect_pinned(endpoint, None).await
+}
+
+fn remembered_pin(store: &TrustStore, id: &str, write: Option<&[u8]>) -> Result<Option<Vec<u8>>> {
+    ensure!(
+        id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid pinned IP device ID"
+    );
+    let path = store.directory().join(format!("ip-cert-{id}.der"));
+    let _lock = TrustStore::lock_at(store.directory())?;
+    if path.try_exists()? {
+        let bytes = crate::device_trust::read_private(&path)?;
+        ensure!(
+            bytes.len() <= 8192 && write.is_none_or(|new| new == bytes.as_slice()),
+            "paired device IP certificate changed"
+        );
+        Ok(Some(bytes.to_vec()))
+    } else {
+        if let Some(cert) = write {
+            crate::private_file::write_atomic(&path, cert)?;
+        }
+        Ok(None)
+    }
+}
+
+pub struct MediaSession {
+    bootstrap: Bootstrap,
+    ice: InternetIce,
+    address: SocketAddr,
+}
+impl MediaSession {
+    pub fn address(&self) -> SocketAddr {
+        self.address
+    }
+    pub async fn view(
+        mut self,
+        frames: FrameSender,
+        stats: Arc<MediaStats>,
+        stop: watch::Receiver<bool>,
+        input: Option<crate::native_input::NativeInputReceiver>,
+    ) -> Result<()> {
+        stats.connection.set_service(uu_i18n::text("IP 直连"));
+        let result =
+            native::view_direct(&mut self.bootstrap, &self.ice, frames, stats, stop, input).await;
+        self.bootstrap.close().await;
+        result
+    }
+}
+pub struct DeviceConnection {
+    pub media: Option<MediaSession>,
+    pub peer: PublicDevice,
+    pub found: Found,
+}
+pub async fn connect_device(
+    endpoint: &str,
+    store: &TrustStore,
+    name: &str,
+    expected: Option<&str>,
+    old: Option<&store::Device>,
+    media: bool,
+    display: &PairingDisplay,
+) -> Result<DeviceConnection> {
+    let pin = expected
+        .map(|id| remembered_pin(store, id, None))
+        .transpose()?
+        .flatten();
+    let cert = old.map(|d| d.certificate.as_slice()).or(pin.as_deref());
+    let found = inspect_pinned(endpoint, cert).await?;
+    let device = found.device.id();
+    ensure!(
+        expected.is_none_or(|id| device == id)
+            && old.is_none_or(
+                |d| d.id == found.info.id && d.peer_id.as_ref().is_none_or(|id| id == &device)
+            ),
+        "IP host identity changed"
+    );
+    if let Some(pin) = remembered_pin(store, &device, None)? {
+        ensure!(
+            pin == found.certificate,
+            "paired device IP certificate changed"
+        );
+    }
+    let (mut ws, mut route) = timeout(IO_WAIT, async {
+        open(TcpStream::connect(found.address).await?, &found.certificate).await
+    })
+    .await??;
+    route.pair_only = !media;
+    wire::send(
+        &mut ws,
+        &wire::First::Join {
+            version: 2,
+            device: device.clone(),
+            pair_only: !media,
+        },
+    )
+    .await?;
+    let wire::Welcome::Session {
+        session,
+        stun,
+        turn,
+    } = timeout(IO_WAIT, wire::receive(&mut ws, 4096)).await??
+    else {
+        anyhow::bail!("IP host refused rendezvous")
+    };
+    ensure!(
+        uuid::Uuid::parse_str(&session).is_ok() && stun.is_empty() && turn.is_empty(),
+        "invalid IP rendezvous response"
+    );
+    let connection = wire::connection(ws, session, route, false);
+    let ice = connection.ice.clone();
+    let mut bootstrap = Bootstrap::viewer(connection).await?;
+    let result = async {
+        let authorized = crate::device_auth::client(
+            &mut bootstrap.io,
+            store,
+            name,
+            &bootstrap.binding,
+            Some(&device),
+            false,
+            display,
+        )
+        .await?;
+        remembered_pin(store, &authorized.device.id(), Some(&found.certificate))?;
+        if media {
+            bootstrap.ready(false).await?;
+        } else {
+            ensure!(
+                AuthIo::receive(&mut bootstrap.io).await? == serde_json::json!({"stage":"paired"}),
+                "missing IP pairing receipt"
+            );
+            AuthIo::send(&mut bootstrap.io, serde_json::json!({"stage":"paired-ack"})).await?;
+        }
+        Ok::<_, anyhow::Error>(authorized.device)
+    }
+    .await;
+    let peer = match result {
+        Ok(peer) => peer,
+        Err(e) => {
+            bootstrap.close().await;
+            return Err(e);
+        }
+    };
+    let session = if media {
+        Some(MediaSession {
+            bootstrap,
+            ice,
+            address: found.address,
+        })
+    } else {
+        bootstrap.close().await;
+        None
+    };
+    Ok(DeviceConnection {
+        media: session,
+        peer,
+        found,
+    })
+}
+pub async fn pair(
+    endpoint: &str,
+    trust_dir: &Path,
+    name: &str,
+    progress: mpsc::UnboundedSender<String>,
+) -> Result<store::Device> {
+    let store = TrustStore::open(trust_dir)?;
+    let display = PairingDisplay::default();
+    let run = connect_device(endpoint, &store, name, None, None, false, &display);
+    tokio::pin!(run);
+    let mut shown = None;
+    let mut tick = tokio::time::interval(Duration::from_millis(25));
+    let connected = loop {
+        tokio::select! {
+            result=&mut run=>break result?,
+            _=tick.tick()=>if let Some(code)=display.code(){if shown.as_ref()!=Some(&code){progress.send(code.clone()).map_err(|_|anyhow::anyhow!("pairing UI closed"))?;shown=Some(code);}}
+        }
+    };
+    Ok(store::Device {
+        id: connected.found.info.id,
+        name: connected.found.info.name,
+        endpoint: crate::native_discovery::endpoint(endpoint)?,
+        certificate: connected.found.certificate,
+        token: vec![],
+        peer_id: Some(connected.peer.id()),
+    })
+}
+pub async fn verify_address(device: &store::Device, endpoint: &str) -> Result<store::Device> {
+    let found = inspect_pinned(endpoint, Some(&device.certificate)).await?;
+    ensure!(
+        found.info.id == device.id
+            && device
+                .peer_id
+                .as_ref()
+                .is_none_or(|id| id == &found.device.id()),
+        "IP host identity changed"
+    );
+    let mut updated = device.clone();
+    updated.endpoint = crate::native_discovery::endpoint(endpoint)?;
+    Ok(updated)
+}
+pub async fn connect(device: &store::Device, trust_dir: &Path) -> Result<MediaSession> {
+    let store = TrustStore::open(trust_dir)?;
+    let id = device
+        .peer_id
+        .as_ref()
+        .context("this saved IP device requires a new device pairing")?;
+    ensure!(
+        store.peer(id)?.is_some_and(|p| !p.revoked),
+        "IP device is not paired"
+    );
+    connect_device(
+        &device.endpoint,
+        &store,
+        "Eclipse",
+        Some(id),
+        Some(device),
+        true,
+        &Default::default(),
+    )
+    .await?
+    .media
+    .context("IP media handshake not completed")
+}

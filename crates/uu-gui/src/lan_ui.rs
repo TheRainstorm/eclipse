@@ -26,7 +26,7 @@ enum Event {
 }
 enum Work {
     Scan(u64, Vec<SocketAddr>),
-    Pair { endpoint: String, client_id: String },
+    Pair { endpoint: String, trust_dir: PathBuf },
     Verify { device: Device, endpoint: String },
 }
 struct Job {
@@ -70,9 +70,9 @@ fn spawn(ctx: &egui::Context, events: mpsc::Sender<Event>, work: Work) -> Result
                         };
                         let _ = events.send(Event::Scan(epoch, result.map_err(|e| format!("{e:#}"))));
                     }
-                    Work::Pair { endpoint, client_id } => {
+                    Work::Pair { endpoint, trust_dir } => {
                         let (progress, mut codes) = async_mpsc::unbounded_channel();
-                        let pairing = lan::pair(&endpoint, &client_id, "Eclipse client", progress);
+                        let pairing = lan::pair(&endpoint, &trust_dir, "Eclipse client", progress);
                         tokio::pin!(pairing);
                         let result = loop {
                             tokio::select! {
@@ -457,16 +457,14 @@ impl LanUi {
                 };
             }
             _ => {
-                let Some(book) = &self.book else {
-                    return;
-                };
+                let Some(dir) = &self.dir else { return; };
                 self.pair_code = None;
                 self.client = match spawn(
                     ctx,
                     self.send.clone(),
                     Work::Pair {
                         endpoint: row.endpoint,
-                        client_id: book.client_id.clone(),
+                        trust_dir: dir.join("device-trust"),
                     },
                 ) {
                     Ok(job) => Some(job),

@@ -40,7 +40,7 @@ pub async fn probe(
     codec:Option<uu_core::native::VideoCodec>,
 ) -> Result<()> {
     let invitation = uu_core::native_pairing::Invitation::load(&path)?;
-    probe_selected(invitation, frames, seconds, report, audio_loss_every, progress_seconds, max_frame_gap_seconds,codec).await
+    probe_selected(ProbeSource::Invitation(invitation), frames, seconds, report, audio_loss_every, progress_seconds, max_frame_gap_seconds,codec).await
 }
 
 pub async fn probe_invitation(
@@ -48,10 +48,17 @@ pub async fn probe_invitation(
     frames:u64, seconds:u64, report:Option<PathBuf>, audio_loss_every:u32,
     progress_seconds:Option<u64>, max_frame_gap_seconds:Option<u64>,
 )->Result<()> {
-    probe_selected(invitation,frames,seconds,report,audio_loss_every,progress_seconds,max_frame_gap_seconds,None).await
+    probe_selected(ProbeSource::Invitation(invitation),frames,seconds,report,audio_loss_every,progress_seconds,max_frame_gap_seconds,None).await
+}
+enum ProbeSource {Invitation(uu_core::native_pairing::Invitation),Ip(uu_core::native_lan::MediaSession)}
+pub async fn probe_ip(
+    session:uu_core::native_lan::MediaSession,frames:u64,seconds:u64,report:Option<PathBuf>,audio_loss_every:u32,
+    progress_seconds:Option<u64>,max_frame_gap_seconds:Option<u64>,
+)->Result<()>{
+    probe_selected(ProbeSource::Ip(session),frames,seconds,report,audio_loss_every,progress_seconds,max_frame_gap_seconds,None).await
 }
 async fn probe_selected(
-    invitation:uu_core::native_pairing::Invitation,
+    invitation:ProbeSource,
     frames:u64,seconds:u64,report:Option<PathBuf>,audio_loss_every:u32,
     progress_seconds:Option<u64>,max_frame_gap_seconds:Option<u64>,codec:Option<uu_core::native::VideoCodec>,
 )->Result<()> {
@@ -86,7 +93,10 @@ async fn probe_selected(
     let (stop, rx) = watch::channel(false);
     let worker =
         tokio::spawn(
-            async move { uu_core::native::view(&invitation, images, worker_stats, rx).await },
+            async move {match invitation{
+                ProbeSource::Invitation(inv)=>uu_core::native::view(&inv,images,worker_stats,rx).await,
+                ProbeSource::Ip(session)=>session.view(images,worker_stats,rx,None).await,
+            }},
         );
     let started = Instant::now();
     let mut rendered = 0u64;

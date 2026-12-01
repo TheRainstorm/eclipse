@@ -66,12 +66,7 @@ enum Source {Loopback(crate::native::SharingConfig),Invitation(PathBuf),Device{d
 impl Source {
     async fn resolve(&self)->Result<Invitation>{match self{
         Self::Invitation(path)=>Invitation::load(path),
-        Self::Loopback(_)|Self::Internet{..}|Self::Profile{..}=>anyhow::bail!("profile sessions resolve their own connection"),
-        Self::Device{devices_file,id}=>{
-            let book=crate::native_lan_store::Devices::open(devices_file)?;
-            let device=book.paired(id).context(uu_i18n::text("该原生设备尚未配对，请返回设备页重新配对"))?;
-            crate::native_lan::connect(device,&book.client_id).await
-        }
+        _=>anyhow::bail!("device sessions resolve their own signaling"),
     }}
 }
 fn spawn_source(source:Source,stats:Arc<MediaStats>,requested:bool)->Result<ControllerHandle>{
@@ -159,7 +154,7 @@ impl Worker {
         let _ = self
             .events
             .send(ControllerEvent::Status(match &self.source {Source::Loopback(_)=>uu_i18n::text("正在启动本机串流测试…"),Source::Invitation(_)=>uu_i18n::text("正在验证原生邀请…"),Source::Device{..}=>uu_i18n::text("正在连接已配对的原生服务端…"),Source::Internet{..}=>uu_i18n::text("正在通过连接服务建立原生串流…"),Source::Profile{..}=>uu_i18n::text("正在验证并连接设备…")}.into()));
-        let invitation=if matches!(&self.source,Source::Loopback(_)|Source::Internet{..}|Source::Profile{..}){None}else{Some(tokio::select!{
+        let invitation=if !matches!(&self.source,Source::Invitation(_)){None}else{Some(tokio::select!{
             biased;
             _=self.close.recv()=>return Ok(()),
             result=self.source.resolve()=>result?,
@@ -170,6 +165,16 @@ impl Worker {
         let session = async {
             if let Source::Loopback(config)=&self.source {
                 crate::native_loopback::view(config.clone(),self.frames.clone(),self.stats.clone(),stop_rx,native).await
+            } else if let Source::Device{devices_file,id}=&self.source {
+                let book=crate::native_lan_store::Devices::open(devices_file)?;
+                let paired=book.paired(id).context("IP device no longer paired")?;
+                let trust=devices_file.parent().context("missing IP device store directory")?.join("device-trust");
+                let mut connecting_stop = stop_rx.clone();
+                let session = tokio::select! {
+                    result = crate::native_lan::connect(paired, &trust) => result?,
+                    _ = connecting_stop.wait_for(|value| *value) => return Ok(()),
+                };
+                session.view(self.frames.clone(),self.stats.clone(),stop_rx,Some(native)).await
             } else if let Source::Profile{launch,config}=&self.source {
                 crate::device_profile::view(launch.clone(),config.clone(),self.frames.clone(),self.stats.clone(),stop_rx,Some(native)).await
             } else if let Source::Internet{settings,config}=&self.source {
@@ -261,9 +266,11 @@ mod tests {
  #[tokio::test]async fn closing_while_broker_metadata_is_pending_does_not_wait_for_network_timeout(){
   use tokio::{net::TcpListener,io::AsyncReadExt,time::timeout};
   let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();let root=std::env::temp_dir().join(format!("eclipse-lan-viewer-{}",uuid::Uuid::new_v4()));let path=root.join("paired-devices.json");
-  let mut book=crate::native_lan_store::Devices::open(&path).unwrap();let id=uuid::Uuid::new_v4().to_string();book.remember(&path,crate::native_lan_store::Device{id:id.clone(),name:"Generated server".into(),endpoint:listener.local_addr().unwrap().to_string(),certificate:vec![1],token:vec![42;32]}).unwrap();
-  let stats=Arc::new(MediaStats::default());let handle=spawn_device(path,id,stats.clone(),false).unwrap();let (mut socket,_)=timeout(Duration::from_secs(2),listener.accept()).await.unwrap().unwrap();
-  let mut header=[0;17];socket.read_exact(&mut header).await.unwrap();assert_eq!(&header,b"ECLIPSE-LAN-INFO\n");handle.close.send(()).unwrap();
+  let peer=crate::device_trust::TrustStore::open(root.join("remote")).unwrap().card("Generated server");crate::device_trust::TrustStore::open(root.join("device-trust")).unwrap().remember(peer.clone()).unwrap();
+  let mut book=crate::native_lan_store::Devices::open(&path).unwrap();let id=uuid::Uuid::new_v4().to_string();book.remember(&path,crate::native_lan_store::Device{id:id.clone(),name:"Generated server".into(),endpoint:listener.local_addr().unwrap().to_string(),certificate:vec![1],peer_id:Some(peer.id()),token:vec![]}).unwrap();
+  let stats=Arc::new(MediaStats::default());let handle=spawn_device(path,id,stats.clone(),false).unwrap();
+  let _socket=loop{let (mut socket,_)=timeout(Duration::from_secs(2),listener.accept()).await.unwrap().unwrap();let mut byte=[0]; if socket.read_exact(&mut byte).await.is_ok(){assert_eq!(byte[0],22);break socket}};
+  handle.close.send(()).unwrap();
   timeout(Duration::from_secs(2),async{while !handle.stopped.load(Ordering::Acquire){tokio::time::sleep(Duration::from_millis(10)).await;}}).await.unwrap();assert_eq!(stats.input_messages_sent.load(Ordering::Acquire),0);std::fs::remove_dir_all(root).unwrap();
  }
 }

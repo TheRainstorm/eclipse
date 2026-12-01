@@ -14,6 +14,7 @@ use webrtc::{
 /// Relay credentials stay in memory and require an authorized provider policy.
 #[derive(Clone, Default)]
 pub struct InternetIce {
+    pub(crate) ip_route: Option<IpRoute>,
     urls: Vec<String>,
     turn: Vec<RTCIceServer>,
     development_relay: bool,
@@ -21,6 +22,14 @@ pub struct InternetIce {
     path: PathPolicy,
 }
 
+/// Only the IP listener/connector may construct this from its real TLS socket.
+#[derive(Clone,Copy,Debug)]
+pub(crate) struct IpRoute {
+    pub local:std::net::IpAddr,
+    pub peer:std::net::IpAddr,
+    pub browser:bool,
+    pub pair_only:bool,
+}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PathPolicy {
@@ -76,6 +85,9 @@ impl InternetIce {
         let mut entries: Vec<_> = stun.into_iter().map(|url| RTCIceServer { urls: vec![url], ..Default::default() }).collect();
         entries.extend(turn);
         Self::from_servers(entries, true, false)
+    }
+    pub(crate) fn for_ip(route:IpRoute)->Self {
+        Self{ip_route:Some(route),path:PathPolicy::DirectOnly,..Self::default()}
     }
     pub fn new(urls: Vec<String>) -> Result<Self> {
         ensure!(urls.len() <= 16, "too many STUN services");

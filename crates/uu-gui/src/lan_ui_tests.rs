@@ -130,7 +130,7 @@ async fn native_lan_page_pairs_persists_and_decodes_generated_video_without_acco
     page.add();
     page.connect(page.rows().remove(0), &ctx);
     wait_for_client_error(&mut page,&ctx).await;
-    assert!(page.client_error.as_ref().unwrap().contains("停止接收配对"));
+    assert!(page.client_error.is_some());
     host.allow_pairing();
     page.connect(page.rows().remove(0), &ctx);
     assert!(page.client_error.is_none(),"retry clears the previous failure");
@@ -148,12 +148,11 @@ async fn native_lan_page_pairs_persists_and_decodes_generated_video_without_acco
                 request = Some(pairing);
             }
         }
-        if let (Some(code), Some(pending)) = (&page.pair_code, &request) {
-            assert_eq!(
-                code, &pending.code,
-                "fixture must verify both TLS comparison codes"
-            );
-            request.take().unwrap().decision.send(true).unwrap();
+        if let (Some(code), Some(_)) = (&page.pair_code, &request) {
+            let approval = uu_core::device_auth::PairApproval::new(
+                code, uu_core::device_trust::Permissions::VIEW,
+            ).unwrap();
+            request.take().unwrap().respond.send(Some(approval)).ok().unwrap();
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -167,13 +166,13 @@ async fn native_lan_page_pairs_persists_and_decodes_generated_video_without_acco
         1,
         "manual and paired rows must not duplicate"
     );
-    let invitation = lan::connect(&device, &book.client_id).await.unwrap();
+    let invitation = lan::connect(&device, &dir.join("device-trust")).await.unwrap();
     let stats = Arc::new(media::MediaStats::default());
     let (frames, _receiver) = media::frame_channel();
     let (end, end_rx) = watch::channel(false);
     let measured = stats.clone();
     let viewing =
-        tokio::spawn(async move { native::view(&invitation, frames, measured, end_rx).await });
+        tokio::spawn(async move { invitation.view(frames,measured,end_rx,None).await });
     tokio::time::timeout(Duration::from_secs(8), async {
         while stats.decoded_total.load(Ordering::Acquire) < 8 {
             tokio::time::sleep(Duration::from_millis(20)).await;

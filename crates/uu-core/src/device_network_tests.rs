@@ -8,7 +8,7 @@ use crate::{
 };
 use std::{
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::Ordering,
         Arc,
     },
     time::Duration,
@@ -52,14 +52,14 @@ async fn dual_stack_host_authenticates_and_streams_both_families_on_one_service_
         let endpoint = crate::native_discovery::endpoint(&address.to_string()).unwrap();
         let connection = lan::connect_device(&endpoint, &client, "Generated viewer", Some(&expected),
             None, true, &PairingDisplay::default()).await.unwrap();
-        let invitation = connection.invitation.unwrap();
+        let invitation = connection.media.unwrap();
         assert_eq!(invitation.address().ip(), address.ip(), "media must retain the signaling family");
         let stats = Arc::new(crate::media::MediaStats::default());
         let _ = stats.decoder_preference.set(crate::media::DecoderKind::Software);
         let (frames, mut received) = crate::media::frame_channel();
         let (viewer_stop, viewer_rx) = watch::channel(false);
         let observed = stats.clone();
-        let viewing = tokio::spawn(async move { native::view(&invitation, frames, observed, viewer_rx).await });
+        let viewing = tokio::spawn(async move { invitation.view(frames,observed,viewer_rx,None).await });
         tokio::time::timeout(Duration::from_secs(10), async {
             while stats.decoded_total.load(Ordering::Acquire) < 12 {
                 while received.try_recv().is_ok() {}
@@ -119,11 +119,11 @@ async fn password_public_key_and_temporary_code_authenticate_real_tls_and_genera
             }
         };
         let (connected,_)=tokio::join!(lan::connect_device(&endpoint,&client,"Generated viewer",Some(&expected),None,true,&display),choose);
-        let invitation=connected.unwrap().invitation.unwrap();
+        let invitation=connected.unwrap().media.unwrap();
         let stats=Arc::new(crate::media::MediaStats::default());
         let _=stats.decoder_preference.set(crate::media::DecoderKind::Software);
         let (frames,mut received)=crate::media::frame_channel();let (viewer_stop,viewer_rx)=watch::channel(false);
-        let observed=stats.clone();let viewing=tokio::spawn(async move{native::view(&invitation,frames,observed,viewer_rx).await});
+        let observed=stats.clone();let viewing=tokio::spawn(async move{invitation.view(frames,observed,viewer_rx,None).await});
         tokio::time::timeout(Duration::from_secs(10),async {
             while stats.decoded_total.load(Ordering::Acquire)<12 {
                 while received.try_recv().is_ok(){}
@@ -450,10 +450,10 @@ async fn unified_device_tls_concurrent_streams_survive_revoking_another_viewer()
             approve
         );
         let connected = connected.unwrap();
-        assert!(connected.invitation.is_none());
+        assert!(connected.media.is_none());
         assert!(display.code().is_none());
         assert_eq!(
-            connected.peer.unwrap().id(),
+            connected.peer.id(),
             access.store.card("Generated host").id()
         );
     }
@@ -466,13 +466,13 @@ async fn unified_device_tls_concurrent_streams_survive_revoking_another_viewer()
         .await
         .unwrap();
     assert!(display.code().is_none());
-    let invite = connected.invitation.unwrap();
+    let invite = connected.media.unwrap();
     let stats = Arc::new(crate::media::MediaStats::default());
     let (frames, mut receiver) = crate::media::frame_channel();
     let (viewer_stop, viewer_rx) = watch::channel(false);
     let observed = stats.clone();
     let viewing =
-        tokio::spawn(async move { native::view(&invite, frames, observed, viewer_rx).await });
+        tokio::spawn(async move { invite.view(frames,observed,viewer_rx,None).await });
     tokio::time::timeout(Duration::from_secs(12), async {
         while stats.decoded_total.load(Ordering::Relaxed) < 12 {
             while receiver.try_recv().is_ok() {}
@@ -483,11 +483,11 @@ async fn unified_device_tls_concurrent_streams_survive_revoking_another_viewer()
     .await
     .unwrap();
     let c_connected=lan::connect_device(&endpoint,&c,"C",Some(&expected),None,true,&PairingDisplay::default()).await.unwrap();
-    let c_invite=c_connected.invitation.unwrap();
+    let c_invite=c_connected.media.unwrap();
     let c_stats=Arc::new(crate::media::MediaStats::default());
     let (c_frames,mut c_received)=crate::media::frame_channel();
     let (c_stop,c_rx)=watch::channel(false);let c_observed=c_stats.clone();
-    let c_viewing=tokio::spawn(async move{native::view(&c_invite,c_frames,c_observed,c_rx).await});
+    let c_viewing=tokio::spawn(async move{c_invite.view(c_frames,c_observed,c_rx,None).await});
     tokio::time::timeout(Duration::from_secs(12),async {
         while c_stats.decoded_total.load(Ordering::Acquire)<12 {
             while c_received.try_recv().is_ok(){}while receiver.try_recv().is_ok(){}
@@ -530,65 +530,28 @@ async fn unified_device_tls_concurrent_streams_survive_revoking_another_viewer()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn unified_device_legacy_pinned_pairing_migrates_without_another_code_and_cannot_restore_revoked_access(
-) {
-    let root = std::env::temp_dir().join(format!("eclipse-migration-{}", uuid::Uuid::new_v4()));
+async fn saved_certificate_and_legacy_bearer_do_not_grant_device_authority() {
+    let root = std::env::temp_dir().join(format!("eclipse-old-grant-{}", uuid::Uuid::new_v4()));
     let (access, mut requests) = access(&root);
     let (stop, rx) = watch::channel(false);
-    let (events, mut incoming) = mpsc::unbounded_channel();
+    let (events, _) = mpsc::unbounded_channel();
     let (server, handle) = lan::Server::bind_with_access(config(&root), rx, events, access.clone())
-        .await
-        .unwrap();
-    handle.allow_pairing();
+        .await.unwrap();
+    handle.close_pairing();
     let endpoint = server.address().unwrap().to_string();
     let serving = tokio::spawn(server.run());
-    let approved = Arc::new(AtomicBool::new(false));
-    let permit = approved.clone();
-    let user = tokio::spawn(async move {
-        while let Some(event) = incoming.recv().await {
-            if let lan::Event::Pairing(request) = event {
-                permit.store(true, Ordering::Release);
-                request.decision.send(true).ok();
-                break;
-            }
-        }
-    });
-    let id = uuid::Uuid::new_v4().to_string();
-    let (progress, _codes) = mpsc::unbounded_channel();
-    let old = lan::pair(&endpoint, &id, "Legacy client", progress)
-        .await
-        .unwrap();
-    user.await.unwrap();
-    assert!(approved.load(Ordering::Acquire));
+    let found = lan::inspect(&endpoint).await.unwrap();
+    let old = crate::native_lan_store::Device {
+        id: found.info.id, name: found.info.name, endpoint: endpoint.clone(),
+        certificate: found.certificate, peer_id: None, token: vec![0x4b; 32],
+    };
     let client = TrustStore::open(root.join("client-identity")).unwrap();
     let display = PairingDisplay::default();
-    let connected = lan::connect_device(
-        &endpoint,
-        &client,
-        "Upgraded client",
-        None,
-        Some((&old, &id)),
-        false,
-        &display,
-    )
-    .await
-    .unwrap();
-    assert!(connected.peer.is_some());
-    assert!(display.code().is_none());
     let peer = client.card("Upgraded client").id();
-    access.revoke(&peer).unwrap();
-    assert!(lan::connect(&old, &id).await.is_err());
-    assert!(lan::connect_device(
-        &endpoint,
-        &client,
-        "Upgraded client",
-        None,
-        Some((&old, &id)),
-        false,
-        &display
-    )
-    .await
-    .is_err());
+    assert!(lan::connect(&old, client.directory()).await.is_err());
+    assert!(lan::connect_device(&endpoint, &client, "Upgraded client", None,
+        Some(&old), false, &display).await.is_err());
+    assert!(access.store.peer(&peer).unwrap().is_none());
     access.pairing.open();
     let expected = access.store.card("Generated host").id();
     let approval = async {
@@ -612,10 +575,7 @@ async fn unified_device_legacy_pinned_pairing_migrates_without_another_code_and_
         ),
         approval
     );
-    assert!(
-        connected.unwrap().peer.is_some(),
-        "a revoked migrated client can be explicitly paired again without replaying its old token"
-    );
+    assert_eq!(connected.unwrap().peer.id(), expected);
     assert_eq!(
         access.store.peer(&peer).unwrap().unwrap().inbound,
         Some(Permissions::VIEW)

@@ -47,7 +47,6 @@ pub async fn view(
         } => {
             let legacy = legacy_device
                 .as_ref()
-                .filter(|_| expected.is_none())
                 .map(|id| {
                     let book = crate::native_lan_store::Devices::open(
                         &config.at("native-lan/paired-devices.json"),
@@ -56,23 +55,17 @@ pub async fn view(
                         .paired(id)
                         .context(uu_i18n::text("原有 IP 配对已经移除，请重新配对"))?
                         .clone();
-                    Ok::<_, anyhow::Error>((device, book.client_id))
+                    Ok::<_, anyhow::Error>(device)
                 })
                 .transpose()?;
             let connection = tokio::select! {
                 result=crate::native_lan::connect_device(address,&store,&name,expected.as_deref(),
-                    legacy.as_ref().map(|(d,id)|(d,id.as_str())),true,&stats.pairing)=>result?,
+                    legacy.as_ref(),true,&stats.pairing)=>result?,
                 _=cancelled(&mut stop)=>return Ok(()),
             };
-            if let Some(peer) = connection.peer {
-                profiles.bind(&launch.profile, &peer.id())?;
-            }
-            let invitation = connection.invitation.context(uu_i18n::text("被控端未签发串流许可"))?;
-            return if let Some(input) = input {
-                crate::native::view_with_input(&invitation, frames, stats, stop, input).await
-            } else {
-                crate::native::view(&invitation, frames, stats, stop).await
-            };
+            profiles.bind(&launch.profile,&connection.peer.id())?;
+            let media=connection.media.context("missing authenticated IP WSS media session")?;
+            return media.view(frames,stats,stop,input).await;
         }
         Destination::Plugin { plugin,device } => Settings {
             provider: Provider::Plugin(plugin.clone()),

@@ -2181,20 +2181,7 @@ impl Workspace {
                     });
                 });
             }
-            for legacy in self
-                .host
-                .legacy_clients()
-                .into_iter()
-                .filter(|p| !peers.iter().any(|peer| peer.legacy_ids.contains(&p.id)))
-            {
-                ui.horizontal(|ui| {
-                    ui.label(&legacy.name);
-                    muted(ui,uu_i18n::text("旧版 IP 配对"));
-                    if ui.add(crate::theme::secondary_button(uu_i18n::text("撤销授权")).small()).clicked() {
-                        self.host.revoke_legacy(&legacy.id);
-                    }
-                });
-            }
+
         });
     }
     pub fn dialogs(&mut self, ctx: &egui::Context, info: &Info) -> Vec<Action> {

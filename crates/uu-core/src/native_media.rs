@@ -79,6 +79,10 @@ pub(crate) fn offered_audio(description:&RTCSessionDescription)->Result<Option<b
         let codec=|pt:&str,name:&str|media.media_name.formats.iter().any(|f|f==pt)
             &&media.attributes.iter().any(|a|a.key=="rtpmap"&&a.value.as_ref().is_some_and(|v|v.eq_ignore_ascii_case(&format!("{pt} {name}/48000/2"))));
         if codec("111","opus") {return Ok(Some(codec("112","red")));}
+        // A browser may assign a different dynamic payload type. The bound
+        // RTP track rewrites the outgoing payload type for its negotiated
+        // codec. RED's embedded payload mapping must still be exact.
+        if media.media_name.formats.iter().any(|pt|codec(pt,"opus")) {return Ok(Some(false));}
     }
     Ok(None)
 }
@@ -255,6 +259,7 @@ pub(crate) async fn receive_codecs(stats:&MediaStats)->Vec<VideoCodec>{
 }
 
 pub(crate) struct NativePeer {
+    ip_route: Option<crate::direct_ice::IpRoute>,
     /// Frozen for this offer, independently of later output changes or media epochs.
     pub hdr_codecs: Vec<VideoCodec>,
     pub diagnostics: Arc<crate::native_diagnostics::Diagnostics>,
@@ -403,6 +408,11 @@ impl NativePeer {
     /// Internet mode enumerates interfaces and obtains mapped addresses using
     /// STUN. Unlike LAN mode it does not pin media to a signaling server's IP.
     pub async fn new_direct(ice: &crate::direct_ice::InternetIce, stats: Option<Arc<MediaStats>>, sender: bool) -> Result<Self> {
+        if let Some(route)=ice.ip_route {
+            let mut peer=Self::new(route.local,stats,sender).await?;
+            peer.ip_route=Some(route);
+            return Ok(peer);
+        }
         crate::install_crypto_provider();
         let mut settings = SettingEngine::default();
         crate::srtp_policy::configure(&mut settings);
@@ -516,6 +526,7 @@ impl NativePeer {
             Box::pin(async {})
         }));
         Ok(Self {
+            ip_route:None,
             hdr_codecs,
             _diagnostic_monitor:diagnostics.monitor(&pc),
             diagnostics,
@@ -712,6 +723,12 @@ impl NativePeer {
         Ok(())
     }
     pub async fn remote_direct(&self, mut description: RTCSessionDescription) -> Result<()> {
+        if let Some(route)=self.ip_route {
+            if route.browser {
+                description.sdp=crate::native_lan::browser_candidates(&description.sdp,route.peer)?;
+            }
+            return self.remote(description,route.peer).await;
+        }
         match self.path_policy {
             PathPolicy::PublicIpv4Direct => {
                 description.sdp = crate::direct_ice::accept_public_ipv4(&description.sdp)?;

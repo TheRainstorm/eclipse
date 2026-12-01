@@ -283,11 +283,6 @@ struct Pending {
     manage:Option<bool>,
     temporary:bool,
 }
-struct LegacyPending {
-    request: lan::PairingRequest,
-    entered: String,
-}
-
 pub(super) struct SessionView {
     pub id:String,
     pub name:String,
@@ -310,7 +305,6 @@ pub(super) struct HostUi {
     pub access: Option<Arc<Access>>,
     endpoints: Vec<Endpoint>,
     pending: Vec<Pending>,
-    legacy_pending: Vec<LegacyPending>,
     pub notice: String,
     notice_changed_at: Option<std::time::Instant>,
     last_notice: String,
@@ -480,22 +474,8 @@ impl HostUi {
             handle.stop_session();
         }
     }
-    pub fn legacy_clients(&self) -> Vec<uu_core::native_lan_store::AuthorizedClient> {
-        self.handle
-            .as_ref()
-            .map(|h| h.clients())
-            .unwrap_or_default()
-    }
     pub fn server_id(&self) -> Option<&str> {
         self.handle.as_ref().map(|h| h.server_id())
-    }
-    pub fn revoke_legacy(&mut self, id: &str) {
-        if let Some(handle) = &self.handle {
-            self.notice = match handle.revoke(id) {
-                Ok(()) => uu_i18n::text("已撤销设备授权").into(),
-                Err(e) => uu_i18n::format!("无法撤销：{e}"),
-            };
-        }
     }
     pub fn start(
         &mut self,
@@ -607,18 +587,8 @@ impl HostUi {
                         }
                     }
                     Event::Legacy(event) => match event {
-                        lan::Event::Pairing(request) => {
-                            self.legacy_pending.push(LegacyPending {
-                                request,
-                                entered: String::new(),
-                            });
-                            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
-                                egui::UserAttentionType::Informational,
-                            ));
-                        }
-                        lan::Event::PairingEnded(id) => {
-                            self.legacy_pending.retain(|p| p.request.id != id)
-                        }
+                        // The unified host delivers pairing via its Access receiver.
+                        lan::Event::Pairing(_) | lan::Event::PairingEnded(_) => {},
                         lan::Event::Warning(message) => self.notice = message,
                         _ => {}
                     },
@@ -674,7 +644,6 @@ impl HostUi {
             self.events = None;
             self.requests = None;
             self.pending.clear();
-            self.legacy_pending.clear();
             self.stopping = false;
             self.active_sharing=None;
             self.active_services.clear();
@@ -760,43 +729,6 @@ impl HostUi {
                 let _ = respond.send(None);
             }
         }
-        let mut decision = None;
-        if let Some(pending) = self.legacy_pending.first_mut() {
-            egui::Window::new(uu_i18n::text("确认旧版 IP 设备配对"))
-                .id("legacy-device-pair".into())
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
-                    ui.label(uu_i18n::format!("{} 请求配对", pending.request.client_name));
-                    ui.label(uu_i18n::text("输入控制端显示的八位核对码："));
-                    ui.text_edit_singleline(&mut pending.entered);
-                    let entered: String = pending
-                        .entered
-                        .chars()
-                        .filter(char::is_ascii_digit)
-                        .collect();
-                    let expected: String = pending
-                        .request
-                        .code
-                        .chars()
-                        .filter(char::is_ascii_digit)
-                        .collect();
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(entered == expected, crate::theme::secondary_button(uu_i18n::text("允许配对")))
-                            .clicked()
-                        {
-                            decision = Some(true);
-                        }
-                        if ui.add(crate::theme::secondary_button(uu_i18n::text("拒绝"))).clicked() {
-                            decision = Some(false);
-                        }
-                    });
-                });
-        }
-        if let Some(decision) = decision {
-            let pending = self.legacy_pending.remove(0);
-            let _ = pending.request.decision.send(decision);
-        }
+
     }
 }

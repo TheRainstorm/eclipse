@@ -1,4 +1,4 @@
-//! Native, user-shared invitations. No vendor account or shared production secret.
+//! Explicit diagnostic file invitations and local loopback. Network device routes use the WSS device bootstrap.
 //! A short-lived 256-bit capability travels only inside a pinned TLS 1.3 channel.
 use anyhow::{bail, ensure, Context, Result};
 use rand::{rngs::OsRng, RngCore};
@@ -8,10 +8,10 @@ use sha2::{Digest, Sha256};
 use std::{
     fmt, fs,
     io::{Read, Write},
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     path::Path,
     sync::Arc,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use subtle::ConstantTimeEq;
 use tokio::{
@@ -47,7 +47,6 @@ const PROTOCOL: u32 = 1;
 const TLS_NAME: &str = "eclipse.local";
 const TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_INVITE: u64 = 16 * 1024;
-pub(crate) const BROKER_INVITATION_LIFETIME: Duration = Duration::from_secs(30);
 
 fn now() -> Result<u64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
@@ -62,12 +61,7 @@ pub struct Invitation {
     certificate: Vec<u8>,
     token: Vec<u8>,
     expires_at: u64,
-    // Only an authenticated, on-demand broker response can establish this
-    // local deadline. It cannot be supplied in an invitation file or on wire.
-    #[serde(skip)]
-    broker_deadline: Option<Instant>,
-    #[serde(skip)]
-    observed_client_ip: Option<IpAddr>,
+
 }
 impl Drop for Invitation {
     fn drop(&mut self) {
@@ -107,47 +101,8 @@ impl Invitation {
     }
     fn validate(&self) -> Result<()> {
         self.validate_format()?;
-        let live = match self.broker_deadline {
-            Some(deadline) => Instant::now() < deadline,
-            None => self.expires_at > now()?,
-        };
-        ensure!(live, "native invitation expired; request a new one from the host (file invitations also require synchronized clocks)");
+        ensure!(self.expires_at > now()?, "native diagnostic invitation expired");
         Ok(())
-    }
-    /// Broker media capabilities are issued after the authenticated request.
-    /// Start the client timer BEFORE sending that request, so transit time does
-    /// not extend their lifetime. The host independently enforces its expiry.
-    pub(crate) fn from_authenticated_broker(
-        mut self,
-        requested_at: Instant,
-        broker_ip: IpAddr,
-        observed_client_ip: Option<IpAddr>,
-    ) -> Result<Self> {
-        self.validate_format()?;
-        ensure!(
-            !broker_ip.is_unspecified() && !broker_ip.is_multicast()
-                && broker_ip.is_ipv4() == self.address.is_ipv4(),
-            "invalid authenticated broker address"
-        );
-        // The broker's local interface is private behind a port forward.
-        // Keep its allocated port and pinned certificate, but connect through
-        // the same authenticated peer as the original IP connection.
-        self.address.set_ip(broker_ip);
-        if let Some(ip) = observed_client_ip {
-            ensure!(
-                !ip.is_unspecified()
-                    && !ip.is_multicast()
-                    && ip.is_ipv4() == self.address.is_ipv4(),
-                "invalid observed client address"
-            );
-        }
-        self.broker_deadline = Some(requested_at + BROKER_INVITATION_LIFETIME);
-        self.observed_client_ip = observed_client_ip;
-        self.validate()?;
-        Ok(self)
-    }
-    pub(crate) fn observed_client_ip(&self) -> Option<IpAddr> {
-        self.observed_client_ip
     }
     pub fn load(path: &Path) -> Result<Self> {
         let file = fs::File::open(path).context("cannot open native invitation file")?;
@@ -235,8 +190,6 @@ impl HostCredentials {
             expires_at: now()?
                 .checked_add(lifetime.as_secs())
                 .context("invitation lifetime overflow")?,
-            broker_deadline: None,
-            observed_client_ip: None,
         };
         invitation.validate()?;
         Ok(Self {
@@ -345,35 +298,6 @@ mod tests {
         (listener, credentials)
     }
     #[tokio::test]
-    async fn forwarded_broker_keeps_the_reachable_route_and_pinned_tls_identity() {
-        let (listener, credentials) = host().await;
-        let private = listener.local_addr().unwrap();
-        let public_ip = "127.0.0.2".parse().unwrap();
-        let forward = TcpListener::bind(SocketAddr::new(public_ip, private.port())).await.unwrap();
-        let original = credentials.invitation().clone();
-        let invitation = original.clone().from_authenticated_broker(Instant::now(), public_ip, None).unwrap();
-        assert_eq!(invitation.address(), forward.local_addr().unwrap());
-        assert_eq!(invitation.certificate, original.certificate);
-        assert_eq!(invitation.token, original.token);
-        assert_eq!(original.address(), private);
-        let forwarding = tokio::spawn(async move {
-            let (mut client, _) = forward.accept().await.unwrap();
-            let mut server = TcpStream::connect(private).await.unwrap();
-            tokio::io::copy_bidirectional(&mut client, &mut server).await.unwrap();
-        });
-        let host = tokio::spawn(async move {
-            let (socket, _) = listener.accept().await.unwrap();
-            let mut stream = credentials.accept(socket).await.unwrap();
-            stream.write_all(b"forwarded").await.unwrap();
-            stream.shutdown().await.unwrap();
-        });
-        let mut stream = connect(&invitation).await.unwrap();
-        let mut received = [0;9]; stream.read_exact(&mut received).await.unwrap();
-        assert_eq!(&received, b"forwarded");
-        drop(stream); host.await.unwrap();
-        timeout(Duration::from_secs(2), forwarding).await.unwrap().unwrap();
-    }
-    #[tokio::test]
     async fn actual_tls13_pairing_allows_only_the_invited_host_and_capability() {
         let (listener, credentials) = host().await;
         let invitation = credentials.invitation().clone();
@@ -423,11 +347,7 @@ mod tests {
     #[tokio::test]
     async fn expired_server_invitation_is_rejected_even_if_client_changes_its_clock_hint() {
         let (listener, mut credentials) = host().await;
-        let invitation = credentials
-            .invitation()
-            .clone()
-            .from_authenticated_broker(Instant::now(), "127.0.0.1".parse().unwrap(), None)
-            .unwrap();
+        let invitation = credentials.invitation().clone();
         credentials.invitation.expires_at = now().unwrap() - 1;
         let task = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
@@ -435,44 +355,6 @@ mod tests {
         });
         assert!(connect(&invitation).await.is_err());
         task.await.unwrap();
-    }
-    #[test]
-    fn fresh_broker_deadline_is_local_bounded_and_cannot_be_injected_from_a_file() {
-        let credentials =
-            HostCredentials::new("127.0.0.1:12345".parse().unwrap(), Duration::from_secs(60))
-                .unwrap();
-        let mut invitation = credentials.invitation().clone();
-        // The absolute timestamp appears expired on a viewer whose clock is
-        // ahead, while the fresh TLS broker response starts a local timer.
-        invitation.expires_at = 1;
-        assert!(invitation.validate().is_err());
-        let fresh = invitation
-            .clone()
-            .from_authenticated_broker(Instant::now(), "127.0.0.1".parse().unwrap(), None)
-            .unwrap();
-        assert!(fresh.validate().is_ok());
-        let observed = invitation
-            .clone()
-            .from_authenticated_broker(Instant::now(), "127.0.0.1".parse().unwrap(), Some("127.0.0.2".parse().unwrap()))
-            .unwrap();
-        assert_eq!(
-            observed.observed_client_ip(),
-            Some("127.0.0.2".parse().unwrap())
-        );
-        let mut observed_wire = serde_json::to_value(&observed).unwrap();
-        assert!(observed_wire.get("observed_client_ip").is_none());
-        observed_wire["observed_client_ip"] = serde_json::json!("127.0.0.2");
-        assert!(serde_json::from_value::<Invitation>(observed_wire).is_err());
-        let mut wire = serde_json::to_value(&fresh).unwrap();
-        assert!(wire.get("broker_deadline").is_none());
-        let loaded: Invitation = serde_json::from_value(wire.clone()).unwrap();
-        assert!(loaded.broker_deadline.is_none());
-        assert!(loaded.validate().is_err());
-        wire["broker_deadline"] = serde_json::json!("2099-01-01");
-        assert!(serde_json::from_value::<Invitation>(wire).is_err());
-        assert!(invitation
-            .from_authenticated_broker(Instant::now() - Duration::from_secs(31), "127.0.0.1".parse().unwrap(), None)
-            .is_err());
     }
     #[tokio::test]
     async fn unauthenticated_idle_socket_is_closed_after_the_pairing_deadline() {
