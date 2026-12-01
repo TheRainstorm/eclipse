@@ -1629,7 +1629,7 @@ mod tests {
         let client = tokio::spawn(async move { view(&invite, frames, view_stats, rx).await });
         let mut first = None;
         let mut latest = None;
-        timeout(Duration::from_secs(12), async {
+        let frame_trace = timeout(Duration::from_secs(12), async {
             loop {
                 while let Ok(frame) = images.try_recv() {
                     assert_eq!((frame.1, frame.2), (320, 180));
@@ -1641,9 +1641,15 @@ mod tests {
                 if stats.decoded_total.load(Ordering::Relaxed) >= 30
                     && stats.control_open.load(Ordering::Acquire) == 1
                     && stats.native_timing.snapshot().host.is_some_and(|host|host.video.is_some())
-                    && stats.native_frame_trace.lock().unwrap().as_ref().is_some_and(|report|report.stages.contains_key("ready_to_dequeue"))
                 {
-                    break;
+                    // A snapshot may include dequeued frames before any of its sampled
+                    // rows have finished sending. Keep a single qualifying snapshot.
+                    let trace=stats.native_frame_trace.lock().unwrap();
+                    if let Some(report)=trace.as_ref().filter(|report|
+                        report.stages.contains_key("ready_to_dequeue")
+                            && report.frames.iter().any(|frame|frame.rtp_timestamp.is_some())) {
+                        return Ok::<_, anyhow::Error>(report.clone());
+                    }
                 }
                 ensure!(
                     !client.is_finished(),
@@ -1651,19 +1657,13 @@ mod tests {
                 );
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            Ok::<_, anyhow::Error>(())
         })
         .await
         .unwrap()
         .unwrap();
         assert!(stats.rtt_updated_ms.load(Ordering::Relaxed)>0,"native RTT must stay visible in the HUD");
-        {
-            let report=stats.native_frame_trace.lock().unwrap();let report=report.as_ref().unwrap();
-            assert!(report.valid());
-            assert!(report.counts.new_source>0);
-            assert!(report.stages.contains_key("ready_to_dequeue"));
-            assert!(report.frames.iter().any(|frame|frame.rtp_timestamp.is_some()));
-        }
+        assert!(frame_trace.valid());
+        assert!(frame_trace.counts.new_source>0);
         assert_eq!(*stats.native_progress.subscribe().borrow(), Some(crate::native_controller::Stage::Streaming));
         assert_ne!(
             first.unwrap(),
