@@ -63,9 +63,18 @@ impl Capture {
             );
             Ok(context.get_state() == ContextState::Ready)
         })?;
-        let route = mute_host
-            .then(|| super::pulse_route::Guard::acquire(stop))
-            .transpose()?;
+        let route = if mute_host {
+            match super::pulse_route::Guard::acquire(stop) {
+                Ok(route) => Some(route),
+                Err(error) => {
+                    ensure!(!stop.load(Ordering::Acquire), "system audio stopped");
+                    tracing::warn!(%error, "cannot isolate host speakers; retaining audible system-output capture");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let revision = super::pulse_route::watch(&context)?;
         let selected_revision = super::pulse_route::settled_revision(&revision);
         let sink = Rc::new(RefCell::new(None));

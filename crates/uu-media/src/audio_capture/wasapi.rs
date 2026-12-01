@@ -1,4 +1,5 @@
-//! CPAL's output-device input stream is documented WASAPI loopback.
+//! Prefer separated Windows system-render process loopback; ordinary CPAL
+//! endpoint loopback is fallback only and is never muted.
 use super::StereoRate;
 use anyhow::{ensure, Context, Result};
 use cpal::{
@@ -11,12 +12,12 @@ use std::sync::{
     Arc,
 };
 
-pub(super) struct Capture {
+struct EndpointCapture {
     _stream: cpal::Stream,
     receiver: Receiver<(std::time::Instant, Vec<f32>)>,
     failed: Arc<AtomicBool>,
     rate: StereoRate,
-    _mute: Option<super::wasapi_mute::Guard>,
+    _lease: super::wasapi_process::CaptureLease,
 }
 fn build<T>(
     device: &cpal::Device,
@@ -52,13 +53,8 @@ where
         None,
     )?)
 }
-impl Capture {
-    pub fn new(mute_host: bool) -> Result<Self> {
-        let endpoint = if mute_host {
-            Some(super::wasapi_mute::Output::new()?)
-        } else {
-            None
-        };
+impl EndpointCapture {
+    fn new(lease: super::wasapi_process::CaptureLease) -> Result<Self> {
         let device = cpal::default_host()
             .default_output_device()
             .context("no default system-output device")?;
@@ -90,15 +86,12 @@ impl Capture {
             _ => anyhow::bail!("unsupported system-output sample format"),
         };
         stream.play()?;
-        let mute = endpoint
-            .map(super::wasapi_mute::Output::lease)
-            .transpose()?;
         Ok(Self {
             _stream: stream,
             receiver,
             failed,
             rate,
-            _mute: mute,
+            _lease: lease,
         })
     }
     pub fn poll(&mut self) -> Result<Vec<Vec<f32>>> {
@@ -121,5 +114,61 @@ impl Capture {
             }
         }
         Ok(blocks)
+    }
+}
+
+enum Backend {
+    Separated {
+        capture: super::wasapi_process::Capture,
+        lease: super::wasapi_process::CaptureLease,
+    },
+    Endpoint(EndpointCapture),
+}
+pub(super) struct Capture {
+    // Release an explicit persistent mute before releasing this capture.
+    _mute: Option<super::SpeakerMute>,
+    backend: Backend,
+}
+impl Capture {
+    pub fn new(mute_host: bool) -> Result<Self> {
+        let backend = match super::wasapi_process::Capture::system() {
+            Ok(capture) => Backend::Separated {
+                capture,
+                lease: super::wasapi_process::CaptureLease::separated(),
+            },
+            Err(error) => {
+                tracing::warn!(%error,"separated render capture unavailable; using unmuted endpoint loopback");
+                Backend::Endpoint(EndpointCapture::new(
+                    super::wasapi_process::CaptureLease::endpoint()?,
+                )?)
+            }
+        };
+        let _mute = if mute_host {
+            match super::SpeakerMute::acquire() {
+                Ok(guard) => Some(guard),
+                Err(error) => {
+                    tracing::warn!(%error,"cannot silence host without losing stream audio");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        Ok(Self { _mute, backend })
+    }
+    pub fn backend(&self) -> &'static str {
+        match &self.backend {
+            Backend::Separated { .. } => "WASAPI independent system render loopback",
+            Backend::Endpoint(_) => "WASAPI output loopback",
+        }
+    }
+    pub fn poll(&mut self) -> Result<Vec<Vec<f32>>> {
+        match &mut self.backend {
+            Backend::Separated { capture, lease } => capture.poll().map_err(|e| {
+                lease.source_failed();
+                e
+            }),
+            Backend::Endpoint(capture) => capture.poll(),
+        }
     }
 }

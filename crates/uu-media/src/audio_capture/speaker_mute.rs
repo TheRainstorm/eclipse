@@ -17,7 +17,14 @@ pub struct SpeakerMute {
 }
 impl SpeakerMute {
     pub fn supported() -> bool {
-        cfg!(any(windows, target_os = "linux"))
+        #[cfg(windows)]
+        {
+            super::wasapi_process::supported()
+        }
+        #[cfg(not(windows))]
+        {
+            cfg!(target_os = "linux")
+        }
     }
 
     pub fn acquire() -> Result<Self> {
@@ -34,7 +41,7 @@ impl SpeakerMute {
                 .name("host-speaker-mute".into())
                 .spawn(move || {
                     #[cfg(windows)]
-                    let guard = super::wasapi_mute::Output::new().and_then(|output| output.lease());
+                    let guard = super::wasapi_process::SafeMute::acquire();
                     #[cfg(target_os = "linux")]
                     let guard = super::pulse_route::Guard::acquire(&AtomicBool::new(false));
                     let guard = guard.and_then(|mut guard| {

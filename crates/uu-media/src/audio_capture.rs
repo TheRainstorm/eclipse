@@ -21,6 +21,8 @@ mod pulse_route;
 mod wasapi;
 #[cfg(windows)]
 mod wasapi_mute;
+#[cfg(windows)]
+mod wasapi_process;
 #[cfg(any(windows,test))]
 mod mute;
 
@@ -95,12 +97,12 @@ impl CaptureSession {
         })
     }
     pub fn backend(&self) -> &'static str {
-        match self.device {
+        match &self.device {
             Device::Synthetic => "synthetic tone",
             #[cfg(target_os = "linux")]
             Device::Pulse(_) => "PulseAudio output monitor",
             #[cfg(windows)]
-            Device::Wasapi(_) => "WASAPI output loopback",
+            Device::Wasapi(device) => device.backend(),
         }
     }
     /// Nonblocking device polling. Caller sleeps briefly when no packet is due.
