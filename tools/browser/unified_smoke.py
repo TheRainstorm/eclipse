@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""A real Chromium controller from a separate HTTPS origin, normal WSS host.
+
+Only an isolated fixture's temporary certificate is pinned in Chrome. The
+host is the normal Eclipse LAN CLI with generated pixels, or a new Xvfb
+desktop when requested. No test captures the user's real desktop or audio.
+"""
+import argparse
+import asyncio
+import base64
+import hashlib
+import http.server
+import json
+import os
+from pathlib import Path
+import queue
+import select
+import shutil
+import ssl
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.request
+
+import websockets
+
+
+class DevTools:
+    def __init__(self, socket):
+        self.socket = socket
+        self.sequence = 0
+    async def call(self, method, **params):
+        self.sequence += 1
+        ident = self.sequence
+        await self.socket.send(json.dumps({"id": ident, "method": method, "params": params}))
+        while True:
+            message = json.loads(await asyncio.wait_for(self.socket.recv(), timeout=20))
+            if message.get("id") != ident:
+                continue
+            if "error" in message:
+                raise RuntimeError(f"Chromium {method} failed")
+            return message.get("result", {})
+    async def evaluate(self, expression):
+        result = await self.call("Runtime.evaluate", expression=expression,
+                                 returnByValue=True, awaitPromise=True, userGesture=True)
+        if "exceptionDetails" in result:
+            raise RuntimeError("Browser evaluation failed")
+        return result["result"].get("value")
+    async def wait(self, expression, timeout=30):
+        until=time.monotonic()+timeout
+        while time.monotonic()<until:
+            result=await self.evaluate(expression)
+            if result:return result
+            await asyncio.sleep(.15)
+        detail=await self.evaluate("document.querySelector('#connection-status')?.innerText+' '+(document.querySelector('#notice')?.innerText||'')")
+        raise RuntimeError("browser state timeout: "+str(detail))
+    async def screenshot(self,path):
+        result=await self.call("Page.captureScreenshot",format="png")
+        path.write_bytes(base64.b64decode(result["data"]))
+
+
+def stop(process):
+    if process is not None and process.poll() is None:
+        process.terminate()
+        try:process.wait(timeout=8)
+        except subprocess.TimeoutExpired:process.kill();process.wait(timeout=5)
+
+
+def certificate(tmp):
+    cert=tmp/"cert.pem";key=tmp/"key.pem"
+    subprocess.run(["openssl","req","-x509","-newkey","rsa:2048","-nodes","-days","1",
+                    "-subj","/CN=127.0.0.1","-addext","subjectAltName=IP:127.0.0.1,DNS:localhost",
+                    "-out",str(cert),"-keyout",str(key)],check=True,
+                   stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    pub=subprocess.check_output(["openssl","x509","-in",str(cert),"-pubkey","-noout"])
+    spki=subprocess.check_output(["openssl","pkey","-pubin","-outform","DER"],input=pub)
+    return cert,key,base64.b64encode(hashlib.sha256(spki).digest()).decode()
+
+
+class PageHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self,*args):pass
+    def end_headers(self):
+        self.send_header("Cache-Control","no-store")
+        self.send_header("Referrer-Policy","no-referrer")
+        self.send_header("Content-Security-Policy","default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self' wss:; media-src 'self' blob:; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+        super().end_headers()
+
+
+class Host:
+    def __init__(self, executable, tmp, cert, key, origin, desktop=None):
+        profile=tmp/"host"
+        dest=profile/"data/native-lan"
+        dest.mkdir(parents=True)
+        shutil.copy2(cert,dest/"wss-chain.pem")
+        shutil.copy2(key,dest/"wss-key.pem")
+        (dest/"wss-key.pem").chmod(0o600)
+        (dest/"wss.yaml").write_text("allowed_origins: ["+json.dumps(origin)+"]\n")
+        env=os.environ.copy();env["ECLIPSE_PROFILE_DIR"]=str(profile)
+        args=[str(executable),"lan","host","--bind","127.0.0.1:0","--fps","30","--bitrate-kbps","1500","--encoder","software"]
+        if desktop:
+            env.update(desktop.env)
+            args.extend(["--allow-input"])
+        else:
+            args.extend(["--synthetic","--synthetic-width","640","--synthetic-height","360"])
+        self.p=subprocess.Popen(args,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT,text=True,encoding="utf-8",errors="replace",bufsize=1)
+        self.lines=queue.Queue()
+        def reader():
+            for line in self.p.stdout:
+                # Fixture logs can contain local pair material; only keep
+                # lines in memory, never publish them to a diagnostic file.
+                self.lines.put(line.strip())
+            self.lines.put(None)
+        threading.Thread(target=reader,daemon=True).start()
+        line=self.wait_line("LAN server listening on",30)
+        self.address=line.split("LAN server listening on ",1)[1]
+    def wait_line(self,pattern,timeout=30):
+        until=time.monotonic()+timeout
+        while time.monotonic()<until:
+            try:line=self.lines.get(timeout=max(.1,until-time.monotonic()))
+            except queue.Empty:break
+            if line is None:raise RuntimeError("host exited before "+pattern)
+            if pattern in line:return line
+        raise RuntimeError("host timed out: "+pattern)
+    def approve(self,pin):
+        assert pin.isdigit() and len(pin)==8
+        self.wait_line("Pairing requested",25)
+        self.p.stdin.write("code "+pin+"\n");self.p.stdin.flush()
+    def close(self):
+        if self.p.poll() is None:
+            try:self.p.stdin.write("stop\n");self.p.stdin.flush();self.p.wait(timeout=8)
+            except Exception:stop(self.p)
+
+
+class FixtureDisplay:
+    def __init__(self):
+        self.p=None
+        reader,writer=os.pipe()
+        try:
+            self.p=subprocess.Popen(["Xvfb","-displayfd",str(writer),"-screen","0","1280x720x24","-nolisten","tcp","-noreset","-ac"],
+                                   pass_fds=(writer,),stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            os.close(writer);writer=None
+            if not select.select([reader],[],[],10)[0]:raise RuntimeError("Xvfb startup timeout")
+            n=os.read(reader,32).decode().strip()
+            assert n.isdigit()
+            self.env={"DISPLAY":":"+n,"XDG_SESSION_TYPE":"x11","WAYLAND_DISPLAY":""}
+            self.color("#cc2222")
+        except BaseException:
+            self.close();raise
+        finally:
+            os.close(reader)
+            if writer is not None:os.close(writer)
+    def color(self,value):
+        subprocess.run(["xsetroot","-solid",value],env={**os.environ,**self.env},check=True,
+                       stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    def close(self):stop(self.p)
+
+
+async def run(args):
+    args.output.mkdir(parents=True,exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="eclipse-web-wss-fixture-") as name:
+        tmp=Path(name);cert,key,pin=certificate(tmp)
+        root=args.page
+        server=http.server.ThreadingHTTPServer(("127.0.0.1",0),lambda *a,**kw:PageHandler(*a,directory=root,**kw))
+        tls=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);tls.load_cert_chain(cert,key)
+        server.socket=tls.wrap_socket(server.socket,server_side=True)
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        origin=f"https://127.0.0.1:{server.server_port}"
+        desktop=host=browser=None
+        try:
+            if args.desktop:desktop=FixtureDisplay()
+            host=Host(args.exe,tmp,cert,key,origin,desktop)
+            # Reject a different site before any device/auth/desktop action.
+            sslctx=ssl.create_default_context(cafile=str(cert))
+            try:
+                async with websockets.connect("wss://"+host.address+"/v1/signal",
+                    origin="https://unrelated.example.test",ssl=sslctx,open_timeout=5):
+                    raise AssertionError("untrusted site upgraded")
+            except websockets.exceptions.InvalidHandshake:pass
+            profile=tmp/"chrome"
+            browser=subprocess.Popen([args.chrome,"--headless=new","--no-proxy-server","--disable-dev-shm-usage",
+                "--password-store=basic","--remote-debugging-port=0","--ignore-certificate-errors-spki-list="+pin,
+                "--user-data-dir="+str(profile),"about:blank"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            active=profile/"DevToolsActivePort"
+            for _ in range(150):
+                if active.exists():break
+                if browser.poll() is not None:raise RuntimeError("Chromium exited")
+                await asyncio.sleep(.1)
+            port=active.read_text().splitlines()[0]
+            tabs=json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list",timeout=5))
+            tab=next(t for t in tabs if t["type"]=="page" and t["url"]=="about:blank")
+            async with websockets.connect(tab["webSocketDebuggerUrl"],max_size=20<<20) as socket:
+                c=DevTools(socket)
+                await c.call("Page.enable");await c.call("Runtime.enable")
+                await c.call("Emulation.setDeviceMetricsOverride",width=390,height=844,deviceScaleFactor=1,mobile=True)
+                await c.call("Page.navigate",url=origin+"/")
+                await c.wait("document.readyState==='complete' && !!document.querySelector('#ip-form')")
+                assert await c.evaluate("window.isSecureContext")
+                assert await c.evaluate("document.documentElement.scrollWidth<=innerWidth")
+                await c.screenshot(args.output/"connect-mobile.png")
+                await c.evaluate("document.querySelector('#address').value="+json.dumps(host.address)+";document.querySelector('#ip-form').requestSubmit();true")
+                pin_code=await c.wait("document.querySelector('#pair-pin').textContent.trim().match(/^\\d{8}$/)?.[0]",50)
+                assert await c.evaluate("document.querySelector('#remote-video').videoWidth===0")
+                host.approve(pin_code)
+                await c.wait("document.querySelector('#remote-video').videoWidth>0 || !document.querySelector('#play').hidden",55)
+                if await c.evaluate("!document.querySelector('#play').hidden"):
+                    await c.evaluate("document.querySelector('#play').click();true")
+                await c.wait("document.querySelector('#remote-video').getVideoPlaybackQuality().totalVideoFrames>4",35)
+                sample="""(()=>{const v=document.querySelector('#remote-video');
+                  const canvas=document.createElement('canvas');canvas.width=32;canvas.height=18;
+                  const ctx=canvas.getContext('2d');ctx.drawImage(v,0,0,32,18);
+                  const p=ctx.getImageData(0,0,32,18).data;
+                  return {width:v.videoWidth,height:v.videoHeight,frames:v.getVideoPlaybackQuality().totalVideoFrames,
+                   time:v.currentTime,hash:Array.from(p).reduce((a,b)=>Math.imul(a^b,16777619)>>>0,2166136261),
+                   center:Array.from(ctx.getImageData(16,9,1,1).data)};})()"""
+                first=await c.evaluate(sample)
+                if desktop:
+                    assert first["center"][0]>first["center"][2]+50,first
+                    desktop.color("#2266cc")
+                await asyncio.sleep(1.7)
+                second=await c.evaluate(sample)
+                assert second["frames"]>first["frames"]+5 and second["hash"]!=first["hash"],(first,second)
+                if desktop:assert second["center"][2]>second["center"][0]+50,second
+                await c.screenshot(args.output/"stream-mobile.png")
+                await c.call("Emulation.setDeviceMetricsOverride",width=1440,height=900,deviceScaleFactor=1,mobile=False)
+                await asyncio.sleep(.3)
+                assert await c.evaluate("document.documentElement.scrollWidth<=innerWidth")
+                await c.screenshot(args.output/"stream-desktop.png")
+                await c.evaluate("document.querySelector('#disconnect').click();true")
+                await c.wait("!document.querySelector('#remote-video').srcObject")
+                record={"video":"passed","peer_approval":True,"foreign_origin_rejected":True,
+                        "source":"isolated_xvfb" if desktop else "synthetic",
+                        "first":first,"second":second,"disconnect":"passed"}
+                (args.output/"receipt.json").write_text(json.dumps(record,indent=2)+"\n")
+                print(json.dumps(record))
+            assert host.p.poll() is None,"normal sharing should remain available after the viewer disconnects"
+        finally:
+            stop(browser)
+            if host:host.close()
+            if desktop:desktop.close()
+            server.shutdown()
+            server.server_close()
+
+
+if __name__=="__main__":
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--exe",type=lambda x:Path(x).resolve(),required=True)
+    p.add_argument("--page",type=lambda x:Path(x).resolve(),default=Path("dist/web-client").resolve())
+    p.add_argument("--chrome",default=shutil.which("google-chrome") or shutil.which("chromium"))
+    p.add_argument("--output",type=Path,required=True)
+    p.add_argument("--desktop",action="store_true")
+    asyncio.run(run(p.parse_args()))

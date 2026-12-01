@@ -2,9 +2,9 @@
 
 v0.4.0 起接入自有加密媒体通路与图形端播放；UU 兼容模式的音频保持独立。
 
-Windows 使用默认输出设备的 WASAPI loopback；Linux 通过 PulseAudio 或 PipeWire Pulse 服务查找输出对应的 monitor。不会将默认输入设备作为备用来源。服务设置的音频/视频页提供“传输系统声音”和默认关闭的“串流时静音主机扬声器”。关闭后一个选项可让主机和控制端同时收听；设置作用于之后建立的声音串流。命令行真实显示器主机增加 `--audio`；合成画面只能显式使用 `--synthetic-audio`，不能借此采集系统声音。
+Windows 现代活动物理控制台优先使用独立 WASAPI process-loopback 渲染采集（排除 Eclipse 自身进程树，避免自身播放反馈），不以麦克风作备用来源；无法启用时仍可用普通默认输出端点回环，但不允许同时申请会切断声音的外放静音。Linux 通过 PulseAudio 或 PipeWire Pulse 服务输出 monitor 采集。服务设置可明确选择传输系统声音或强制抑制本机外放；控制端 Profile 的默认静音请求与主机持有的强制策略独立。
 
-串流中的「安全 → 被控端扬声器静音」按会话请求，默认关闭。运行时静音与共享端预设共用静音租约。关闭一个窗口只释放该窗口的请求，所有请求都释放后恢复原来的输出。Windows 仅操作采集所用的默认输出端点，原来已经静音或串流中手动调整声音时保留用户状态。远端继续读取 WASAPI loopback，端点静音对录到的声音是否有影响取决于实际驱动。Linux 的 PulseAudio monitor 会受到输出静音影响，因此创建临时静音输出，迁移原默认输出上的播放流并采集其 monitor；结束后归还仍在临时输出上的流，保留用户另选的默认输出，再移除自建输出。两种实现均不采集麦克风、不修改保存的主机音量。
+串流中的「安全 → 被控端扬声器静音」按会话授权请求，当前客户端配置默认开启。只有明确具备分离捕获能力时才取得静音租约。Windows 使用独立渲染采集后才可操作默认物理输出端点；普通端点回环与物理静音互斥，独立捕获失败必须先归还静音再允许回退。Linux 创建自有静音输出并迁移原默认输出的播放流，采集其 monitor；不使用直接静音 monitor 的方式。最后一个静音持有者退出才归还，否则不影响其他会话。用户另选输出及已有静音状态按平台原有恢复规则处理。分离失败时保留声音，报告未静音，而不是丢失音频轨。
 
 采集统一为48 kHz立体声、10 ms Opus帧、128 kbps。Windows 接受设备提供的整数或浮点格式，处理单声道、立体声与常见多声道布局；非48 kHz使用带限 sinc 重采样，保持跨数据块的相位。捕获队列与 PCM 缓冲保持有界，复用播放侧的短淡入淡出，并在普通设备抖动时等待完整 PCM 帧。
 
@@ -36,3 +36,5 @@ python3 tools/native/audio_smoke.py \
 Windows 或自己的交互桌面可显式运行 `audio_capture_probe --system-output --expect-signal`，在默认输出播放声音；工具只解码并输出统计，不播放捕获内容，也不保存 PCM。`--synthetic` 使用程序生成的测试音；`--drop-every 20` 检查定期缺包的隐藏处理。
 
 实现依据：[CPAL WASAPI loopback](https://github.com/RustAudio/cpal/blob/v0.15.3/src/host/wasapi/mod.rs)、[PulseAudio monitor 说明](https://www.freedesktop.org/wiki/Software/PulseAudio/Documentation/Developer/Clients/WritingVolumeControlUIs/)、[rubato 重采样 API](https://docs.rs/rubato/0.16.2/rubato/)。未引入参考项目的 GPL 实现代码。
+
+Windows API 依据：[Application loopback audio capture](https://learn.microsoft.com/en-us/samples/microsoft/windows-classic-samples/applicationloopbackaudio-sample/)（Windows 10 Build 20348 起）与[音频 loopback tap point 说明](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/ksproperty-audioloopback)。端点音量或静音可能改变普通回环，因此不能以普通端点回环加 SetMute 当作可靠的外放分离。

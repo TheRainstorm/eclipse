@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""End-to-end TURN account and temporary link through the central Web client.
+
+The account server and synthetic host are the explicit Rust test fixture.
+Its random credentials/link remain only in a private temporary directory.
+"""
+import argparse
+import asyncio
+import base64
+import hashlib
+import http.server
+import json
+import os
+from pathlib import Path
+import shutil
+import ssl
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.parse
+import urllib.request
+
+import websockets
+from unified_smoke import DevTools, PageHandler, certificate, stop
+
+
+def cert_pin(path):
+    public=subprocess.check_output(["openssl","x509","-in",str(path),"-pubkey","-noout"])
+    spki=subprocess.check_output(["openssl","pkey","-pubin","-outform","DER"],input=public)
+    return base64.b64encode(hashlib.sha256(spki).digest()).decode()
+
+
+async def wait_file(path, process, timeout=150):
+    until=time.monotonic()+timeout
+    while time.monotonic()<until:
+        if path.is_file():return
+        if process.poll() is not None:raise RuntimeError("Rust account fixture exited early")
+        await asyncio.sleep(.15)
+    raise RuntimeError("Rust account fixture startup timed out")
+
+
+async def run(args):
+    args.output.mkdir(parents=True,exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="eclipse-web-account-") as name:
+        tmp=Path(name);cert,key,page_pin=certificate(tmp)
+        server=http.server.ThreadingHTTPServer(("127.0.0.1",0),lambda *a,**kw:PageHandler(*a,directory=args.page,**kw))
+        tls=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);tls.load_cert_chain(cert,key)
+        server.socket=tls.wrap_socket(server.socket,server_side=True)
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        origin=f"https://127.0.0.1:{server.server_port}"
+        fixture=tmp/"account";fixture.mkdir(mode=0o700)
+        env=os.environ.copy();env.update(ECLIPSE_BROWSER_ACCOUNT_FIXTURE=str(fixture),ECLIPSE_BROWSER_WEB_URL=origin+"/")
+        command=([str(args.test_exe)] if args.test_exe else ["cargo","test","--offline","--release","--locked","-p","uu-core","--lib","--"])
+        command+=["internet::server::web_tests::browser_account_fixture","--exact","--ignored","--nocapture","--test-threads=1"]
+        host=subprocess.Popen(command,env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+        # Keep fixture stdout in memory only. The fixture is designed not to
+        # print secrets, but do not assume that when reporting a failure.
+        lines=[]
+        threading.Thread(target=lambda:lines.extend(host.stdout),daemon=True).start()
+        browser=None
+        try:
+            await wait_file(fixture/"ready.json",host)
+            ready=json.loads((fixture/"ready.json").read_text())
+            assert ready["web_origin"]==origin
+            pin=cert_pin(fixture/"ca.pem")
+            # A wrong site should not be allowed to upgrade to account WSS.
+            sslctx=ssl.create_default_context(cafile=str(fixture/"ca.pem"))
+            wss=ready["server"].rstrip("/")+"/v1/signal"
+            try:
+                async with websockets.connect(wss,origin="https://unrelated.example.test",ssl=sslctx,open_timeout=5):
+                    raise AssertionError("untrusted account Origin")
+            except websockets.exceptions.InvalidHandshake:pass
+            profile=tmp/"chrome"
+            browser=subprocess.Popen([args.chrome,"--headless=new","--no-proxy-server","--disable-dev-shm-usage",
+                "--password-store=basic","--remote-debugging-port=0","--ignore-certificate-errors-spki-list="+page_pin+","+pin,
+                "--user-data-dir="+str(profile),"about:blank"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            active=profile/"DevToolsActivePort"
+            await wait_file(active,browser,15)
+            port=active.read_text().splitlines()[0]
+            targets=json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list",timeout=5))
+            tab=next(t for t in targets if t["type"]=="page" and t["url"]=="about:blank")
+            async with websockets.connect(tab["webSocketDebuggerUrl"],max_size=20<<20) as socket:
+                c=DevTools(socket)
+                await c.call("Page.enable");await c.call("Runtime.enable")
+                await c.call("Emulation.setDeviceMetricsOverride",width=390,height=844,deviceScaleFactor=1,mobile=True)
+                await c.call("Page.navigate",url=origin+"/")
+                await c.wait("document.readyState==='complete'&&!!document.querySelector('#turn-form')")
+                await c.evaluate("document.querySelector('[data-route=turn]').click();true")
+                # Never log account strings or a link in the receipt.
+                for field in ("server","email","password"):
+                    await c.evaluate("document.querySelector('#"+field+"').value="+json.dumps(ready[field])+";true")
+                await c.evaluate("document.querySelector('#turn-form').requestSubmit();true")
+                await c.wait("!document.querySelector('#directory').hidden&&document.querySelectorAll('#devices button').length===1",35)
+                await c.evaluate("document.querySelector('#devices button').click();true")
+                code=await c.wait("document.querySelector('#pair-pin').textContent.trim().match(/^\\d{8}$/)?.[0]",50)
+                target=fixture/"pair-code"
+                tmp_code=fixture/"pair-code-writing";tmp_code.write_text(code+"\n");tmp_code.chmod(0o600);tmp_code.replace(target)
+                del code
+                async def video():
+                    await c.wait("document.querySelector('#remote-video').videoWidth>0 || !document.querySelector('#play').hidden",80)
+                    if await c.evaluate("!document.querySelector('#play').hidden"):
+                        await c.evaluate("document.querySelector('#play').click();true")
+                    await c.wait("document.querySelector('#remote-video').getVideoPlaybackQuality().totalVideoFrames>5",35)
+                    result="""(()=>{const v=document.querySelector('#remote-video');
+                      const can=document.createElement('canvas');can.width=32;can.height=18;
+                      const ctx=can.getContext('2d');ctx.drawImage(v,0,0,32,18);
+                      return {frames:v.getVideoPlaybackQuality().totalVideoFrames,width:v.videoWidth,height:v.videoHeight,time:v.currentTime,
+                        audioTracks:v.srcObject?.getAudioTracks().length||0,
+                        hash:Array.from(ctx.getImageData(0,0,32,18).data).reduce((a,b)=>Math.imul(a^b,16777619)>>>0,2166136261)};})()"""
+                    first=await c.evaluate(result);await asyncio.sleep(1.4);second=await c.evaluate(result)
+                    assert second["frames"]>first["frames"]+5 and second["hash"]!=first["hash"],(first,second)
+                    return {"first":first,"second":second}
+                normal=await video()
+                await c.screenshot(args.output/"turn-mobile.png")
+                await c.evaluate("document.querySelector('#disconnect').click();true")
+                await c.wait("!document.querySelector('#remote-video').srcObject")
+                await c.evaluate("document.querySelector('#logout').click();true")
+                # Full URL is an immutable, short-lived fixture grant; the
+                # controller removes the secret fragment on initial parsing.
+                link=ready["link"]
+                if link.startswith("#"):link=origin+"/"+link
+                assert urllib.parse.urlsplit(link).netloc==urllib.parse.urlsplit(origin).netloc
+                await c.call("Page.navigate",url=link)
+                await c.wait("document.readyState==='complete'&&!document.querySelector('#link-form').hidden")
+                assert await c.evaluate("location.hash===''")
+                await c.evaluate("document.querySelector('#link-form').requestSubmit();true")
+                guest=await video()
+                assert await c.evaluate("document.querySelector('#enable-input').disabled")
+                await c.screenshot(args.output/"link-mobile.png")
+                # Revocation must end a live media path, not only prevent
+                # subsequent use of the invitation.
+                (fixture/"revoke").touch()
+                await wait_file(fixture/"revoked",host,20)
+                await c.wait("!document.querySelector('#remote-video').srcObject",15)
+                await c.call("Page.navigate",url=link)
+                await c.wait("document.readyState==='complete'&&!document.querySelector('#link-form').hidden")
+                await c.evaluate("document.querySelector('#link-form').requestSubmit();true")
+                await c.wait("document.querySelector('#connection-status').dataset.state==='error'",15)
+                assert await c.evaluate("!document.querySelector('#remote-video').srcObject")
+                receipt={"account":"passed","link":"passed","guest_view_only":True,"live_revoke":True,
+                         "replay_rejected":True,"foreign_origin_rejected":True,"normal":normal,"guest":guest}
+                (args.output/"receipt.json").write_text(json.dumps(receipt,indent=2)+"\n")
+                print(json.dumps(receipt))
+            (fixture/"stop").touch()
+            host.wait(timeout=12)
+            assert host.returncode==0,"Rust account fixture did not stop cleanly"
+        finally:
+            stop(browser)
+            if host.poll() is None:
+                (fixture/"stop").touch()
+                try: host.wait(timeout=8)
+                except subprocess.TimeoutExpired:stop(host)
+            server.shutdown();server.server_close()
+
+if __name__=="__main__":
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--test-exe",type=lambda x:Path(x).resolve())
+    p.add_argument("--page",type=lambda x:Path(x).resolve(),default=Path("dist/web-client").resolve())
+    p.add_argument("--chrome",default=shutil.which("google-chrome") or shutil.which("chromium"))
+    p.add_argument("--output",type=Path,required=True)
+    asyncio.run(run(p.parse_args()))
