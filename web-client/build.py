@@ -3,9 +3,11 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import tomllib
 
@@ -17,7 +19,21 @@ FILES = ("index.html", "style.css", "app.js", "input.js", "protocol.js")
 WASM_VERSION = "0.2.129"
 
 
-def build(bindgen):
+def source_revision():
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+
+
+def require_clean_revision(expected):
+    if source_revision() != expected or subprocess.check_output(
+        ["git", "status", "--porcelain", "--untracked-files=normal"], cwd=ROOT, text=True
+    ):
+        raise RuntimeError("published Web package requires an unchanged clean Git revision")
+
+
+def build(bindgen, package=None):
+    revision = source_revision()
+    if package:
+        require_clean_revision(revision)
     actual = subprocess.check_output([bindgen, "--version"], text=True).strip()
     if actual != f"wasm-bindgen {WASM_VERSION}":
         raise RuntimeError(f"wasm-bindgen-cli {WASM_VERSION} is required; found {actual}")
@@ -40,7 +56,6 @@ def build(bindgen):
         # A public static package contains no account credentials or host configuration.
         payload=[*FILES,"generated/uu_web_protocol.js","generated/uu_web_protocol_bg.wasm"]
         manifest={name:hashlib.sha256((stage/name).read_bytes()).hexdigest() for name in payload}
-        revision=subprocess.check_output(["git","rev-parse","HEAD"],cwd=ROOT,text=True).strip()
         (stage/"version.json").write_text(json.dumps({
             "source_commit":revision,
             "version":tomllib.loads((ROOT/"Cargo.toml").read_text())["workspace"]["package"]["version"],
@@ -57,16 +72,41 @@ def build(bindgen):
         (OUTPUT/"generated").mkdir(exist_ok=True)
         for name in [*payload,"version.json"]:
             shutil.copy2(stage/name, OUTPUT/name)
-    print(json.dumps({"directory":str(OUTPUT),"source_commit":revision,"files":len(payload)}))
+    result={"directory":str(OUTPUT),"source_commit":revision,"files":len(payload)}
+    if package:
+        require_clean_revision(revision)
+        package=package.resolve()
+        package.parent.mkdir(parents=True,exist_ok=True)
+        if package.exists():
+            raise RuntimeError("refusing to overwrite an existing Web package")
+        with tempfile.TemporaryDirectory(prefix=".web-package-",dir=package.parent) as name:
+            archive=Path(name)/package.name
+            with tarfile.open(archive,"w:gz") as bundle:
+                for name in [*payload,"version.json"]:
+                    if name!="version.json" and hashlib.sha256((OUTPUT/name).read_bytes()).hexdigest()!=manifest[name]:
+                        raise RuntimeError("Web package payload changed after build")
+                    bundle.add(OUTPUT/name,arcname="web-client/"+name,recursive=False)
+                for name in ("README.md","nginx.conf"):
+                    bundle.add(SOURCE/name,arcname=name,recursive=False)
+                for name in ("LICENSE","LICENSE-MIT","LICENSE-APACHE","THIRD-PARTY-NOTICES.txt"):
+                    bundle.add(ROOT/name,arcname=name,recursive=False)
+            require_clean_revision(revision)
+            # Never replace an already published immutable artifact.
+            os.link(archive,package)
+        result["package"]=str(package)
+        with package.open("rb") as stream:
+            result["package_sha256"]=hashlib.file_digest(stream,"sha256").hexdigest()
+    print(json.dumps(result))
 
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wasm-bindgen",default=shutil.which("wasm-bindgen"))
+    parser.add_argument("--package",type=Path,help="write a verified archive from a clean Git revision")
     args=parser.parse_args()
     if not args.wasm_bindgen:
         parser.error("install wasm-bindgen-cli "+WASM_VERSION+" or pass its path")
-    build(args.wasm_bindgen)
+    build(args.wasm_bindgen,args.package)
 
 
 if __name__=="__main__":
