@@ -113,8 +113,12 @@ class Host:
                 self.lines.put(line.strip())
             self.lines.put(None)
         threading.Thread(target=reader,daemon=True).start()
-        line=self.wait_line("LAN server listening on",30)
-        self.address=line.split("LAN server listening on ",1)[1]
+        try:
+            line=self.wait_line("LAN server listening on",30)
+            self.address=line.split("LAN server listening on ",1)[1]
+        except BaseException:
+            self.close()
+            raise
     def wait_line(self,pattern,timeout=30):
         until=time.monotonic()+timeout
         while time.monotonic()<until:
