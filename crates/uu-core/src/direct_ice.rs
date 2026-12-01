@@ -22,13 +22,14 @@ pub struct InternetIce {
     path: PathPolicy,
 }
 
-/// Only the IP listener/connector may construct this from its real TLS socket.
+/// Only the IP listener/connector may construct this from its real TCP socket.
 #[derive(Clone,Copy,Debug)]
 pub(crate) struct IpRoute {
     pub local:std::net::IpAddr,
     pub peer:std::net::IpAddr,
     pub browser:bool,
     pub pair_only:bool,
+    pub cleartext:bool,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

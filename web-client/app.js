@@ -50,6 +50,12 @@ async function api() {
 function routeUI() {
   const busy = Boolean(current),
     loggingIn = Boolean(login);
+  let lan = false;
+  try {
+    lan = Boolean(protocol?.ipEndpoint(el("address").value).startsWith("ws:"));
+  } catch (_) { /* The user is still editing the address. */ }
+  el("lan-options").hidden = !lan;
+  el("ip-hint").hidden = lan;
   el("routes").hidden = busy;
   for (const b of routeButtons)
     b.setAttribute("aria-pressed", String(route === b.dataset.route));
@@ -57,7 +63,7 @@ function routeUI() {
   el("turn-form").hidden = busy || route !== "turn" || Boolean(account);
   el("directory").hidden = busy || route !== "turn" || !account;
   el("pair-options").hidden =
-    busy || route === "link" || (route === "turn" && !account);
+    busy || route === "link" || (route === "ip" && lan) || (route === "turn" && !account);
   el("link-form").hidden = busy || route !== "link";
   el("paste-link").hidden = Boolean(incomingLink);
   el("session-actions").hidden = !busy && !loggingIn;
@@ -81,6 +87,8 @@ function chooseRoute(next) {
   if (next !== "turn") closeAccount();
   if (next !== "link") incomingLink = "";
   el("pair-password").value = "";
+  el("lan-password").value = "";
+  el("lan-repair").checked = false;
   route = next;
   notice();
   status("ready", "未连接");
@@ -666,7 +674,7 @@ const stages = {
   negotiating: "协商串流",
   connected: "等待视频首帧",
 };
-async function connect(name, factory) {
+async function connect(name, factory, lan = false) {
   if (current) return;
   const s = {
     life: new AbortController(),
@@ -686,9 +694,13 @@ async function connect(name, factory) {
   el("control-state").textContent = "等待主机";
   el("pairing").hidden = true;
   const pairingMethod = route === "link" ? undefined : el("pair-method").value;
-  let pairingPassword =
-    pairingMethod === "password" ? el("pair-password").value : undefined;
+  let pairingPassword = lan
+    ? el("lan-password").value
+    : pairingMethod === "password" ? el("pair-password").value : undefined;
+  const replaceLanPeer = lan && el("lan-repair").checked;
   el("pair-password").value = "";
+  el("lan-password").value = "";
+  el("lan-repair").checked = false;
   el("link-value").value = "";
   el("password").value = "";
   status("connecting", "连接中");
@@ -700,6 +712,7 @@ async function connect(name, factory) {
     const options = {
       pairingMethod,
       pairingPassword,
+      replaceLanPeer,
       signal: s.life.signal,
       privacy: { blank_screen: false, mute_speakers: true },
       onStatus(state, detail) {
@@ -770,18 +783,24 @@ async function connect(name, factory) {
     pairingPassword = undefined;
   }
 }
-el("ip-form").addEventListener("submit", (e) => {
+el("address").addEventListener("input", async () => {
+  el("lan-password").value = "";
+  el("lan-repair").checked = false;
+  try { await api(); } catch (_) { return; }
+  routeUI();
+});
+el("ip-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const address = el("address").value.trim();
   if (!address) return;
-  let host;
   try {
-    host = new URL(address.includes("://") ? address : "wss://" + address).host;
-  } catch {
-    notice("请输入有效的主机名或 IP 地址。");
-    return;
+    const sdk = await api();
+    if (route !== "ip" || current || address !== el("address").value.trim()) return;
+    const endpoint = new URL(sdk.ipEndpoint(address));
+    connect(endpoint.host, (options) => sdk.connectIP(address, options), endpoint.protocol === "ws:");
+  } catch (error) {
+    notice(error instanceof TypeError ? "请输入有效的主机名或 IP 地址。" : readable(error));
   }
-  connect(host, (options, sdk) => sdk.connectIP(address, options));
 });
 el("link-form").addEventListener("submit", (e) => {
   e.preventDefault();

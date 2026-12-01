@@ -11,7 +11,7 @@
     <meta name="referrer" content="no-referrer" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' wss:; media-src 'self' blob:; img-src 'self' data:; style-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'"
+      content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' wss: ws:; media-src 'self' blob:; img-src 'self' data:; style-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'"
     />
     <title>远程桌面 · Eclipse 日蚀</title>
     <link rel="stylesheet" href="./style.css" />
@@ -65,9 +65,13 @@
               required
               placeholder="主机名或 IP:端口"
             />
-            <p class="hint">
-              填写主机的 WSS 信令地址。首次连接需要在主机上批准配对。
-            </p>
+            <p class="hint" id="ip-hint">填写局域网 IP，或使用可信的 WSS 地址。</p>
+            <div id="lan-options" hidden>
+              <label for="lan-password">主机配对密码</label>
+              <input id="lan-password" type="password" autocomplete="off" />
+              <p class="hint">首次连接时填写。已配对设备可留空。</p>
+              <label class="check"><input id="lan-repair" type="checkbox" />重新配对已更换的主机</label>
+            </div>
             <button class="primary" type="submit">连接主机</button>
           </form>
           <form id="turn-form" hidden>

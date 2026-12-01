@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import secrets
 import select
 import shutil
 import ssl
@@ -83,19 +84,32 @@ class PageHandler(http.server.SimpleHTTPRequestHandler):
     def end_headers(self):
         self.send_header("Cache-Control","no-store")
         self.send_header("Referrer-Policy","no-referrer")
-        self.send_header("Content-Security-Policy","default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self' wss:; media-src 'self' blob:; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+        self.send_header("Content-Security-Policy","default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self' wss: ws:; media-src 'self' blob:; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
         super().end_headers()
 
 
 class Host:
-    def __init__(self, executable, tmp, cert, key, origin, desktop=None):
+    def __init__(self, executable, tmp, cert, key, origin, desktop=None, lan_ws=False):
         profile=tmp/"host"
         dest=profile/"data/native-lan"
         dest.mkdir(parents=True)
         shutil.copy2(cert,dest/"wss-chain.pem")
         shutil.copy2(key,dest/"wss-key.pem")
         (dest/"wss-key.pem").chmod(0o600)
-        (dest/"wss.yaml").write_text("allowed_origins: ["+json.dumps(origin)+"]\n")
+        policy="allowed_origins: ["+json.dumps(origin)+"]\n"
+        self.password=None
+        if lan_ws:
+            policy+="allow_lan_ws: true\n"
+            self.password=secrets.token_urlsafe(24)
+            salt=secrets.token_bytes(16)
+            trust=dest/"device-trust"
+            trust.mkdir(mode=0o700)
+            record=trust/"pairing-password.json"
+            record.touch(mode=0o600)
+            record.write_text(json.dumps(dict(version=1,salt=list(salt),
+                verifier=list(hashlib.pbkdf2_hmac("sha256",self.password.encode(),salt,600_000)),
+                permissions=dict(view=True,control=bool(desktop)))))
+        (dest/"wss.yaml").write_text(policy)
         env=os.environ.copy();env["ECLIPSE_PROFILE_DIR"]=str(profile)
         args=[str(executable),"lan","host","--bind","127.0.0.1:0","--fps","30","--bitrate-kbps","1500","--encoder","software"]
         if desktop:
@@ -174,14 +188,17 @@ async def run(args):
         desktop=host=browser=None
         try:
             if args.desktop:desktop=FixtureDisplay()
-            host=Host(args.exe,tmp,cert,key,origin,desktop)
+            host=Host(args.exe,tmp,cert,key,origin,desktop,args.lan_ws)
             # Reject a different site before any device/auth/desktop action.
             sslctx=ssl.create_default_context(cafile=str(cert))
-            try:
-                async with websockets.connect("wss://"+host.address+"/v1/signal",
-                    origin="https://unrelated.example.test",ssl=sslctx,open_timeout=5):
-                    raise AssertionError("untrusted site upgraded")
-            except websockets.exceptions.InvalidHandshake:pass
+            for scheme in (["wss", "ws"] if args.lan_ws else ["wss"]):
+                for rejected in (["https://unrelated.example.test", None] if scheme=="ws" else ["https://unrelated.example.test"]):
+                    kwargs={"ssl":sslctx} if scheme=="wss" else {}
+                    try:
+                        async with websockets.connect(f"{scheme}://{host.address}/v1/signal",
+                            origin=rejected,open_timeout=5,**kwargs):
+                            raise AssertionError("untrusted site upgraded")
+                    except websockets.exceptions.InvalidHandshake:pass
             profile=tmp/"chrome"
             browser=subprocess.Popen([args.chrome,"--headless=new","--no-proxy-server","--disable-dev-shm-usage",
                 "--password-store=basic","--remote-debugging-port=0","--ignore-certificate-errors-spki-list="+pin,
@@ -210,10 +227,23 @@ async def run(args):
                 assert await c.evaluate("window.isSecureContext")
                 assert await c.evaluate("document.documentElement.scrollWidth<=innerWidth")
                 await c.screenshot(args.output/"connect-mobile.png")
-                await c.evaluate("document.querySelector('#address').value="+json.dumps(host.address)+";document.querySelector('#ip-form').requestSubmit();true")
-                pin_code=await c.wait("document.querySelector('#pair-pin').textContent.trim().match(/^\\d{8}$/)?.[0]",50)
-                assert await c.evaluate("document.querySelector('#remote-video').videoWidth===0")
-                host.approve(pin_code)
+                address=host.address if args.lan_ws else "wss://"+host.address
+                await c.evaluate("""document.querySelector('[data-route=ip]').click();
+                    const address=document.querySelector('#address');address.value="""+json.dumps(address)+""";
+                    address.dispatchEvent(new Event('input'));true""")
+                if args.lan_ws:
+                    await c.wait("!document.querySelector('#lan-options').hidden")
+                    await c.evaluate("""document.querySelector('#lan-password').value='incorrect fixture password';
+                        document.querySelector('#ip-form').requestSubmit();true""")
+                    await c.wait("!document.querySelector('#notice').hidden && !document.querySelector('#ip-form').hidden",35)
+                    assert await c.evaluate("!document.querySelector('#remote-video').srcObject")
+                    assert await c.evaluate("!Object.keys(localStorage).some(k=>k.startsWith('eclipse.web.lan.v1:'))")
+                    await c.evaluate("document.querySelector('#lan-password').value="+json.dumps(host.password)+";true")
+                await c.evaluate("document.querySelector('#ip-form').requestSubmit();true")
+                if not args.lan_ws:
+                    pin_code=await c.wait("document.querySelector('#pair-pin').textContent.trim().match(/^\\d{8}$/)?.[0]",50)
+                    assert await c.evaluate("document.querySelector('#remote-video').videoWidth===0")
+                    host.approve(pin_code)
                 await c.wait("document.querySelector('#remote-video').videoWidth>0 || !document.querySelector('#play').hidden",55)
                 if await c.evaluate("!document.querySelector('#play').hidden"):
                     await c.evaluate("document.querySelector('#play').click();true")
@@ -242,7 +272,20 @@ async def run(args):
                 await c.screenshot(args.output/"stream-desktop.png")
                 await c.evaluate("document.querySelector('#disconnect').click();true")
                 await c.wait("!document.querySelector('#remote-video').srcObject")
+                if args.lan_ws:
+                    assert await c.evaluate("Object.keys(localStorage).some(k=>k.startsWith('eclipse.web.lan.v1:'))")
+                    assert await c.evaluate("!document.querySelector('#lan-password').value")
+                    await c.evaluate("document.querySelector('#ip-form').requestSubmit();true")
+                    await c.wait("document.querySelector('#connection-status').dataset.state==='streaming'",35)
+                    await c.evaluate("document.querySelector('#disconnect').click();true")
+                    await c.wait("!document.querySelector('#remote-video').srcObject")
+                    await c.evaluate("""const key=Object.keys(localStorage).find(k=>k.startsWith('eclipse.web.lan.v1:'));
+                        localStorage.setItem(key,'00'.repeat(32));document.querySelector('#ip-form').requestSubmit();true""")
+                    await c.wait("document.querySelector('#notice').textContent.includes('主机身份已变更')",15)
+                    assert await c.evaluate("!document.querySelector('#remote-video').srcObject")
                 record={"video":"passed","peer_approval":True,"foreign_origin_rejected":True,
+                        "password_pairing_and_pinned_reconnect":args.lan_ws,
+                        "wrong_password_and_changed_pin_rejected":args.lan_ws,
                         "source":"isolated_xvfb" if desktop else "synthetic",
                         "first":first,"second":second,"disconnect":"passed",
                         "frame_callback_withheld":args.withhold_frame_callback}
@@ -264,5 +307,6 @@ if __name__=="__main__":
     p.add_argument("--chrome",default=shutil.which("google-chrome") or shutil.which("chromium"))
     p.add_argument("--output",type=Path,required=True)
     p.add_argument("--desktop",action="store_true")
+    p.add_argument("--lan-ws",action="store_true")
     p.add_argument("--withhold-frame-callback",action="store_true")
     asyncio.run(run(p.parse_args()))

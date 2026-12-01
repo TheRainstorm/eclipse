@@ -46,7 +46,15 @@ function cancelled(signal) {
 function status(options, state, detail) {
   options.onStatus?.(state, detail);
 }
-function normalizeAddress(value, fallbackPort = undefined) {
+function lanLiteral(host) {
+  return (
+    (/^(?:\d+\.){3}\d+$/.test(host) &&
+      /^(?:10\.|172\.(?:1[6-9]|2[0-9]|3[01])\.|192\.168\.|127\.)/.test(host)) ||
+    /^\[(?:f[cd][0-9a-f]{2}:|::1\])/i.test(host)
+  );
+}
+
+function normalizeAddress(value, fallbackPort = undefined, allowLan = false) {
   let text = String(value).trim();
   assert(text && text.length <= 512, "请输入有效的服务器或设备地址");
   const explicitScheme = text.includes("://");
@@ -55,15 +63,17 @@ function normalizeAddress(value, fallbackPort = undefined) {
       text = "[" + text + "]";
     text = "wss://" + text;
   }
-  const url = new URL(text);
+  let url = new URL(text);
+  const local = allowLan && lanLiteral(url.hostname);
+  if (!explicitScheme && local) url = new URL("ws" + text.slice(3));
   assert(
-    url.protocol === "wss:" &&
+    (url.protocol === "wss:" || (url.protocol === "ws:" && local)) &&
       !url.username &&
       !url.password &&
       !url.hash &&
       !url.search &&
       ["/", "/v1/signal", "/v1/account"].includes(url.pathname),
-    "请使用可信 WSS 地址",
+    allowLan ? "请输入局域网 IP 或可信 WSS 地址" : "请使用可信 WSS 地址",
   );
   // An explicit wss:// URL uses standard HTTPS port semantics; a bare
   // Eclipse host name or IP uses the native shared-listener default.
@@ -76,6 +86,9 @@ function normalizeAddress(value, fallbackPort = undefined) {
   )
     url.port = String(fallbackPort);
   return url.origin;
+}
+export function ipEndpoint(address) {
+  return normalizeAddress(address, 48998, true);
 }
 function deadline(promise, ms, signal, label = "连接超时") {
   return new Promise((resolve, reject) => {
@@ -188,6 +201,7 @@ class JsonWire {
 }
 async function openSocket(url, signal) {
   cancelled(signal);
+  const local = url.startsWith("ws:");
   const ws = new WebSocket(url),
     wire = new JsonWire(ws);
   try {
@@ -198,13 +212,15 @@ async function openSocket(url, signal) {
           "error",
           () =>
             reject(
-              new Error("WSS 无法连接；检查证书信任和服务器允许的网页来源"),
+              new Error(local
+                ? "局域网连接失败。请检查浏览器的本地网络权限，以及主机是否开启局域网 WS 并允许此网页来源。"
+                : "WSS 无法连接；检查证书信任和服务器允许的网页来源"),
             ),
           { once: true },
         );
         ws.addEventListener(
           "close",
-          () => reject(new Error("WSS 连接已结束")),
+          () => reject(new Error("信令连接已结束")),
           { once: true },
         );
       }),
@@ -442,7 +458,7 @@ async function deviceAuth(
   // The TURN account card can differ from a protected Windows host's
   // actual media identity. Never resume an unknown host media key solely
   // because the broker/host claims a preauthorization.
-  const pair = !hello.resumable || !expectedMedia;
+  const pair = options.forcePairing || !hello.resumable || !expectedMedia;
   const method = pair ? options.pairingMethod || "temporary_code" : "code";
   assert(
     ["code", "temporary_code", "password"].includes(method),
@@ -494,7 +510,8 @@ async function deviceAuth(
       const tags = JSON.parse(pake.finish(other.share, ctx));
       wire.send({ type: "confirm", tag: tags.viewer_tag });
       const received = await expect(wire, "confirm", signal);
-      assert(auth.verify_tag(tags.host_tag, received.tag), "配对码不匹配");
+      assert(auth.verify_tag(tags.host_tag, received.tag),
+        method === "password" ? "主机配对密码不匹配" : "配对码不匹配");
     } finally {
       pake.free();
     }
@@ -1017,8 +1034,15 @@ async function establish(
 }
 export async function connectIP(address, options = {}) {
   await initialized;
-  const origin = normalizeAddress(address, 48998),
+  const origin = ipEndpoint(address),
     signal = options.signal;
+  const local = await identity("ip", options.name);
+  const plain = origin.startsWith("ws:");
+  const key = "eclipse.web.lan.v1:" + origin + ":" + local.id;
+  const pin = plain ? readPeerPin(key) : null;
+  const forcePairing = plain && (!pin || options.replaceLanPeer === true);
+  if (forcePairing)
+    assert(options.pairingPassword, "首次使用局域网 WS，请输入被控端的主机配对密码");
   status(options, "connecting", "正在获取被控端身份");
   const infoSocket = await openSocket(origin + "/v1/signal", signal);
   let info;
@@ -1028,17 +1052,29 @@ export async function connectIP(address, options = {}) {
   } finally {
     infoSocket.close();
   }
-  assert(info.version === 1, "被控端不支持统一 WSS 入口");
+  assert(info.version === 1, "被控端不支持此 IP 连接入口");
   const target = cardId(info.device);
-  const local = await identity("ip", options.name);
+  assert(!pin || forcePairing || target === pin,
+    "这个地址上的主机身份已变更。核对设备后，可选择重新配对并输入主机密码。");
   const wire = await openSocket(origin + "/v1/signal", signal);
+  const sessionOptions = plain ? { ...options, pairingMethod: "password", forcePairing } : options;
   try {
     wire.send({ type: "join", version: 2, device: target });
     const session = await expect(wire, "session", signal);
-    return await establish(wire, session, local, target, true, options);
+    assert(Array.isArray(session.stun) && session.stun.length === 0 &&
+      Array.isArray(session.turn) && session.turn.length === 0, "IP 直连不接受中继配置");
+    return await establish(wire, session, local, target, true, sessionOptions,
+      undefined, forcePairing ? (peer) => {
+        const currentPin = readPeerPin(key);
+        assert(!currentPin || currentPin === pin || currentPin === peer,
+          "其他页面已更改此地址的主机配对，请重试");
+        writePeerPin(key, peer);
+      } : undefined);
   } catch (error) {
     wire.close();
     throw error;
+  } finally {
+    if (plain) sessionOptions.pairingPassword = undefined;
   }
 }
 function peerPinKey(origin, viewer, accountDevice) {

@@ -513,7 +513,19 @@ pub async fn host(
     pairing: &PairingControl,
     legacy: Option<&str>,
 ) -> Result<AuthenticatedPeer> {
-    let result = host_inner(io, store, name, binding, pairing, legacy).await;
+    host_with_policy(io, store, name, binding, pairing, legacy, false).await
+}
+
+pub(crate) async fn host_with_policy(
+    io: &mut dyn AuthIo,
+    store: &TrustStore,
+    name: &str,
+    binding: &[u8],
+    pairing: &PairingControl,
+    legacy: Option<&str>,
+    password_only: bool,
+) -> Result<AuthenticatedPeer> {
+    let result = host_inner(io, store, name, binding, pairing, legacy, password_only).await;
     if let Err(error) = &result {
         // Only protocol-defined reasons cross the provisional transport;
         // local filesystem paths and secret material never enter rejection.
@@ -532,6 +544,7 @@ async fn host_inner(
     binding: &[u8],
     pairing: &PairingControl,
     legacy: Option<&str>,
+    password_only: bool,
 ) -> Result<AuthenticatedPeer> {
     let (remote, a, _) = hello(receive(io).await?, false)?;
     let local = store.card(name);
@@ -566,6 +579,9 @@ async fn host_inner(
         Message::SelectMethod{method} if matches!(method,PairingMethod::TemporaryCode|PairingMethod::Password)=>(true,method),
         _=>anyhow::bail!("{}", uu_i18n::format!("缺少有效设备认证方式")),
     };
+    if password_only && pair && method != PairingMethod::Password {
+        return Err(Rejection::MethodUnavailable.into());
+    }
     let _slot=if pair {Some(pairing.reserve()?)}else{
         ensure!(permission.is_some(),"{}", uu_i18n::format!("该客户端尚未获得本机授权"));None
     };

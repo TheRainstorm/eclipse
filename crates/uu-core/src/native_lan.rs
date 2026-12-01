@@ -1,4 +1,4 @@
-//! IP is a WSS rendezvous to one local device. Device proof, media grants
+//! IP rendezvous targets one local device. Device proof, media grants
 //! and cancellation use the same end-to-end bootstrap as account signaling.
 mod client;
 mod tls;
@@ -21,6 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
+    io::{AsyncRead, AsyncWrite},
     net::{TcpListener, TcpStream, UdpSocket},
     sync::{mpsc, oneshot, watch, Semaphore},
     task::JoinSet,
@@ -92,7 +93,7 @@ struct State {
     events: mpsc::UnboundedSender<Event>,
     active: Mutex<std::collections::HashMap<String, watch::Sender<bool>>>,
     stop: watch::Receiver<bool>,
-    origins: Vec<String>,
+    policy: Policy,
 }
 #[derive(Clone)]
 pub struct Handle {
@@ -135,10 +136,11 @@ impl Handle {
 #[serde(default, deny_unknown_fields)]
 struct Policy {
     allowed_origins: Vec<String>,
+    allow_lan_ws: bool,
 }
-fn origins(dir: &Path) -> Result<Vec<String>> {
+fn web_policy(dir: &Path) -> Result<Policy> {
     let Some(bytes) = tls::configured_file(&dir.join("wss.yaml"), 16 * 1024, false)? else {
-        return Ok(Vec::new());
+        return Ok(Policy::default());
     };
     let policy: Policy = crate::config_file::from_yaml(&bytes)?;
     ensure!(
@@ -152,7 +154,11 @@ fn origins(dir: &Path) -> Result<Vec<String>> {
             "use an exact HTTPS origin"
         );
     }
-    Ok(policy.allowed_origins)
+    ensure!(
+        !policy.allow_lan_ws || !policy.allowed_origins.is_empty(),
+        "LAN WS requires at least one exact HTTPS origin"
+    );
+    Ok(policy)
 }
 pub struct Server {
     listener: TcpListener,
@@ -222,7 +228,7 @@ impl Server {
         .validate()?;
         let identity = Identity::open(&config.data_dir.join("server-identity.json"))?;
         let (acceptor, certificate) = tls::acceptor(&config.data_dir, &identity)?;
-        let origins = origins(&config.data_dir)?;
+        let policy = web_policy(&config.data_dir)?;
         let listener = crate::listen_socket::tcp(config.bind).with_context(|| {
             uu_i18n::format!(
                 "无法监听共享端口 TCP {}；端口可能已被占用或没有监听权限，请更换服务端口后重试",
@@ -286,7 +292,7 @@ impl Server {
             events,
             active: Mutex::default(),
             stop,
-            origins,
+            policy,
         });
         let handle = Handle {
             state: state.clone(),
@@ -347,7 +353,7 @@ impl Server {
                     if attempts.len()>=64&&!attempts.contains_key(&address.ip()){continue}
                     let entry=attempts.entry(address.ip()).or_insert((now,0));if entry.1>=64{continue}entry.1+=1;
                     let state=self.state.clone();clients.spawn(async move{
-                        if let Err(error)=handle_socket(socket,state,permit).await{tracing::debug!(%error,"IP WSS client ended");}
+                        if let Err(error)=handle_socket(socket,state,permit).await{tracing::debug!(%error,"IP signaling client ended");}
                     });
                 }
                 request=async{requests.as_mut().unwrap().recv().await},if requests.is_some()=>if let Some(request)=request {
@@ -396,17 +402,61 @@ async fn handle_socket(
     socket.set_nodelay(true)?;
     let local = socket.local_addr()?;
     let peer = socket.peer_addr()?;
+    if state.policy.allow_lan_ws && local_pair(local.ip(), peer.ip()) {
+        // WebSocket handshakes start with GET. Peeking leaves the bytes for
+        // the selected handshake and keeps TLS on the same listening port.
+        let mut first = [0];
+        ensure!(timeout(IO_WAIT, socket.peek(&mut first)).await?? == 1, "IP socket closed");
+        if first[0] == b'G' {
+            return serve_socket(socket, state, permit, local, peer, true).await;
+        }
+    }
     let tls = timeout(IO_WAIT, state.acceptor.accept(socket)).await??;
+    serve_socket(tls, state, permit, local, peer, false).await
+}
+
+fn local_pair(local: IpAddr, peer: IpAddr) -> bool {
+    let lan = |ip| match ip {
+        IpAddr::V4(v4) => v4.is_private(),
+        IpAddr::V6(v6) => v6.is_unique_local(),
+    };
+    (local.is_loopback() && peer.is_loopback()) || (lan(local) && lan(peer))
+}
+
+async fn serve_socket<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
+    stream: S,
+    state: Arc<State>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    local: SocketAddr,
+    peer: SocketAddr,
+    cleartext: bool,
+) -> Result<()> {
     let mut browser = false;
+    let local_authority = local.to_string();
+    let local_origin = format!("https://{local_authority}");
     let callback = |req: &Request, response: Response| {
         let origin = req.headers().get("origin");
         let host = req.headers().get("host").and_then(|v| v.to_str().ok());
-        let allowed = origin.is_none()
-            || origin.and_then(|v| v.to_str().ok()).is_some_and(|s| {
-                let local_origin = format!("https://{local}");
-                (s == local_origin && host == Some(&local.to_string()))
-                    || state.origins.iter().any(|o| o == s)
-            });
+        let allowed = if cleartext {
+            let literal = host.and_then(|h| url::Url::parse(&format!("ws://{h}")).ok())
+                .is_some_and(|u| {
+                    u.username().is_empty() && u.password().is_none()
+                        && u.path() == "/" && u.query().is_none() && u.fragment().is_none()
+                        && u.port_or_known_default() == Some(local.port())
+                        && match u.host() {
+                            Some(url::Host::Ipv4(ip)) => IpAddr::V4(ip) == local.ip(),
+                            Some(url::Host::Ipv6(ip)) => IpAddr::V6(ip) == local.ip(),
+                            _ => false,
+                        }
+                });
+            literal && origin.and_then(|o| o.to_str().ok())
+                .is_some_and(|o| state.policy.allowed_origins.iter().any(|allowed| allowed == o))
+        } else {
+            origin.is_none() || origin.and_then(|o| o.to_str().ok()).is_some_and(|o| {
+                (o == local_origin && host == Some(local_authority.as_str()))
+                    || state.policy.allowed_origins.iter().any(|allowed| allowed == o)
+            })
+        };
         if req.uri().path_and_query().map(|p| p.as_str()) != Some(wire::PATH)
             || !allowed
             || host.is_none()
@@ -423,7 +473,7 @@ async fn handle_socket(
     };
     let mut ws = timeout(
         IO_WAIT,
-        accept_hdr_async_with_config(tls, callback, Some(wire::limits())),
+        accept_hdr_async_with_config(stream, callback, Some(wire::limits())),
     )
     .await??;
     let card = state.access.store.card(&state.access.name);
@@ -473,6 +523,7 @@ async fn handle_socket(
         peer: peer.ip(),
         browser,
         pair_only,
+        cleartext,
     };
     let connection = wire::connection(ws, id.clone(), route, true);
     let (cancel, rx) = watch::channel(false);

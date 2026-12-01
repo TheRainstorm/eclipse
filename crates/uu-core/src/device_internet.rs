@@ -173,8 +173,8 @@ async fn serve_authenticated_connection(
             match assistance {
                 Some(key) => device_auth::assistance::authenticate(&mut bootstrap.io, &access.store, &access.name,
                     &bootstrap.binding, &key, Some(&access.pairing)).await,
-                None => device_auth::host(&mut bootstrap.io, &access.store, &access.name, &bootstrap.binding,
-                    &access.pairing, None).await,
+                None => device_auth::host_with_policy(&mut bootstrap.io, &access.store, &access.name, &bootstrap.binding,
+                    &access.pairing, None, ice.ip_route.is_some_and(|r| r.cleartext)).await,
             }
         };
         let mut authorized=tokio::select! {result=authentication=>result?,_=cancelled(&mut stop)=>return Ok(native::HostReport::default())};

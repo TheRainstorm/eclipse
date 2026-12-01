@@ -24,6 +24,7 @@ async fn open(socket: TcpStream, certificate: &[u8]) -> Result<(Client, IpRoute)
         peer: tcp.peer_addr()?.ip(),
         browser: false,
         pair_only: false,
+        cleartext: false,
     };
     let (ws, _) = client_async_with_config(
         format!("wss://{address}{}", wire::PATH),
