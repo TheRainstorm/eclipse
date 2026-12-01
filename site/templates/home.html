@@ -47,6 +47,7 @@
 <div class="features">{% for title,desc,dest in [
  ('多屏工作区','切换、拆分与合并远端显示器标签。','docs/guides/multiple-displays.html'),
  ('画质与延迟','选择编码器、调整码率，读懂串流 HUD。','docs/guides/streaming-quality.html'),
- ('共享与授权','管理输入控制、会话权限和设备配对。','docs/guides/host-session-control.html')] %}
+ ('共享与授权','管理输入控制、会话权限和设备配对。','docs/guides/host-session-control.html'),
+ ('浏览器控制端','通过统一 WSS 连接 IP、账号设备或单次只读链接。','docs/guides/browser-controller.html')] %}
 <a href="{{ href(dest) }}"><h3>{{ title }} <span>↗</span></h3><p>{{ desc }}</p></a>{% endfor %}</div>
 </section></main>{% endblock %}

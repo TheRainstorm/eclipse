@@ -21,6 +21,7 @@ Eclipse 将多屏远程办公、游戏串流和主机共享管理放在同一个
 - **社区网络**（开发版）：分享设备码即可从外网发起连接，不用注册账号。志愿节点只用一个 UDP 端口即可加入，已知入口离线时可由后来发现的节点接替。不转发串流，不维护账号或设备目录。
 - **自己的公网连接服务**：WSS 设备目录、ICE / STUN 打洞、直连优先与 TURN/UDP 中转。面向 NAT / CGNAT 网络协商可用路径，无需两台电脑都暴露公网地址；UDP 完全受限的网络仍有边界。
 - **私人 TURN 账号网络**：通过邮箱和密码加入设备网络；支持分区方向控制、来宾授权、跨账号协助和可撤销中继。常规远程桌面仍需设备配对。
+- **浏览器控制端（统一 WSS 开发版）**。从独立 HTTPS 网页直接连接 IP 主机、登录账号选择设备，或打开单次只读分享链接。普通配对按主机授权使用声音、键鼠和触屏。[使用与部署](docs/guides/browser-controller.md)
 
 [设备连接与授权](docs/guides/device-connection-and-trust.md) · [DHT 与 TURN 网络使用指南](docs/guides/dht-turn-network.md) · [社区节点部署](docs/guides/community-direct.md) · [连接服务部署](docs/guides/connection-service.md)
 
@@ -74,7 +75,7 @@ Sunshine 是主机端，通常搭配 Moonlight 客户端使用，因此这里比
 | 使用方式 | Windows / Linux 同一应用兼任控制端与被控端 | Sunshine 运行主机，Moonlight 提供独立客户端 | 桌面远控应用，配合手机、平板及 TV 客户端 |
 | 连接与设备管理 | IP 直连，或自建 WSS / STUN / TURN 服务；账号网络访问与设备配对分开 | 主机配对；外网可使用端口转发、IPv6 或 VPN 等方案 | 官方账号设备列表，或设备 ID / 验证码协助；被协助方可免登录 |
 | 显示与输入管理 | 多设备 / 多屏标签、逐屏画质、拆分合并窗口、Windows 虚拟屏，以及房主逐会话权限中心 | 主机 Web UI 配置采集显示器及键盘、鼠标、手柄输入；不同客户端和社区分支另有增强 | 已有多屏标签、独立窗口、虚拟屏、观看模式及隐私功能 |
-| 平台范围 | 当前聚焦 Windows / Linux 桌面两端 | Moonlight 覆盖桌面、手机、平板与多种 TV / 嵌入式设备 | 官方提供 Windows / macOS，以及移动与 TV 客户端 |
+| 平台范围 | Windows / Linux 原生桌面两端；独立 Web 控制端可接入本版共享 | Moonlight 覆盖桌面、手机、平板与多种 TV / 嵌入式设备 | 官方提供 Windows / macOS，以及移动与 TV 客户端 |
 
 联网与主机配置参考 [Moonlight 官方说明](https://moonlight-stream.org/)和 [Sunshine 配置文档](https://docs.lizardbyte.dev/projects/sunshine/latest/md_docs_2configuration.html)，UU 功能参考[协助介绍](https://uuyc.163.com/features/support/)、[多屏教程](https://uuyc.163.com/help/multiscreen.html)、[观看模式](https://uuyc.163.com/help/viewonly.html)、[下载页](https://uuyc.163.com/download/)。各方案都面向低延迟与高画质；这里不作未经同条件实测的性能排名，也不把未列出的第三方能力判定为缺失。Eclipse 原生协议不兼容 GameStream，不能直接替换 Sunshine 接入 Moonlight。
 
@@ -146,6 +147,8 @@ python3 uninstall.py
 ### 连接设备
 
 在被控端打开“服务管理”启动共享；控制端添加 IP 地址，或登录同一 TURN 账号服务器并选择有权连接的在线设备。首次连接按提示完成配对，以后从设备列表直接连接。
+
+使用浏览器时，打开管理员部署的 HTTPS 控制端，再选择 IP、TURN 账号或临时链接。网页与主机共享及账号服务器需使用统一 WSS 版本。[浏览器连接指南](docs/guides/browser-controller.md)
 
 [连接与配对](docs/guides/device-connection-and-trust.md) · [TURN服务器](docs/guides/connection-service.md)
 

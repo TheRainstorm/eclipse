@@ -7,6 +7,7 @@
 ## 连接与配置
 
 - [设备连接、共享与授权](device-connection-and-trust.md)
+- [浏览器控制端的连接、临时链接与静态部署](browser-controller.md)
 - [DHT 社区网络与 TURN 账号网络使用指南](dht-turn-network.md)
 - [社区直连与志愿节点](community-direct.md)
 - [TURN 账号服务器：连接服务](connection-service.md)

@@ -1,6 +1,6 @@
 # 原生局域网串流（实验性）
 
-v0.2.0 起的安装包包含此实验通路。当前开发分支新增默认的[局域网设备发现与持久配对](../architecture/native-lan.md)，图形共享入口已切换为新通路。本文保留旧发布包及 CLI 邀请通路的使用方式。
+v0.2.0 起的安装包包含此实验通路。当前开发分支新增默认的[局域网设备发现与持久配对](../architecture/native-lan.md)，图形共享入口已切换为新通路。本文保留旧发布包及独立 CLI 邀请文件的诊断用法。新版日常 IP 连接见[统一 IP 共享](../architecture/native-lan.md)，网页控制端见[浏览器连接指南](browser-controller.md)。
 
 这条通路使用本项目的主机与控制端，不连接 UU 服务、不需要 UU 账号或生产签名凭据。目前提供图形观看与 CLI 诊断：旧邀请入口及 CLI 默认软件 H.264 编码，当前开发分支的局域网“共享本机”默认自动选择硬编，支持 [Linux VA-API、Windows MFT 及 Intel VPL](../architecture/native-encoding.md)。HEVC / AV1 的可用性取决于被控端的硬件编码器和控制端解码能力。Windows 主机可按显卡和驱动使用 AMF、MFT 或 oneVPL。控制端复用已有硬件解码、重排恢复与限长呈现队列。不是完整的日常远控服务端。与 UU 兼容模式的互通边界、UDP 传输及后续扩展见[协议与传输架构](../architecture/protocol-compatibility-and-transport.md)。
 

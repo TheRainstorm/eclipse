@@ -1,6 +1,6 @@
 # 原生模式配对基础
 
-本文描述早期邀请文件组件。当前图形 IP 入口使用[持久设备配对](native-lan.md)，UU/VPS 入口使用[原生预共享密钥认证](native-internet.md)；三者的关系及后续统一方案见[设备连接与配对统一设计](../guides/device-connection-and-trust.md)。
+本文描述早期邀请文件组件。普通 IP 和账号 TURN 使用[统一 WSS 与端到端设备认证](unified-signaling.md)。各入口的当前操作见[设备连接与配对](../guides/device-connection-and-trust.md)。
 
 这是[原生局域网观看](../guides/native-streaming.md)使用的认证组件。原生主机与观看窗口现已接入这条配对通路；兼容客户端的登录流程保持独立。
 

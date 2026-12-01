@@ -27,6 +27,7 @@
      certificate: /etc/eclipse-signal/server.pem
      private_key: /etc/eclipse-signal/server.key
      accounts_file: /var/lib/eclipse-signal/accounts.json
+     trusted_web_origins: []
      relay:
        public_ip: 203.0.113.10
        bind: "0.0.0.0:3478"
@@ -106,3 +107,9 @@ sudo -u eclipse-signal /opt/eclipse-signal/current/eclipse-signal \
 目标设备启用该 TURN 入口并上线后，在服务器行打开「本机远程协助」，将本机协助 ID 和本次密码给帮助者。帮助者在同一服务器上使用自己的设备凭据，打开「添加设备 → TURN 服务器 → 远程协助」，输入 ID 和完整密码。
 
 临时密码只允许一次并发协助，结束或断开后轮换。本次协助可以观看并在主机允许时使用键盘和鼠标，不创建永久配对，也不授予服务管理和剪贴板权限。目录里的长期可见性仍由分区和设备授权决定。串流窗口的「连接详情」显示本次实际使用的是直连还是中继。
+
+## 浏览器访问
+
+由 0.25.1 升级时，请一起更新控制端、被控端和账号服务。旧账号设备要重新登录、登记以取得可用于签名挑战的公钥身份。
+
+需要网页访问时，在部署配置的 `turn.trusted_web_origins` 中列出允许的精确 HTTPS 网页来源（含非默认端口），重启服务。浏览器账号设备在 WSS 上回答设备签名挑战后，才能在 `/v1/signal` 查询方向目录和连接目标。账号与媒体主机公钥可能不同，主机端到端配对和权限仍独立验证。在线主机还可在「连接服务」签发 15 分钟的单次只读链接。见[网页连接、签发与撤销](browser-controller.md)。

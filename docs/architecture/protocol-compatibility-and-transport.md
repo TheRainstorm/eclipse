@@ -2,13 +2,13 @@
 
 本文描述截至 2026-10-24 的开发分支。这里的 server 指提供桌面画面并接收输入的被控主机，client 指观看和操作它的控制端；UU 云端账号及信令服务另行说明。
 
-本项目有两套会话入口：**Eclipse 原生主机与原生控制端互连；UU 兼容控制端连接官方 UU 被控端。两套入口共用部分媒体和界面代码，但目前不在应用协议层直接互通。** 两条路径的音视频均采用 WebRTC 媒体传输，当前媒体网络使用 UDP，并不是把视频放进 TCP 或 WebSocket。Moonlight 使用 GameStream 协议，也以 UDP 传输音视频；它与 WebRTC 的区别不能概括为 UDP 对 TCP。
+本项目有两套会话入口：**Eclipse 原生主机可接受原生客户端和独立 Web 控制端；UU 兼容控制端连接官方 UU 被控端。** 两套入口共用部分媒体和界面代码。 两条路径的音视频均采用 WebRTC 媒体传输，当前媒体网络使用 UDP，并不是把视频放进 TCP 或 WebSocket。Moonlight 使用 GameStream 协议，也以 UDP 传输音视频；它与 WebRTC 的区别不能概括为 UDP 对 TCP。
 
 ## 当前能够连接的组合
 
 | 被控主机 | 控制端及入口 | 当前结果 |
 |---|---|---|
-| 本项目原生 server | 本项目 Eclipse IP、UU 寻址、自建服务或原生邀请入口 | 支持，使用本项目的身份、配对和会话协议 |
+| 本项目原生 server | 原生客户端的 IP、连接服务等入口；独立 Web 控制端的 IP、TURN 账号或只读链接 | 同版入口使用 Eclipse 的身份、配对和会话协议 |
 | 官方 UU server | 本项目“兼容设备”入口 | 支持已适配的功能，使用官方账号、信令和控制协议 |
 | 官方 UU server | 本项目原生配对入口 | 不支持；原生入口不会执行 UU 云端连接流程 |
 | 本项目原生 server | 官方 UU client | 不支持；原生主机没有实现完整的 UU 被控端接入协议 |
@@ -18,7 +18,7 @@
 
 同一个本项目客户端程序可以切换入口，分别连接前两种主机。这是一个程序支持两套协议，不代表任意入口都能连接任意主机。账号退出、原生配对记录和会话授权也有各自的生命周期。
 
-H.264、Opus、RTP 或 WebRTC 相同，只说明某些底层格式可以复用。建立连接仍需要双方在寻址、身份认证、SDP 交换、DataChannel 名称、控制消息和权限语义上达成一致。浏览器也不能仅凭“支持 WebRTC”就直接连接当前原生主机。
+H.264、Opus、RTP 或 WebRTC 相同，只说明某些底层格式可以复用。建立连接仍需要双方在寻址、身份认证、SDP 交换、DataChannel 名称、控制消息和权限语义上达成一致。Eclipse 的[独立 Web 控制端](../guides/browser-controller.md)实现了同一套寻址、设备证明与媒体协商。
 
 ## 两条实现路径如何分层
 
@@ -40,8 +40,8 @@ flowchart TB
 |---|---|---|
 | 设备来源 | 官方账号设备列表与连接房间 | 局域网 UDP 发现、手动 IP 或主机名、UU 账号设备、自建服务与已保存设备 |
 | 身份与授权 | 官方登录、设备身份、API 签名、房间凭据 | 本机持久证书、首次八位配对码、每设备独立授权与撤销；旧入口使用短期邀请 |
-| 连接信令 | HTTPS API、Socket.IO over WSS、官方事件和压缩 SDP、trickle ICE | IP 使用本项目 TLS 1.3 RPC；UU / 自建 WSS 转送原生认证与 SDP，不改变媒体协议 |
-| 网络范围 | 使用服务返回的 ICE/STUN/TURN 配置；本实现有自己的支持边界 | IP 邀请限制对端 UDP host candidate；连接服务可用 STUN / ICE 寻址，默认只直连，自建服务不提供 TURN |
+| 连接信令 | HTTPS API、Socket.IO over WSS、官方事件和压缩 SDP、trickle ICE | IP 与账号设备使用 WSS 会合，通过已认证的 WebRTC 引导通道协商媒体 |
+| 网络范围 | 使用服务返回的 ICE/STUN/TURN 配置；本实现有自己的支持边界 | IP 使用受约束的直接 UDP 候选；账号服务提供 STUN 和可撤销的 TURN/UDP 中继，社区 DHT 仅直连 |
 | 视频 | 接收官方协商的 H.264，可优先 H.265 Main 8-bit | H.264 / HEVC / AV1；自动按实际双端能力协商，硬件后端见[编码说明](native-encoding.md) |
 | 音频 | 接收官方协商的 Opus | Opus，可协商 RED 音频冗余 |
 | 视频恢复 | 共用接收侧 RTP 重排、NACK/RTX、PLI/FIR 和参考链保护 | 使用同类接收路径，另可协商[有界 XOR FEC](native-fec.md)，发送端处理恢复请求 |
@@ -51,7 +51,7 @@ flowchart TB
 
 表中的视频格式是**本项目当前可用的组合**，不是对官方 UU 所有版本编码能力的穷举。原生格式取决于显卡、驱动及选定后端的实际初始化和解码探测；Intel路径需要相应VPL运行时，Windows AMD可使用原生AMF。HDR未实现。私有视频FEC和AV1不会自动应用于官方UU兼容设备。
 
-新版局域网设备配对是原生会话外面的一层连接代理：持久配对成功后，为每次连接签发新的短期串流许可，再复用已有原生串流通路。旧邀请入口仍可直接使用该通路，二者不是两个不同的视频协议。详见[局域网配对](native-lan.md)和[邀请通路](../guides/native-streaming.md)。
+普通原生 IP 入口通过 WSS 进入设备公钥认证，再在引导数据通道协商媒体。独立邀请文件是另一条诊断入口。详见[统一 WSS 信令](unified-signaling.md)、[IP 配对](native-lan.md)和[邀请通路](../guides/native-streaming.md)。
 
 原生主机可通过有路由的不同网段连接，但需要信令和媒体 UDP 均可达。自动广播发现通常不会跨路由，跨网段应手动添加地址。这里的跨网段不等于已经支持任意 NAT 或公网穿透。
 
@@ -62,7 +62,8 @@ flowchart TB
 当前原生会话可以理解为三条逻辑通路：
 
 ```text
-配对、授权、SDP：  原生 RPC / TLS 1.3 / TCP
+设备检查、会合、引导 SDP： WSS / TLS / TCP
+设备认证、媒体 SDP： 已认证的 WebRTC 引导数据通道
 视频、音频：      H.264、HEVC、AV1 或 Opus / RTP、RTCP / SRTP、SRTCP / UDP
 键鼠、剪贴板：    原生应用消息 / SCTP DataChannel / DTLS / UDP
 ```
@@ -71,7 +72,7 @@ DTLS-SRTP 用 DTLS 完成密钥协商，然后由 SRTP/SRTCP 保护媒体包；�
 
 兼容模式将第一行换成官方 HTTPS API 与 WSS 信令，媒体仍交给 WebRTC。当前依赖 `webrtc-rs 0.11` 的默认 ICE 网络类型是 UDP4/UDP6，当前依赖的 TURN 候选收集也仅实现 TURN/UDP；原生模式还显式只启用 UDP，并校验候选类型和地址。兼容模式会接收服务返回的 STUN/TURN 配置，但代码过滤了当前不能使用的 `turns:` 配置；不能把完整浏览器 WebRTC 的 TCP/TLS 回退能力算成本项目已经实现的能力。
 
-标准 WebRTC 可以通过 TURN/TCP、TURN/TLS 等方式适应限制网络。那时某一段链路会引入 TCP，传输性质也会变化；**“使用 WebRTC”本身不能证明某次会话走 TCP，也不能证明一定直连。** 本项目当前原生路径没有这种回退，UDP 不可达会导致媒体连接失败，而不是自动把视频送入原生 TLS RPC。[WebRTC 对中继和 TCP 的定义](https://www.rfc-editor.org/rfc/rfc8835.html#section-3.4)
+标准 WebRTC 可以通过 TURN/TCP、TURN/TLS 等方式适应限制网络。那时某一段链路会引入 TCP，传输性质也会变化；**“使用 WebRTC”本身不能证明某次会话走 TCP，也不能证明一定直连。** 本项目当前原生路径没有这种回退，UDP 不可达会导致媒体连接失败，而不会把视频送入 WSS 信令。[WebRTC 对中继和 TCP 的定义](https://www.rfc-editor.org/rfc/rfc8835.html#section-3.4)
 
 ### UDP 底层不等于消息永远不等待
 
@@ -100,7 +101,7 @@ Moonlight 是控制端，Sunshine 是与其配套的被控主机。它们使用 
 
 | 方面 | 本项目当前实现 | Moonlight 与 Sunshine |
 |---|---|---|
-| 建连与会话 | 原生 TLS RPC 或 UU 云端信令，再建立 WebRTC | HTTP/HTTPS 配对与启动，RTSP 会话建立；部分历史版本有不同承载方式 |
+| 建连与会话 | 普通 IP 或账号 WSS 会合，再建立 WebRTC 引导和媒体连接 | HTTP/HTTPS 配对与启动，RTSP 会话建立；部分历史版本有不同承载方式 |
 | 音视频传输 | WebRTC RTP/RTCP，DTLS-SRTP，当前 UDP 网络 | UDP 音视频、GameStream RTP 封装及专用帧头和恢复信息，不是 WebRTC 媒体协商 |
 | 输入控制 | SCTP DataChannel，应用消息因模式而异 | 当前主要为 ENet over UDP 控制，具有可靠发送及不同通道；历史版本存在 TCP 路径 |
 | 视频丢包恢复 | NACK/RTX、PLI/FIR、参考链保护；没有视频 FEC | 实现了 Reed–Solomon 视频 FEC、帧组装与参考链恢复机制 |
@@ -138,7 +139,7 @@ FEC 提前发送冗余数据，丢包时可能在本地恢复，不必总等一�
 4. 对已有输入、音频和剪贴板能力沿用各自许可；“支持”不等于“已授权”。新增功能不能隐式开启桌面输入或剪贴板。
 5. 破坏已有基础格式时使用新版本入口或明确的新版本握手。升级、降级、重连及撤销权限都要有定义，不能靠接收端猜测字段含义。
 
-当前的 TLS `Offer/Answer`、邀请及部分 RPC 采用 `deny_unknown_fields` 并检查协议版本，**直接给旧 JSON 增加字段会被拒绝**。因此不能把“JSON 容易扩展”理解成现有协议已经自动向前兼容。已有 `eclipse-control-v1` 和剪贴板通道体现了可选扩展的做法，但不构成所有版本之间的任意互通保证。
+当前 IP WSS 首帧以及原生认证消息会校验字段与协议版本，**直接给旧 JSON 增加字段会被拒绝**。因此不能把“JSON 容易扩展”理解成现有协议已经自动向前兼容。已有 `eclipse-control-v1` 和剪贴板通道体现了可选扩展的做法，但不构成所有版本之间的任意互通保证。
 
 视频新编码应通过 SDP 协商，权限与运行中操作则走应用层。视频 FEC 需要协商实际线上包格式及修复策略；“两边都叫 FEC”并不足以互通。若将来变更鼠标通道的可靠性，需要同时实现前述序号、状态校正和按键生命周期，而不是仅改一个 `ordered` 参数。
 

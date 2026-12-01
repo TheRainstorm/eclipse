@@ -11,7 +11,7 @@
 
 ## 连接与传输
 
-- [统一 WSS 信令与 Web 客户端架构（目标设计）](unified-signaling.md)
+- [统一 WSS 信令与 Web 控制端架构](unified-signaling.md)
 - [Eclipse 局域网设备与配对](native-lan.md)
 - [原生模式配对基础](native-pairing.md)
 - [原生公网连接与自建服务](native-internet.md)
