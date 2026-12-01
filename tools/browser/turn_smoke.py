@@ -51,8 +51,14 @@ async def run(args):
         origin=f"https://127.0.0.1:{server.server_port}"
         fixture=tmp/"account";fixture.mkdir(mode=0o700)
         env=os.environ.copy();env.update(ECLIPSE_BROWSER_ACCOUNT_FIXTURE=str(fixture),ECLIPSE_BROWSER_WEB_URL=origin+"/")
-        command=([str(args.test_exe)] if args.test_exe else ["cargo","test","--offline","--release","--locked","-p","uu-core","--lib","--"])
-        command+=["internet::server::web_tests::browser_account_fixture","--exact","--ignored","--nocapture","--test-threads=1"]
+        if args.fixture_exe:
+            command=[str(args.fixture_exe)]
+        elif args.test_exe:
+            command=[str(args.test_exe),"internet::server::web_tests::browser_account_fixture",
+                     "--exact","--ignored","--nocapture","--test-threads=1"]
+        else:
+            command=["cargo","run","--offline","--release","--locked","-p","uu-core",
+                     "--example","browser_account_fixture"]
         host=subprocess.Popen(command,env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
         # Keep fixture stdout in memory only. The fixture is designed not to
         # print secrets, but do not assume that when reporting a failure.
@@ -175,7 +181,9 @@ async def run(args):
 
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--test-exe",type=lambda x:Path(x).resolve())
+    executable=p.add_mutually_exclusive_group()
+    executable.add_argument("--test-exe",type=lambda x:Path(x).resolve())
+    executable.add_argument("--fixture-exe",type=lambda x:Path(x).resolve())
     p.add_argument("--page",type=lambda x:Path(x).resolve(),default=Path("dist/web-client").resolve())
     p.add_argument("--chrome",default=shutil.which("google-chrome") or shutil.which("chromium"))
     p.add_argument("--output",type=Path,required=True)
