@@ -2593,5 +2593,16 @@
   "保存到协议默认配置": "Save to protocol defaults",
   "已保存到协议默认配置": "Saved to protocol defaults",
   "保存并应用仅影响本次串流。保存到配置后，下次连接才会使用这些偏好。": "Save and apply changes this stream. Save to a profile to use these preferences on future connections.",
-  "被控端未提供保留串流声音的外放静音，本次已跳过。": "The host cannot mute its speakers while preserving stream audio. Speaker muting was skipped."
+  "被控端未提供保留串流声音的外放静音，本次已跳过。": "The host cannot mute its speakers while preserving stream audio. Speaker muting was skipped.",
+  "分享链接已到期，可以创建新链接。": "This link expired. You can create a new one.",
+  "链接已创建。首次打开后绑定该浏览器，断开或到期即失效。": "The first browser to open this link claims it. The link expires on disconnect or when time runs out.",
+  "主机默认屏幕": "Host's default screen",
+  "限制分辨率": "Limit resolution",
+  "峰值": "Peak",
+  "有效期": "Expires in",
+  " 分钟": " min",
+  "允许触屏和键鼠控制": "Allow touch, keyboard and mouse control",
+  "浏览器分享链接": "Browser share link",
+  "创建分享链接": "Create share link",
+  "剩余 {} 分 {:02} 秒": "{} min {:02} sec left"
 }

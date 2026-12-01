@@ -1,7 +1,7 @@
 //! Local issuance of a single-use browser session with a fixed screen and quality.
 use super::{account::runtime, received};
 use eframe::egui;
-use std::sync::mpsc;
+use std::{sync::mpsc, time::{Duration, SystemTime, UNIX_EPOCH}};
 use uu_core::{
     device_book::Store,
     internet::account_client::{self, BrowserLink, BrowserShareBitrate, BrowserShareProfile},
@@ -14,6 +14,7 @@ use uu_i18n::text;
 #[derive(Default)]
 pub(super) struct Links {
     server: String,
+    expanded: bool,
     page: String,
     link: Option<BrowserLink>,
     job: Option<mpsc::Receiver<Result<Option<BrowserLink>, String>>>,
@@ -54,6 +55,12 @@ impl Draft {
     }
 }
 impl Links {
+    fn expire(&mut self, now: u64) {
+        if self.link.as_ref().is_some_and(|link| link.expires_unix <= now) {
+            self.link = None;
+            self.notice = text("分享链接已到期，可以创建新链接。").into();
+        }
+    }
     fn poll(&mut self) {
         if let Some(result) = received(&self.job) {
             self.job = None;
@@ -92,8 +99,12 @@ impl Links {
         let mut refresh = false;
         ui.horizontal_wrapped(|ui| {
             ui.label(text("共享屏幕"));
+            let selected = self.draft.monitor.as_deref().map_or(text("主机默认屏幕"), |name| {
+                self.monitors.iter().find(|monitor| monitor.name == name)
+                    .and_then(|monitor| monitor.friendly_name.as_deref()).unwrap_or(name)
+            });
             crate::theme::Select::from_id_salt("browser-share-monitor")
-                .selected_text(self.draft.monitor.as_deref().unwrap_or(text("主机默认屏幕")))
+                .selected_text(selected.to_owned())
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.draft.monitor, None, text("主机默认屏幕"));
                     for monitor in &self.monitors {
@@ -136,25 +147,28 @@ impl Links {
 
     pub(super) fn show(&mut self, ui: &mut egui::Ui, config: Option<&Config>, address: &str) {
         let Some(config) = config else { return };
-        let open = self.server == address;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        self.poll();
+        self.expire(now);
+        let same_server = self.server == address;
+        let open = same_server && self.expanded;
         if ui
-            .button(text(if open {
+            .add_enabled(same_server || self.job.is_none(), egui::Button::new(text(if open {
                 "收起浏览器链接"
             } else {
                 "浏览器分享链接"
-            }))
+            })))
             .clicked()
         {
-            *self = Self::default();
-            if !open {
-                self.server = address.into();
+            if !same_server {
+                *self = Self { server: address.into(), ..Default::default() };
                 self.refresh_monitors(ui.ctx().clone());
             }
+            self.expanded = !open;
         }
-        if self.server != address {
+        if self.server != address || !self.expanded {
             return;
         }
-        self.poll();
         let mut create = false;
         let mut revoke = false;
         ui.label(text("可信 HTTPS 网页客户端地址"));
@@ -171,6 +185,9 @@ impl Links {
                 if ui.button(text("复制浏览器链接")).clicked() {
                     ui.ctx().copy_text(link.url.to_string());
                 }
+                let remaining = link.expires_unix.saturating_sub(now);
+                ui.label(uu_i18n::format!("剩余 {} 分 {:02} 秒", remaining / 60, remaining % 60));
+                ui.ctx().request_repaint_after(Duration::from_secs(1));
             }
             revoke = ui
                 .add_enabled(
@@ -237,6 +254,7 @@ mod tests {
             .send(Ok(Some(BrowserLink {
                 url: String::from("https://viewer.example.test/#fixture").into(),
                 id,
+                expires_unix: 120,
             })))
             .is_ok());
         links.poll();
@@ -263,5 +281,17 @@ mod tests {
         links.poll();
         assert!(links.job.is_none());
         assert!(!links.notice.is_empty());
+    }
+
+    #[test]
+    fn expired_link_is_removed_from_the_copy_controls() {
+        let mut links = Links { link: Some(BrowserLink {
+            url: String::from("https://viewer.example.test/#fixture").into(),
+            id: "16070835-7c68-4038-8462-3b88850f7a23".parse().unwrap(), expires_unix: 120,
+        }), ..Default::default() };
+        links.expire(119);
+        assert!(links.link.is_some());
+        links.expire(120);
+        assert!(links.link.is_none());
     }
 }

@@ -412,6 +412,7 @@ pub(super) fn browser_link_key(root: &[u8], id: uuid::Uuid) -> Result<Zeroizing<
 pub struct BrowserLink {
     pub url: Zeroizing<String>,
     pub id: uuid::Uuid,
+    pub expires_unix: u64,
 }
 pub use super::browser_grants::{BrowserShareBitrate, BrowserShareProfile, MAX_BROWSER_SHARE_SECONDS};
 fn service_endpoint(service: &Service) -> Endpoint {
@@ -574,6 +575,7 @@ async fn create_link(
     Ok(BrowserLink {
         url: Zeroizing::new(page.into()),
         id: grant,
+        expires_unix: expires,
     })
 }
 pub async fn revoke_browser_link(service: &Service, id: Option<uuid::Uuid>) -> Result<()> {
