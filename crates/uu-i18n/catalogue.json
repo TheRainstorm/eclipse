@@ -1,7 +1,7 @@
 {
   "收起浏览器链接": "Hide browser links",
   "浏览器只读链接": "View-only browser link",
-  "链接已创建，首次打开后绑定一个浏览器": "Link created. The first browser to redeem it is bound to this session.",
+  "链接已创建，请在 2 分钟内领取；首次领取绑定一个浏览器，最多观看至签发后 15 分钟": "Link created. Redeem within 2 minutes; the first browser is bound and may view until 15 minutes after issuance.",
   "浏览器链接已撤销": "Browser link revoked",
   "可信 HTTPS 网页客户端地址": "Trusted HTTPS viewer page URL",
   "创建 15 分钟只读链接": "Create 15-minute view-only link",

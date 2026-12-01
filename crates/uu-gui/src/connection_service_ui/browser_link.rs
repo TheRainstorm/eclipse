@@ -24,7 +24,7 @@ impl Links {
             match result.and_then(|outcome| outcome) {
                 Ok(link) => {
                     self.notice = text(if link.is_some() {
-                        "链接已创建，首次打开后绑定一个浏览器"
+                        "链接已创建，请在 2 分钟内领取；首次领取绑定一个浏览器，最多观看至签发后 15 分钟"
                     } else {
                         "浏览器链接已撤销"
                     })
