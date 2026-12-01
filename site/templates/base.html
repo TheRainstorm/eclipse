@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101b20">
+  <meta name="description" content="{% block description %}Eclipse 日蚀的 Windows 与 Linux 原生远程桌面、设备连接和自托管文档。{% endblock %}">
+  <title>{{ title }}</title>
+  <link rel="icon" href="{{ href('assets/eclipse.png') }}">
+  <link rel="stylesheet" href="{{ href('assets/theme.css') }}">
+  <script defer src="{{ href('assets/site.js') }}"></script>
+  {% if doc and doc.diagram %}<script defer src="{{ href('assets/mermaid.js') }}"></script>{% endif %}
+</head>
+<body class="{% block layout %}documentation{% endblock %}">
+<a href="#main" class="skip">跳到正文</a>
+<header class="topbar">
+  <nav class="shell navbar" aria-label="主导航">
+    <a class="brand" href="{{ href('index.html') }}" aria-label="Eclipse 日蚀首页"><img src="{{ href('assets/eclipse.png') }}" alt="" width="32" height="32"> Eclipse<span>日蚀</span></a>
+    <div class="navlinks">
+      <a href="{{ href('docs/index.html') }}"{% if current.startswith('docs/') %} class="active"{% endif %}>文档</a>
+      <a href="{{ href('docs/guides/turn-accounts.html') }}">自托管</a>
+      <a class="github" href="{{ repo }}">GitHub <span aria-hidden="true">↗</span></a>
+    </div>
+  </nav>
+</header>
+{% block content %}{% endblock %}
+<footer class="footer"><div class="shell footin">
+  <a class="brand" href="{{ href('index.html') }}"><img src="{{ href('assets/eclipse.png') }}" width="25" height="25" alt="">Eclipse</a>
+  <nav aria-label="页脚"><a href="{{ href('docs/legal/index.html') }}">开源许可</a><a href="{{ href('docs/releases/index.html') }}">版本记录</a><a href="{{ repo }}/issues">反馈问题 ↗</a></nav>
+</div></footer>
+</body></html>

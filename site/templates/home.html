@@ -1,0 +1,52 @@
+{% extends 'base.html' %}
+{% block layout %}home{% endblock %}
+{% block content %}
+<main id="main">
+<section class="hero">
+  <div class="shell herogrid">
+    <div class="hero-copy">
+      <a class="version" href="{{ href(release) }}"><i></i> Eclipse {{ version }} <span>版本说明 ↗</span></a>
+      <h1>远端，<br><em>如在眼前。</em></h1>
+      <p>适用于 Windows 与 Linux 的开源远程桌面。<br class="wide-only">在多块屏幕间工作，或将游戏画面串流到手边的电脑。</p>
+      <div class="actions"><a class="button bright" href="{{ repo }}/releases">下载 Eclipse <b aria-hidden="true">↗</b></a><a class="button subtle" href="{{ href('docs/guides/device-connection-and-trust.html') }}">开始连接 <b aria-hidden="true">→</b></a></div>
+    </div>
+    <div class="eclipse-art" aria-hidden="true"><div class="stars"></div><div class="orbit o1"></div><div class="orbit o2"></div><div class="haze"></div><div class="corona"></div><div class="moon"></div><div class="glint"></div><div class="satellite"></div></div>
+  </div>
+</section>
+<div class="spec-strip"><div class="shell specs"><span>原生平台 <b>Windows / Linux</b></span><span>视频编码 <b>H.264 · HEVC · AV1</b></span><span>传输路径 <b>IP · DHT · TURN</b></span></div></div>
+<section class="shell choices" aria-labelledby="route-heading">
+  <div class="section-head"><div><p class="kicker">连接方式</p><h2 id="route-heading">从哪里找到你的电脑？</h2></div><a class="textlink" href="{{ href('docs/guides/dht-turn-network.html') }}">查看连接指南 <b>→</b></a></div>
+  <p class="section-desc">同一局域网可以直接发现设备或输入 IP。跨网连接时，可按自己的网络条件选择入口。</p>
+  <div class="route-grid">
+    <article class="route dht"><div class="route-head"><span class="protocol">DHT</span><span class="route-type">社区发现</span></div>
+      <div class="schematic" aria-label="社区节点协助两端会合，画面在设备之间直连"><span>控制端</span><i></i><span class="hub">P2P 直连</span><i></i><span>被控端</span></div>
+      <h3>分享设备码，直接串流</h3><p>社区节点帮助设备找到彼此。无需账号，媒体只在两端之间传输。首次连接时，在被控端核对配对码并授权。</p>
+      <a class="textlink" href="{{ href('docs/guides/dht-turn-network.html') }}#一使用-dht-社区网络">用设备码连接 <b>→</b></a>
+    </article>
+    <article class="route turn"><div class="route-head"><span class="protocol">TURN</span><span class="route-type">私人账号网络</span></div>
+      <div class="schematic" aria-label="默认优先直连，必要时使用自有服务器中继"><span>控制端</span><i></i><span class="hub">按需中继</span><i></i><span>被控端</span></div>
+      <h3>管理设备，保留中继路径</h3><p>登录自建服务器，在授权目录中选择电脑。默认优先直连，打洞失败时可经服务器中继，还可按分区管理来宾权限。</p>
+      <a class="textlink" href="{{ href('docs/guides/connection-service.html') }}">加入账号网络 <b>→</b></a>
+    </article>
+  </div>
+</section>
+<section class="deploy"><div class="shell deploy-grid">
+  <div><p class="kicker">统一部署</p><h2>一个 VPS，<br>一份服务配置。</h2>
+    <p>在 Linux VPS 上运行 <code>eclipse-signal</code>。在 <code>server.yaml</code> 中配置账号服务的证书、数据库和 TURN 公网地址，通过 <code>community.enabled</code> 决定是否同时运营社区节点。</p>
+    <div class="actions"><a class="button dark" href="{{ href('docs/guides/turn-accounts.html') }}">部署自己的服务器 <b>→</b></a><a class="textlink" href="{{ href('assets/server.example.yaml') }}" download>下载 YAML 示例 ↓</a></div>
+  </div>
+  <div class="terminal"><div class="filebar"><span><i></i> server.yaml</span><small>关键配置节选</small></div>
+  <pre><span class="code-key">turn</span>:
+  <span class="code-key">relay</span>:
+    <span class="code-key">public_ip</span>: <span class="code-value">203.0.113.10</span>
+
+<span class="code-key">community</span>:
+  <span class="code-key">enabled</span>: <span class="code-bool">true</span></pre><p>部署时将示例地址替换为 VPS 的公网 IPv4。</p></div>
+</div></section>
+<section class="shell explore"><div class="section-head"><div><p class="kicker">文档</p><h2>把桌面调到顺手。</h2></div><a class="textlink" href="{{ href('docs/index.html') }}">全部文档 <b>→</b></a></div>
+<div class="features">{% for title,desc,dest in [
+ ('多屏工作区','切换、拆分与合并远端显示器标签。','docs/guides/multiple-displays.html'),
+ ('画质与延迟','选择编码器、调整码率，读懂串流 HUD。','docs/guides/streaming-quality.html'),
+ ('共享与授权','管理输入控制、会话权限和设备配对。','docs/guides/host-session-control.html')] %}
+<a href="{{ href(dest) }}"><h3>{{ title }} <span>↗</span></h3><p>{{ desc }}</p></a>{% endfor %}</div>
+</section></main>{% endblock %}

@@ -1,0 +1,20 @@
+{% extends 'base.html' %}
+{% block content %}
+<main id="main" class="shell library">
+  <div class="bread"><a href="{{ href('index.html') }}">Eclipse</a> <span>/</span> 文档</div>
+  <div class="library-head"><div><p class="kicker">Eclipse 文档</p><h1>文档中心</h1>
+  <p>查找连接方法、部署说明、架构设计与历次更新。</p></div>
+  <label class="searchbox" hidden><span aria-hidden="true">⌕</span><input type="search" id="doc-search" placeholder="搜索标题、主题或小节" aria-label="搜索文档"><kbd>/</kbd></label></div>
+  <div class="doc-start">
+    <a href="{{ href('docs/guides/device-connection-and-trust.html') }}">首次连接 <b>↗</b></a>
+    <a href="{{ href('docs/guides/dht-turn-network.html') }}">选择 DHT 或 TURN <b>↗</b></a>
+    <a href="{{ href('docs/guides/turn-accounts.html') }}">部署 VPS <b>↗</b></a>
+  </div>
+  <p id="search-status" class="search-status" aria-live="polite"></p>
+  <div class="library-grid">{% for key,(name,desc) in categories.items() %}<section class="collection" id="{{ key }}">
+  <div class="collection-title"><h2>{{ name }}</h2><span>{{ groups[key]|length }} 篇</span></div><p>{{ desc }}</p>
+  <details class="doclist"{% if key == 'guides' %} open{% endif %}><summary>文章目录</summary><ul>
+    {% for item in groups[key] %}<li data-keywords="{{ name }} {{ item.title }} {{ item.sections|map(attribute=2)|join(' ') }}"><a href="{{ href(item.page) }}">{{ item.title }}</a></li>{% endfor %}
+  </ul></details></section>{% endfor %}</div>
+  <details class="original"><summary>阅读项目文档索引</summary><article class="prose">{{ body|safe }}</article></details>
+</main>{% endblock %}

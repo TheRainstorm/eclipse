@@ -1,0 +1,18 @@
+{% extends 'base.html' %}
+{% block content %}
+<main id="main" class="shell reader">
+  <nav class="bread" aria-label="当前位置"><a href="{{ href('docs/index.html') }}">文档</a><span>/</span><a href="{{ href('docs/index.html') }}#{{ doc.category }}">{{ categories[doc.category][0] }}</a></nav>
+  {% if doc.sections %}<details class="mobile-toc"><summary>本文目录</summary><ul>{% for level,id,label in doc.sections if level=='h2' %}<li><a href="#{{ id }}">{{ label }}</a></li>{% endfor %}</ul></details>{% endif %}
+  <div class="reading-grid">
+    <aside class="sidebar"><a class="side-home" href="{{ href('docs/index.html') }}">← 全部文档</a>
+      <nav aria-label="同主题文档"><details open class="peers"><summary>{{ categories[doc.category][0] }}</summary>
+      <ul>{% for item in groups[doc.category] %}<li><a href="{{ href(item.page) }}"{% if item.page==doc.page %} aria-current="page"{% endif %}>{{ item.title }}</a></li>{% endfor %}</ul></details></nav>
+    </aside>
+    <article class="prose article">{{ body|safe }}
+      <div class="source"><a href="{{ repo }}/blob/master/{{ doc.source|urlencode }}">在 GitHub 查看原文 ↗</a></div>
+    </article>
+    {% if doc.sections %}<aside class="toc"><strong>本文目录</strong><nav aria-label="本文目录"><ul>
+      {% for level,id,label in doc.sections %}<li class="{{ level }}"><a href="#{{ id }}">{{ label }}</a></li>{% endfor %}
+    </ul></nav></aside>{% endif %}
+  </div>
+</main>{% endblock %}

@@ -9,7 +9,7 @@ Eclipse 将多屏远程办公、游戏串流和主机共享管理放在同一个
 
 正式完整包自带 UU 兼容与壁纸合集插件，均默认关闭，在设置中按需启用。UU 插件源码仍在独立仓库维护，原生串流无需启用插件。项目仍在快速迭代，实际格式、帧率和延迟取决于两端硬件、驱动、显示与网络。
 
-[下载正式版](https://github.com/TheRainstorm/eclipse/releases) · [文档索引](docs/README.md) · [版本说明](docs/releases/README.md) · [设备连接与授权](docs/guides/device-connection-and-trust.md) · [插件安装](docs/guides/plugins.md) · [TODO / 路线图](docs/roadmap.md)
+[产品主页与在线文档](https://therainstorm.github.io/eclipse/) · [下载正式版](https://github.com/TheRainstorm/eclipse/releases) · [文档索引](docs/README.md) · [版本说明](docs/releases/README.md) · [设备连接与授权](docs/guides/device-connection-and-trust.md) · [插件安装](docs/guides/plugins.md) · [TODO / 路线图](docs/roadmap.md)
 
 ## 核心功能
 
