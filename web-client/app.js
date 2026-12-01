@@ -284,7 +284,12 @@ const input = createInput({
   note: (message) => {
     el("key-note").textContent = message || "修饰键作用于下一次按键。";
   },
+  zoomChanged: (magnified) => {
+    el("zoom").setAttribute("aria-pressed", String(magnified));
+    el("zoom").textContent = magnified ? "适屏" : "放大";
+  },
 });
+el("zoom").addEventListener("click", () => input.toggleZoom());
 const privacyViews = {
   screen: [
     "blank-screen",
@@ -315,11 +320,15 @@ function controls(s) {
   );
   const active = Boolean(
     (keyboard || mouse) &&
+      s.playing &&
       !s.switching &&
       s.inputWanted &&
       s.inputState?.available &&
       s.inputState.enabled,
   );
+  const canZoom = connected && s.playing && !s.switching;
+  input.setViewReady(canZoom);
+  el("zoom").disabled = !canZoom;
   input.setEnabled(active, keyboard, mouse);
   el("enable-input").disabled =
     !(keyboard || mouse) || s.switching || !s.inputState?.available || s.inputPending;
@@ -413,6 +422,7 @@ function onDisplayChange(s, state) {
     s.privacy = null;
     s.privacyPending = null;
     s.mediaNotified = false;
+    input.resetZoom();
     s.needsTap = false;
     s.hasFrame = false;
     s.playing = false;
@@ -543,6 +553,9 @@ for (const mode of ["direct", "trackpad"])
     input.setMode(mode);
     for (const value of ["direct", "trackpad"])
       el(value).setAttribute("aria-pressed", String(value === mode));
+    el("gesture-hint").textContent = mode === "direct"
+      ? "轻点点击，长按右键，双指捏合可放大。"
+      : "滑动移动指针，轻点点击，双指滑动滚动。";
   });
 el("sound").addEventListener("click", async () => {
   const s = current;
@@ -624,6 +637,7 @@ function markFrame(s) {
       s.resumeInput = false;
       requestInput(s, true);
     }
+    controls(s);
   }
   fullscreenUI();
 }
@@ -636,6 +650,7 @@ function waitForPlay(s) {
   el("play").hidden = false;
   el("stage").textContent = "画面已就绪，点击播放";
   status("awaiting-play", "等待播放");
+  controls(s);
 }
 async function play(s) {
   if (s !== current) return;
@@ -746,6 +761,8 @@ function stop(s, error = "", message = "已断开") {
     } catch {}
   }
   input.setEnabled(false);
+  input.setViewReady(false);
+  input.resetZoom();
   input.release();
   current = null;
   s.life.abort();

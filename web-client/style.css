@@ -240,7 +240,9 @@ input[type="checkbox"] {
   overflow: hidden;
   background: var(--video);
 }
+.screen[data-zoomable="true"] { touch-action: none; }
 .screen:focus-visible { outline-offset: -3px; }
+.screen[data-pointer-focus]:focus-visible { outline: none; }
 .screen[data-input="on"] { touch-action: none; cursor: crosshair; }
 video {
   position: absolute;

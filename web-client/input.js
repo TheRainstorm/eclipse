@@ -105,7 +105,7 @@ export function videoPoint(rect, width, height, x, y, clamp = false) {
   return { type: "absolute", x: unit(nx), y: unit(ny) };
 }
 
-export function createInput({ surface, video, typing, keyPanel, send, note }) {
+export function createInput({ surface, video, typing, keyPanel, send, note, zoomChanged }) {
   const keys = new Set(),
     touches = new Map(),
     modifiers = new Map();
@@ -114,7 +114,30 @@ export function createInput({ surface, video, typing, keyPanel, send, note }) {
     mouseAllowed = false,
     mode = "direct",
     mouseMask = 0,
-    mouseOwner = null;
+    mouseOwner = null,
+    viewReady = false,
+    gesture = null,
+    gestureFrame = 0;
+  const zoom = { scale: 1, x: 0, y: 0 };
+  function renderZoom() {
+    const width = surface.clientWidth;
+    const height = surface.clientHeight;
+    const fit = video.videoWidth && video.videoHeight
+      ? Math.min(width / video.videoWidth, height / video.videoHeight) : 0;
+    const maxX = Math.max(0, (video.videoWidth * fit * zoom.scale - width) / 2);
+    const maxY = Math.max(0, (video.videoHeight * fit * zoom.scale - height) / 2);
+    zoom.x = Math.max(-maxX, Math.min(maxX, zoom.x));
+    zoom.y = Math.max(-maxY, Math.min(maxY, zoom.y));
+    video.style.transform = zoom.scale === 1 ? "" :
+      "translate(" + zoom.x + "px," + zoom.y + "px) scale(" + zoom.scale + ")";
+    zoomChanged?.(zoom.scale > 1);
+  }
+  function setZoom(scale) {
+    Object.assign(zoom, { scale, x: 0, y: 0 });
+    renderZoom();
+  }
+  if (typeof ResizeObserver === "function") new ResizeObserver(renderZoom).observe(surface);
+  else window.addEventListener("resize", renderZoom);
   function emit(event) {
     if (enabled) send({ type: "input", event });
   }
@@ -141,6 +164,9 @@ export function createInput({ surface, video, typing, keyPanel, send, note }) {
     for (const id of touches.keys())
       if (surface.hasPointerCapture(id)) surface.releasePointerCapture(id);
     touches.clear();
+    gesture = null;
+    if (gestureFrame) cancelAnimationFrame(gestureFrame);
+    gestureFrame = 0;
     clearModifiers();
     typing.value = "";
   }
@@ -213,6 +239,7 @@ export function createInput({ surface, video, typing, keyPanel, send, note }) {
     }
   });
   surface.addEventListener("keydown", (e) => {
+    delete surface.dataset.pointerFocus;
     if (
       !enabled ||
       !keyboardAllowed ||
@@ -237,7 +264,10 @@ export function createInput({ surface, video, typing, keyPanel, send, note }) {
       key(id, false);
     }
   });
-  surface.addEventListener("blur", release);
+  surface.addEventListener("blur", () => {
+    delete surface.dataset.pointerFocus;
+    release();
+  });
   window.addEventListener("blur", release);
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) release();
@@ -245,7 +275,7 @@ export function createInput({ surface, video, typing, keyPanel, send, note }) {
 
   const point = (e, clamp) =>
     videoPoint(
-      surface.getBoundingClientRect(),
+      video.getBoundingClientRect(),
       video.videoWidth,
       video.videoHeight,
       e.clientX,
@@ -255,6 +285,42 @@ export function createInput({ surface, video, typing, keyPanel, send, note }) {
   const wheel = (dx, dy) => {
     if (i16(dx) || i16(dy)) emit({ type: "wheel", dx: i16(dx), dy: i16(dy) });
   };
+  function pinchState() {
+    const [a, b] = touches.values();
+    return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, span: Math.hypot(a.x - b.x, a.y - b.y) };
+  }
+  function moveGesture() {
+    if (!gesture || touches.size !== 2) return;
+    const next = pinchState();
+    const previous = gesture.last;
+    const localZoom = mode === "direct" || !(enabled && mouseAllowed);
+    const dx = next.x - previous.x, dy = next.y - previous.y;
+    if (!gesture.kind) {
+      if (localZoom && Math.abs(next.span - previous.span) >= 10) gesture.kind = "zoom";
+      else if (Math.hypot(dx, dy) >= 9) {
+        if (localZoom && zoom.scale > 1) gesture.kind = "pan";
+        else if (enabled && mouseAllowed) gesture.kind = "wheel";
+      }
+      if (!gesture.kind) return;
+    }
+    if (gesture.kind === "zoom") {
+      const box = surface.getBoundingClientRect();
+      const cx = box.left + box.width / 2, cy = box.top + box.height / 2;
+      const scale = Math.min(4, Math.max(1, zoom.scale * (next.span / Math.max(1, previous.span))));
+      const ratio = scale / zoom.scale;
+      zoom.x = next.x - cx - (previous.x - cx - zoom.x) * ratio;
+      zoom.y = next.y - cy - (previous.y - cy - zoom.y) * ratio;
+      zoom.scale = scale;
+      renderZoom();
+    } else if (gesture.kind === "pan") {
+      zoom.x += dx;
+      zoom.y += dy;
+      renderZoom();
+    } else {
+      wheel(dx * 2.4, -dy * 2.4);
+    }
+    gesture.last = next;
+  }
   function mouseButtons(mask) {
     for (const [bit, name] of buttons)
       if ((mask ^ mouseMask) & bit) button(name, Boolean(mask & bit));
@@ -294,12 +360,15 @@ export function createInput({ surface, video, typing, keyPanel, send, note }) {
     { passive: false },
   );
   surface.addEventListener("pointerdown", (e) => {
-    if (!enabled || !mouseAllowed || e.target !== surface || !point(e, false))
-      return;
+    const mousePointer = e.pointerType === "mouse";
+    const position = point(e, false);
+    const remote = Boolean(enabled && mouseAllowed && position);
+    if (e.target !== surface || (mousePointer ? !remote : !viewReady)) return;
     e.preventDefault();
+    surface.dataset.pointerFocus = "true";
     surface.focus({ preventScroll: true });
     surface.setPointerCapture(e.pointerId);
-    if (e.pointerType === "mouse") {
+    if (mousePointer) {
       mouseOwner = e.pointerId;
       mouse(e);
       return;
@@ -313,6 +382,7 @@ export function createInput({ surface, video, typing, keyPanel, send, note }) {
       moved: false,
       group: touches.size > 0,
       drag: false,
+      remote,
     };
     touches.set(e.pointerId, touch);
     if (touch.group) {
@@ -323,7 +393,8 @@ export function createInput({ surface, video, typing, keyPanel, send, note }) {
           item.drag = false;
         }
       }
-    } else if (mode === "direct") emit(point(e, true));
+      gesture = touches.size === 2 ? { kind: null, last: pinchState() } : null;
+    } else if (remote && mode === "direct") emit(position);
   });
   surface.addEventListener("pointermove", (e) => {
     if (e.pointerType === "mouse") {
@@ -331,16 +402,20 @@ export function createInput({ surface, video, typing, keyPanel, send, note }) {
       return;
     }
     const t = touches.get(e.pointerId);
-    if (!enabled || !t) return;
+    if (!t) return;
     e.preventDefault();
     const dx = e.clientX - t.x,
       dy = e.clientY - t.y;
     t.x = e.clientX;
     t.y = e.clientY;
     if (t.group) {
-      if (touches.size === 2) wheel(dx * 1.2, -dy * 1.2);
+      if (!gestureFrame) gestureFrame = requestAnimationFrame(() => {
+        gestureFrame = 0;
+        moveGesture();
+      });
       return;
     }
+    if (!t.remote) return;
     const alreadyMoved = t.moved;
     t.moved ||= Math.hypot(t.x - t.startX, t.y - t.startY) > 5;
     if (!alreadyMoved && t.moved && performance.now() - t.started >= 350) {
@@ -352,18 +427,24 @@ export function createInput({ surface, video, typing, keyPanel, send, note }) {
       emit({ type: "relative", dx: i16(dx), dy: i16(dy) });
   });
   surface.addEventListener("pointerup", (e) => {
-    if (!enabled) return;
     if (e.pointerType === "mouse") {
+      if (!enabled) return;
       mouse(e);
       if (mouseOwner === e.pointerId && !e.buttons) mouseOwner = null;
       return;
     }
     const t = touches.get(e.pointerId);
     if (!t) return;
+    if (gestureFrame) {
+      cancelAnimationFrame(gestureFrame);
+      gestureFrame = 0;
+      moveGesture();
+    }
     touches.delete(e.pointerId);
+    gesture = null;
     e.preventDefault();
     if (t.drag) button("left", false);
-    else if (!t.group && !t.moved)
+    else if (t.remote && !t.group && !t.moved)
       click(performance.now() - t.started >= 550 ? "right" : "left");
   });
   surface.addEventListener("pointercancel", release);
@@ -371,6 +452,17 @@ export function createInput({ surface, video, typing, keyPanel, send, note }) {
     if (touches.has(e.pointerId) || e.pointerId === mouseOwner) release();
   });
   return {
+    setViewReady(value) {
+      if (value !== viewReady) release();
+      viewReady = value;
+      surface.dataset.zoomable = value ? "true" : "false";
+    },
+    toggleZoom() {
+      if (!viewReady) return;
+      release();
+      setZoom(zoom.scale > 1 ? 1 : 1.8);
+    },
+    resetZoom() { setZoom(1); },
     setEnabled(value, keyboard = false, mouse = false) {
       if (
         enabled !== value ||
