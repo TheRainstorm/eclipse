@@ -1,0 +1,24 @@
+[package]
+name = "uu-web-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Browser WASM bindings for shared Eclipse authentication transcripts"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+uu-proto = { path = "../uu-proto" }
+anyhow.workspace = true
+serde_json.workspace = true
+hex.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+spake2 = "0.4"
+subtle = "2"
+zeroize = "1"
+wasm-bindgen = "=0.2.129"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.2", features = ["js"] }

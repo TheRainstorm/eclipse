@@ -10,7 +10,6 @@ use crate::{
 use anyhow::{ensure, Context, Result};
 use bytes::Bytes;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
     ops::{Deref, DerefMut},
     sync::{
@@ -215,11 +214,9 @@ fn description(value: &Value) -> Result<RTCSessionDescription> {
     serde_json::from_value(value["payload"]["sdp"].clone()).context(uu_i18n::text("设备引导 SDP 无效"))
 }
 fn binding(session: &str, offer: &Value, answer: &Value) -> Result<Vec<u8>> {
-    Ok(Sha256::digest(serde_json::to_vec(
-        &json!({"domain":"eclipse-bootstrap-v2","session":session,"offer":offer,"answer":answer}),
-    )?)
-    .to_vec())
+    uu_proto::auth::bootstrap_binding(session,offer,answer)
 }
+
 impl Bootstrap {
     pub async fn viewer(mut connection: Connection) -> Result<Self> {
         let mut peer = Peer(NativePeer::new_direct(&connection.ice, None, false).await?);

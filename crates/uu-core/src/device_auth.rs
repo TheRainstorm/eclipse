@@ -5,7 +5,7 @@ use anyhow::{ensure, Context, Result};
 use hmac::{Hmac, Mac};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 use spake2::{Ed25519Group, Identity, Password, Spake2};
 use std::sync::{Arc, Mutex,Weak};
 use std::collections::HashMap;
@@ -126,41 +126,22 @@ fn hello(value: Message, host: bool) -> Result<(PublicDevice, String, bool)> {
     Ok((device, nonce, resumable))
 }
 fn context(
-    binding: &[u8],
-    viewer: &PublicDevice,
-    host: &PublicDevice,
-    a: &str,
-    b: &str,
+    binding: &[u8], viewer: &PublicDevice, host: &PublicDevice, a: &str, b: &str,
 ) -> Result<Vec<u8>> {
-    ensure!(binding.len() == 32, "{}", uu_i18n::format!("缺少安全通道绑定"));
-    Ok(Sha256::digest(serde_json::to_vec(&serde_json::json!({"domain":"eclipse-device-auth-v2",
-        "binding":hex::encode(binding),"viewer":viewer,"host":host,"viewer_nonce":a,"host_nonce":b}))?).to_vec())
+    uu_proto::auth::device_context(binding,&serde_json::to_value(viewer)?,&serde_json::to_value(host)?,a,b)
 }
 fn method_context(base:Vec<u8>,method:PairingMethod,salt:Option<&str>)->Result<Vec<u8>> {
-    if matches!(method,PairingMethod::Code|PairingMethod::PublicKey) {return Ok(base);}
-    if method==PairingMethod::TemporaryCode {ensure!(salt.is_none(),"{}", uu_i18n::format!("临时配对参数无效"));}
-    if method==PairingMethod::Password {ensure!(salt.is_some_and(|v|v.len()==32 && hex::decode(v).is_ok()),"{}", uu_i18n::format!("密码配对参数无效"));}
-    Ok(Sha256::digest(serde_json::to_vec(&serde_json::json!({"domain":"eclipse-device-auth-method-v1","context":hex::encode(base),"method":method,"salt":salt}))?).to_vec())
+    let method=serde_json::to_value(method)?;
+    uu_proto::auth::method_context(base,method.as_str().context("invalid pairing method")?,salt)
 }
 fn proof(context: &[u8], host: bool, permissions: Option<Permissions>) -> Result<Vec<u8>> {
-    Ok(serde_json::to_vec(
-        &serde_json::json!({"context":hex::encode(context),"host":host,"permissions":permissions}),
-    )?)
+    let permissions=permissions.map(serde_json::to_value).transpose()?;
+    uu_proto::auth::device_proof(context,host,permissions.as_ref())
 }
 fn confirmation(
-    key: &[u8],
-    context: &[u8],
-    a: &[u8],
-    b: &[u8],
-    host: bool,
+    key: &[u8], context: &[u8], a: &[u8], b: &[u8], host: bool,
 ) -> Result<Hmac<Sha256>> {
-    let mut mac = Hmac::<Sha256>::new_from_slice(key)?;
-    mac.update(b"eclipse-pair-confirm-v2\0");
-    mac.update(context);
-    mac.update(a);
-    mac.update(b);
-    mac.update(&[host as u8]);
-    Ok(mac)
+    uu_proto::auth::confirmation(key,context,a,b,host)
 }
 fn share(value: Message) -> Result<Vec<u8>> {
     let Message::Pake { share } = value else {

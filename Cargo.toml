@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/animal-island-ui",
     "crates/uu-proto",
+    "crates/uu-web-protocol",
     "crates/uu-i18n",
     "crates/uu-i18n-macros",
     "crates/uu-media",
