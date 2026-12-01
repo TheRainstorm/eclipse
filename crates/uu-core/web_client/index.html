@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#101c21">
+  <meta name="referrer" content="no-referrer">
+  <title>串流预览 · Eclipse 日蚀</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="header">
+    <div class="page header-line">
+      <div class="brand"><span class="brand-mark" aria-hidden="true"></span><b>Eclipse</b><span class="brand-cn">日蚀</span></div>
+      <span class="surface-name">浏览器客户端</span>
+    </div>
+  </header>
+  <main class="page">
+    <div class="intro">
+      <div><h1>串流预览</h1><p>使用主机签发的一次性授权码，观看实时测试画面。</p></div>
+      <div id="connection-status" class="status" data-state="ready" role="status" aria-live="polite"><span aria-hidden="true"></span><strong id="status-text">未连接</strong></div>
+    </div>
+    <div class="workspace">
+      <section class="connection card" aria-labelledby="connection-title">
+        <h2 id="connection-title">连接主机</h2>
+        <div class="host-info"><span class="field-label">当前主机</span><b id="host"></b></div>
+        <form id="authorization" autocomplete="off">
+          <label for="access-code" class="field-label">一次性授权码</label>
+          <input id="access-code" type="password" minlength="64" maxlength="64" pattern="[A-Fa-f0-9]{64}" required autocomplete="off" autocapitalize="none" spellcheck="false" enterkeyhint="go" aria-describedby="code-hint" placeholder="粘贴主机提供的授权码">
+          <p class="hint" id="code-hint">从启动预览的主机终端复制授权码，共 64 个十六进制字符。</p>
+          <button id="connect" class="primary" type="submit" disabled><span class="play-icon" aria-hidden="true"></span>连接并播放</button>
+        </form>
+        <div id="active-controls" hidden>
+          <p id="session-info" class="hint"></p>
+          <button id="disconnect" class="secondary" type="button">断开连接</button>
+        </div>
+        <p id="notice" class="notice" role="alert" hidden></p>
+        <noscript><p class="notice">请启用 JavaScript，以便建立 WebRTC 连接。</p></noscript>
+      </section>
+      <figure class="viewer card" id="viewer" aria-labelledby="viewer-title">
+        <figcaption class="viewer-bar">
+          <h2 id="viewer-title"><span class="monitor-icon" aria-hidden="true"></span>视频画面</h2>
+          <button type="button" id="fullscreen" class="tool" hidden><span class="expand-icon" aria-hidden="true"></span><span id="fullscreen-label">全屏</span></button>
+        </figcaption>
+        <div class="screen">
+          <video id="remote-video" playsinline muted aria-label="主机实时合成测试画面"></video>
+          <div class="placeholder" id="placeholder">
+            <div class="orbit" aria-hidden="true"><i></i></div>
+            <p id="stage-label">等待连接</p>
+            <button id="play" type="button" class="secondary" hidden>播放视频</button>
+          </div>
+        </div>
+        <div class="viewer-meta"><span>合成测试图 <i>·</i> 仅观看</span><output id="resolution" aria-label="实际视频分辨率"></output></div>
+      </figure>
+    </div>
+  </main>
+</body>
+</html>
