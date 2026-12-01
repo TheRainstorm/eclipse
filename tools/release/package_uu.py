@@ -14,6 +14,7 @@ import zipfile
 
 import package_plugin
 import plugin_sdk
+import consumer_lock
 
 ROOT = Path(__file__).resolve().parents[2]
 LOCK = Path(__file__).with_name('uu-plugin.json')
@@ -67,9 +68,10 @@ def prepare_workspace(engine, source, target):
             destination = workspace/path.relative_to(engine)
             if not destination.exists():
                 shutil.copytree(path, destination, ignore=shutil.ignore_patterns('target', '__pycache__'))
-    # Resolve changes only in this disposable workspace, then prove that every
-    # shared SDK dependency and feature still matches the production graph.
-    subprocess.run(['cargo', 'metadata', '--format-version', '1', '--filter-platform', target],
+    # The pinned plugin lock predates some current SDK dependencies. Start
+    # from the product lock, keep plugin-only pins, and refuse resolver drift.
+    consumer_lock.align(engine, workspace)
+    subprocess.run(['cargo', 'metadata', '--locked', '--format-version', '1', '--filter-platform', target],
                    cwd=workspace, env=environment, stdout=subprocess.DEVNULL, check=True)
     return workspace, environment
 
