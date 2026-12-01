@@ -33,3 +33,29 @@
 4. **移动端产品化**：在 Android Chrome 和实体 iOS Safari 验证触控、软键盘、旋转、播放、声音、挂起后恢复与网络切换。
 
 各阶段均需区分协议/模拟测试、实际浏览器媒体证据和真实桌面交互验收。
+
+## 开发版预览入口
+
+第一阶段提供独立前台命令，不自动开启桌面共享，也不改现有 IP 监听端口或防火墙。它使用独立 HTTPS 入口与原生 WebRTC 媒体，仅允许持有本机生成的一次性授权码的浏览器观看。不需要启动账号服务器。
+
+先按平台构建或取得对应开发提交的完整包（Linux 的动态库随包提供）。准备浏览器信任、与访问地址匹配的 PEM 证书链和私钥。例如，仅在当前电脑测试时：
+
+```bash
+eclipse-cli browser-preview --bind 127.0.0.1:8443 \
+  --certificate certificate.pem --private-key key.pem
+```
+
+终端会显示访问地址和只供本次使用的高熵授权码。在浏览器打开显示的 HTTPS 地址，输入授权码并点击连接。默认只发送合成图案，以便验证解码与网络；不会访问桌面。明确希望分享主屏时，由被控端本人在前台命令中额外选择 `--desktop`；仍然为只读，无声音、输入、剪贴板、远端显示设置或终端。开发预览固定 H.264 SDR、最高 640×360、30 FPS，画面按源比例缩小。目前真实主屏模式限定 Linux X11 和 Windows 已解锁的活动物理控制台，Wayland 及锁屏共享不在该预览的支持范围内。
+
+若在局域网另一设备测试，使用被控端实际的具体接口地址绑定（不能绑定所有接口），证书必须信任且 SAN 匹配浏览器访问地址。若使用域名，可通过 `--origin` 指定本次明确的 HTTPS 来源。需要按自己的网络配置提供 HTTPS 和媒体 UDP 可达性；程序不会自动放行防火墙。浏览器证书错误须处理证书信任，不能用产品设置绕过。
+
+`--code-ttl-seconds` 及 `--session-seconds` 分别限制领取和会话时长，默认各 120 秒，上限各 600 秒。授权码只允许一次成功认证；错误码、其它 Origin 与重复领取失败。断开、超时或停止前台进程后本次服务退出。不要把授权码发到日志、公开网页或长期保存。
+
+本地集成验收脚本使用独立 Chromium profile、自己生成的临时证书和自有一次性授权；不运行实际用户桌面捕获。需要 Python 的 `websockets`、OpenSSL 和 Chromium/Chrome。Linux 的真实桌面回归使用独立 Xvfb 与已知色块：
+
+```bash
+python3 tools/browser/smoke.py --exe target/release/eclipse-cli --output /tmp/eclipse-browser-test
+python3 tools/browser/smoke.py --exe target/release/eclipse-cli --desktop-fixture --output /tmp/eclipse-browser-desktop-test
+```
+
+测试检查真实解码帧、像素变化、来源状态、错误码/重复码/外域拒绝、移动与桌面布局，以及断开后清理。浏览器视口模拟不代表实体手机的手势、后台挂起或系统自带软键盘已验收。
