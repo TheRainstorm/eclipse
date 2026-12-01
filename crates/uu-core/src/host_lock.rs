@@ -237,6 +237,11 @@ impl Drop for Monitor {
 mod client;
 #[cfg(windows)]
 mod windows;
+/// Observe the active physical console without changing workstation state.
+#[cfg(windows)]
+pub(crate) fn console_desktop() -> Result<Desktop> {
+    windows::System.desktop()
+}
 pub(crate) use client::Command;
 pub use client::{Client, Completion};
 #[cfg(test)]

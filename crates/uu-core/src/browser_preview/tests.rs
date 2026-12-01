@@ -28,6 +28,7 @@ impl Fixture {
         std::fs::write(&pem, certificate.cert.pem())?;
         std::fs::write(&key, certificate.key_pair.serialize_pem())?;
         let (server, code) = Preview::bind(Config {
+            source: Source::Synthetic,
             bind: "127.0.0.1:0".parse()?,
             origin: None,
             certificate: pem,
@@ -143,11 +144,13 @@ async fn preauth_offer_cannot_start_media_and_only_one_claimant_can_proceed() ->
         exchange(&mut right, claim)
     )?;
     let winner = if a["type"] == "ready" {
+        assert_eq!(a["source"], "synthetic");
         assert_eq!(b["code"], "unauthorized");
         &mut left
     } else {
         assert_eq!(a["code"], "unauthorized");
         assert_eq!(b["type"], "ready");
+        assert_eq!(b["source"], "synthetic");
         &mut right
     };
     assert_eq!(

@@ -86,11 +86,13 @@ impl crate::native_signaling::SessionSignaling for Signaling {
 async fn media(
     ws: &mut Socket,
     description: RTCSessionDescription,
+    source: Source,
     local: IpAddr,
     peer: IpAddr,
     limit: Duration,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
+    source.validate()?;
     let (tx, rx) = oneshot::channel();
     let (stop, cancel) = watch::channel(false);
     let mut signaling = Signaling {
@@ -99,7 +101,8 @@ async fn media(
         answer: Some(tx),
         stopped: cancel.clone(),
     };
-    let running = crate::native::serve_browser_pattern(&mut signaling, local, limit, cancel);
+    let running =
+        crate::native::serve_browser_preview(&mut signaling, local, source, limit, cancel);
     tokio::pin!(running);
     let io = async {
         let mut pending = Some(rx);
@@ -118,8 +121,19 @@ async fn media(
             }
         }
     };
+    let availability = async {
+        #[cfg(windows)]
+        if source == Source::Desktop {
+            loop {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                source.validate()?;
+            }
+        }
+        std::future::pending::<Result<()>>().await
+    };
     let result = tokio::select! {
         result=&mut running=>return result,
+        result=availability=>result,
         result=io=>result,
         _=tokio::time::sleep(limit)=>Ok(()),
         _=shutdown.wait_for(|v|*v)=>Ok(()),
@@ -149,7 +163,11 @@ pub(super) async fn run(
     // a disconnect while flushing Ready or a malformed/abandoned first offer.
     let expires = Instant::now() + state.session_limit;
     let read_offer = async {
-        send(&mut ws, json!({"v":1,"type":"ready"})).await?;
+        send(
+            &mut ws,
+            json!({"v":1,"type":"ready","source":state.source.name()}),
+        )
+        .await?;
         let text = read(&mut ws, 72 * 1024).await?;
         let msg: BrowserOffer = serde_json::from_str(&text)?;
         ensure!(
@@ -167,7 +185,17 @@ pub(super) async fn run(
     match offer {
         Ok(Ok(description)) => {
             let remaining = expires.saturating_duration_since(Instant::now());
-            if let Err(error) = media(&mut ws, description, local, peer, remaining, stop).await {
+            if let Err(error) = media(
+                &mut ws,
+                description,
+                state.source,
+                local,
+                peer,
+                remaining,
+                stop,
+            )
+            .await
+            {
                 tracing::debug!(%error,"browser media ended");
                 reject(&mut ws, "preview_failed").await;
             } else {

@@ -1,4 +1,4 @@
-//! Explicit, one-use HTTPS viewer for a generated test pattern.
+//! Explicit, one-use HTTPS viewer for a host-selected read-only source.
 mod http;
 mod offer;
 mod session;
@@ -24,7 +24,45 @@ use tokio_rustls::TlsAcceptor;
 use url::Url;
 use zeroize::Zeroizing;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Source {
+    #[default]
+    Synthetic,
+    Desktop,
+}
+impl Source {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Synthetic => "synthetic",
+            Self::Desktop => "desktop",
+        }
+    }
+    fn validate(self) -> Result<()> {
+        if self == Self::Desktop {
+            ensure!(
+                cfg!(any(windows, target_os = "linux")),
+                "desktop preview requires Windows or a Linux X11 session"
+            );
+            #[cfg(windows)]
+            ensure!(
+                !crate::host_lock::console_desktop()?.locked,
+                "unlock the host's physical console before sharing the primary display"
+            );
+            #[cfg(target_os = "linux")]
+            ensure!(
+                !uu_capture::uses_wayland()
+                    && std::env::var_os("XDG_SESSION_TYPE").as_deref()
+                        != Some(std::ffi::OsStr::new("wayland"))
+                    && std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()),
+                "desktop preview requires a local X11 display on Linux"
+            );
+        }
+        Ok(())
+    }
+}
+
 pub struct Config {
+    pub source: Source,
     pub bind: SocketAddr,
     pub origin: Option<String>,
     pub certificate: PathBuf,
@@ -59,6 +97,7 @@ impl Grant {
     }
 }
 struct State {
+    source: Source,
     origin: String,
     authority: String,
     grant: Grant,
@@ -83,6 +122,7 @@ impl Preview {
                 "preview limits must be 1..600 seconds"
             );
         }
+        config.source.validate()?;
         crate::install_crypto_provider();
         let certs =
             CertificateDer::pem_file_iter(&config.certificate)?.collect::<Result<Vec<_>, _>>()?;
@@ -117,6 +157,7 @@ impl Preview {
         OsRng.fill_bytes(bytes.as_mut());
         let code = Zeroizing::new(hex::encode(bytes.as_slice()));
         let state = State {
+            source: config.source,
             origin,
             authority,
             grant: Grant {

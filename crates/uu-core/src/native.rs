@@ -256,7 +256,7 @@ pub(crate) async fn serve_direct_with_authority(signaling: &mut dyn SessionSigna
         let mut current=config.clone();
         if let Some(limit)=config.session_limit {if started.elapsed()>=limit{return Ok(report);}current.session_limit=Some(limit.saturating_sub(started.elapsed()));}
         let mut peer=NativePeer::new_direct(ice,None,true).await?;
-        let result=serve_peer(&mut peer,signaling,current,stop.clone(),status.clone(),displays.clone(),authority.clone(),virtuals.host()).await;
+        let result=serve_peer(&mut peer,signaling,current,stop.clone(),status.clone(),displays.clone(),authority.clone(),virtuals.host(),SessionKind::Native).await;
         peer.close().await;
         report.merge(result?);
         if *stop.borrow() || !displays.as_ref().is_some_and(|d|d.switching()){return Ok(report);}
@@ -439,7 +439,7 @@ pub(crate) async fn host_session(
         let mut current=config.clone();
         if let Some(limit)=config.session_limit {if started.elapsed()>=limit{break Ok(report);}current.session_limit=Some(limit.saturating_sub(started.elapsed()));}
         let mut peer=NativePeer::new(local_ip,None,true).await?;
-        let result=serve_peer(&mut peer,&mut signaling,current,stop.clone(),status.clone(),displays.clone(),authority.clone(),virtuals.host()).await;
+        let result=serve_peer(&mut peer,&mut signaling,current,stop.clone(),status.clone(),displays.clone(),authority.clone(),virtuals.host(),SessionKind::Native).await;
         peer.close().await;
         match result {Ok(current)=>report.merge(current),Err(error)=>break Err(error)}
         if *stop.borrow() || !displays.as_ref().is_some_and(|d|d.switching()){break Ok(report);}
@@ -449,36 +449,43 @@ pub(crate) async fn host_session(
     result
 }
 
-/// The browser preview has no desktop authority or configurable capture
-/// source. The media peer is bound to the exact HTTPS listener interface.
-pub(crate) async fn serve_browser_pattern(
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum SessionKind { Native, BrowserReadOnly }
+
+/// Browser signaling cannot choose a source, increase the host bounds, or
+/// attach native input/control channels. The CLI owns the selected source.
+pub(crate) async fn serve_browser_preview(
     signaling: &mut dyn SessionSignaling,
     local_ip: std::net::IpAddr,
+    source:crate::browser_preview::Source,
     limit: Duration,
     stop: watch::Receiver<bool>,
 ) -> Result<()> {
+    let source=match source {
+        crate::browser_preview::Source::Synthetic=>CaptureSource::Synthetic{width:640,height:360,fps:30},
+        crate::browser_preview::Source::Desktop=>CaptureSource::Primary,
+    };
     let config = SharingConfig {
-        source: CaptureSource::Synthetic { width: 640, height: 360, fps: 30 },
-        fps: 30, bitrate_kbps: 1500, encoder: EncoderPreference::Software,
+        source,fps:30,bitrate_kbps:1500,encoder:EncoderPreference::Software,
         rate_control: uu_media::encoder::RateControl::Cbr, codec: VideoCodec::H264,
-        encoder_tuning: Default::default(), session: None, video_policy: None,
-        session_limit: Some(limit), allow_input: false, audio: None, clipboard: None,
+        encoder_tuning:Default::default(),session:None,video_policy:None,
+        session_limit:Some(limit),allow_input:false,audio:None,clipboard:None,
     };
     config.validate()?;
     let mut peer=NativePeer::new(local_ip,None,true).await?;
-    let result=serve_peer(&mut peer,signaling,config,stop,None,None,Arc::default(),None).await;
+    let result=serve_peer(&mut peer,signaling,config,stop,None,None,Arc::default(),None,SessionKind::BrowserReadOnly).await;
     peer.close().await;
     result.map(|_|())
 }
 
 async fn serve_peer(peer: &mut NativePeer, signaling: &mut dyn SessionSignaling, config: SharingConfig,
-    mut stop: watch::Receiver<bool>, status: Option<watch::Sender<HostStatus>>,displays:Option<Arc<crate::native_displays::Host>>,authority:Arc<crate::input_ownership::Authority>,virtuals:Option<Arc<crate::native_virtual_display::Host>>) -> Result<HostReport> {
+    mut stop: watch::Receiver<bool>, status: Option<watch::Sender<HostStatus>>,displays:Option<Arc<crate::native_displays::Host>>,authority:Arc<crate::input_ownership::Authority>,virtuals:Option<Arc<crate::native_virtual_display::Host>>,kind:SessionKind) -> Result<HostReport> {
     let message = tokio::select! {result=signaling.receive()=>result?,_=cancelled(&mut stop)=>return Ok(HostReport::default())};
     let offer: Offer = serde_json::from_value(message).map_err(|_| anyhow::anyhow!("invalid native offer"))?;
     ensure!(offer.version == 1, "unsupported native protocol version");
     progress(&status,HostStatus::Preparing);
     let mut answered=false;
-    let result=send_video(peer,signaling,config,stop,offer,status,displays,&mut answered,authority,virtuals).await;
+    let result=send_video(peer,signaling,config,stop,offer,status,displays,&mut answered,authority,virtuals,kind).await;
     if let Err(error)=&result {
         tracing::warn!(error=%format!("{error:#}"),answered,"native media session failed");
         if !answered {
@@ -528,6 +535,7 @@ async fn send_video(
     answered:&mut bool,
     authority: Arc<crate::input_ownership::Authority>,
     virtuals:Option<Arc<crate::native_virtual_display::Host>>,
+    kind:SessionKind,
 ) -> Result<HostReport> {
     let refresh = Arc::new(AtomicBool::new(false));
     let preparation_started=Instant::now();
@@ -624,7 +632,7 @@ async fn send_video(
     // lifetime cleans up its leases, even if the viewer closes during setup.
     if *stop.borrow() {return Ok(HostReport::default());}
     let (fps,kbps,preference,rate_control)=(config.fps,config.bitrate_kbps,config.encoder,config.rate_control);
-    let bounds=request.as_ref().and_then(|r|r.bounds);
+    let bounds=if kind==SessionKind::BrowserReadOnly {Some([640,360])} else {request.as_ref().and_then(|r|r.bounds)};
     let automatic=request.as_ref().is_some_and(|r|r.bitrate_kbps.is_none());
     let requested_codec=request.as_ref().and_then(|r|r.codec);
     struct CancelCaptureOpen(Arc<AtomicBool>);
@@ -682,7 +690,7 @@ async fn send_video(
         else{return Ok(HostReport::default());};
     config.codec=codec;
     config.bitrate_kbps=encoder_settings.bitrate_kbps;
-    let mut permissions=config.session.as_ref().map_or(crate::device_trust::Permissions::CONTROL,|s|s.permissions);
+    let mut permissions=if kind==SessionKind::BrowserReadOnly {crate::device_trust::Permissions::VIEW} else {config.session.as_ref().map_or(crate::device_trust::Permissions::CONTROL,|s|s.permissions)};
     if config.session.as_ref().is_some_and(|session|session.session_id.as_ref().is_some_and(|id|session.access.sessions.guest(id))) {
         let mut details=permissions.details();details.clipboard=false;
         permissions=permissions.with_details(details);
@@ -716,7 +724,7 @@ async fn send_video(
     controls.set_displays(displays.clone());
     let virtuals_available=virtuals.is_some()&&config.session.as_ref().is_some_and(crate::native_virtual_display::Host::permitted);
     controls.set_virtual_displays(virtuals.filter(|_|virtuals_available));
-    controls.attach(&peer.pc,peer.tasks.clone());
+    if kind==SessionKind::Native {controls.attach(&peer.pc,peer.tasks.clone());}
     let ice_started=Instant::now();
     let mut description=peer.description(false).await?;
     if let Some(displays)=&displays {displays.add_names(&mut description)?;}

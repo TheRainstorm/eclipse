@@ -74,6 +74,12 @@ fn synthetic_dimension(value: &str) -> std::result::Result<u32, String> {
 mod native_encoder_options {
     use super::*;
     #[test]
+    fn browser_desktop_requires_explicit_local_selection() {
+        let args = ["eclipse-cli", "browser-preview", "--certificate", "fixture.pem", "--private-key", "fixture.key"];
+        assert!(matches!(Cli::try_parse_from(args).unwrap().command, Command::BrowserPreview {desktop:false,..}));
+        assert!(matches!(Cli::try_parse_from(args.into_iter().chain(["--desktop"])).unwrap().command, Command::BrowserPreview {desktop:true,..}));
+    }
+    #[test]
     fn explicit_encoder_tuning_is_validated_at_the_cli_boundary() {
         let base = ["eclipse-cli","native-host","--synthetic","--invitation-file","test.json","--encoder-tuning"];
         let parsed=Cli::try_parse_from(base.into_iter().chain([r#"{"hardware_gop_seconds":10}"#])).unwrap();
@@ -142,8 +148,11 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Serve one authorized, read-only browser session showing a generated test pattern.
+    /// Serve one authorized, read-only browser session. Defaults to a generated test pattern.
     BrowserPreview {
+        /// Explicitly share the primary desktop, read-only, up to 640x360. Otherwise show a test pattern.
+        #[arg(long)]
+        desktop: bool,
         #[arg(long, default_value="127.0.0.1:8443")]
         bind: std::net::SocketAddr,
         /// Bare HTTPS origin, for example https://preview.example:8443.
@@ -328,20 +337,29 @@ async fn main() -> Result<()> {
     }
 
     uu_core::install_crypto_provider();
-    if let Command::BrowserPreview {bind,origin,certificate,private_key,code_ttl_seconds,session_seconds} = cli.command {
-        use std::io::Write;
-        use std::time::Duration;
-        use uu_core::browser_preview::{Config, Preview};
-        let (preview,code)=Preview::bind(Config{bind,origin,certificate,private_key,
-            code_lifetime:Duration::from_secs(code_ttl_seconds),session_limit:Duration::from_secs(session_seconds)}).await?;
-        println!("Browser preview: {}/",preview.origin());
-        println!("One-time code: {}",code.as_str());
+    if let Command::BrowserPreview {
+        desktop, bind, origin, certificate, private_key, code_ttl_seconds, session_seconds,
+    } = cli.command {
+        use std::{io::Write, time::Duration};
+        use uu_core::browser_preview::{Config, Preview, Source};
+        let source = if desktop { Source::Desktop } else { Source::Synthetic };
+        let (preview, code) = Preview::bind(Config {
+            source, bind, origin, certificate, private_key,
+            code_lifetime: Duration::from_secs(code_ttl_seconds),
+            session_limit: Duration::from_secs(session_seconds),
+        }).await?;
+        println!("Source: {} (view only, at most 640x360 at 30 fps)", source.name());
+        println!("Browser preview: {}/", preview.origin());
+        println!("One-time code: {}", code.as_str());
         std::io::stdout().flush()?;
         drop(code);
-        let (stop,cancel)=tokio::sync::watch::channel(false);
-        let run=preview.serve(cancel);
+        let (stop, cancel) = tokio::sync::watch::channel(false);
+        let run = preview.serve(cancel);
         tokio::pin!(run);
-        return tokio::select!{result=&mut run=>result,ctrl=tokio::signal::ctrl_c()=>{ctrl?;stop.send_replace(true);run.await}};
+        return tokio::select! {
+            result = &mut run => result,
+            signal = tokio::signal::ctrl_c() => {signal?; stop.send_replace(true); run.await}
+        };
     }
     if let Command::CommunityNode { command } = cli.command {
         return community_mesh_cli::run(command).await;
