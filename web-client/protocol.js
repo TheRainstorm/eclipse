@@ -265,6 +265,27 @@ async function newIdentity(name = "Eclipse Web") {
   };
   return { key, card, id: auth.device_id(card.public_key) };
 }
+async function newShareIdentity(name) {
+  try {
+    return await newIdentity(name);
+  } catch (error) {
+    if (error?.name !== "NotSupportedError") throw error;
+  }
+  // Some embedded browsers can play WebRTC and generate secure random bytes
+  // but predate Ed25519 in WebCrypto. The share key stays in memory for this join.
+  const seed = secretBytes(32);
+  let wasmKey;
+  try {
+    wasmKey = new auth.EphemeralSigningKey(seed);
+    const card = { name: String(name || "Eclipse Web").slice(0, 64), public_key: wasmKey.public_key() };
+    return { wasmKey, card, id: auth.device_id(card.public_key) };
+  } catch (error) {
+    wasmKey?.free();
+    throw error;
+  } finally {
+    seed.fill(0);
+  }
+}
 // Stable device keys, not account passwords or derived bearers. IndexedDB
 // structured-clones the non-extractable CryptoKey; if unavailable, this
 // browser session uses a new local device identity.
@@ -312,6 +333,7 @@ async function identity(scope, name) {
   }
 }
 async function sign(identity, message) {
+  if (identity.wasmKey) return identity.wasmKey.sign(message);
   return hex(
     await crypto.subtle.sign("Ed25519", identity.key.privateKey, message),
   );
@@ -329,15 +351,8 @@ function cardId(card) {
   return auth.device_id(card.public_key);
 }
 async function verify(card, message, proof) {
-  const key = await crypto.subtle.importKey(
-    "raw",
-    unhex(card.public_key, 32),
-    "Ed25519",
-    false,
-    ["verify"],
-  );
   assert(
-    await crypto.subtle.verify("Ed25519", key, unhex(proof, 64), message),
+    auth.verify_device_signature(card.public_key, message, proof),
     "设备身份签名验证失败",
   );
 }
@@ -1135,8 +1150,6 @@ async function establish(
     bootstrap?.close();
     wire.close();
     throw error;
-  } finally {
-    guestKey?.fill(0);
   }
 }
 export async function connectIP(address, options = {}) {
@@ -1363,9 +1376,10 @@ export async function connectLink(fragment, options = {}) {
   // Never preserve a capability in the address bar after accepting it.
   if (location.hash)
     history.replaceState(null, "", location.pathname + location.search);
-  const local = await newIdentity(options.name);
-  const wire = await openSocket(origin + "/v1/signal", signal);
+  let local, wire;
   try {
+    local = await newShareIdentity(options.name);
+    wire = await openSocket(origin + "/v1/signal", signal);
     const challenge = await expect(wire, "browser_challenge", signal);
     assert(challenge.service === origin, "分享服务器身份不匹配");
     wire.send({
@@ -1406,8 +1420,10 @@ export async function connectLink(fragment, options = {}) {
       key,
     );
   } catch (error) {
-    wire.close();
-    key.fill(0);
+    wire?.close();
     throw error;
+  } finally {
+    local?.wasmKey?.free();
+    key.fill(0);
   }
 }

@@ -106,6 +106,19 @@ async def run(args):
                   }})()
                 """)
                 await c.call("Emulation.setDeviceMetricsOverride",width=390,height=844,deviceScaleFactor=1,mobile=True)
+                if args.without_webcrypto_ed25519:
+                    await c.call("Page.addScriptToEvaluateOnNewDocument",source="""
+                      if (crypto.subtle) {
+                        const generate = crypto.subtle.generateKey.bind(crypto.subtle);
+                        crypto.subtle.generateKey = (algorithm, ...args) => {
+                          if (document.body?.dataset.shareView && (algorithm === 'Ed25519' || algorithm?.name === 'Ed25519')) {
+                            window.__fixtureEd25519Absent = true;
+                            return Promise.reject(new DOMException('fixture', 'NotSupportedError'));
+                          }
+                          return generate(algorithm, ...args);
+                        };
+                      }
+                    """)
                 await c.call("Emulation.setTouchEmulationEnabled",enabled=True,maxTouchPoints=2)
                 await c.call("Page.navigate",url=origin+"/")
                 await c.wait("document.readyState==='complete'&&!!document.querySelector('#turn-form')")
@@ -180,8 +193,10 @@ async def run(args):
                 link=ready["link"]
                 if link.startswith("#"):link=origin+"/"+link
                 assert urllib.parse.urlsplit(link).netloc==urllib.parse.urlsplit(origin).netloc
+                await c.call("Page.navigate",url="about:blank")
                 await c.call("Page.navigate",url=link)
                 guest=await video()
+                if args.without_webcrypto_ed25519:assert await c.evaluate("window.__fixtureEd25519Absent===true")
                 assert await c.evaluate("location.hash==='' && document.querySelector('#display-select').hidden")
                 if desktop:
                     assert (guest["second"]["width"],guest["second"]["height"])==(640,360),guest
@@ -244,6 +259,7 @@ async def run(args):
                          "automatic_link_playback":True,"touch_to_isolated_desktop":args.controlled_link,
                          "active_link_expiry":args.controlled_link,"layout_320px_and_landscape":True,
                          "immersive_fallback":True,
+                         "without_webcrypto_ed25519":args.without_webcrypto_ed25519,
                          "replay_rejected":True,"foreign_origin_rejected":True,"normal":normal,"guest":guest}
                 (args.output/"receipt.json").write_text(json.dumps(receipt,indent=2)+"\n")
                 print(json.dumps(receipt))
@@ -270,4 +286,5 @@ if __name__=="__main__":
     p.add_argument("--output",type=Path,required=True)
     p.add_argument("--force-relay",action="store_true",help="test actual TURN relay without direct ICE fallback")
     p.add_argument("--controlled-link",action="store_true",help="verify scoped touch input and expiry in a private Xvfb desktop")
+    p.add_argument("--without-webcrypto-ed25519",action="store_true",help="exercise guest key fallback in the browser")
     asyncio.run(run(p.parse_args()))

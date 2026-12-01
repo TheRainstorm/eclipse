@@ -1,15 +1,16 @@
 //! Thin WASM bridge: use the same native Rust transcript logic and SPAKE2
-//! primitive. Sockets, WebRTC media and secure key storage belong to the web
-//! platform; no desktop capture/host or operating system API is in this crate.
+//! primitive. Ed25519 also supports single-use browser identities when WebCrypto
+//! lacks the algorithm. Sockets, media and persistent keys stay in the browser.
 use anyhow::{ensure, Result};
 use hmac::Mac;
+use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use spake2::{Ed25519Group, Identity, Password, Spake2};
 use subtle::ConstantTimeEq;
 use uu_proto::auth;
 use wasm_bindgen::prelude::*;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 fn js(error: impl std::fmt::Display) -> JsValue {
     JsValue::from_str(&error.to_string())
@@ -28,6 +29,47 @@ pub fn device_id(public_key: &str) -> std::result::Result<String, JsValue> {
     Ok(hex::encode(Sha256::digest(
         bytes(public_key, 32).map_err(js)?,
     )))
+}
+
+#[wasm_bindgen]
+pub struct EphemeralSigningKey(Zeroizing<[u8; 32]>);
+
+#[wasm_bindgen]
+impl EphemeralSigningKey {
+    #[wasm_bindgen(constructor)]
+    pub fn new(seed: &mut [u8]) -> std::result::Result<Self, JsValue> {
+        let key: [u8; 32] = (&*seed).try_into().map_err(|_| js("invalid Ed25519 seed length"))?;
+        seed.zeroize();
+        Ok(Self(Zeroizing::new(key)))
+    }
+
+    pub fn public_key(&self) -> std::result::Result<String, JsValue> {
+        Ok(hex::encode(self.pair()?.public_key().as_ref()))
+    }
+
+    pub fn sign(&self, message: &[u8]) -> std::result::Result<String, JsValue> {
+        if message.len() > 32 * 1024 {
+            return Err(js("device signature transcript too large"));
+        }
+        Ok(hex::encode(self.pair()?.sign(message).as_ref()))
+    }
+}
+
+impl EphemeralSigningKey {
+    fn pair(&self) -> std::result::Result<Ed25519KeyPair, JsValue> {
+        Ed25519KeyPair::from_seed_unchecked(self.0.as_ref()).map_err(js)
+    }
+}
+
+#[wasm_bindgen]
+pub fn verify_device_signature(
+    public_key: &str,
+    message: &[u8],
+    proof: &str,
+) -> std::result::Result<bool, JsValue> {
+    let key = bytes(public_key, 32).map_err(js)?;
+    let proof = bytes(proof, 64).map_err(js)?;
+    Ok(message.len() <= 32 * 1024 && UnparsedPublicKey::new(&ED25519, key).verify(message, &proof).is_ok())
 }
 #[wasm_bindgen]
 pub fn bootstrap_binding(
