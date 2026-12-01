@@ -145,6 +145,9 @@ function firstFrame(session) {
     !video.videoHeight
   )
     return;
+  // A paused video may still submit a poster frame to the compositor.
+  session.observedFrame = true;
+  if (video.paused || session.needsTap) return;
   session.awaitingFrame = false;
   session.hasFrame = true;
   session.needsTap = false;
@@ -158,6 +161,15 @@ function firstFrame(session) {
   checkFullscreen();
 }
 
+function requirePlayGesture(session) {
+  session.needsTap = true;
+  session.awaitingFrame = true;
+  clearTimeout(session.timer);
+  placeholder.hidden = false;
+  playButton.hidden = false;
+  setStatus("awaiting-play", "等待播放", "点击播放以开始观看");
+}
+
 async function play(session) {
   try {
     await video.play();
@@ -168,14 +180,14 @@ async function play(session) {
       setStatus("connecting", "等待画面", "等待视频首帧");
       arm(session, 20000, "没有收到可播放的视频帧，请检查两端的 UDP 网络。");
     }
+    if (session.awaitingFrame) {
+      if (session.observedFrame) firstFrame(session);
+      else if (session.frameCallback == null) waitForFrame(session);
+    }
   } catch (error) {
     if (session !== current) return;
     if (error.name === "NotAllowedError") {
-      session.needsTap = true;
-      clearTimeout(session.timer);
-      placeholder.hidden = false;
-      playButton.hidden = false;
-      setStatus("awaiting-play", "等待播放", "点击播放以开始观看");
+      requirePlayGesture(session);
     } else {
       end(session, "error", "此浏览器未能播放主机发送的 H.264 视频。");
     }
@@ -184,6 +196,7 @@ async function play(session) {
 
 function waitForFrame(session) {
   session.awaitingFrame = true;
+  session.observedFrame = false;
   if (typeof video.requestVideoFrameCallback !== "function") return;
   if (session.frameCallback != null)
     video.cancelVideoFrameCallback(session.frameCallback);
@@ -221,6 +234,9 @@ function attachVideo(session, event) {
     listen(session, video, "timeupdate", checkFrame);
   }
   waitForFrame(session);
+  listen(session, video, "pause", () => {
+    if (session.hasFrame && video.paused) requirePlayGesture(session);
+  });
   listen(session, video, "resize", () => {
     if (session.hasFrame && video.videoWidth > 0) {
       byId("resolution").textContent =
