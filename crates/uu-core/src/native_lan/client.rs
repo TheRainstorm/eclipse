@@ -33,9 +33,20 @@ async fn open(socket: TcpStream, certificate: &[u8]) -> Result<(Client, IpRoute)
     .await?;
     Ok((ws, route))
 }
+// Preserve the address and phase-specific advice through the WSS migration;
+// GUI callers retain the error after the connection worker exits.
+async fn bounded_endpoint<T>(
+    endpoint: &str,
+    operation: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    timeout(IO_WAIT, operation)
+        .await
+        .with_context(|| uu_i18n::format!("检查设备 {endpoint} 超时（5 秒）；请确认目标已启用共享、TCP 服务端口与路由及防火墙允许连接"))?
+        .map_err(|error| anyhow::anyhow!("{}: {error:#}", uu_i18n::format!("无法连接 {endpoint}；请确认目标已启用共享、服务端口正确，并允许防火墙 TCP 入站连接")))
+}
 async fn inspect_pinned(endpoint: &str, pin: Option<&[u8]>) -> Result<Found> {
     let endpoint = crate::native_discovery::endpoint(endpoint)?;
-    timeout(IO_WAIT, async {
+    bounded_endpoint(&endpoint, async {
         let (socket, certificate) = match pin {
             Some(cert) => (TcpStream::connect(&endpoint).await?, cert.to_vec()),
             None => {
@@ -70,7 +81,6 @@ async fn inspect_pinned(endpoint: &str, pin: Option<&[u8]>) -> Result<Found> {
         })
     })
     .await
-    .context("IP WSS inspection timed out")?
 }
 pub async fn inspect(endpoint: &str) -> Result<Found> {
     inspect_pinned(endpoint, None).await
@@ -155,25 +165,29 @@ pub async fn connect_device(
             "paired device IP certificate changed"
         );
     }
-    let (mut ws, mut route) = timeout(IO_WAIT, async {
+    let (mut ws, mut route) = bounded_endpoint(endpoint, async {
         open(TcpStream::connect(found.address).await?, &found.certificate).await
     })
-    .await??;
+    .await?;
     route.pair_only = !media;
-    wire::send(
-        &mut ws,
-        &wire::First::Join {
-            version: 2,
-            device: device.clone(),
-            pair_only: !media,
-        },
-    )
+    let reply = bounded_endpoint(endpoint, async {
+        wire::send(
+            &mut ws,
+            &wire::First::Join {
+                version: 2,
+                device: device.clone(),
+                pair_only: !media,
+            },
+        )
+        .await?;
+        wire::receive(&mut ws, 4096).await
+    })
     .await?;
     let wire::Welcome::Session {
         session,
         stun,
         turn,
-    } = timeout(IO_WAIT, wire::receive(&mut ws, 4096)).await??
+    } = reply
     else {
         anyhow::bail!("IP host refused rendezvous")
     };
