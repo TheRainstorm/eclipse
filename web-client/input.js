@@ -113,7 +113,8 @@ export function createInput({ surface, video, typing, keyPanel, send, note }) {
     keyboardAllowed = false,
     mouseAllowed = false,
     mode = "direct",
-    mouseMask = 0;
+    mouseMask = 0,
+    mouseOwner = null;
   function emit(event) {
     if (enabled) send({ type: "input", event });
   }
@@ -133,6 +134,10 @@ export function createInput({ surface, video, typing, keyPanel, send, note }) {
     emit({ type: "release_all" });
     keys.clear();
     mouseMask = 0;
+    const previous = mouseOwner;
+    mouseOwner = null;
+    if (previous !== null && surface.hasPointerCapture(previous))
+      surface.releasePointerCapture(previous);
     for (const id of touches.keys())
       if (surface.hasPointerCapture(id)) surface.releasePointerCapture(id);
     touches.clear();
@@ -219,7 +224,8 @@ export function createInput({ surface, video, typing, keyPanel, send, note }) {
     const id = usage.get(e.code);
     if (!id) return;
     e.preventDefault();
-    if (!keys.has(id)) {
+    // A repeat after focus returns still belongs to the old physical press.
+    if (!e.repeat && !keys.has(id)) {
       keys.add(id);
       key(id, true);
     }
@@ -265,7 +271,7 @@ export function createInput({ surface, video, typing, keyPanel, send, note }) {
     const pos = point(e, Boolean(mouseMask));
     if (!pos) return;
     emit(pos);
-    mouseButtons(e.buttons);
+    if (mouseOwner === e.pointerId) mouseButtons(e.buttons);
     e.preventDefault();
   }
   surface.addEventListener("contextmenu", (e) => {
@@ -294,6 +300,7 @@ export function createInput({ surface, video, typing, keyPanel, send, note }) {
     surface.focus({ preventScroll: true });
     surface.setPointerCapture(e.pointerId);
     if (e.pointerType === "mouse") {
+      mouseOwner = e.pointerId;
       mouse(e);
       return;
     }
@@ -348,6 +355,7 @@ export function createInput({ surface, video, typing, keyPanel, send, note }) {
     if (!enabled) return;
     if (e.pointerType === "mouse") {
       mouse(e);
+      if (mouseOwner === e.pointerId && !e.buttons) mouseOwner = null;
       return;
     }
     const t = touches.get(e.pointerId);
@@ -360,8 +368,7 @@ export function createInput({ surface, video, typing, keyPanel, send, note }) {
   });
   surface.addEventListener("pointercancel", release);
   surface.addEventListener("lostpointercapture", (e) => {
-    if (touches.has(e.pointerId) || (e.pointerType === "mouse" && mouseMask))
-      release();
+    if (touches.has(e.pointerId) || e.pointerId === mouseOwner) release();
   });
   return {
     setEnabled(value, keyboard = false, mouse = false) {
