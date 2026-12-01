@@ -73,7 +73,7 @@ async def run(args):
             except websockets.exceptions.InvalidHandshake:pass
             profile=tmp/"chrome"
             browser=subprocess.Popen([args.chrome,"--headless=new","--no-proxy-server","--disable-dev-shm-usage",
-                "--password-store=basic","--remote-debugging-port=0","--ignore-certificate-errors-spki-list="+page_pin+","+pin,
+                "--password-store=basic","--mute-audio","--remote-debugging-port=0","--ignore-certificate-errors-spki-list="+page_pin+","+pin,
                 "--user-data-dir="+str(profile),"about:blank"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
             active=profile/"DevToolsActivePort"
             await wait_file(active,browser,15)
@@ -110,7 +110,27 @@ async def run(args):
                         hash:Array.from(ctx.getImageData(0,0,32,18).data).reduce((a,b)=>Math.imul(a^b,16777619)>>>0,2166136261)};})()"""
                     first=await c.evaluate(result);await asyncio.sleep(1.4);second=await c.evaluate(result)
                     assert second["frames"]>first["frames"]+5 and second["hash"]!=first["hash"],(first,second)
-                    return {"first":first,"second":second}
+                    # The Rust fixture transmits only a generated tone, not
+                    # desktop audio. Verify real decoded audio, not just a
+                    # negotiated track. The test graph has zero output gain.
+                    await c.wait("document.querySelector('#remote-video').srcObject?.getAudioTracks().length===1",15)
+                    rms=await c.evaluate("""(async()=>{
+                      const stream=document.querySelector('#remote-video').srcObject;
+                      const context=new AudioContext();
+                      const source=context.createMediaStreamSource(stream);
+                      const analyser=context.createAnalyser();analyser.fftSize=2048;
+                      const gain=context.createGain();gain.gain.value=0;
+                      source.connect(analyser);analyser.connect(gain);gain.connect(context.destination);
+                      try{await context.resume();let peak=0;
+                      const buf=new Float32Array(analyser.fftSize);
+                      for(let i=0;i<20;i++){
+                        await new Promise(resolve=>setTimeout(resolve,100));
+                        analyser.getFloatTimeDomainData(buf);
+                        peak=Math.max(peak,Math.sqrt(buf.reduce((a,b)=>a+b*b,0)/buf.length));
+                      }return peak;}finally{await context.close();}
+                    })()""")
+                    assert rms>0.001, "negotiated audio did not decode the fixture tone"
+                    return {"first":first,"second":second,"decoded_tone_rms":rms}
                 normal=await video()
                 await c.screenshot(args.output/"turn-mobile.png")
                 await c.evaluate("document.querySelector('#disconnect').click();true")
