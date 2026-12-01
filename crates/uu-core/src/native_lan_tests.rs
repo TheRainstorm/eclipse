@@ -495,3 +495,54 @@ fn partial_or_invalid_configured_tls_cannot_fall_back_to_generated_identity() {
         assert!(tls::acceptor(dir.path(), &identity).is_err());
     }
 }
+
+#[tokio::test]
+async fn browser_certificate_keeps_native_leaf_and_uses_strict_dns_or_ip_tls() {
+    use rustls::pki_types::ServerName;
+    use tokio_rustls::TlsConnector;
+
+    let root = tempfile::tempdir().unwrap();
+    let identity = Identity::open(&root.path().join("server-identity.json")).unwrap();
+    let browser = rcgen::generate_simple_self_signed(vec![
+        "screen.example.test".into(),
+        "127.0.0.1".into(),
+    ])
+    .unwrap();
+    std::fs::write(root.path().join("wss-browser-chain.pem"), browser.cert.pem()).unwrap();
+    assert!(tls::acceptor(root.path(), &identity).is_err());
+    crate::private_file::write_atomic(
+        &root.path().join("wss-browser-key.pem"),
+        browser.key_pair.serialize_pem().as_bytes(),
+    )
+    .unwrap();
+    let host = Fixture::at(root.path().to_path_buf()).await;
+    let found = inspect(&host.endpoint).await.unwrap();
+    assert_eq!(found.certificate, identity.certificate);
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(browser.cert.der().clone()).unwrap();
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let connector = TlsConnector::from(Arc::new(config));
+    for name in ["screen.example.test", "127.0.0.1"] {
+        let socket = TcpStream::connect(&host.endpoint).await.unwrap();
+        let stream = connector
+            .connect(ServerName::try_from(name).unwrap(), socket)
+            .await
+            .unwrap();
+        assert_eq!(
+            stream.get_ref().1.peer_certificates().unwrap()[0],
+            *browser.cert.der()
+        );
+    }
+    let socket = TcpStream::connect(&host.endpoint).await.unwrap();
+    assert!(connector
+        .connect(ServerName::try_from("wrong.example.test").unwrap(), socket)
+        .await
+        .is_err());
+    host.finish().await;
+}

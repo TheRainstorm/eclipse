@@ -37,7 +37,9 @@ python3 web-client/build.py
 
 从源码打完整归档时使用 `python3 web-client/build.py --package <输出路径>`。可直接将整个 `dist/web-client/` 部署到可信的 HTTPS 静态站点，保留 `generated/` 和相对路径。配置服务器以 `application/wasm` 提供 WASM 模块。仓库的 nginx 示例用于静态资源，可在前方使用已有 HTTPS 入口终止 TLS。网页域名和 WSS 域名可以不同；来源许可使用浏览器地址栏中的网页 origin，包括非默认端口。配置和源码见[Web 控制端目录](../../web-client/README.md)。
 
-**IP 入口**读取实际运行共享服务的配置数据目录。将可信 WSS 证书链放入 `native-lan/wss-chain.pem`，匹配的 PEM 私钥放入 `native-lan/wss-key.pem`。证书的 SAN 必须包含浏览器输入的 DNS 名或 IP；私钥仅限共享服务身份读取。同目录的 `wss.yaml` 按下例填写实际页面来源。
+**IP 入口**读取实际运行共享服务的配置数据目录。将浏览器信任的 WSS 证书链放入 `native-lan/wss-browser-chain.pem`，匹配的 PEM 私钥放入 `native-lan/wss-browser-key.pem`。证书的 SAN 必须包含浏览器输入的 DNS 名或 IP。内网可使用指向被控端的 DNS 名和对应的受信任证书。私钥仅限共享服务身份读取。
+
+原生客户端通过保留的 TLS 名称 `eclipse.local` 继续使用已钉扎的证书。原生证书仍取自 `wss-chain.pem` 和 `wss-key.pem` 或原有的本机身份。浏览器证书未配置时，入口继续提供原生证书。同目录的 `wss.yaml` 按下例填写实际页面来源。
 
 ~~~yaml
 allowed_origins:

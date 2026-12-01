@@ -4,10 +4,14 @@
 use super::*;
 use rustls::{
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-    crypto::{verify_tls12_signature, verify_tls13_signature, WebPkiSupportedAlgorithms},
+    crypto::{
+        verify_tls12_signature, verify_tls13_signature, CryptoProvider, WebPkiSupportedAlgorithms,
+    },
     pki_types::{
         pem::PemObject, CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime,
     },
+    server::{ClientHello, ResolvesServerCert},
+    sign::CertifiedKey,
     DigitallySignedStruct, SignatureScheme,
 };
 use std::path::Path;
@@ -125,7 +129,7 @@ pub(super) async fn pinned(
     tcp.set_nodelay(true)?;
     connect(tcp, Leaf::Pinned(certificate.to_vec())).await
 }
-/// All three paths are fixed members of the (possibly protected) host profile.
+/// The configuration paths are fixed members of the (possibly protected) host profile.
 pub(super) fn configured_file(
     path: &Path,
     limit: usize,
@@ -153,34 +157,68 @@ pub(super) fn configured_file(
         .map(Some)
         .context("IP WSS configuration changed during startup")
 }
-pub(super) fn acceptor(dir: &Path, identity: &Identity) -> Result<(TlsAcceptor, Vec<u8>)> {
-    let cert_path = dir.join("wss-chain.pem");
-    let key_path = dir.join("wss-key.pem");
-    let (chain, key) = match (
-        configured_file(&cert_path, 64 * 1024, false)?,
-        configured_file(&key_path, 16 * 1024, true)?,
-    ) {
-        (Some(cert), Some(private)) => (
-            CertificateDer::pem_slice_iter(&cert).collect::<std::result::Result<Vec<_>, _>>()?,
+fn configured_certificate(
+    dir: &Path,
+    chain_file: &str,
+    key_file: &str,
+    provider: &CryptoProvider,
+) -> Result<Option<Arc<CertifiedKey>>> {
+    let certificate = configured_file(&dir.join(chain_file), 64 * 1024, false)?;
+    let private = configured_file(&dir.join(key_file), 16 * 1024, true)?;
+    let (chain, key) = match (certificate, private) {
+        (Some(certificate), Some(private)) => (
+            CertificateDer::pem_slice_iter(&certificate)
+                .collect::<std::result::Result<Vec<_>, _>>()?,
             PrivateKeyDer::from_pem_slice(&private)?,
         ),
-        (None, None) => (
+        (None, None) => return Ok(None),
+        _ => anyhow::bail!("IP WSS requires both {chain_file} and {key_file}"),
+    };
+    ensure!(
+        chain.first().context("missing IP WSS leaf certificate")?.len() <= 8192,
+        "IP WSS leaf certificate too large"
+    );
+    Ok(Some(Arc::new(CertifiedKey::from_der(chain, key, provider)?)))
+}
+
+#[derive(Debug)]
+struct Certificates {
+    native: Arc<CertifiedKey>,
+    browser: Option<Arc<CertifiedKey>>,
+}
+
+impl ResolvesServerCert for Certificates {
+    fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        // Native clients always use the reserved name, even when dialing an IP
+        // or another hostname. Browsers dialing an IP do not send an SNI name.
+        if hello.server_name() == Some(store::TLS_NAME) {
+            return Some(self.native.clone());
+        }
+        Some(self.browser.as_ref().unwrap_or(&self.native).clone())
+    }
+}
+
+pub(super) fn acceptor(dir: &Path, identity: &Identity) -> Result<(TlsAcceptor, Vec<u8>)> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let native = match configured_certificate(dir, "wss-chain.pem", "wss-key.pem", &provider)? {
+        Some(configured) => configured,
+        None => Arc::new(CertifiedKey::from_der(
             vec![CertificateDer::from(identity.certificate.clone())],
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(identity.key.clone())),
-        ),
-        _ => anyhow::bail!("IP WSS requires both wss-chain.pem and wss-key.pem"),
+            &provider,
+        )?),
     };
-    let leaf = chain
-        .first()
-        .context("missing IP WSS leaf certificate")?
-        .to_vec();
-    ensure!(leaf.len() <= 8192, "IP WSS leaf certificate too large");
-    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])?
-    .with_no_client_auth()
-    .with_single_cert(chain, key)?;
+    let leaf = native.end_entity_cert()?.to_vec();
+    let browser = configured_certificate(
+        dir,
+        "wss-browser-chain.pem",
+        "wss-browser-key.pem",
+        &provider,
+    )?;
+    let mut config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(Certificates { native, browser }));
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok((TlsAcceptor::from(Arc::new(config)), leaf))
 }
