@@ -1,13 +1,13 @@
 {
   "version": 1,
   "created_at": "2026-10-27T21:14:34Z",
-  "updated_at": "2026-12-01T13:20:46Z",
+  "updated_at": "2026-12-01T14:37:52Z",
   "files": {
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "21286558b5a02421ba1e6b0c065ec887971b3bd114f52299838cfe066810ef71",
-      "size": 184017,
-      "normalized_sha256": "21286558b5a02421ba1e6b0c065ec887971b3bd114f52299838cfe066810ef71"
+      "sha256": "15c2ef050cede016214feb26050845842fafed8a9b83f960585393f170b8841d",
+      "size": 184028,
+      "normalized_sha256": "15c2ef050cede016214feb26050845842fafed8a9b83f960585393f170b8841d"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -845,9 +845,9 @@
     },
     "crates/uu-core/src/native_lan/tls.rs": {
       "role": "index",
-      "sha256": "90e1bce0ce59a4d5fe9078b34b4ab3a5a47fa1842b2c6f74c07cb785750329bc",
-      "size": 7047,
-      "normalized_sha256": "90e1bce0ce59a4d5fe9078b34b4ab3a5a47fa1842b2c6f74c07cb785750329bc"
+      "sha256": "7e189efa88caa97f2233df731d76538695437ed32fe5362e696e8a39c38d233c",
+      "size": 8423,
+      "normalized_sha256": "7e189efa88caa97f2233df731d76538695437ed32fe5362e696e8a39c38d233c"
     },
     "crates/uu-core/src/native_lan/wire.rs": {
       "role": "index",
