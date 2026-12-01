@@ -449,6 +449,28 @@ pub(crate) async fn host_session(
     result
 }
 
+/// The browser preview has no desktop authority or configurable capture
+/// source. The media peer is bound to the exact HTTPS listener interface.
+pub(crate) async fn serve_browser_pattern(
+    signaling: &mut dyn SessionSignaling,
+    local_ip: std::net::IpAddr,
+    limit: Duration,
+    stop: watch::Receiver<bool>,
+) -> Result<()> {
+    let config = SharingConfig {
+        source: CaptureSource::Synthetic { width: 640, height: 360, fps: 30 },
+        fps: 30, bitrate_kbps: 1500, encoder: EncoderPreference::Software,
+        rate_control: uu_media::encoder::RateControl::Cbr, codec: VideoCodec::H264,
+        encoder_tuning: Default::default(), session: None, video_policy: None,
+        session_limit: Some(limit), allow_input: false, audio: None, clipboard: None,
+    };
+    config.validate()?;
+    let mut peer=NativePeer::new(local_ip,None,true).await?;
+    let result=serve_peer(&mut peer,signaling,config,stop,None,None,Arc::default(),None).await;
+    peer.close().await;
+    result.map(|_|())
+}
+
 async fn serve_peer(peer: &mut NativePeer, signaling: &mut dyn SessionSignaling, config: SharingConfig,
     mut stop: watch::Receiver<bool>, status: Option<watch::Sender<HostStatus>>,displays:Option<Arc<crate::native_displays::Host>>,authority:Arc<crate::input_ownership::Authority>,virtuals:Option<Arc<crate::native_virtual_display::Host>>) -> Result<HostReport> {
     let message = tokio::select! {result=signaling.receive()=>result?,_=cancelled(&mut stop)=>return Ok(HostReport::default())};

@@ -23,6 +23,7 @@ pub mod native_lan_store;
 pub mod native_lan;
 pub mod native_controller;
 pub mod capabilities;
+pub mod browser_preview;
 pub mod native;
 pub mod native_loopback;
 pub mod virtual_display;

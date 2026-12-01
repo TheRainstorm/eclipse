@@ -142,6 +142,22 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
+    /// Serve one authorized, read-only browser session showing a generated test pattern.
+    BrowserPreview {
+        #[arg(long, default_value="127.0.0.1:8443")]
+        bind: std::net::SocketAddr,
+        /// Bare HTTPS origin, for example https://preview.example:8443.
+        #[arg(long)]
+        origin: Option<String>,
+        #[arg(long)]
+        certificate: std::path::PathBuf,
+        #[arg(long)]
+        private_key: std::path::PathBuf,
+        #[arg(long, default_value_t=120, value_parser=clap::value_parser!(u64).range(1..=600))]
+        code_ttl_seconds: u64,
+        #[arg(long, default_value_t=120, value_parser=clap::value_parser!(u64).range(1..=600))]
+        session_seconds: u64,
+    },
     /// Run or inspect a UDP-only community node without desktop access.
     CommunityNode {
         #[command(subcommand)]
@@ -312,6 +328,21 @@ async fn main() -> Result<()> {
     }
 
     uu_core::install_crypto_provider();
+    if let Command::BrowserPreview {bind,origin,certificate,private_key,code_ttl_seconds,session_seconds} = cli.command {
+        use std::io::Write;
+        use std::time::Duration;
+        use uu_core::browser_preview::{Config, Preview};
+        let (preview,code)=Preview::bind(Config{bind,origin,certificate,private_key,
+            code_lifetime:Duration::from_secs(code_ttl_seconds),session_limit:Duration::from_secs(session_seconds)}).await?;
+        println!("Browser preview: {}/",preview.origin());
+        println!("One-time code: {}",code.as_str());
+        std::io::stdout().flush()?;
+        drop(code);
+        let (stop,cancel)=tokio::sync::watch::channel(false);
+        let run=preview.serve(cancel);
+        tokio::pin!(run);
+        return tokio::select!{result=&mut run=>result,ctrl=tokio::signal::ctrl_c()=>{ctrl?;stop.send_replace(true);run.await}};
+    }
     if let Command::CommunityNode { command } = cli.command {
         return community_mesh_cli::run(command).await;
     }
@@ -333,6 +364,7 @@ async fn main() -> Result<()> {
         #[cfg(windows)]
         Command::Service{command}=>service_cli::run(command,config).await,
         Command::Internet{command}=>internet_cli::run(command,config).await,
+        Command::BrowserPreview {..} => unreachable!("preview does not use a desktop profile"),
         Command::Nat { .. } => unreachable!("NAT probe is handled before profile initialization"),
         Command::CommunityNode { .. } => unreachable!("node does not use a desktop profile"),
         Command::Lan {command} => lan_cli::run(command,config.at("native-lan")).await,
