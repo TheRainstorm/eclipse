@@ -31,6 +31,12 @@ struct State {
     result: Option<Completion>,
     ended: Option<oneshot::Sender<()>>,
 }
+impl State {
+    fn permitted_exit_lock(&self) -> Option<bool> {
+        self.exit_lock.filter(|_| self.exit_lock_supported
+            && self.status.as_ref().is_some_and(|s| s.can_lock && s.originally_locked.is_some()))
+    }
+}
 #[derive(Default)]
 pub struct Client(Mutex<State>);
 impl Client {
@@ -44,7 +50,10 @@ impl Client {
         self.0.lock().unwrap().exit_lock
     }
     pub fn set_exit_lock(&self, enabled: bool) {
-        self.0.lock().unwrap().exit_lock = Some(enabled);
+        self.prefer_exit_lock(Some(enabled));
+    }
+    pub fn prefer_exit_lock(&self, choice: Option<bool>) {
+        self.0.lock().unwrap().exit_lock = choice;
     }
     pub fn reconnecting(&self, reconnecting: bool) {
         self.0.lock().unwrap().reconnecting = reconnecting;
@@ -153,7 +162,7 @@ impl Client {
                 return;
             };
             state.ended = Some(send);
-            (receive, channel, state.exit_lock.filter(|_| state.exit_lock_supported))
+            (receive, channel, state.permitted_exit_lock())
         };
         let _ = tokio::time::timeout(Duration::from_millis(600), async {
             crate::native_control::send_session_ending(&channel, exit_lock).await?;
@@ -196,6 +205,21 @@ mod tests {
         let Command::Lock(id) = receiver.try_recv().unwrap();
         client.locked(id, None);
         assert!(client.take_result().unwrap().disconnect);
+    }
+    #[test]
+    fn profile_exit_choice_only_reaches_a_capable_authorized_host_with_known_initial_state() {
+        let client = Client::default();
+        client.prefer_exit_lock(Some(false));
+        let mut state = client.0.lock().unwrap();
+        state.exit_lock_supported = true;
+        assert_eq!(state.permitted_exit_lock(), None);
+        state.status = Some(Status { policy: Policy::Always, originally_locked: Some(true),
+            sessions: 1, can_lock: false, error: None });
+        assert_eq!(state.permitted_exit_lock(), None);
+        state.status.as_mut().unwrap().can_lock = true;
+        assert_eq!(state.permitted_exit_lock(), Some(false));
+        state.status.as_mut().unwrap().originally_locked = None;
+        assert_eq!(state.permitted_exit_lock(), None);
     }
     #[test]
     fn unknown_lock_result_does_not_close_the_stream() {

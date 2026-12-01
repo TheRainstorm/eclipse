@@ -2560,11 +2560,21 @@ impl super::App {
                     if let Err(e)=result {self.workspace.feedback.error(super::ui_feedback::Scope::Devices,uu_i18n::format!("无法连接设备：{e:#}"));}
                 }
                 Action::SaveClientDefaults(settings) => {
-                    self.preferences.client = settings;
-                    self.workspace.client_defaults = self.preferences.client.clone();
-                    self.persist_preferences();
+                    let mut draft = self.preferences.clone();
+                    draft.client = settings;
+                    draft.client.hotkeys = self.preferences.application_hotkeys().clone();
+                    let result = crate::settings::Settings::path()
+                        .ok_or_else(|| anyhow::anyhow!("{}", uu_i18n::text("无法确定设置目录")))
+                        .and_then(|path| draft.save_client(&path));
                     let scope = self.workspace.device_scope();
-                    self.workspace.feedback.success(scope, uu_i18n::text("全局默认客户端配置已保存；下次连接生效"));
+                    match result {
+                        Ok(()) => {
+                            self.preferences.client = draft.client;
+                            self.workspace.client_defaults = self.preferences.client.clone();
+                            self.workspace.feedback.success(scope, uu_i18n::text("全局默认客户端配置已保存；下次连接生效"));
+                        }
+                        Err(error) => self.workspace.feedback.error(scope, error.to_string()),
+                    }
                 }
                 Action::FavoriteWallpaper => self.background.favorite(ctx),
                 Action::DownloadWallpaper => self.background.download(ctx),

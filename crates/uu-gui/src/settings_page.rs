@@ -13,17 +13,19 @@ pub enum Section {
     Encoding,
     Audio,
     Input,
+    Security,
     Stream,
     Application,
     Connections,
     Server,
 }
 impl Section {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Video,
         Self::Encoding,
         Self::Audio,
         Self::Input,
+        Self::Security,
         Self::Stream,
         Self::Application,
     ];
@@ -33,6 +35,7 @@ impl Section {
             Self::Encoding => uu_i18n::text("编码"),
             Self::Audio => uu_i18n::text("声音"),
             Self::Input => uu_i18n::text("输入"),
+            Self::Security => uu_i18n::text("安全"),
             Self::Stream => uu_i18n::text("串流信息"),
             Self::Application => uu_i18n::text("应用与诊断"),
             Self::Connections=>uu_i18n::text("连接信息"),
@@ -45,6 +48,7 @@ impl Section {
             Self::Encoding => uu_i18n::text("选择编码格式、码率并查看当前编码。"),
             Self::Audio => uu_i18n::text("设置默认音量与声音播放。"),
             Self::Input => uu_i18n::text("配置键鼠、手柄、运动传感器与输入归属。"),
+            Self::Security => uu_i18n::text("设置观看、被控端隐私与退出锁屏偏好。"),
             Self::Stream => uu_i18n::text("设置串流菜单与统计信息。"),
             Self::Application => uu_i18n::text("管理串流界面、默认偏好与软件信息。"),
             Self::Connections=>uu_i18n::text("查看连接到主机的设备及其授权。"),
@@ -60,7 +64,7 @@ pub struct State<'a> {
     pub rate_control_available:bool,
     pub native_cursor:bool,
     pub streaming: bool,
-    pub can_save_profile: bool,
+    pub save_profile_label: Option<&'static str>,
     pub dirty: bool,
     pub storage_error: bool,
     pub notice: &'a str,
@@ -280,9 +284,23 @@ fn input(ui: &mut egui::Ui, s: &mut Settings, state:&State<'_>) {
         );
     });
 }
+fn security(ui: &mut egui::Ui, s: &mut Settings) {
+    group(ui, uu_i18n::text("安全"), |ui| {
+        theme::switch(ui, &mut s.view_only, uu_i18n::text("仅观看，禁止远程输入"));
+        theme::switch(ui, &mut s.remote_privacy.blank_screen, uu_i18n::text("被控端屏幕黑屏"));
+        theme::switch(ui, &mut s.remote_privacy.mute_speakers, uu_i18n::text("被控端扬声器静音"));
+        note(ui, uu_i18n::text("连接后按主机授权和能力申请。扬声器静音仅影响被控端外放，控制端仍可收听。实际状态可在串流菜单的安全页查看。"));
+        ui.separator();
+        ui.label(uu_i18n::text("退出当前串流后锁屏"));
+        for (value, label) in [(None, "沿用主机设置"), (Some(true), "锁屏"), (Some(false), "不锁屏")] {
+            crate::theme::radio_value(ui, &mut s.exit_lock, value, uu_i18n::text(label));
+        }
+    });
+}
 fn stream(ui:&mut egui::Ui,s:&mut Settings) {
     group(ui, uu_i18n::text("串流界面"), |ui| {
-        ui.label(uu_i18n::text("全屏悬浮入口默认开启"));
+        theme::switch(ui, &mut s.start_fullscreen, uu_i18n::text("新串流窗口以全屏打开"));
+        theme::switch(ui, &mut s.floating_menu, uu_i18n::text("显示全屏悬浮入口"));
         note(
             ui,
             &uu_i18n::format!("默认位于右边缘、距顶部 15%。悬停展开、离开收起，{} 隐藏或显示。",s.hotkeys.label(uu_core::hotkeys::Action::Menu)),
@@ -492,14 +510,11 @@ pub fn show(
                     );
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if state.can_save_profile
-                        && ui
-                            .add_enabled(hotkeys_valid,crate::theme::secondary_button(uu_i18n::text("保存到设备配置")))
-                            .on_hover_text(uu_i18n::text("将当前串流设置为该设备的命名配置，下次连接继续使用"))
-                            .clicked()
-                    {
-                        actions.apply = true;
-                        actions.save_profile = true;
+                    if let Some(label) = state.save_profile_label {
+                        if ui.add_enabled(hotkeys_valid, crate::theme::secondary_button(uu_i18n::text(label))).clicked() {
+                            actions.apply = true;
+                            actions.save_profile = true;
+                        }
                     }
                     if ui
                         .add_enabled(hotkeys_valid,
@@ -524,7 +539,7 @@ pub fn show(
             .show(ctx, |ui| {
                 ui.add_space(12.0);
                 for (title, items) in [
-                    (uu_i18n::text("客户端"), &[Section::Video, Section::Encoding, Section::Audio, Section::Input, Section::Stream][..]),
+                    (uu_i18n::text("客户端"), &[Section::Video, Section::Encoding, Section::Audio, Section::Input, Section::Security, Section::Stream][..]),
 
                 ] {
                     ui.label(RichText::new(title).size(12.0).strong().color(theme::palette(ui.visuals()).muted));
@@ -550,7 +565,7 @@ pub fn show(
             .frame(egui::Frame::none().fill(theme::palette(&ctx.style().visuals).sidebar).inner_margin(12.0))
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    for item in [Section::Video,Section::Encoding,Section::Audio,Section::Input,Section::Stream] {
+                    for item in [Section::Video,Section::Encoding,Section::Audio,Section::Input,Section::Security,Section::Stream] {
                         crate::theme::tab_value(ui,section, item, item.label());
                     }
                     if state.native {for item in [Section::Connections,Section::Server] {crate::theme::tab_value(ui,section,item,item.label());}}
@@ -578,13 +593,7 @@ pub fn show(
                     if !compact { note(ui, section.description()); }
                     if !matches!(*section,Section::Application|Section::Connections|Section::Server) {
                         note(ui,if state.streaming {
-                            if state.can_save_profile {
-                                uu_i18n::text("保存并应用只影响当前串流；“保存到设备配置”会更新这台设备当前选择的命名配置。")
-                            } else if state.native {
-                                uu_i18n::text("仅应用到当前串流；设备配置与全局默认不受影响。")
-                            } else {
-                                uu_i18n::text("UU 兼容串流设置会保存，下次连接继续使用。")
-                            }
+                            uu_i18n::text("保存并应用仅影响本次串流。保存到配置后，下次连接才会使用这些偏好。")
                         }else{uu_i18n::text("全局默认：未指定独立配置的设备使用这里的设置。")});
                     }
                     ui.add_space(if compact { 10.0 } else { 18.0 });
@@ -606,6 +615,7 @@ pub fn show(
                         Section::Encoding => encoding(ui,s,&state),
                         Section::Audio => audio(ui, s),
                         Section::Input => input(ui, s, &state),
+                        Section::Security => security(ui,s),
                         Section::Stream => stream(ui,s),
                         Section::Application => software(ui, s, &mut actions,SoftwareSection::General,&[]),
                         Section::Connections|Section::Server=>extra(ui,*section),
@@ -618,14 +628,14 @@ pub fn show(
 /// The device editor uses exactly the same client fields as global/session settings.
 pub(super) fn client_editor(ui:&mut egui::Ui, settings:&mut super::settings::ClientSettings, section:&mut Section) {
     ui.horizontal_wrapped(|ui| {
-        for item in [Section::Video,Section::Encoding,Section::Audio,Section::Input,Section::Stream] {
+        for item in [Section::Video,Section::Encoding,Section::Audio,Section::Input,Section::Security,Section::Stream] {
             crate::theme::tab_value(ui,section,item,item.label());
         }
     });
     ui.add_space(12.);
     let mut wrapper=Settings {client:settings.clone(),..Default::default()};
-    let state=State { native:true,host_managed_bitrate:false,max_fps:240,codecs:None,rate_control_available:true,native_cursor:false,streaming:false,can_save_profile:false,dirty:false,storage_error:false,notice:"",presentation_vsync:settings.vsync,gamepad_status:None,actual_codec:None,actual_size:None,local_display:Default::default(),remote_refresh:None };
-    match section {Section::Encoding=>encoding(ui,&mut wrapper,&state),Section::Audio=>audio(ui,&mut wrapper),Section::Input=>input(ui,&mut wrapper,&state),Section::Stream=>stream(ui,&mut wrapper),_=>video(ui,&mut wrapper,&state)}
+    let state=State { native:true,host_managed_bitrate:false,max_fps:240,codecs:None,rate_control_available:true,native_cursor:false,streaming:false,save_profile_label:None,dirty:false,storage_error:false,notice:"",presentation_vsync:settings.vsync,gamepad_status:None,actual_codec:None,actual_size:None,local_display:Default::default(),remote_refresh:None };
+    match section {Section::Encoding=>encoding(ui,&mut wrapper,&state),Section::Audio=>audio(ui,&mut wrapper),Section::Input=>input(ui,&mut wrapper,&state),Section::Security=>security(ui,&mut wrapper),Section::Stream=>stream(ui,&mut wrapper),_=>video(ui,&mut wrapper,&state)}
     *settings=wrapper.client;
 }
 
@@ -709,6 +719,8 @@ mod parameter_tests {
             for (mut section, labels) in [
                 (Section::Video, vec!["目标帧率", "输出分辨率", "串流帧率不超过本地显示器帧率", "垂直同步", "使用软件解码"]),
                 (Section::Encoding, vec!["视频编码", "原生码率模式", "自定义码率"]),
+                (Section::Security, vec!["仅观看，禁止远程输入", "被控端屏幕黑屏", "被控端扬声器静音", "退出当前串流后锁屏", "沿用主机设置"]),
+                (Section::Stream, vec!["新串流窗口以全屏打开", "显示全屏悬浮入口", "启用 HUD"]),
             ] {
                 let ctx = egui::Context::default();
                 theme::apply_color_theme(&ctx,color);

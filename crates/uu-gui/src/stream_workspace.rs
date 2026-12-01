@@ -84,7 +84,7 @@ pub enum Action {
     Close(u64),
     ToggleLocal,
     CloseGroup(u64),
-    SetExitLock(u64, bool),
+    SetExitLock(u64, Option<bool>),
     MergeGroup(u64),
     AddDisplay(u64),
     OpenSource { session:u64, source:u64, new_window:bool },
@@ -709,6 +709,10 @@ impl Window {
             app.gamepad = gamepad.clone();
             app.restore_maximized = self.restore_maximized.clone();
             app.audio_parked=true;
+            // Fullscreen belongs to the window. Attaching a second tab never changes it.
+            if self.sessions.is_empty() && app.preferences.start_fullscreen && !app.fullscreen {
+                app.toggle_fullscreen(ctx);
+            }
             if !selected {app.deactivate_session();}
             self.sessions.push(Session { id, activated:None, app });
             if selected {self.select(id);}
@@ -1070,10 +1074,11 @@ impl State {
             Action::CloseGroup(id)=>{let ids=self.group_ids(id);self.close(&ids,ctx);},
             Action::SetExitLock(id, enabled) => {
                 let ids = self.group_ids(id);
-                for session in self.windows.iter().flat_map(|window| &window.sessions) {
+                for session in self.windows.iter_mut().flat_map(|window| &mut window.sessions) {
                     if ids.contains(&session.id) {
+                        session.app.preferences.exit_lock = enabled;
                         if let Some(controller) = session.app.controller.as_ref() {
-                            controller.stats.desktop_lock.set_exit_lock(enabled);
+                            controller.stats.desktop_lock.prefer_exit_lock(enabled);
                         }
                     }
                 }

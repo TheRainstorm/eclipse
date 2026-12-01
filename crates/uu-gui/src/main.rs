@@ -468,7 +468,11 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>, stream_target: Option<sessions::StreamTarget>, origin: Option<(i32, i32)>, presentation_vsync: bool, plugin_payload:Option<zeroize::Zeroizing<String>>) -> Self {
         setup_style(&cc.egui_ctx);
         if let Some(gl)=&cc.gl {video_texture::enable_gpu_video(gl);}
-        Self::new_session(&cc.egui_ctx,cc.gl.clone(),std::rc::Rc::new(platform::Platform::new(cc,origin,stream_target.is_some())),stream_target,presentation_vsync,plugin_payload,false)
+        let mut app = Self::new_session(&cc.egui_ctx,cc.gl.clone(),std::rc::Rc::new(platform::Platform::new(cc,origin,stream_target.is_some())),stream_target,presentation_vsync,plugin_payload,false);
+        if app.stream_target.is_some() && app.preferences.start_fullscreen && !app.fullscreen {
+            app.toggle_fullscreen(&cc.egui_ctx);
+        }
+        app
     }
     fn new_session(ctx:&egui::Context,gl:Option<std::sync::Arc<eframe::glow::Context>>,platform:std::rc::Rc<platform::Platform>,stream_target:Option<sessions::StreamTarget>,presentation_vsync:bool,plugin_payload:Option<zeroize::Zeroizing<String>>,defer_connect:bool)->Self {
         static NEXT_INSTANCE:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
@@ -601,8 +605,8 @@ impl App {
             remote_cursor_active: false,
             cursor: cursor::Cursor::default(),
             input_capture: input_capture::Capture::default(),
-            view_only: false,
-            stream_menu: stream_menu::StreamMenu::default(),
+            view_only: preferences.view_only,
+            stream_menu: stream_menu::StreamMenu::with_visibility(preferences.floating_menu),
             window_sizing: Default::default(),
             tray: None,
             host_sessions: Default::default(),
@@ -616,7 +620,7 @@ impl App {
             window_edge_active: false,
         };
         if let Some(target)=&app.stream_target {
-            app.view_only=target.view_only || matches!(target.connection.base(),sessions::ConnectionTarget::NativeLoopback);
+            app.view_only |= target.view_only || matches!(target.connection.base(),sessions::ConnectionTarget::NativeLoopback);
             if defer_connect {
                 app.connect_deferred=true;
                 app.status=uu_i18n::text("正在分配串流带宽…").into();
@@ -711,6 +715,7 @@ impl App {
                 Some(t) => t.set_observed(ctx, image,&h.stats,observation,source_white_nits),
                 None => {
                     if native && (self.status.starts_with("正在")||["Establishing", "Connecting", "Preparing", "Verifying", "Waiting"].iter().any(|p|self.status.starts_with(p))) {self.status=uu_i18n::text("原生串流已连接").into();}
+                    h.stats.remote_privacy.media_ready();
                     h.stats.diagnostics.record(serde_json::json!({"event":"first_frame","track":idx,"backend":h.stats.backend(),"video_size":h.stats.res()}));
                     let texture = video_texture::VideoTexture::new_observed(ctx, self.video_gl.as_ref(), image,&h.stats,observation,source_white_nits);
                     #[cfg(windows)]
@@ -846,7 +851,7 @@ impl App {
         self.release_all_keys();
         match action {
             shortcuts::Action::Stats=>{self.hud=!self.hud;self.persist_preferences();},
-            shortcuts::Action::Menu=>{self.release_pointer_capture(ctx);self.stream_menu.visible=!self.stream_menu.visible;self.stream_menu.open=false;ctx.memory_mut(|m|m.close_popup());self.persist_preferences();},
+            shortcuts::Action::Menu=>{self.release_pointer_capture(ctx);self.stream_menu.visible=!self.stream_menu.visible;self.preferences.floating_menu=self.stream_menu.visible;self.stream_menu.open=false;ctx.memory_mut(|m|m.close_popup());self.persist_preferences();},
             shortcuts::Action::Vsync=>{self.set_presentation_vsync(ctx,!self.preferences.vsync);self.persist_preferences();},
             shortcuts::Action::RemoteHdr => self.change_remote_hdr(None),
             shortcuts::Action::Mute=>{if self.supports_remote(uu_core::capabilities::Capability::Audio){self.toggle_audio_mute();}},
@@ -1060,10 +1065,23 @@ impl App {
         }
     }
 
+    fn set_stream_view_only(&mut self, requested: bool) {
+        self.preferences.view_only = requested;
+        let loopback = self.stream_target.as_ref().is_some_and(|target|
+            matches!(target.connection.base(), sessions::ConnectionTarget::NativeLoopback));
+        self.view_only = requested || loopback;
+        self.release_all_keys();
+        for message in self.pointer.release_all(self.input_screen(self.selected_track)) {
+            self.send_input(message, 15);
+        }
+        self.release_pointer_capture(&self.context.clone());
+    }
+
     fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
         self.displays.menu_open=false;
         self.release_all_keys();
         self.fullscreen = !self.fullscreen;
+        self.preferences.start_fullscreen = self.fullscreen;
         self.stream_menu.open = false;
         ctx.memory_mut(|m| m.close_popup());
         if self.fullscreen {

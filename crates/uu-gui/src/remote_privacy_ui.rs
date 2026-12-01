@@ -14,13 +14,11 @@ struct PrivacyRow {
 impl PrivacyRow {
     fn from(snapshot: &Snapshot, kind: Kind) -> Self {
         let state = snapshot.status.unwrap_or_default();
-        let (supported, owned, active) = match kind {
-            Kind::Screen => (
-                state.screen_supported,
-                state.screen_owned,
-                state.screen_active,
-            ),
-            Kind::Speaker => (state.mute_supported, state.mute_owned, state.mute_active),
+        let owned = state.owned(kind);
+        let supported = state.supported(kind);
+        let active = match kind {
+            Kind::Screen => state.screen_active,
+            Kind::Speaker => state.mute_active,
         };
         let hint = if snapshot.status.is_none() {
             "当前连接未提供远端隐私控制"
@@ -42,7 +40,7 @@ impl PrivacyRow {
         };
         Self {
             owned,
-            enabled: !snapshot.busy && (owned || (supported && state.can_change)),
+            enabled: !snapshot.busy && state.permits(kind, !owned),
             state_note: match (owned, active) {
                 (false, true) => Some("其他会话已启用"),
                 (true, false) => Some("本次请求仍在，主机效果已停止。可关闭后重试。"),
@@ -78,12 +76,15 @@ impl crate::App {
                 .changed();
             if let Some(note) = row.state_note {
                 ui.weak(text(note));
+            } else if kind == Kind::Speaker && self.preferences.remote_privacy.mute_speakers
+                && !row.owned && snapshot.status.is_some_and(|s| !s.supported(kind))
+            {
+                ui.weak(text("被控端未提供保留串流声音的外放静音，本次已跳过。"));
             }
             if clicked {
-                if let Err(error) = privacy.set(kind, selected) {
-                    self.native_ui
-                        .feedback
-                        .error(crate::ui_feedback::Scope::Stream, error.to_string());
+                match privacy.set(kind, selected) {
+                    Ok(()) => self.preferences.remote_privacy.set(kind, selected),
+                    Err(error) => self.native_ui.feedback.error(crate::ui_feedback::Scope::Stream, error.to_string()),
                 }
             }
         }

@@ -15,15 +15,70 @@ pub enum Kind {
     Screen,
     Speaker,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Preferences {
+    pub blank_screen: bool,
+    pub mute_speakers: bool,
+}
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            blank_screen: false,
+            mute_speakers: true,
+        }
+    }
+}
+impl Preferences {
+    pub fn set(&mut self, kind: Kind, enabled: bool) {
+        match kind {
+            Kind::Screen => self.blank_screen = enabled,
+            Kind::Speaker => self.mute_speakers = enabled,
+        }
+    }
+    fn enabled(self, kind: Kind) -> bool {
+        match kind {
+            Kind::Screen => self.blank_screen,
+            Kind::Speaker => self.mute_speakers,
+        }
+    }
+    fn requests(self) -> [(Kind, bool); 2] {
+        [
+            (Kind::Screen, self.blank_screen),
+            (Kind::Speaker, self.mute_speakers),
+        ]
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub struct Status {
     pub can_change: bool,
     pub screen_supported: bool,
     pub mute_supported: bool,
+    /// Older hosts can mute the endpoint but do not guarantee audible capture.
+    #[serde(default)]
+    pub mute_preserves_stream: bool,
     pub screen_owned: bool,
     pub mute_owned: bool,
     pub screen_active: bool,
     pub mute_active: bool,
+}
+impl Status {
+    pub fn owned(self, kind: Kind) -> bool {
+        match kind {
+            Kind::Screen => self.screen_owned,
+            Kind::Speaker => self.mute_owned,
+        }
+    }
+    pub fn supported(self, kind: Kind) -> bool {
+        match kind {
+            Kind::Screen => self.screen_supported,
+            Kind::Speaker => self.mute_supported && self.mute_preserves_stream,
+        }
+    }
+    pub fn permits(self, kind: Kind, enabled: bool) -> bool {
+        (self.supported(kind) && self.can_change) || (!enabled && self.owned(kind))
+    }
 }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub(crate) enum Operation {
@@ -50,6 +105,11 @@ pub struct Snapshot {
 #[derive(Default)]
 struct State {
     tx: Option<mpsc::Sender<Command>>,
+    // CLI probes and other observers never opt into profile side effects.
+    preferences: Option<Preferences>,
+    queued: std::collections::VecDeque<(Kind, bool)>,
+    media_ready: bool,
+    check_initial_permission: bool,
     status: Option<Status>,
     next: u64,
     pending: Option<(u64, Instant)>,
@@ -57,6 +117,38 @@ struct State {
     error: Option<String>,
 }
 impl State {
+    fn apply_preferences(&mut self) {
+        let Some(status) = self.status else { return };
+        if !self.media_ready || self.pending.is_some() {
+            return;
+        }
+        // The unsolicited capability announcement can precede host admission.
+        // Inspect once after the first image; a confirmed denial never sends a set.
+        if self.check_initial_permission {
+            self.check_initial_permission = false;
+            if !status.can_change
+                && self
+                    .queued
+                    .iter()
+                    .any(|(kind, on)| *on && status.supported(*kind))
+            {
+                if let Err(error) = self.request(Operation::Inspect) {
+                    self.error = Some(error.to_string());
+                }
+                return;
+            }
+        }
+        while self.pending.is_none() {
+            let Some((kind, enabled)) = self.queued.pop_front() else {
+                break;
+            };
+            if enabled != status.owned(kind) && status.permits(kind, enabled) {
+                if let Err(error) = self.request(Operation::Set(kind, enabled)) {
+                    self.error = Some(error.to_string());
+                }
+            }
+        }
+    }
     fn check_deadline(&mut self) {
         if self
             .pending
@@ -91,6 +183,14 @@ impl Client {
         let mut s = self.0.lock().unwrap();
         *s = State {
             next: s.next,
+            preferences: s.preferences,
+            media_ready: s.media_ready,
+            check_initial_permission: s.media_ready,
+            queued: s
+                .preferences
+                .into_iter()
+                .flat_map(Preferences::requests)
+                .collect(),
             tx: Some(tx),
             ..Default::default()
         };
@@ -100,6 +200,7 @@ impl Client {
         let mut s = self.0.lock().unwrap();
         *s = State {
             next: s.next,
+            preferences: s.preferences,
             ..Default::default()
         };
     }
@@ -114,6 +215,29 @@ impl Client {
         }
         if reply.error.is_some() {
             s.error = reply.error;
+        }
+        s.apply_preferences();
+    }
+    /// Apply each changed preference once, after receiving this host's capabilities.
+    /// A manual change or a failed host reply is never followed by an automatic retry.
+    pub fn configure(&self, preferences: Preferences) {
+        let mut s = self.0.lock().unwrap();
+        let previous = s.preferences.replace(preferences);
+        for (kind, enabled) in preferences.requests() {
+            if previous.is_none_or(|old| old.enabled(kind) != enabled) {
+                s.queued.retain(|(queued, _)| *queued != kind);
+                s.queued.push_back((kind, enabled));
+            }
+        }
+        s.apply_preferences();
+    }
+    /// The GUI calls this for a first image, independently of the active menu or display.
+    pub fn media_ready(&self) {
+        let mut s = self.0.lock().unwrap();
+        if !s.media_ready {
+            s.media_ready = true;
+            s.check_initial_permission = true;
+            s.apply_preferences();
         }
     }
     pub fn snapshot(&self) -> Snapshot {
@@ -139,17 +263,18 @@ impl Client {
         let mut s = self.0.lock().unwrap();
         let status = s.status.context("主机未提供隐私控制")?;
         ensure!(
-            match kind {
-                Kind::Screen => status.screen_supported || (!enabled && status.screen_owned),
-                Kind::Speaker => status.mute_supported || (!enabled && status.mute_owned),
-            },
+            status.supported(kind) || (!enabled && status.owned(kind)),
             "主机不支持此隐私功能"
         );
         ensure!(
-            status.can_change || !enabled,
+            status.permits(kind, enabled),
             "当前会话无权修改远端隐私设置"
         );
         s.request(Operation::Set(kind, enabled))?;
+        s.queued.retain(|(queued, _)| *queued != kind);
+        if let Some(preferences) = s.preferences.as_mut() {
+            preferences.set(kind, enabled);
+        }
         s.error = None;
         Ok(())
     }
@@ -202,10 +327,12 @@ struct Guards {
 }
 impl Guards {
     fn status(&self, id: &str, can_change: bool) -> Status {
+        let mute_supported = SpeakerMute::supported();
         Status {
             can_change,
             screen_supported: ScreenBlank::supported(),
-            mute_supported: SpeakerMute::supported(),
+            mute_supported,
+            mute_preserves_stream: mute_supported,
             screen_owned: self.screen.ids.contains(id),
             mute_owned: self.speaker.ids.contains(id),
             screen_active: self.screen.guard.as_ref().is_some_and(ScreenBlank::active),
@@ -304,6 +431,173 @@ mod tests {
         client.retire();
         assert!(client.snapshot().status.is_none());
     }
+    #[test]
+    fn profile_requires_media_and_permission_then_respects_live_choice_and_new_sessions() {
+        let client = Client::default();
+        let mut commands = client.attach();
+        let preferences = Preferences {
+            blank_screen: true,
+            mute_speakers: true,
+        };
+        client.configure(preferences);
+        let early = Status {
+            screen_supported: true,
+            mute_supported: true,
+            mute_preserves_stream: true,
+            ..Default::default()
+        };
+        let announce = |client: &Client, id, status| {
+            client.receive(Reply {
+                id,
+                status,
+                error: None,
+            })
+        };
+        announce(&client, 0, early);
+        assert!(commands.try_recv().is_err());
+        client.media_ready();
+        let inspect = commands.try_recv().unwrap();
+        assert!(matches!(inspect.operation, Operation::Inspect));
+        let active = Status {
+            can_change: true,
+            ..early
+        };
+        announce(&client, inspect.id, active);
+        let blank = commands.try_recv().unwrap();
+        assert!(matches!(
+            blank.operation,
+            Operation::Set(Kind::Screen, true)
+        ));
+        // Wait for the screen acknowledgement before requesting the speaker lease.
+        assert!(commands.try_recv().is_err());
+        let screen = Status {
+            screen_owned: true,
+            screen_active: true,
+            ..active
+        };
+        announce(&client, blank.id, screen);
+        let mute = commands.try_recv().unwrap();
+        assert!(matches!(
+            mute.operation,
+            Operation::Set(Kind::Speaker, true)
+        ));
+        let both = Status {
+            mute_owned: true,
+            mute_active: true,
+            ..screen
+        };
+        announce(&client, mute.id, both);
+        client.set(Kind::Speaker, false).unwrap();
+        let unmute = commands.try_recv().unwrap();
+        announce(&client, unmute.id, screen);
+        client.media_ready(); // selecting another track must not reapply either default
+        announce(&client, 0, screen);
+        assert!(commands.try_recv().is_err());
+
+        client.retire();
+        let mut reconnected = client.attach();
+        client.media_ready();
+        announce(&client, 0, active);
+        let blank = reconnected.try_recv().unwrap();
+        assert!(matches!(
+            blank.operation,
+            Operation::Set(Kind::Screen, true)
+        ));
+        announce(&client, blank.id, screen);
+        assert!(
+            reconnected.try_recv().is_err(),
+            "the live mute override survives transport reconnection"
+        );
+        let next = Client::default();
+        let mut fresh = next.attach();
+        next.configure(Preferences::default());
+        next.media_ready();
+        announce(&next, 0, active);
+        assert!(matches!(
+            fresh.try_recv().unwrap().operation,
+            Operation::Set(Kind::Speaker, true)
+        ));
+    }
+    #[test]
+    fn profile_never_changes_unsupported_or_denied_outputs_or_retries_a_failure() {
+        for (can_change, supported) in [(true, false), (false, true), (true, true)] {
+            let client = Client::default();
+            let mut commands = client.attach();
+            client.configure(Preferences::default());
+            client.media_ready();
+            let status = Status {
+                can_change,
+                mute_supported: supported,
+                mute_preserves_stream: supported,
+                ..Default::default()
+            };
+            client.receive(Reply {
+                id: 0,
+                status,
+                error: None,
+            });
+            if !can_change {
+                let check = commands.try_recv().unwrap();
+                assert!(matches!(check.operation, Operation::Inspect));
+                client.receive(Reply {
+                    id: check.id,
+                    status,
+                    error: None,
+                });
+            } else if supported {
+                let request = commands.try_recv().unwrap();
+                assert!(matches!(
+                    request.operation,
+                    Operation::Set(Kind::Speaker, true)
+                ));
+                client.receive(Reply {
+                    id: request.id,
+                    status,
+                    error: Some("audio routing unavailable".into()),
+                });
+                assert!(client.snapshot().error.is_some());
+            }
+            client.configure(Preferences::default());
+            client.media_ready();
+            assert!(commands.try_recv().is_err());
+            assert!(!client.snapshot().status.unwrap().mute_owned);
+        }
+    }
+
+    #[test]
+    fn older_speaker_capability_cannot_silence_a_stream() {
+        let status: Status = serde_json::from_value(serde_json::json!({
+            "can_change":true, "screen_supported":true, "mute_supported":true,
+            "screen_owned":false, "mute_owned":false, "screen_active":false, "mute_active":false
+        }))
+        .unwrap();
+        let client = Client::default();
+        let mut commands = client.attach();
+        client.configure(Preferences::default());
+        client.media_ready();
+        client.receive(Reply {
+            id: 0,
+            status,
+            error: None,
+        });
+        assert!(commands.try_recv().is_err());
+        assert!(client.set(Kind::Speaker, true).is_err());
+        // A preexisting lease can always be released after a downgrade.
+        client.receive(Reply {
+            id: 0,
+            status: Status {
+                mute_owned: true,
+                ..status
+            },
+            error: None,
+        });
+        client.set(Kind::Speaker, false).unwrap();
+        assert!(matches!(
+            commands.try_recv().unwrap().operation,
+            Operation::Set(Kind::Speaker, false)
+        ));
+    }
+
     #[test]
     fn missing_session_or_denied_grant_cannot_acquire_a_host_output() {
         let host = Host::default();

@@ -11,6 +11,15 @@ impl crate::App {
             self.disconnect();
         }
     }
+    pub(super) fn set_stream_exit_lock(&mut self, choice: Option<bool>) {
+        self.preferences.exit_lock = choice;
+        if let Some(handle) = self.controller.as_ref() {
+            handle.stats.desktop_lock.prefer_exit_lock(choice);
+        }
+        if let Some(tabs) = &self.workspace_tabs {
+            tabs.actions.borrow_mut().push(crate::stream_workspace::Action::SetExitLock(tabs.active, choice));
+        }
+    }
     pub(super) fn remote_lock_menu(&mut self, ui: &mut egui::Ui) {
         let Some(stats) = self.controller.as_ref().map(|h| h.stats.clone()) else {
             return;
@@ -36,10 +45,7 @@ impl crate::App {
         if ui.add_enabled_ui(can_change, |ui| {
             crate::theme::switch(ui, &mut exit_lock, uu_i18n::text("退出当前串流后锁屏"))
         }).inner.on_hover_text(uu_i18n::text(hint)).changed() {
-            stats.desktop_lock.set_exit_lock(exit_lock);
-            if let Some(tabs) = &self.workspace_tabs {
-                tabs.actions.borrow_mut().push(crate::stream_workspace::Action::SetExitLock(tabs.active, exit_lock));
-            }
+            self.set_stream_exit_lock(Some(exit_lock));
         }
         if let Some(error) = &status.error {
             ui.colored_label(crate::theme::palette(ui.visuals()).warning, error);

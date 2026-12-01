@@ -330,6 +330,9 @@ pub(super) struct StreamMenu {
     custom_resolution_draft:Option<[u32;2]>,
     pub(super) floating: FloatingHandle,
 }
+impl StreamMenu {
+    pub(super) fn with_visibility(visible: bool) -> Self { Self { visible, ..Default::default() } }
+}
 impl Default for StreamMenu {
     fn default() -> Self {
         Self {
@@ -1022,14 +1025,7 @@ impl super::App {
                                     side_submenu(ui, &mut blocked, Icon::Person, uu_i18n::text("安全"), |ui| {
                                         if menu_toggle(ui,uu_i18n::text("仅观看，禁止远程输入"),self.view_only,"").on_hover_text(uu_i18n::text("启用时释放全部远端键鼠与手柄；关闭后按主机授权恢复控制。")).clicked()
                                         {
-                                            self.view_only=!self.view_only;
-                                            self.release_all_keys();
-                                            for message in self
-                                                .pointer
-                                                .release_all(self.input_screen(self.selected_track))
-                                            {
-                                                self.send_input(message, 15);
-                                            }
+                                            self.set_stream_view_only(!self.view_only);
 
                                         }
                                         self.remote_privacy_menu(ui);
@@ -1297,6 +1293,38 @@ mod tests {
         app.preferences.client=Default::default();app.target_fps=60;app.resolution_idx=0;
         ctx.data_mut(|data|data.insert_temp(egui::Id::new(("test-local-display",app.context.viewport())),uu_core::client_settings::LocalDisplay{size:Some([2560,1440]),refresh_millihz:Some(60_000)}));
         app
+    }
+    #[test]
+    fn opening_a_profile_applies_its_security_and_window_defaults_without_saving_session_overrides() {
+        use uu_core::{client_settings::ClientSettings, device_book::{Destination, Profile, Store}};
+        let root = std::env::temp_dir().join(format!("eclipse-stream-preferences-{}", uuid::Uuid::new_v4()));
+        let store = Store::open(&root).unwrap();
+        let profile = Profile::new("Generated", Destination::Ip { address: "192.0.2.20:47998".into(), legacy_device: None });
+        let id = profile.id.clone();
+        store.save_device(profile).unwrap();
+        let mut settings = ClientSettings { view_only: true, floating_menu: false, start_fullscreen: true, ..Default::default() };
+        settings.remote_privacy.blank_screen = true;
+        settings.remote_privacy.mute_speakers = false;
+        let snapshot = store.publish_launch_with_defaults(&id, &settings).unwrap();
+        let target = crate::sessions::StreamTarget {
+            connection: crate::sessions::ConnectionTarget::NativeProfile { id, snapshot }, alias: "Generated".into(), view_only: false,
+        };
+        let ctx = egui::Context::default();
+        let platform = quality_app(&ctx).platform.clone();
+        let open = || crate::App::new_session(&ctx, None, platform.clone(), Some(target.clone()), false, None, true);
+        let original = std::fs::read(root.join("connections.yaml")).unwrap();
+        let mut app = open();
+        assert!(app.view_only && !app.stream_menu.visible && app.preferences.start_fullscreen);
+        assert!(app.preferences.remote_privacy.blank_screen && !app.preferences.remote_privacy.mute_speakers);
+        app.set_stream_view_only(false);
+        app.local_shortcut(crate::shortcuts::Action::Menu, &ctx);
+        app.preferences.remote_privacy.mute_speakers = true;
+        app.persist_preferences();
+        assert!(!app.view_only && app.stream_menu.visible);
+        assert_eq!(std::fs::read(root.join("connections.yaml")).unwrap(), original);
+        let reopened = open();
+        assert!(reopened.view_only && !reopened.stream_menu.visible && !reopened.preferences.remote_privacy.mute_speakers);
+        std::fs::remove_dir_all(root).unwrap();
     }
     fn quality_frame(app:&mut crate::App,ctx:&egui::Context,kind:Option<QualityDetail>,events:Vec<egui::Event>)->std::collections::HashMap<String,Rect> {
         if let Some(kind)=kind {app.stream_menu.quality_detail=Some((kind,Rect::from_min_size(egui::pos2(20.,20.),egui::vec2(100.,30.))));}

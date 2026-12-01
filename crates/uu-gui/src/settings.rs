@@ -253,9 +253,8 @@ impl Settings {
         save_yaml(&merged, path)
     }
 
-    /// A compatibility stream saves only client preferences. Software settings
-    /// may have changed in the launcher while this window was open.
-    fn save_client(&self, path: &Path) -> anyhow::Result<()> {
+    /// A profile edit changes only client defaults, preserving newer software settings and shortcuts.
+    pub(super) fn save_client(&self, path: &Path) -> anyhow::Result<()> {
         let mut latest = Self::load(path)?;
         let hotkeys=latest.application_hotkeys().clone();
         latest.client = self.client.clone();
@@ -688,6 +687,9 @@ impl super::App {
         }
     }
     fn snapshot_preferences(&mut self) {
+        // The launcher edits the profile itself; its unused playback controls
+        // must never overwrite newly selected defaults.
+        if self.stream_target.is_none() { return; }
         self.preferences.bitrate = self.bitrate_idx;
         self.preferences.custom_mbps = self.custom_mbps;
         self.preferences.resolution = self.resolution_idx;
@@ -698,22 +700,13 @@ impl super::App {
     }
     pub(super) fn persist_preferences(&mut self) {
         self.snapshot_preferences();
-        if let Some(super::sessions::ConnectionTarget::Plugin{plugin,..})=self.stream_target.as_ref().map(|t|t.connection.clone()) {
-            let result=self.plugins.save_client(&plugin,self.preferences.client.clone());
-            self.settings_storage_error=result.is_err();
-            self.set_settings_notice(match result {Ok(())=>uu_i18n::text("已保存客户端设置").to_owned(),Err(error)=>error.to_string()});return;
-        }
-        if self.uses_engine_controls() {
+        if self.stream_target.is_some() {
             self.set_settings_notice(uu_i18n::text("已应用到当前串流"));
             return;
         }
         let result = Settings::path()
             .ok_or_else(|| anyhow::anyhow!("{}", uu_i18n::format!("无法确定设置目录")))
-            .and_then(|p| if self.stream_target.is_some() {
-                self.preferences.save_client(&p)
-            } else {
-                self.preferences.save(&p)
-            });
+            .and_then(|p| self.preferences.save(&p));
         self.settings_storage_error = result.is_err();
         let notice = match result {
             Ok(()) => uu_i18n::text("已保存应用设置").to_owned(),
@@ -741,7 +734,11 @@ impl super::App {
                 codecs:Some(&self.client_support.codecs),rate_control_available:!child||stats.as_ref().is_some_and(|s|s.native_rate_response.lock().unwrap().is_some()),
                 native_cursor:stats.as_ref().is_some_and(|s|s.native_cursor.supported()),
                 streaming:self.stream_target.is_some(),
-                can_save_profile:self.stream_target.as_ref().is_some_and(|target| matches!(target.connection.base(),super::sessions::ConnectionTarget::NativeProfile{..})),
+                save_profile_label:self.stream_target.as_ref().and_then(|target| match target.connection.base() {
+                    super::sessions::ConnectionTarget::NativeProfile{..} => Some("保存到设备配置"),
+                    super::sessions::ConnectionTarget::Plugin{..} => Some("保存到协议默认配置"),
+                    _ => None,
+                }),
                 dirty,
                 storage_error:self.settings_storage_error,notice:&self.settings_notice,
                 presentation_vsync:self.presentation_vsync,
@@ -795,7 +792,21 @@ impl super::App {
             let capture_changed=self.preferences.capture_values()!=self.settings_draft.capture_values();
             if self.preferences.hotkeys!=self.settings_draft.hotkeys {self.recover_input("hotkeys_changed");}
             let vsync_changed=self.preferences.vsync!=self.settings_draft.vsync;
+            let view_only_changed = self.preferences.view_only != self.settings_draft.view_only;
+            let exit_lock_changed = self.preferences.exit_lock != self.settings_draft.exit_lock;
+            let fullscreen_changed = self.preferences.start_fullscreen != self.settings_draft.start_fullscreen;
             self.preferences=self.settings_draft.clone();
+            if child {
+                if view_only_changed { self.set_stream_view_only(self.preferences.view_only); }
+                self.stream_menu.visible = self.preferences.floating_menu;
+                if fullscreen_changed && self.fullscreen != self.preferences.start_fullscreen {
+                    self.toggle_fullscreen(ctx);
+                }
+                if let Some(handle) = self.controller.as_ref() {
+                    handle.stats.remote_privacy.configure(self.preferences.remote_privacy);
+                }
+                if exit_lock_changed { self.set_stream_exit_lock(self.preferences.exit_lock); }
+            }
             if vsync_changed {self.set_presentation_vsync(ctx,self.preferences.vsync);}
             self.preferences.use_application_hotkeys();
             self.release_pointer_capture(ctx);
@@ -826,7 +837,9 @@ impl super::App {
                     self.settings_storage_error = true;
                     self.set_settings_notice(uu_i18n::format!("无法保存到设备配置：{error:#}"));
                 } else {
-                    self.set_settings_notice(uu_i18n::text(if self.stream_target.as_ref().and_then(|target|target.connection.display_client_key()).is_some() {
+                    self.set_settings_notice(uu_i18n::text(if self.stream_target.as_ref().is_some_and(|t| !t.is_native()) {
+                        "已保存到协议默认配置"
+                    } else if self.stream_target.as_ref().and_then(|target|target.connection.display_client_key()).is_some() {
                         "已保存到此显示器的客户端配置；下次连接继续使用"
                     } else {
                         "已保存到设备配置；下次连接继续使用"
@@ -838,6 +851,9 @@ impl super::App {
 
     fn save_stream_profile_settings(&mut self) -> anyhow::Result<()> {
         let target=self.stream_target.as_ref().ok_or_else(||anyhow::anyhow!("{}",uu_i18n::format!("当前串流没有可编辑的设备配置")))?;
+        if let super::sessions::ConnectionTarget::Plugin { plugin, .. } = target.connection.base() {
+            return self.plugins.save_client(plugin, self.preferences.client.clone());
+        }
         let store = self
             .workspace
             .store
@@ -1011,6 +1027,9 @@ mod tests {
         profile.selected_route=route.id.clone();profile.routes.push(route);
         store.save_device(profile.clone()).unwrap();store.record_connected(&id,123).unwrap();
         let mut client=ClientSettings::default();client.fps=165;client.volume=41;
+        client.remote_privacy.blank_screen = true;
+        client.remote_privacy.mute_speakers = false;
+        client.view_only = true;
         let mut expected=serde_json::to_value(store.read().unwrap()).unwrap();
         expected["devices"][0]["display_clients"]=serde_json::json!([{"target":target.display_client_key().unwrap(),"settings":client}]);
         save_profile_client_settings(&store,&target,client).unwrap();

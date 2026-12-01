@@ -110,6 +110,10 @@ impl App {
         self.native_ui.rate_preference=None;
         self.resolve_frame_rate();
         let stats = Arc::new(uu_core::media::MediaStats::default());
+        if transport == "native" {
+            stats.remote_privacy.configure(self.preferences.remote_privacy);
+            stats.desktop_lock.prefer_exit_lock(self.preferences.exit_lock);
+        }
         let cursor_context=self.context.clone();
         stats.native_cursor.set_waker(move||cursor_context.request_repaint());
         stats.pairing.enable_choices();

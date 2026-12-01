@@ -135,6 +135,12 @@ pub struct ClientSettings {
     pub rate_control: Option<crate::native_quality::RateMode>,
     pub volume: u32,
     pub muted: bool,
+    pub view_only: bool,
+    pub remote_privacy: crate::remote_privacy::Preferences,
+    /// None lets the host choose its own exit-lock policy.
+    pub exit_lock: Option<bool>,
+    pub start_fullscreen: bool,
+    pub floating_menu: bool,
     pub hud: bool,
     pub hud_appearance: HudAppearance,
     pub hotkeys: crate::hotkeys::Bindings,
@@ -164,7 +170,7 @@ impl Default for ClientSettings {
     fn default() -> Self {
         Self { fps:60, follow_remote_fps:true,follow_local_fps:false,limit_fps_to_local:true, display_mode:crate::screen_control::DisplayMode::Preserve,
             bitrate:0,custom_mbps:55,network_budget_mbps:default_network_budget(),resolution:0,custom_resolution:[1920,1080],codec:CodecPreference::Auto,rate_control:None,
-            volume:100,muted:false,hud:true,hud_appearance:HudAppearance::default(),hotkeys:crate::hotkeys::Bindings::default(),capture_keyboard:true,
+            volume:100,muted:false,view_only:false,remote_privacy:Default::default(),exit_lock:None,start_fullscreen:false,floating_menu:true,hud:true,hud_appearance:HudAppearance::default(),hotkeys:crate::hotkeys::Bindings::default(),capture_keyboard:true,
             vsync:false,hdr:true,software_decoder:false,prefer_hevc:true,relative_mouse:false,
             cursor_mode:CursorMode::Both,clipboard:true,native_clipboard:true,gamepad:true,nested_shortcuts:false }
     }
@@ -312,6 +318,23 @@ mod hud_tests {
 #[cfg(test)]
 mod clipboard_tests {
     use super::*;
+    #[test]
+    fn stream_security_and_window_profile_defaults_load_from_old_and_new_yaml() {
+        use crate::config_file::{encode, from_yaml};
+        let fresh = ClientSettings::default();
+        for settings in [&fresh, &from_yaml::<ClientSettings>(b"fps: 60").unwrap()] {
+            assert!(!settings.view_only && !settings.remote_privacy.blank_screen);
+            assert!(settings.remote_privacy.mute_speakers && settings.floating_menu);
+            assert!(!settings.muted && !settings.start_fullscreen && settings.exit_lock.is_none());
+        }
+        let stored = b"view_only: true\nremote_privacy: {blank_screen: true, mute_speakers: false}\nexit_lock: false\nstart_fullscreen: true\nfloating_menu: false\n";
+        let chosen = from_yaml::<ClientSettings>(stored).unwrap();
+        assert!(chosen.view_only && chosen.remote_privacy.blank_screen && !chosen.remote_privacy.mute_speakers);
+        assert!(chosen.start_fullscreen && !chosen.floating_menu && chosen.exit_lock == Some(false));
+        assert_eq!(chosen, from_yaml(&encode(&chosen).unwrap()).unwrap());
+        let partial = from_yaml::<ClientSettings>(b"remote_privacy: {blank_screen: true}").unwrap();
+        assert!(partial.remote_privacy.blank_screen && partial.remote_privacy.mute_speakers);
+    }
     #[test]
     fn native_clipboard_consent_is_independent_and_survives_client_profile_roundtrip() {
         assert!(ClientSettings::default().native_clipboard);

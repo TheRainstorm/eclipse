@@ -2567,5 +2567,15 @@
   "编辑 community.yaml 中的 bootstrap 列表后，保存并重启服务以更新本机共享。控制端在新连接时读取配置。": "Edit the bootstrap list in community.yaml, then save and restart sharing to apply it. The viewer reads it for each new connection.",
   "备用节点码": "Additional node codes",
   "后台未确认 DHT 引导配置，请更新后台后重试。": "The background host did not confirm the DHT bootstrap configuration. Update the host and try again.",
-  "引导配置已同步，请刷新确认共享设置。": "Bootstrap configuration was synced. Refresh to check the sharing settings."
+  "引导配置已同步，请刷新确认共享设置。": "Bootstrap configuration was synced. Refresh to check the sharing settings.",
+  "设置观看、被控端隐私与退出锁屏偏好。": "Set viewing, host privacy and end-of-session lock preferences.",
+  "连接后按主机授权和能力申请。扬声器静音仅影响被控端外放，控制端仍可收听。实际状态可在串流菜单的安全页查看。": "After connecting, Eclipse requests the features permitted and supported by the host. Muting its speakers keeps the stream audible. Check the Security menu for the confirmed state.",
+  "沿用主机设置": "Use host settings",
+  "锁屏": "Lock",
+  "新串流窗口以全屏打开": "Open new stream windows in fullscreen",
+  "显示全屏悬浮入口": "Show the floating menu in fullscreen",
+  "保存到协议默认配置": "Save to protocol defaults",
+  "已保存到协议默认配置": "Saved to protocol defaults",
+  "保存并应用仅影响本次串流。保存到配置后，下次连接才会使用这些偏好。": "Save and apply changes this stream. Save to a profile to use these preferences on future connections.",
+  "被控端未提供保留串流声音的外放静音，本次已跳过。": "The host cannot mute its speakers while preserving stream audio. Speaker muting was skipped."
 }
