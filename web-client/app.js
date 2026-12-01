@@ -537,6 +537,8 @@ function onTrack(s, track) {
     video.srcObject = s.stream;
   }
   const previous = s.stream.getTracks().find((t) => t.kind === track.kind);
+  if (track.kind === "video")
+    s.videoFramesAtAttach = video.getVideoPlaybackQuality?.().totalVideoFrames;
   if (previous) s.stream.removeTrack(previous);
   s.stream.addTrack(track);
   if (track.kind === "audio") {
@@ -575,16 +577,24 @@ function onTrack(s, track) {
 function watchVideo(s) {
   const listen = (event, handler) =>
     video.addEventListener(event, handler, { signal: s.life.signal });
-  if (!video.requestVideoFrameCallback) {
-    const frame = () => {
-      if (video.readyState >= 2 && video.currentTime > 0 && !video.paused)
-        markFrame(s);
-    };
-    listen("playing", frame);
-    listen("timeupdate", frame);
-  }
+  // Decoded video can be ready before the browser delivers a compositor callback.
+  const decodedFrame = () => {
+    if (
+      s.hasFrame ||
+      !s.stream?.getVideoTracks().length ||
+      video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA ||
+      video.currentTime <= 0
+    )
+      return;
+    const frames = video.getVideoPlaybackQuality?.().totalVideoFrames;
+    if (frames === undefined || frames > s.videoFramesAtAttach) markFrame(s);
+  };
+  listen("loadeddata", decodedFrame);
+  listen("playing", decodedFrame);
+  listen("timeupdate", decodedFrame);
   listen("resize", () => {
     if (s.hasFrame) markFrame(s);
+    else decodedFrame();
   });
   listen("pause", () => {
     if (s.hasFrame && video.paused) waitForPlay(s);

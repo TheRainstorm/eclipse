@@ -197,6 +197,13 @@ async def run(args):
             async with websockets.connect(tab["webSocketDebuggerUrl"],max_size=20<<20) as socket:
                 c=DevTools(socket)
                 await c.call("Page.enable");await c.call("Runtime.enable")
+                if args.withhold_frame_callback:
+                    await c.call("Page.addScriptToEvaluateOnNewDocument", source="""
+                      const schedule = HTMLVideoElement.prototype.requestVideoFrameCallback;
+                      HTMLVideoElement.prototype.requestVideoFrameCallback = function () {
+                        return schedule.call(this, () => {});
+                      };
+                    """)
                 await c.call("Emulation.setDeviceMetricsOverride",width=390,height=844,deviceScaleFactor=1,mobile=True)
                 await c.call("Page.navigate",url=origin+"/")
                 await c.wait("document.readyState==='complete' && !!document.querySelector('#ip-form')")
@@ -211,6 +218,8 @@ async def run(args):
                 if await c.evaluate("!document.querySelector('#play').hidden"):
                     await c.evaluate("document.querySelector('#play').click();true")
                 await c.wait("document.querySelector('#remote-video').getVideoPlaybackQuality().totalVideoFrames>4",35)
+                await c.wait("""document.querySelector('#placeholder').hidden &&
+                  document.querySelector('#connection-status').dataset.state === 'streaming'""", 5)
                 sample="""(()=>{const v=document.querySelector('#remote-video');
                   const canvas=document.createElement('canvas');canvas.width=32;canvas.height=18;
                   const ctx=canvas.getContext('2d');ctx.drawImage(v,0,0,32,18);
@@ -235,7 +244,8 @@ async def run(args):
                 await c.wait("!document.querySelector('#remote-video').srcObject")
                 record={"video":"passed","peer_approval":True,"foreign_origin_rejected":True,
                         "source":"isolated_xvfb" if desktop else "synthetic",
-                        "first":first,"second":second,"disconnect":"passed"}
+                        "first":first,"second":second,"disconnect":"passed",
+                        "frame_callback_withheld":args.withhold_frame_callback}
                 (args.output/"receipt.json").write_text(json.dumps(record,indent=2)+"\n")
                 print(json.dumps(record))
             assert host.p.poll() is None,"normal sharing should remain available after the viewer disconnects"
@@ -254,4 +264,5 @@ if __name__=="__main__":
     p.add_argument("--chrome",default=shutil.which("google-chrome") or shutil.which("chromium"))
     p.add_argument("--output",type=Path,required=True)
     p.add_argument("--desktop",action="store_true")
+    p.add_argument("--withhold-frame-callback",action="store_true")
     asyncio.run(run(p.parse_args()))
