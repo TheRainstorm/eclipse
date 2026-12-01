@@ -77,7 +77,6 @@ pub enum Action {
     Merge(u64),
     OpenDisplay { session: u64, screen: i32 },
     OpenAllDisplays(u64),
-    CreateDisplay(u64),
     CreateDisplayWithSpec { session:u64, spec:uu_core::virtual_display::Spec },
     CreatePersistentDisplayWithSpec { session:u64, spec:uu_core::virtual_display::Spec },
     ManageDisplays(u64),
@@ -86,7 +85,7 @@ pub enum Action {
     CloseGroup(u64),
     SetExitLock(u64, Option<bool>),
     MergeGroup(u64),
-    AddDisplay(u64),
+    AddDisplay { session: u64, creation_spec: Option<uu_core::virtual_display::Spec> },
     OpenSource { session:u64, source:u64, new_window:bool },
     MoveView { source:u64, target:u64, after:bool },
     Drop { source:u64, group:bool, point:Option<(i32,i32)> },
@@ -180,6 +179,12 @@ impl Tabs {
         self.modal.get() || self.local_ui.get()
             || egui::DragAndDrop::has_payload_of_type::<Drag>(ctx)
             || egui::DragAndDrop::has_payload_of_type::<DragScreen>(ctx)
+    }
+    /// Snapshot the physical display of the viewport that received the click.
+    /// The session performing the remote operation may belong to another window.
+    pub(super) fn local_creation_spec(&self, ctx: &egui::Context) -> Option<uu_core::virtual_display::Spec> {
+        let local = crate::window::virtual_display_local_mode(ctx, ctx.viewport_id());
+        crate::virtual_display_presets::matching_local_spec(local, self.presets.default_spec())
     }
     pub fn show(&self, ui: &mut egui::Ui) {
         self.show_with_controls(ui, 245.);
@@ -320,12 +325,13 @@ fn display_launch(target:&StreamTarget,screen:&uu_core::screen_control::RemoteSc
         alias:target.alias.clone(),view_only:target.view_only,
     },None)
 }
-fn virtual_launch(target:&StreamTarget,spec:uu_core::virtual_display::Spec)->anyhow::Result<Launch> {
-    anyhow::ensure!(target.is_native(),"temporary displays require a native connection");
+fn virtual_launch(target:&StreamTarget,spec:uu_core::virtual_display::Spec,persistent:bool)->anyhow::Result<Launch> {
+    anyhow::ensure!(target.is_native(),"virtual displays require a native connection");
+    let virtual_display = VirtualDisplayTarget { persistent, ..VirtualDisplayTarget::new(spec) };
     Launch::new(StreamTarget {
         connection:ConnectionTarget::NativeVirtual {
             connection:Box::new(target.connection.base().clone()),
-            virtual_display:VirtualDisplayTarget::new(spec),
+            virtual_display,
         },
         alias:target.alias.clone(),view_only:target.view_only,
     },None)
@@ -980,10 +986,13 @@ impl State {
         if let Some(message)=handle.stats.virtual_displays.availability().message() {
             source.app.displays.notice=message.into();return;
         }
+        let Some(spec) = spec else {
+            source.app.displays.notice = crate::stream_tabs_ui::local_mode_unavailable().into();
+            return;
+        };
         let target=source.app.stream_target.as_ref().unwrap();
-        match virtual_launch(target,spec.unwrap_or_else(||source.app.preferences.virtual_display_presets.default_spec())) {
-            Ok(mut launch)=>{
-                if let ConnectionTarget::NativeVirtual{virtual_display,..}=&mut launch.target.connection {virtual_display.persistent=persistent;}
+        match virtual_launch(target,spec,persistent) {
+            Ok(launch)=>{
                 let id=self.windows[index].record_launch(&launch,&mut self.next);
                 self.windows[index].select(id);self.windows[index].focus=true;
             },
@@ -1006,12 +1015,14 @@ impl State {
         self.windows[index].select(id);self.windows[index].focus=true;
         ctx.request_repaint_of(self.windows[index].viewport());
     }
-    fn add_display(&mut self,id:u64,ctx:&egui::Context) {
+    fn add_display(&mut self,id:u64,creation_spec:Option<uu_core::virtual_display::Spec>,ctx:&egui::Context) {
         let Some(device)=self.windows.iter().flat_map(|w|&w.views).find(|v|v.id==id).map(|v|base_key(&v.launch.target)) else{return;};
         let choice=self.sources.iter().filter(|s|s.device==device&&s.active&&!self.source_owned(s)).min_by_key(|s|(s.kind,s.id)).map(|s|s.id);
-        if let Some(source)=choice {self.open_source(id,source,false,ctx);}else{
+        if let Some(source)=choice {
+            self.open_source(id,source,false,ctx);
+        } else {
             let manager=self.group_ids(id).into_iter().find(|id|self.windows.iter().flat_map(|w|&w.sessions).any(|s|s.id==*id&&s.app.controller.as_ref().is_some_and(|h|h.stats.virtual_displays.available.load(std::sync::atomic::Ordering::Acquire))));
-            self.fork_virtual_display(manager.unwrap_or(id),None,false);
+            self.fork_virtual_display(manager.unwrap_or(id),creation_spec,false);
         }
     }
     fn open_display(&mut self,session:u64,screen:i32,ctx:&egui::Context) {
@@ -1086,10 +1097,9 @@ impl State {
             Action::Detach(id)=>self.detach(id,ctx),
             Action::Merge(id)=>self.merge(id,ctx),
             Action::MergeGroup(id)=>self.merge_group(id,ctx),
-            Action::AddDisplay(id)=>self.add_display(id,ctx),
+            Action::AddDisplay{session,creation_spec}=>self.add_display(session,creation_spec,ctx),
             Action::OpenSource{session,source,new_window}=>self.open_source(session,source,new_window,ctx),
             Action::OpenDisplay{session,screen}=>self.open_display(session,screen,ctx),
-            Action::CreateDisplay(id)=>self.fork_virtual_display(id,None,false),
             Action::CreateDisplayWithSpec{session,spec}=>self.fork_virtual_display(session,Some(spec),false),
             Action::CreatePersistentDisplayWithSpec{session,spec}=>self.fork_virtual_display(session,Some(spec),true),
             Action::ManageDisplays(id)=>if let Some(s)=self.windows.iter_mut().flat_map(|w|&mut w.sessions).find(|s|s.id==id) {s.app.manage_remote_virtual_displays();},

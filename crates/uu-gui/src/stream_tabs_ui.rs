@@ -133,6 +133,10 @@ fn connection_menu(ui: &mut egui::Ui, group: &Group, screen:bool, actions: &mut 
     if disconnect.clicked() { actions.push(if screen{Action::Close(group.command_session())}else{Action::CloseGroup(group.command_session())}); ui.close_menu(); }
 }
 
+pub(super) fn local_mode_unavailable() -> &'static str {
+    uu_i18n::text("无法读取当前屏幕的分辨率和刷新率，请选择已保存的规格。")
+}
+
 pub(super) fn source_menu(tabs:&Tabs,group:&Group,ui:&mut egui::Ui,actions:&mut Vec<Action>) {
     display_sources(tabs,group,ui,actions,true);
 }
@@ -176,10 +180,28 @@ pub(super) fn display_sources(tabs:&Tabs,group:&Group,ui:&mut egui::Ui,actions:&
     }
 
     ui.separator();
-    for (label,persistent) in [("新建临时虚拟显示器",false),("新建持久虚拟显示器",true)] {
-        if crate::theme::menu_action(ui,group.can_create_display,uu_i18n::text(label)).clicked() {
-            let session=group.creation_session();let spec=tabs.presets.default_spec();
-            actions.push(if persistent {Action::CreatePersistentDisplayWithSpec{session,spec}}else{Action::CreateDisplayWithSpec{session,spec}});ui.close_menu();
+    let local_spec = if group.can_create_display {
+        let hint = crate::window::virtual_display_local_mode_hint(ui.ctx(), ui.ctx().viewport_id());
+        crate::virtual_display_presets::matching_local_spec(hint, tabs.presets.default_spec())
+    } else { None };
+    if group.can_create_display {
+        if let Some(spec) = local_spec {
+            ui.weak(uu_i18n::format!("按当前屏幕创建：{}", crate::virtual_display_presets::specification(spec)));
+        } else {
+            ui.weak(local_mode_unavailable());
+        }
+    }
+    for (label, persistent) in [("新建临时虚拟显示器", false), ("新建持久虚拟显示器", true)] {
+        let selected = crate::theme::menu_action(ui, local_spec.is_some(), uu_i18n::text(label)).clicked();
+        if selected {
+            let Some(spec) = tabs.local_creation_spec(ui.ctx()) else {
+                ui.weak(local_mode_unavailable());
+                continue;
+            };
+            let session = group.creation_session();
+            actions.push(if persistent { Action::CreatePersistentDisplayWithSpec { session, spec } }
+                else { Action::CreateDisplayWithSpec { session, spec } });
+            ui.close_menu();
         }
     }
     if group.can_create_display {
@@ -266,7 +288,12 @@ pub(super) fn show(tabs: &Tabs, ui: &mut egui::Ui, controls_width: f32) -> Strip
                                     let add=control(ui,Control::Add,group.can_open_displays||group.can_create_display)
                                         .on_hover_text(uu_i18n::text("打开空闲显示器；右键选择显示器或新建虚拟显示器"));
                                     record!(rects.create,(group.id,add.rect));
-                                    if add.clicked() {actions.push(Action::AddDisplay(group.command_session()));}
+                                    if add.clicked() {
+                                        actions.push(Action::AddDisplay {
+                                            session: group.command_session(),
+                                            creation_spec: tabs.local_creation_spec(ui.ctx()),
+                                        });
+                                    }
                                     add.context_menu(|ui|source_menu(tabs,group,ui,&mut actions));
                                     if add.context_menu_opened() {tabs.local_ui.set(true);}
                                 }
@@ -332,6 +359,11 @@ mod tests {
             let event=|pressed|egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()};
             render(vec![egui::Event::PointerMoved(pos),event(true)]);render(vec![event(false)]);
         };
+        assert!(locate(local_mode_unavailable()).is_some());
+        click(locate(uu_i18n::text("新建临时虚拟显示器")).unwrap());
+        click(locate(uu_i18n::text("新建持久虚拟显示器")).unwrap());
+        assert!(actions.borrow().is_empty(), "no default mode can be requested without a local monitor mode");
+        assert!(locate(uu_i18n::text("按规格新建临时显示器")).is_some());
         click(locate("Current owned display").unwrap());assert_eq!(&*actions.borrow(),&[Action::Select(1,None)]);
         actions.borrow_mut().clear();click(locate(uu_i18n::text("删除")).unwrap());
         assert_eq!(&*actions.borrow(),&[Action::RemoveDisplay{session:1,display:lease}]);

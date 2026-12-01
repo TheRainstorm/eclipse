@@ -121,11 +121,78 @@ impl WindowAttributesExtWayland for WindowAttributes {
 pub trait MonitorHandleExtWayland {
     /// Returns the inner identifier of the monitor.
     fn native_id(&self) -> u32;
+
+    /// Active desktop size in physical pixels after the output transform, and the
+    /// current refresh rate in mHz. X11 provides its already-oriented CRTC size.
+    fn current_desktop_mode(&self) -> Option<(crate::dpi::PhysicalSize<u32>, u32)>;
 }
 
 impl MonitorHandleExtWayland for MonitorHandle {
     #[inline]
     fn native_id(&self) -> u32 {
         self.inner.native_identifier()
+    }
+
+    fn current_desktop_mode(&self) -> Option<(crate::dpi::PhysicalSize<u32>, u32)> {
+        use sctk::output::OutputData;
+        use sctk::reexports::client::Proxy;
+        match &self.inner {
+            #[cfg(x11_platform)]
+            crate::platform_impl::MonitorHandle::X(monitor) => {
+                Some((monitor.size(), monitor.refresh_rate_millihertz()?))
+            },
+            crate::platform_impl::MonitorHandle::Wayland(monitor) => {
+                monitor.proxy.data::<OutputData>()?.with_output_info(|info| {
+                    let mode = info.modes.iter().find(|mode| mode.current)?;
+                    oriented_mode(mode.dimensions, mode.refresh_rate, info.transform)
+                })
+            },
+        }
+    }
+}
+
+fn oriented_mode(
+    dimensions: (i32, i32),
+    refresh: i32,
+    transform: sctk::reexports::client::protocol::wl_output::Transform,
+) -> Option<(crate::dpi::PhysicalSize<u32>, u32)> {
+    use sctk::reexports::client::protocol::wl_output::Transform;
+    let (width, height) = dimensions;
+    if width <= 0 || height <= 0 || refresh <= 0 {
+        return None;
+    }
+    let size = match transform {
+        Transform::_90 | Transform::_270 | Transform::Flipped90 | Transform::Flipped270 => {
+            (height, width)
+        },
+        Transform::Normal | Transform::_180 | Transform::Flipped | Transform::Flipped180 => {
+            (width, height)
+        },
+        _ => return None,
+    };
+    Some(((size.0 as u32, size.1 as u32).into(), refresh as u32))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::oriented_mode;
+    use sctk::reexports::client::protocol::wl_output::Transform;
+
+    #[test]
+    fn transformed_output_preserves_physical_pixels_and_fractional_refresh() {
+        for (transform, size) in [
+            (Transform::Normal, (2560, 1440)),
+            (Transform::_90, (1440, 2560)),
+            (Transform::_180, (2560, 1440)),
+            (Transform::_270, (1440, 2560)),
+            (Transform::Flipped, (2560, 1440)),
+            (Transform::Flipped90, (1440, 2560)),
+            (Transform::Flipped180, (2560, 1440)),
+            (Transform::Flipped270, (1440, 2560)),
+        ] {
+            assert_eq!(oriented_mode((2560, 1440), 59_940, transform), Some((size.into(), 59_940)));
+        }
+        assert!(oriented_mode((2560, 1440), 0, Transform::Normal).is_none());
+        assert!(oriented_mode((0, 1440), 59_940, Transform::Normal).is_none());
     }
 }

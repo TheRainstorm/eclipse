@@ -1,13 +1,283 @@
 //! Native resize gestures for our undecorated window.
 use eframe::egui::{self, viewport::ResizeDirection as D, CursorIcon as C};
 
-pub fn local_display(ctx:&egui::Context,viewport:egui::ViewportId)->uu_core::client_settings::LocalDisplay {
+use uu_core::client_settings::LocalDisplay;
+use winit::monitor::MonitorHandle;
+
+fn viewport_display(
+    ctx: &egui::Context,
+    viewport: egui::ViewportId,
+    read: impl FnOnce(MonitorHandle) -> LocalDisplay,
+) -> LocalDisplay {
     #[cfg(test)]
-    if let Some(display)=ctx.data(|data|data.get_temp::<uu_core::client_settings::LocalDisplay>(egui::Id::new(("test-local-display",viewport)))) {return display;}
-    eframe::viewport_window_for(ctx,viewport).and_then(|window|window.current_monitor()).map(|monitor| {
-        let size=monitor.size();
-        uu_core::client_settings::LocalDisplay {size:Some([size.width,size.height]),refresh_millihz:monitor.refresh_rate_millihertz()}
-    }).unwrap_or_default()
+    if let Some(display) = ctx
+        .data(|data| data.get_temp::<LocalDisplay>(egui::Id::new(("test-local-display", viewport))))
+    {
+        return display;
+    }
+    eframe::viewport_window_for(ctx, viewport)
+        .and_then(|window| window.current_monitor())
+        .map(read)
+        .unwrap_or_default()
+}
+
+fn monitor_mode(monitor: MonitorHandle) -> LocalDisplay {
+    let size = monitor.size();
+    LocalDisplay {
+        size: Some([size.width, size.height]),
+        refresh_millihz: monitor.refresh_rate_millihertz(),
+    }
+}
+
+pub fn local_display(ctx: &egui::Context, viewport: egui::ViewportId) -> LocalDisplay {
+    viewport_display(ctx, viewport, monitor_mode)
+}
+
+/// Query the desktop mode when the user requests a virtual-display operation.
+pub(super) fn virtual_display_local_mode(
+    ctx: &egui::Context,
+    viewport: egui::ViewportId,
+) -> LocalDisplay {
+    read_virtual_mode(ctx, viewport, false)
+}
+
+/// A menu can draw every video frame. Only its availability hint may reuse a
+/// recent Windows CCD query, and only while this viewport stays on that monitor.
+pub(super) fn virtual_display_local_mode_hint(
+    ctx: &egui::Context,
+    viewport: egui::ViewportId,
+) -> LocalDisplay {
+    read_virtual_mode(ctx, viewport, true)
+}
+
+fn read_virtual_mode(ctx: &egui::Context, viewport: egui::ViewportId, _hint: bool) -> LocalDisplay {
+    viewport_display(ctx, viewport, |monitor| {
+        #[cfg(windows)]
+        {
+            use winit::platform::windows::MonitorHandleExtWindows;
+            let id = egui::Id::new(("virtual-display-mode", viewport));
+            let handle = monitor.hmonitor();
+            if _hint {
+                if let Some(mode) = ctx.data(|data| {
+                    data.get_temp::<MonitorModeHint>(id)
+                        .and_then(|hint| hint.get(handle, std::time::Instant::now()))
+                }) {
+                    return mode;
+                }
+            }
+            let mode = windows_monitor_mode(handle).unwrap_or_default();
+            ctx.data_mut(|data| {
+                data.insert_temp(
+                    id,
+                    MonitorModeHint {
+                        handle,
+                        measured: std::time::Instant::now(),
+                        mode,
+                    },
+                )
+            });
+            mode
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use winit::platform::wayland::MonitorHandleExtWayland;
+            monitor
+                .current_desktop_mode()
+                .map(|(size, rate)| LocalDisplay {
+                    size: Some([size.width, size.height]),
+                    refresh_millihz: Some(rate),
+                })
+                .unwrap_or_default()
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        monitor_mode(monitor)
+    })
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy)]
+struct MonitorModeHint {
+    handle: isize,
+    measured: std::time::Instant,
+    mode: LocalDisplay,
+}
+
+#[cfg(any(windows, test))]
+impl MonitorModeHint {
+    fn get(self, handle: isize, now: std::time::Instant) -> Option<LocalDisplay> {
+        (self.handle == handle
+            && now.saturating_duration_since(self.measured) < std::time::Duration::from_millis(250))
+        .then_some(self.mode)
+    }
+}
+
+#[cfg(any(windows, test))]
+fn consistent_source_mode<T: Eq>(
+    paths: impl IntoIterator<Item = (T, [u32; 2], u32, u32)>,
+) -> Option<LocalDisplay> {
+    let mut first = None;
+    for (source, size, numerator, denominator) in paths {
+        if size.contains(&0) || denominator == 0 || numerator == 0 {
+            return None;
+        }
+        let rate =
+            (u64::from(numerator) * 1000 + u64::from(denominator) / 2) / u64::from(denominator);
+        let rate = u32::try_from(rate).ok().filter(|rate| *rate > 0)?;
+        let value = (
+            source,
+            LocalDisplay {
+                size: Some(size),
+                refresh_millihz: Some(rate),
+            },
+        );
+        if first.as_ref().is_some_and(|previous| previous != &value) {
+            return None;
+        }
+        first = Some(value);
+    }
+    first.map(|(_, mode)| mode)
+}
+
+#[cfg(windows)]
+fn windows_monitor_mode(handle: isize) -> Option<LocalDisplay> {
+    use std::{
+        mem::{size_of, zeroed},
+        ptr::null_mut,
+    };
+    use windows_sys::Win32::{
+        Devices::Display::*,
+        Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS},
+        Graphics::Gdi::{GetMonitorInfoW, MONITORINFOEXW},
+    };
+
+    // Compare the exact GDI source associated with the window's HMONITOR,
+    // including on desktops where several active targets clone one source.
+    let mut monitor: MONITORINFOEXW = unsafe { zeroed() };
+    monitor.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    if unsafe { GetMonitorInfoW(handle as _, &mut monitor.monitorInfo) } == 0 {
+        return None;
+    }
+    // This query deliberately uses the non-virtual-mode-aware layout: the
+    // whole modeInfoIdx is the source index, not the pair of 16-bit indices.
+    for _ in 0..3 {
+        let (mut path_count, mut mode_count) = (0, 0);
+        if unsafe {
+            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
+        } != ERROR_SUCCESS
+        {
+            return None;
+        }
+        if !(1..=4096).contains(&path_count) || !(1..=16384).contains(&mode_count) {
+            return None;
+        }
+        let mut paths = vec![unsafe { zeroed::<DISPLAYCONFIG_PATH_INFO>() }; path_count as usize];
+        let mut modes = vec![unsafe { zeroed::<DISPLAYCONFIG_MODE_INFO>() }; mode_count as usize];
+        let status = unsafe {
+            QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut path_count,
+                paths.as_mut_ptr(),
+                &mut mode_count,
+                modes.as_mut_ptr(),
+                null_mut(),
+            )
+        };
+        if status == ERROR_INSUFFICIENT_BUFFER {
+            continue;
+        }
+        if status != ERROR_SUCCESS {
+            return None;
+        }
+        let mut matches = Vec::new();
+        for path in paths.get(..path_count as usize)? {
+            let source = path.sourceInfo;
+            let mut name: DISPLAYCONFIG_SOURCE_DEVICE_NAME = unsafe { zeroed() };
+            name.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+            name.header.size = size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
+            name.header.adapterId = source.adapterId;
+            name.header.id = source.id;
+            if unsafe { DisplayConfigGetDeviceInfo(&mut name.header) } != 0 {
+                return None;
+            }
+            if name.viewGdiDeviceName.split(|c| *c == 0).next()
+                != monitor.szDevice.split(|c| *c == 0).next()
+            {
+                continue;
+            }
+            let mode = modes
+                .get(..mode_count as usize)?
+                .get(unsafe { source.Anonymous.modeInfoIdx } as usize)?;
+            if mode.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
+                || mode.id != source.id
+                || mode.adapterId.HighPart != source.adapterId.HighPart
+                || mode.adapterId.LowPart != source.adapterId.LowPart
+            {
+                return None;
+            }
+            let geometry = unsafe { mode.Anonymous.sourceMode };
+            let refresh = path.targetInfo.refreshRate;
+            matches.push((
+                (
+                    source.adapterId.HighPart,
+                    source.adapterId.LowPart,
+                    source.id,
+                ),
+                [geometry.width, geometry.height],
+                refresh.Numerator,
+                refresh.Denominator,
+            ));
+        }
+        return consistent_source_mode(matches);
+    }
+    None
+}
+
+#[cfg(test)]
+mod virtual_mode_tests {
+    use super::*;
+
+    #[test]
+    fn current_mode_requires_consistent_clones_and_uses_fractional_refresh() {
+        let path = (1, [1440, 2560], 60_000, 1001);
+        let expected = LocalDisplay {
+            size: Some([1440, 2560]),
+            refresh_millihz: Some(59_940),
+        };
+        assert_eq!(
+            consistent_source_mode([path, (1, path.1, 120_000, 2002)]),
+            Some(expected)
+        );
+        assert_eq!(consistent_source_mode([path, (1, path.1, 60, 1)]), None);
+        assert_eq!(
+            consistent_source_mode([path, (2, path.1, path.2, path.3)]),
+            None
+        );
+        for invalid in [
+            (1, [0, 1080], 60, 1),
+            (1, path.1, 60, 0),
+            (1, path.1, 0, 1),
+            (1, path.1, u32::MAX, 1),
+        ] {
+            assert_eq!(consistent_source_mode([invalid]), None);
+        }
+        assert_eq!(consistent_source_mode::<i32>([]), None);
+    }
+
+    #[test]
+    fn menu_hint_expires_and_never_follows_a_window_onto_another_monitor() {
+        let now = std::time::Instant::now();
+        let hint = MonitorModeHint {
+            handle: 1,
+            measured: now,
+            mode: LocalDisplay::default(),
+        };
+        assert_eq!(hint.get(1, now), Some(hint.mode));
+        assert_eq!(hint.get(2, now), None);
+        assert_eq!(
+            hint.get(1, now + std::time::Duration::from_millis(250)),
+            None
+        );
+    }
 }
 
 /// Floating windows receive native chrome; fullscreen and maximized windows

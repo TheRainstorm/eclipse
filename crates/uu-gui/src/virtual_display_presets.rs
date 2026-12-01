@@ -44,11 +44,28 @@ impl Default for Presets {
     }
 }
 fn valid_spec(spec: Spec) -> bool {
-    // Matches the remote virtual-display Spec contract. The driver makes the
-    // final mode-support decision when the new display is created.
-    (320..=16_384).contains(&spec.width)
-        && (200..=16_384).contains(&spec.height)
-        && (1_000..=1_000_000).contains(&spec.refresh_millihz)
+    // Keep the UI and the host's actual virtual-display contract in agreement.
+    // The driver still makes the final mode-support decision.
+    spec.validate().is_ok()
+}
+
+/// Match the physical monitor of the initiating client viewport, not its
+/// logical window dimensions or the negotiated video resolution/frame rate.
+/// Preserve the target's other display attributes and never invent a mode
+/// when the platform has not supplied both measurements.
+pub(super) fn matching_local_spec(
+    local: uu_core::client_settings::LocalDisplay,
+    base: Spec,
+) -> Option<Spec> {
+    let [width, height] = local.size?;
+    let refresh_millihz = local.refresh_millihz?;
+    let spec = Spec {
+        width,
+        height,
+        refresh_millihz,
+        ..base
+    };
+    valid_spec(spec).then_some(spec)
 }
 impl Presets {
     pub fn validate(&self) -> anyhow::Result<()> {
@@ -129,7 +146,7 @@ impl Presets {
         });
     }
 }
-fn specification(spec: Spec) -> String {
+pub(super) fn specification(spec: Spec) -> String {
     let hz = if spec.refresh_millihz % 1000 == 0 {
         (spec.refresh_millihz / 1000).to_string()
     } else {
@@ -232,6 +249,46 @@ fn spec_controls(ui:&mut egui::Ui,spec:&mut Spec,inline:bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn matching_physical_display_keeps_exact_refresh_and_existing_hdr() {
+        use uu_core::client_settings::LocalDisplay;
+        let base = Spec { hdr: true, ..Spec::default() };
+        for (size, refresh_millihz) in [
+            ([3840, 2160], 165_000),
+            ([2560, 1440], 59_940),
+            ([1440, 2560], 119_880),
+        ] {
+            let actual = matching_local_spec(
+                LocalDisplay { size: Some(size), refresh_millihz: Some(refresh_millihz) },
+                base,
+            ).unwrap();
+            assert_eq!(actual, Spec {
+                width: size[0],
+                height: size[1],
+                refresh_millihz,
+                hdr: true,
+            });
+        }
+        assert_eq!(base, Spec { hdr: true, ..Spec::default() });
+    }
+
+    #[test]
+    fn matching_requires_complete_valid_monitor_mode() {
+        use uu_core::client_settings::LocalDisplay;
+        let base = Spec::default();
+        for local in [
+            LocalDisplay::default(),
+            LocalDisplay { size: Some([2560, 1440]), refresh_millihz: None },
+            LocalDisplay { size: None, refresh_millihz: Some(144_000) },
+            LocalDisplay { size: Some([0, 1440]), refresh_millihz: Some(144_000) },
+            LocalDisplay { size: Some([16_385, 1440]), refresh_millihz: Some(144_000) },
+            LocalDisplay { size: Some([2560, 1440]), refresh_millihz: Some(0) },
+            LocalDisplay { size: Some([2560, 1440]), refresh_millihz: Some(1_000_001) },
+        ] {
+            assert!(matching_local_spec(local, base).is_none());
+        }
+    }
+
     #[test]
     fn default_selection_names_and_fractional_refresh_round_trip() {
         let mut presets = Presets::default();

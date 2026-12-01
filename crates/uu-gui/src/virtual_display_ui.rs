@@ -129,6 +129,47 @@ impl From<&Display> for DisplayEditor {
     fn from(display:&Display)->Self {Self{id:display.id,name:display.name.clone(),spec:display.spec}}
 }
 
+fn different_local_spec(
+    original: Spec,
+    local: uu_core::client_settings::LocalDisplay,
+) -> Result<Spec, &'static str> {
+    let spec = crate::virtual_display_presets::matching_local_spec(local, original)
+        .ok_or("无法取得受支持的本地显示器分辨率和刷新率。")?;
+    if spec == original { Err("此虚拟屏的规格已匹配本地屏幕。") } else { Ok(spec) }
+}
+
+/// The hint keeps an open manager cheap to draw. Only the fresh measurement
+/// at the actual click can become a Configure request.
+fn match_local_screen(
+    ui: &mut egui::Ui,
+    original: &DisplayEditor,
+    hint: uu_core::client_settings::LocalDisplay,
+    dirty: bool,
+    can_save: bool,
+) -> Result<Option<DisplayEditor>, &'static str> {
+    let reason = if dirty {
+        Some("请先保存或还原此虚拟屏的未保存修改。")
+    } else if !can_save {
+        Some("当前无法更改此虚拟屏，请检查管理权限和操作状态。")
+    } else {
+        different_local_spec(original.spec, hint).err()
+    };
+    let response = ui.add_enabled(
+        reason.is_none(), crate::theme::secondary_button(uu_i18n::text("匹配本地屏幕")),
+    );
+    if let Some(message) = reason {
+        response.on_disabled_hover_text(uu_i18n::text(message));
+        return Ok(None);
+    }
+    if response.on_hover_text(uu_i18n::text("使用当前窗口所在显示器的分辨率和刷新率，保留此虚拟屏的名称与 HDR。")).clicked() {
+        let current = crate::window::virtual_display_local_mode(ui.ctx(), ui.ctx().viewport_id());
+        let spec = different_local_spec(original.spec, current)?;
+        Ok(Some(DisplayEditor { spec, ..original.clone() }))
+    } else {
+        Ok(None)
+    }
+}
+
 #[derive(Default)]
 pub struct State {
     pub open: bool,
@@ -940,6 +981,7 @@ impl State {
         let supports_lifetimes=self.status.as_ref().is_some_and(|s|s.supports_lifetimes);
         let supports_configuration=self.status.as_ref().is_some_and(|s|s.supports_configuration);
         let supports_catalog=self.status.as_ref().is_some_and(|s|s.supports_catalog);
+        let local_hint = client.map(|_| crate::window::virtual_display_local_mode_hint(ctx, ui.ctx().viewport_id()));
         let row_width=ui.available_width().max(860.);
         egui::ScrollArea::horizontal().id_salt("virtual-display-property-rows").auto_shrink([false,true]).show(ui,|ui| {
           ui.set_min_width(row_width);
@@ -959,7 +1001,15 @@ impl State {
                                 crate::virtual_display_presets::display_spec_row(ui,&mut draft.spec);
                             });
                             let dirty=draft!=original;
-                            if ui.add_enabled(dirty&&supports_configuration&&can_edit&&!mutations_blocked,crate::theme::primary_button(uu_i18n::text("保存")))
+                            let can_save = supports_configuration && can_edit && !mutations_blocked;
+                            if let Some(hint) = local_hint {
+                                match match_local_screen(ui, &original, hint, dirty, can_save) {
+                                    Ok(Some(edit)) => save_edit = Some(edit),
+                                    Ok(None) => {}
+                                    Err(message) => self.message(Kind::Info, uu_i18n::text(message).into()),
+                                }
+                            }
+                            if ui.add_enabled(dirty&&can_save,crate::theme::primary_button(uu_i18n::text("保存")))
                                 .on_hover_text(uu_i18n::text("保存名称和规格。已连接的虚拟显示器会在 Windows 中应用新规格。")).clicked() {
                                 save_edit=Some(draft.clone());
                             }
@@ -1555,12 +1605,13 @@ mod tests {
         assert!(state.next_inventory_check.is_some_and(|at|at<=Instant::now()),"deletion updates capacity automatically");
     }
     fn inventory_frame(state:&mut State,ctx:&egui::Context,events:Vec<egui::Event>,width:f32)->Vec<(String,egui::Rect)> {
-        inventory_frame_output(state,ctx,events,width).0
+        inventory_frame_output(state,ctx,events,width,None).0
     }
-    fn inventory_frame_output(state:&mut State,ctx:&egui::Context,events:Vec<egui::Event>,width:f32)->(Vec<(String,egui::Rect)>,String) {
+    fn inventory_frame_output(state:&mut State,ctx:&egui::Context,events:Vec<egui::Event>,width:f32,remote:Option<&Client>)->(Vec<(String,egui::Rect)>,String) {
         let output=ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(width,1200.))),events,..Default::default()},|ctx| {
             egui::CentralPanel::default().show(ctx,|ui| {
-                let right=ui.max_rect().right();state.show_background_inline(ui);
+                let right=ui.max_rect().right();
+                if remote.is_some() { state.contents(ui,ctx,remote,false); } else { state.show_background_inline(ui); }
                 assert!(ui.min_rect().right()<=right+1.,"horizontal properties stay inside the page viewport");
             });
         });
@@ -1580,7 +1631,73 @@ mod tests {
         let ctx=egui::Context::default();
         let texts=inventory_frame(&mut state,&ctx,vec![],1280.);
         assert!(!texts.iter().any(|(text,_)|text=="External fixture display"||text==uu_i18n::text("系统现有的虚拟显示器")||text==uu_i18n::text("停用现有虚拟屏…")));
+        assert!(!texts.iter().any(|(text, _)| text == uu_i18n::text("匹配本地屏幕")), "local management has no remote shortcut");
         assert_eq!(state.displays.len(),2);
+        let remote = Client::default();
+        state.local_owner = None;
+        let shortcut = uu_i18n::text("匹配本地屏幕");
+        let remote_rows = inventory_frame_output(&mut state, &ctx, vec![], 1280., Some(&remote)).0;
+        assert_eq!(remote_rows.iter().filter(|(label, _)| label == shortcut).count(), 2);
+        state.displays.clear();
+        let only_external = inventory_frame_output(&mut state, &ctx, vec![], 1280., Some(&remote)).0;
+        assert!(!only_external.iter().any(|(label, _)| label == shortcut), "a system slot without an Eclipse definition has no action");
+    }
+
+    #[test]
+    fn one_click_matches_remote_mode_only_for_a_clean_editable_definition() {
+        use uu_core::client_settings::LocalDisplay;
+        let mut original = DisplayEditor::from(&display());
+        original.name = "Saved display name".into();
+        original.spec = Spec { width: 1920, height: 1080, refresh_millihz: 60_000, hdr: true };
+        let mode = LocalDisplay { size: Some([2560, 1440]), refresh_millihz: Some(59_940) };
+        let expected = Spec { width: 2560, height: 1440, refresh_millihz: 59_940, hdr: true };
+        let same = LocalDisplay { size: Some([1920, 1080]), refresh_millihz: Some(60_000) };
+        let unknown_size = LocalDisplay { size: None, ..mode };
+        let unknown_rate = LocalDisplay { refresh_millihz: None, ..mode };
+        for (hint, fresh, dirty, can_save, expected_edit) in [
+            (mode, mode, false, true, Some(expected)),
+            (mode, mode, true, true, None),
+            (mode, mode, false, false, None),
+            (unknown_size, mode, false, true, None),
+            (unknown_rate, mode, false, true, None),
+            (same, same, false, true, None),
+            (mode, unknown_rate, false, true, None),
+            (mode, same, false, true, None),
+            (mode, LocalDisplay { size: Some([1440, 2560]), ..mode }, false, true,
+                Some(Spec { width: 1440, height: 2560, ..expected })),
+        ] {
+            let ctx = egui::Context::default();
+            let mut edits = Vec::new();
+            let viewport = ctx.viewport_id();
+            ctx.data_mut(|data| data.insert_temp(egui::Id::new(("test-local-display", viewport)), fresh));
+            let mut frame = |events| {
+                let output = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        if let Ok(Some(edit)) = match_local_screen(ui, &original, hint, dirty, can_save) {
+                            edits.push(edit);
+                        }
+                    });
+                });
+                output.shapes.into_iter().find_map(|shape| match shape.shape {
+                    egui::Shape::Text(t) if t.galley.text() == uu_i18n::text("匹配本地屏幕") =>
+                        Some(t.galley.rect.translate(t.pos.to_vec2()).center()),
+                    _ => None,
+                }).expect("remote shortcut remains visible even when disabled")
+            };
+            let point = frame(vec![]);
+            let button = |pressed| egui::Event::PointerButton {
+                pos: point, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+            };
+            frame(vec![egui::Event::PointerMoved(point), button(true)]);
+            frame(vec![button(false)]);
+            frame(vec![]);
+            assert_eq!(edits.len(), usize::from(expected_edit.is_some()));
+            if let Some(target) = expected_edit {
+                assert_eq!(edits[0].id, original.id);
+                assert_eq!(edits[0].name, original.name);
+                assert_eq!(edits[0].spec, target);
+            }
+        }
     }
     #[test]
     fn copy_details_contains_the_retained_error_after_refresh() {
@@ -1590,7 +1707,7 @@ mod tests {
         let point=texts.iter().find(|(text,_)|text=="复制详情").unwrap().1.center();
         let button=|pressed|egui::Event::PointerButton{pos:point,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE};
         inventory_frame(&mut state,&ctx,vec![egui::Event::PointerMoved(point),button(true)],1280.);
-        let (_,copied)=inventory_frame_output(&mut state,&ctx,vec![button(false)],1280.);
+        let (_,copied)=inventory_frame_output(&mut state,&ctx,vec![button(false)],1280.,None);
         assert_eq!(copied,"Generated precise driver failure");
     }
     #[test]

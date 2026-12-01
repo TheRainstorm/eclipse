@@ -1,4 +1,12 @@
 {
+  "当前无法更改此虚拟屏，请检查管理权限和操作状态。": "This virtual display cannot be changed now. Check management permissions and the operation status.",
+  "请先保存或还原此虚拟屏的未保存修改。": "Save or revert the unsaved changes to this virtual display first.",
+  "此虚拟屏的规格已匹配本地屏幕。": "This virtual display already matches the local monitor.",
+  "无法取得受支持的本地显示器分辨率和刷新率。": "Cannot obtain a supported resolution and refresh rate for the local monitor.",
+  "使用当前窗口所在显示器的分辨率和刷新率，保留此虚拟屏的名称与 HDR。": "Use the resolution and refresh rate of this window's current monitor, preserving the virtual display name and HDR.",
+  "匹配本地屏幕": "Match local monitor",
+  "按当前屏幕创建：{}": "Create matching the current monitor: {}",
+  "无法读取当前屏幕的分辨率和刷新率，请选择已保存的规格。": "Cannot read the current monitor resolution and refresh rate. Choose a saved display specification.",
   "收起浏览器链接": "Hide browser links",
   "浏览器只读链接": "View-only browser link",
   "链接已创建，请在 2 分钟内领取；首次领取绑定一个浏览器，最多观看至签发后 15 分钟": "Link created. Redeem within 2 minutes; the first browser is bound and may view until 15 minutes after issuance.",

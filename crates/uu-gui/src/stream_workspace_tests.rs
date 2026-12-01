@@ -226,7 +226,7 @@ fn independent_window_starts_silent_and_merging_uses_the_destination_audio_state
 fn failed_virtual_tab_disconnect_button_preserves_the_other_stream_and_window() {
     let (mut state,stats,ctx,live)=catalog_state(vec![generated_screen(0)],0);
     let target=state.windows[0].sessions[0].app.stream_target.as_ref().unwrap().clone();
-    let launch=virtual_launch(&target,uu_core::virtual_display::Spec::default()).unwrap();
+    let launch=virtual_launch(&target,uu_core::virtual_display::Spec::default(),false).unwrap();
     let failed=state.windows[0].record_launch(&launch,&mut state.next);
     let (mut failed_state,_,_,_)=catalog_state(vec![generated_screen(0)],0);
     let mut app=failed_state.windows[0].sessions.remove(0).app;
@@ -353,7 +353,7 @@ fn committed_virtual_view_replaces_discovered_duplicate_and_retires_unused_pool_
     let (mut state,stats,_,base)=catalog_state((0..4).map(generated_screen).collect(),0);
     state.sync_owned_views();
     let target=state.windows[0].sessions[0].app.stream_target.as_ref().unwrap().clone();
-    let launch=virtual_launch(&target,uu_core::virtual_display::Spec::default()).unwrap();
+    let launch=virtual_launch(&target,uu_core::virtual_display::Spec::default(),false).unwrap();
     let requested=state.windows[0].record_launch(&launch,&mut state.next);
     state.windows[0].views.iter_mut().find(|view|view.id==requested).unwrap().source=Some(DisplayTarget{id:2,source:generated_screen(2).display_name});
     assert_eq!(state.windows[0].views.len(),5,"the reported intermediate state has a duplicate and an unused target");
@@ -371,7 +371,7 @@ fn pending_virtual_launch_reserves_discovery_until_its_exact_source_is_bound() {
     let (mut state,stats,_,_)=catalog_state((0..2).map(generated_screen).collect(),0);
     state.sync_owned_views();
     let target=state.windows[0].sessions[0].app.stream_target.as_ref().unwrap().clone();
-    let launch=virtual_launch(&target,uu_core::virtual_display::Spec::default()).unwrap();
+    let launch=virtual_launch(&target,uu_core::virtual_display::Spec::default(),false).unwrap();
     let requested=state.windows[0].record_launch(&launch,&mut state.next);
     state.windows[0].pending.push(launch);
     *stats.remote_screens.lock().unwrap()=uu_core::screen_control::RemoteScreens{current_id:0,screens:(0..4).map(generated_screen).collect()};
@@ -471,15 +471,63 @@ fn add_display_reserves_unopened_views_and_prioritizes_active_physical_sources()
     for (id,screen,kind,active) in [(100,1,SourceKind::Persistent,true),(101,2,SourceKind::Existing,true),(102,3,SourceKind::Existing,false)] {
         state.sources.push(SourceRecord{id,device:base_key(&device),screen:generated_screen(screen),label:format!("Source {screen}"),kind,active,managed:None,removable:false});
     }
-    state.add_display(a,&ctx);
+    state.add_display(a,None,&ctx);
     assert_eq!(state.windows[0].views.len(),2);assert_eq!(state.windows[0].views[1].source.as_ref().unwrap().source,"Generated source 2");
     assert!(state.source_owned(&state.sources[1]));
     let windows=state.windows.len();state.open_source(a,101,true,&ctx);
     assert_eq!(state.windows.len(),windows,"unopened or pending views already own their source");
-    state.add_display(a,&ctx);assert_eq!(state.windows[0].views.last().unwrap().source.as_ref().unwrap().source,"Generated source 1");
+    state.add_display(a,None,&ctx);assert_eq!(state.windows[0].views.last().unwrap().source.as_ref().unwrap().source,"Generated source 1");
     let id=state.windows[0].views[1].id;state.close(&[id],&ctx);
     state.open_source(a,101,false,&ctx);
     assert_ne!(state.windows[0].views.last().unwrap().id,id,"a retired view identity cannot be reused by an old cleanup");
+}
+#[test]
+fn virtual_creation_snapshots_the_clicked_monitor_and_keeps_each_display_lifetime() {
+    use uu_core::{client_settings::LocalDisplay, virtual_display::Spec};
+
+    let (mut state, _, ctx, session) = catalog_state(vec![generated_screen(0)], 0);
+    let mut tabs = state.windows[0].tabs(Default::default());
+    tabs.presets.items.iter_mut().find(|p| p.id == tabs.presets.default).unwrap().spec.hdr = true;
+    let saved_preset = tabs.presets.default_spec();
+    let moved = state.windows[0].viewport();
+    let physical_mode = |viewport, size, refresh| {
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new(("test-local-display", viewport)),
+            LocalDisplay {size, refresh_millihz: refresh}));
+    };
+    let click_spec = |viewport| {
+        let mut result = None;
+        let mut raw = egui::RawInput {viewport_id: viewport, ..Default::default()};
+        raw.viewports.entry(viewport).or_default();
+        let _ = ctx.run(raw, |ctx| result = tabs.local_creation_spec(ctx));
+        result
+    };
+    physical_mode(egui::ViewportId::ROOT, Some([1920, 1080]), Some(60_000));
+    physical_mode(moved, Some([3440, 1440]), Some(59_940));
+    let captured = click_spec(moved).unwrap();
+    assert_eq!(captured, Spec {width:3440,height:1440,refresh_millihz:59_940,hdr:true});
+    assert_eq!(click_spec(egui::ViewportId::ROOT).unwrap().width, 1920);
+
+    // The originating native window moved after the first click.
+    physical_mode(moved, Some([1440, 2560]), Some(164_835));
+    let new_mode = click_spec(moved).unwrap();
+    assert_eq!(new_mode, Spec {width:1440,height:2560,refresh_millihz:164_835,hdr:true});
+    let target = &state.windows[0].views[0].launch.target;
+    let temporary = virtual_launch(target, captured, false).unwrap();
+    let persistent = virtual_launch(target, new_mode, true).unwrap();
+    let first = temporary.target.connection.virtual_display().unwrap();
+    let second = persistent.target.connection.virtual_display().unwrap();
+    assert_eq!((first.spec, first.persistent), (captured, false));
+    assert_eq!((second.spec, second.persistent), (new_mode, true));
+    assert_ne!(first.id, second.id);
+    state.apply(Action::AddDisplay {session, creation_spec:Some(captured)}, &ctx);
+    assert_eq!(state.windows[0].views.len(), 1, "creating a display still requires a ready management channel");
+
+    physical_mode(moved, Some([3440, 1440]), None);
+    let unknown = click_spec(moved);
+    assert!(unknown.is_none());
+    state.apply(Action::AddDisplay {session, creation_spec:unknown}, &ctx);
+    assert_eq!(state.windows[0].views.len(), 1);
+    assert_eq!(tabs.presets.default_spec(), saved_preset);
 }
 #[test]
 fn multicomputer_close_is_confirmed_and_ui_screen_keys_never_truncate_view_ids() {
@@ -517,8 +565,8 @@ fn temporary_display_launch_is_a_distinct_connection_with_an_unwrapped_origin() 
     let base=ConnectionTarget::NativeDevice("01234567-89ab-4cde-8fab-0123456789ab".into());
     let target=StreamTarget{connection:base.clone(),alias:"Generated computer".into(),view_only:true};
     let spec=uu_core::virtual_display::Spec{width:3840,height:2160,refresh_millihz:60_000,hdr:true};
-    let first=virtual_launch(&target,spec).unwrap();
-    let second=virtual_launch(&first.target,spec).unwrap();
+    let first=virtual_launch(&target,spec,false).unwrap();
+    let second=virtual_launch(&first.target,spec,false).unwrap();
     assert_eq!(first.target.connection.base(),&base);
     assert_eq!(second.target.connection.base(),&base);
     assert_eq!(first.target.alias,target.alias);
@@ -637,7 +685,7 @@ fn check_owned_live_transitions(state:&mut State,first:u64,second:u64,ctx:&egui:
     let saved_views=window.views.clone();let saved_active=window.active;
     let saved_sources=state.sources.clone();
     let target=window.sessions.iter().find(|s|s.id==first).unwrap().app.stream_target.clone().unwrap();
-    let virtual_target=virtual_launch(&target,Default::default()).unwrap().target;
+    let virtual_target=virtual_launch(&target,Default::default(),false).unwrap().target;
     let creation=virtual_target.connection.virtual_display().unwrap().id;
     let mut saved=Vec::new();
     for (id,current) in [(first,0),(second,16)] {
@@ -694,7 +742,7 @@ fn check_owned_live_transitions(state:&mut State,first:u64,second:u64,ctx:&egui:
         assert_eq!(record.3.native_media_epoch.load(Ordering::Acquire),epochs[index]);
     }
     let available=saved[0].3.virtual_displays.available.swap(true,Ordering::AcqRel);
-    state.fork_virtual_display(first,None,false);state.fork_virtual_display(first,None,true);
+    state.fork_virtual_display(first,Some(Default::default()),false);state.fork_virtual_display(first,Some(Default::default()),true);
     let virtual_views:Vec<_>=state.windows[0].views.iter().filter(|v|v.id!=first&&v.id!=second).collect();
     assert_eq!(virtual_views.len(),2);
     assert_ne!(virtual_views[0].launch.target.key(),virtual_views[1].launch.target.key());
@@ -731,7 +779,7 @@ fn check_close_returns_to_live_stream_before_cleanup(state:&mut State,session:u6
         frames:uu_core::media::frame_channel().1,input:tokio::sync::mpsc::unbounded_channel().0,native_input:None,
         settings:tokio::sync::mpsc::unbounded_channel().0,close,stats:Arc::new(Default::default()),
     });
-    let launch=virtual_launch(closing.stream_target.as_ref().unwrap(),Default::default()).unwrap();
+    let launch=virtual_launch(closing.stream_target.as_ref().unwrap(),Default::default(),false).unwrap();
     let id=window.record_launch(&launch,&mut state.next);
     window.sessions.push(Session{id,activated:None,app:closing});
     window.select(id);
@@ -960,7 +1008,7 @@ fn display_pills_open_their_own_source_and_keep_connection_ownership() {
     click(region(|r|r.detach[0].1),egui::PointerButton::Primary);
     assert_eq!(std::mem::take(&mut *actions.borrow_mut()),[Action::Detach(31)]);
     render(vec![]);click(region(|r|r.create[0].1),egui::PointerButton::Primary);
-    assert_eq!(std::mem::take(&mut *actions.borrow_mut()),[Action::AddDisplay(22)]);
+    assert_eq!(std::mem::take(&mut *actions.borrow_mut()),[Action::AddDisplay {session:22,creation_spec:None}]);
     render(vec![]);click(region(|r|r.create[0].1),egui::PointerButton::Secondary);render(vec![]);
     fn text(shape:&egui::Shape,label:&str)->Option<egui::Pos2> {match shape {
         egui::Shape::Text(t) if t.galley.text()==label=>Some(t.pos+t.galley.rect.center().to_vec2()),
@@ -970,6 +1018,21 @@ fn display_pills_open_their_own_source_and_keep_connection_ownership() {
     click(locate("Owned unopened"),egui::PointerButton::Primary);assert!(actions.borrow().is_empty());
     click(locate("Spare physical"),egui::PointerButton::Primary);
     assert_eq!(std::mem::take(&mut *actions.borrow_mut()),[Action::OpenSource{session:22,source:100,new_window:false}]);
+    for (label, hz, persistent) in [
+        ("新建临时虚拟显示器", 59_940, false),
+        ("新建持久虚拟显示器", 164_835, true),
+    ] {
+        let physical = uu_core::client_settings::LocalDisplay {size:Some([3440,1440]),refresh_millihz:Some(hz)};
+        context.data_mut(|data| data.insert_temp(egui::Id::new(("test-local-display",egui::ViewportId::ROOT)), physical));
+        let spec = uu_core::virtual_display::Spec {width:3440,height:1440,refresh_millihz:hz,hdr:false};
+        render(vec![]); click(region(|r|r.create[0].1),egui::PointerButton::Primary);
+        assert_eq!(std::mem::take(&mut *actions.borrow_mut()),[Action::AddDisplay{session:22,creation_spec:Some(spec)}]);
+        render(vec![]); click(region(|r|r.create[0].1),egui::PointerButton::Secondary);
+        click(locate(uu_i18n::text(label)),egui::PointerButton::Primary);
+        let expected = if persistent {Action::CreatePersistentDisplayWithSpec{session:22,spec}}
+            else {Action::CreateDisplayWithSpec{session:22,spec}};
+        assert_eq!(std::mem::take(&mut *actions.borrow_mut()),[expected]);
+    }
     render(vec![]);click(region(|r|r.screens.iter().find(|(_,id,_)|*id==16).unwrap().2),egui::PointerButton::Secondary);render(vec![]);
     click(region(|r|r.disconnect[0].1),egui::PointerButton::Primary);
     assert_eq!(std::mem::take(&mut *actions.borrow_mut()),[Action::Close(22)]);
