@@ -264,6 +264,16 @@ async def run(args):
                 await c.wait("document.body.dataset.immersive==='true'")
                 await c.evaluate("document.querySelector('#fullscreen').click();true")
                 await c.wait("!document.body.dataset.immersive")
+                if args.hold_seconds:
+                    until=time.monotonic()+args.hold_seconds
+                    frames=guest["second"]["frames"]
+                    while (remaining:=until-time.monotonic())>0:
+                        await asyncio.sleep(min(10,remaining))
+                        current=await c.evaluate("""(()=>{const v=document.querySelector('#remote-video');
+                            if (document.querySelector('#connection-status').dataset.state!=='streaming') return 0;
+                            return v.getVideoPlaybackQuality().totalVideoFrames;})()""")
+                        assert current>frames,"the active browser share stopped decoding during the hold"
+                        frames=current
                 # Revocation must end a live media path, not only prevent
                 # subsequent use of the invitation.
                 (fixture/"revoke").touch()
@@ -286,6 +296,7 @@ async def run(args):
                          "pinch_and_transformed_touch":args.controlled_link,
                          "soft_keyboard_hid_fallback":args.controlled_link,
                          "active_link_expiry":args.controlled_link,"layout_320px_and_landscape":True,
+                         "sustained_playback_seconds":args.hold_seconds,
                          "immersive_fallback":True,
                          "without_webcrypto_ed25519":args.without_webcrypto_ed25519,
                          "replay_rejected":True,"foreign_origin_rejected":True,"normal":normal,"guest":guest}
@@ -315,4 +326,8 @@ if __name__=="__main__":
     p.add_argument("--force-relay",action="store_true",help="test actual TURN relay without direct ICE fallback")
     p.add_argument("--controlled-link",action="store_true",help="verify scoped touch input and expiry in a private Xvfb desktop")
     p.add_argument("--without-webcrypto-ed25519",action="store_true",help="exercise guest key fallback in the browser")
-    asyncio.run(run(p.parse_args()))
+    p.add_argument("--hold-seconds",default=0,type=int,help="check playback progress while holding the guest session, up to 90 seconds")
+    args=p.parse_args()
+    if not 0<=args.hold_seconds<=90:
+        p.error("--hold-seconds must be between 0 and 90")
+    asyncio.run(run(args))
