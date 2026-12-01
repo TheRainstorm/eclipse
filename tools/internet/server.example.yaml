@@ -1,0 +1,23 @@
+# One Eclipse VPS deployment. Replace the documentation address and install
+# your TLS certificate/key. Paths are absolute or relative to this YAML file.
+version: 1
+turn:
+  bind: "0.0.0.0:9443"
+  certificate: /etc/eclipse-signal/server.pem
+  private_key: /etc/eclipse-signal/server.key
+  accounts_file: /var/lib/eclipse-signal/accounts.json
+  relay:
+    public_ip: 203.0.113.10
+    bind: "0.0.0.0:3478"
+    min_port: 49152
+    max_port: 49251
+
+# Optional direct-only DHT node. Toggle enabled to operate TURN alone.
+# Defaults: relay.public_ip:3481, matching local UDP port, persistent
+# community-node directory next to accounts_file, its community.yaml seeds.
+community:
+  enabled: true
+  # advertise: "203.0.113.10:3481"
+  # bind: "0.0.0.0:3481"
+  # state_dir: /var/lib/eclipse-signal/community-node
+  # bootstrap: /etc/eclipse-signal/community.yaml

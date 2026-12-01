@@ -52,6 +52,8 @@ DHT 以设备码中的私有联络信息派生查找目标，按 XOR 距离寻�
 
 Windows 上同样依次用 `eclipse-cli.exe community-node serve`、`code` 和 `probe`，参数相同。在 PowerShell 用 `| Set-Content -Encoding ascii node.txt` 保存节点码。`serve` 前台运行，关闭该进程会停止节点服务，不会影响已建立的直连。这个命令不读取桌面设置，也不启动共享。
 
+如果已打算部署自己的 TURN 账号服务器，优先采用[统一 VPS 部署](turn-accounts.md#在-vps-上创建一套服务)：一个服务 YAML 中启用 `community.enabled` 即可同时提供社区节点，不必再安装第二个 systemd 单元。
+
 Linux 服务端包还提供 `eclipse-community-mesh.service`。沿用 `eclipse-signal` 系统用户和 `/opt/eclipse-signal/current` 安装位置。在 `/etc/eclipse-community-mesh/service.env` 设置 `ADVERTISE=公网IP:端口`，再安装并启动服务。状态目录由 systemd 保留在 `/var/lib/eclipse-community-mesh`，导出节点码时使用同一目录和服务用户。引导列表保存在节点状态目录的 `community.yaml`。如需使用其它位置，在 systemd drop-in 的启动参数中指定 `--config`。
 
 ## 带宽和故障边界

@@ -2,32 +2,85 @@
 
 每个邮箱账号有一个私人设备网络。网络所有者决定哪些设备可以发起连接、使用中继和接收连接。服务器把设备目录按访问者的身份过滤，随后在实际加入房间时再次检查权限。常规串流沿用被控端的设备配对和输入权限。
 
-## 在 VPS 上创建服务
+## 在 VPS 上创建一套服务
 
-1. 从 Linux 自建服务包解压 `eclipse-signal` 和同包的 Rust 动态库到 `/opt/eclipse-signal/current/`。创建运行用户 `eclipse-signal` 和由它拥有的 `/var/lib/eclipse-signal/`。将与服务域名或 IP 匹配的 TLS 证书链和私钥放在 `/etc/eclipse-signal/server.pem` 和 `server.key`，让服务用户可以读取。
-2. 在终端中创建第一个管理员。下面的 Bash 命令从终端隐藏读取密码，程序从标准输入接收密码。密码至少 12 字节。
+下载 Linux 自建服务端完整包（`eclipse-signal-linux-x86_64-…tar.gz`）。同一个 `eclipse-signal` 进程可以同时运行账号 TURN 与社区 DHT；它们使用各自的协议、端口和身份，DHT 不需要账号，也不转发媒体。只需要 TURN 时，将配置中的 `community.enabled` 改成 `false`。
+
+1. 解压完整包到 `/opt/eclipse-signal/current/`，保留随包 Rust 动态库。创建专用运行用户及目录（如果已存在则沿用）：
+
+   ```bash
+   sudo useradd --system --home-dir /var/lib/eclipse-signal --shell /usr/sbin/nologin eclipse-signal
+   sudo install -d -m 0700 -o eclipse-signal -g eclipse-signal /var/lib/eclipse-signal
+   sudo install -d -m 0750 -o root -g eclipse-signal /etc/eclipse-signal
+   sudo install -m 0640 -o root -g eclipse-signal \
+     /opt/eclipse-signal/current/server.example.yaml /etc/eclipse-signal/server.yaml
+   ```
+
+   将与 WSS 域名或 IP 匹配的 TLS 证书链和私钥放到配置指定的位置，限制私钥权限并让服务用户可以读取。
+
+2. 编辑 `/etc/eclipse-signal/server.yaml`。通常只需要替换中继公网 IPv4，以及决定是否开启 DHT。下面地址为文档示例，必须换成 VPS 实际公网地址。
+
+   ```yaml
+   version: 1
+   turn:
+     bind: "0.0.0.0:9443"
+     certificate: /etc/eclipse-signal/server.pem
+     private_key: /etc/eclipse-signal/server.key
+     accounts_file: /var/lib/eclipse-signal/accounts.json
+     relay:
+       public_ip: 203.0.113.10
+       bind: "0.0.0.0:3478"
+       min_port: 49152
+       max_port: 49251
+   community:
+     enabled: true
+   ```
+
+   开启社区时默认使用中继的公网 IPv4 和 UDP 3481，持久身份在账号数据库旁的 `community-node/` 中。可以显式设置 `community.advertise`（外部 IP:端口）、`community.bind`（本机 UDP 地址）、`community.state_dir`（身份目录）和 `community.bootstrap`（可编辑的引导 YAML 文件）。未指定引导文件时，在节点状态目录首次创建 `community.yaml`。相对路径以部署 YAML 所在目录为基准。
+
+3. 创建第一个管理员。程序从标准输入接收密码，不在启动参数或 YAML 中保存管理员密码。以下 Bash 命令隐藏输入；密码至少 12 字节。
 
    ```bash
    sudo -v
    read -rsp '管理员密码: ' admin_password
    echo
    printf '%s\n' "$admin_password" | sudo -n -u eclipse-signal /opt/eclipse-signal/current/eclipse-signal \
-     bootstrap-admin --accounts-file /var/lib/eclipse-signal/accounts.json --email owner@example.org
+     bootstrap-admin --config /etc/eclipse-signal/server.yaml --email owner@example.org
    unset admin_password
    ```
 
-3. 将包内的 `eclipse-accounts.service` 安装到 systemd 单元目录。在 `/etc/eclipse-signal/accounts.env` 填写监听地址、公网 IPv4 和 UDP 中继范围。以下 `203.0.113.10` 是文档示例，部署时换成 VPS 实际的公网地址。
+4. 在云安全组、主机防火墙和上游转发开放实际配置的端口。
 
-   ```ini
-   SIGNAL_BIND=0.0.0.0:9443
-   RELAY_PUBLIC_IP=203.0.113.10
-   RELAY_BIND=0.0.0.0:3478
-   RELAY_MIN_PORT=49152
-   RELAY_MAX_PORT=49251
+   | 用途 | 示例端口 |
+   |---|---|
+   | WSS 账号、设备目录及会合 | TCP 9443 |
+   | STUN / TURN 监听 | UDP 3478 |
+   | TURN 媒体分配范围 | UDP 49152–49251 |
+   | 社区 DHT（仅启用时） | UDP 3481 |
+
+   DHT UDP 端口不能与 TURN 监听或分配范围重叠。若使用反向代理，将 `/v1/account` 与 `/v1/signal` 的 WebSocket 升级请求都转给该实例。
+
+5. 安装并启动包内的 systemd 单元：
+
+   ```bash
+   sudo install -m 0644 /opt/eclipse-signal/current/eclipse-accounts.service /etc/systemd/system/
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now eclipse-accounts.service
+   sudo journalctl -u eclipse-accounts.service -n 50 --no-pager
    ```
 
-4. 在云安全组、主机防火墙和上游端口转发中放行示例中的 TCP 9443、UDP 3478 和 UDP 49152–49251。如果这台 VPS 同时运行多个账号实例或社区节点，给每个实例分配独立的监听端口和中继端口范围。若使用反向代理，将 `/v1/account` 与 `/v1/signal` 的 WebSocket 升级请求都转给该实例。
-5. 执行 `sudo systemctl daemon-reload` 和 `sudo systemctl enable --now eclipse-accounts.service`。备份账号数据库时一并保护其访问权限，它包含密码校验信息、设备凭据摘要和访问策略。
+   若不使用 systemd，也可由对应低权限用户运行 `eclipse-signal --config /etc/eclipse-signal/server.yaml`。服务的两个入口独立：DHT 节点遇到临时绑定或连接错误会单独重试，账号服务不因此下线。修改 YAML 后重启单元应用新配置。若此前使用独立 DHT 单元，合并时不要让两单元竞争同一个 UDP 端口；停用旧节点并保留其身份目录，可在新配置指定该目录。备份账号数据库和节点身份时保护其权限。
+
+### 导出自己的社区引导节点
+
+开启 DHT 后，以同一服务用户和配置导出节点码：
+
+```bash
+sudo -u eclipse-signal /opt/eclipse-signal/current/eclipse-signal \
+  community-code --config /etc/eclipse-signal/server.yaml > node.txt
+```
+
+将公开节点码加到用户的 `community.yaml` 引导列表，或在另一台机器用 `eclipse-signal community mesh-probe --node node.txt` 检查 STUN、固定身份 QUIC 和签名 DHT 查询。已有节点码只有在保留相同身份目录和公告地址时继续有效。只想提供志愿节点、不搭建账号 TURN 时，仍可使用[独立社区节点部署](community-direct.md)。
 
 ## 自己的设备与来宾
 

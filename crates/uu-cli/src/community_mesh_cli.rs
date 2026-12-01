@@ -58,7 +58,7 @@ fn load(path: PathBuf) -> Result<mesh::Point> {
     mesh::Point::parse(&std::fs::read_to_string(path)?)
 }
 
-async fn shutdown_signal() -> Result<()> {
+pub(crate) async fn shutdown_signal() -> Result<()> {
     #[cfg(unix)]
     {
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
