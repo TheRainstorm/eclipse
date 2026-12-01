@@ -27,35 +27,31 @@
 
 ## 阶段和验收
 
-1. **真实浏览器媒体预览**：显式启用本机可信 HTTPS/WSS，限时单次授权码，合成测试图、只读 H.264，不开放桌面控制。用 Chromium 实际视频帧、解码统计和关闭行为证明媒体互通，不将预览宣传成正式桌面功能。
+1. **真实浏览器媒体互通**：用 Chromium 实际视频帧、解码统计和关闭行为验证共同 WebRTC 媒体栈。早期独立主机预览已被中央控制端和正常共享信令替代，不作为产品入口保留。
 2. **真实主机 IP 入口**：复用本机配对、设备与权限管理，允许经主机同意的只读桌面及后续受限输入。测试网络、分辨率、证书、授权撤销和主机退役。
 3. **TURN 登录与临时链接**：接入账号方向目录和认证设备身份。用直连、强制中继、跨账号拒绝、撤销后的实际连接停止、重复领取和过期等回归验证。
 4. **移动端产品化**：在 Android Chrome 和实体 iOS Safari 验证触控、软键盘、旋转、播放、声音、挂起后恢复与网络切换。
 
 各阶段均需区分协议/模拟测试、实际浏览器媒体证据和真实桌面交互验收。
 
-## 开发版预览入口
+## 独立 Web 客户端
 
-第一阶段的独立前台命令只是媒体互通测试入口，不是最终使用方式。它不自动开启桌面共享，也不改现有 IP 监听端口或防火墙。它使用独立 HTTPS 入口与原生 WebRTC 媒体，仅允许持有本机生成的一次性授权码的浏览器观看。不需要启动账号服务器。
+Web 只承担控制端角色。原生被控端启动正常共享，无需另开网页或 CLI 预览。前端使用 TypeScript/JavaScript、浏览器原生 WebRTC 和共用 Rust/WASM 认证核心；不提供浏览器端桌面采集服务。完整目标与信任边界见[统一 WSS 架构](../architecture/unified-signaling.md)。
 
-先按平台构建或取得对应开发提交的完整包（Linux 的动态库随包提供）。准备浏览器信任、与访问地址匹配的 PEM 证书链和私钥。例如，仅在当前电脑测试时：
+构建、静态部署与所需工具见 [web-client/README](../../web-client/README.md)。由独立可信 HTTPS 站点托管生成的资源目录。在被控端当前共享配置的 `native-lan/` 中配置与访问 IP 或域名匹配的受信任 `wss-chain.pem`、私有 `wss-key.pem`（权限受限）以及 `wss.yaml` 的 `allowed_origins`，例如：
 
-```bash
-eclipse-cli browser-preview --bind 127.0.0.1:8443 \
-  --certificate certificate.pem --private-key key.pem
+```yaml
+allowed_origins:
+  - "https://web.example.org"
 ```
 
-终端会显示访问地址和只供本次使用的高熵授权码。在浏览器打开显示的 HTTPS 地址，输入授权码并点击连接。默认只发送合成图案，以便验证解码与网络；不会访问桌面。明确希望分享主屏时，由被控端本人在前台命令中额外选择 `--desktop`；仍然为只读，无声音、输入、剪贴板、远端显示设置或终端。开发预览固定 H.264 SDR、最高 640×360、30 FPS，画面按源比例缩小。目前真实主屏模式限定 Linux X11 和 Windows 已解锁的活动物理控制台，Wayland 及锁屏共享不在该预览的支持范围内。
+网页填写主机地址并使用正常设备配对与授权。原生客户端仍可以固定本机信任的设备证书；浏览器不能忽略证书。TURN 的 `server.yaml` 在 `turn.trusted_web_origins` 配置同一精确 HTTPS origin，使用受信任 WSS 域名和证书，然后在网页登录账号并选择可连接设备。临时分享链接默认只读，拥有者显式签发、按期限领取并可撤销；不需要接收者获得管理员密码。
 
-若在局域网另一设备测试，使用被控端实际的具体接口地址绑定（不能绑定所有接口），证书必须信任且 SAN 匹配浏览器访问地址。若使用域名，可通过 `--origin` 指定本次明确的 HTTPS 来源。需要按自己的网络配置提供 HTTPS 和媒体 UDP 可达性；程序不会自动放行防火墙。浏览器证书错误须处理证书信任，不能用产品设置绕过。
-
-`--code-ttl-seconds` 及 `--session-seconds` 分别限制领取和会话时长，默认各 120 秒，上限各 600 秒。授权码只允许一次成功认证；错误码、其它 Origin 与重复领取失败。断开、超时或停止前台进程后本次服务退出。不要把授权码发到日志、公开网页或长期保存。
-
-本地集成验收脚本使用独立 Chromium profile、自己生成的临时证书和自有一次性授权；不运行实际用户桌面捕获。需要 Python 的 `websockets`、OpenSSL 和 Chromium/Chrome。Linux 的真实桌面回归使用独立 Xvfb 与已知色块：
+实际浏览器 IP 连接回归使用独立测试站与正常 LAN CLI，仍由真正的主机本地配对批准。示例：
 
 ```bash
-python3 tools/browser/smoke.py --exe target/release/eclipse-cli --output /tmp/eclipse-browser-test
-python3 tools/browser/smoke.py --exe target/release/eclipse-cli --desktop-fixture --output /tmp/eclipse-browser-desktop-test
+python3 tools/browser/unified_smoke.py --exe target/release/eclipse-cli --output /tmp/eclipse-web-test
+python3 tools/browser/unified_smoke.py --exe target/release/eclipse-cli --desktop --output /tmp/eclipse-web-desktop-test
 ```
 
-测试检查真实解码帧、像素变化、来源状态、错误码/重复码/外域拒绝、移动与桌面布局，以及断开后清理。浏览器视口模拟不代表实体手机的手势、后台挂起或系统自带软键盘已验收。
+回归在隔离 Chromium profile 和新生成的测试证书中运行，第二项使用独立 Xvfb，不捕获本机用户实际桌面。浏览器视口模拟、生成像素及交互授权通过不等于实体手机、所有编码格式或实际 Windows 桌面已验收。

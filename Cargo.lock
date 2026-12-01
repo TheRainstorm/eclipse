@@ -5561,7 +5561,6 @@ dependencies = [
  "gethostname",
  "hex",
  "hmac",
- "httparse",
  "if-addrs",
  "libc",
  "quinn",
