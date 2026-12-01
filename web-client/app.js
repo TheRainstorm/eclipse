@@ -101,33 +101,41 @@ function shareDetails(raw) {
   } catch {
     throw Error("共享链接中的服务器地址无效。");
   }
-  const target = params.get("target");
+  const target = params.get("target"),
+    host = params.get("host");
+  const required = ["server", "target", "host", "id", "secret", "key"];
   if (
     endpoint.protocol !== "wss:" ||
     endpoint.username ||
     endpoint.password ||
-    !target ||
-    !params.get("id") ||
-    !params.get("secret") ||
-    !params.get("key")
+    [...params].length !== required.length ||
+    !required.every(
+      (name) => params.getAll(name).length === 1 && params.get(name),
+    ) ||
+    !/^[a-f0-9]{64}$/.test(target || "") ||
+    !/^[a-f0-9]{64}$/.test(host || "")
   ) {
     throw Error("共享链接不完整，请从主机重新获取。");
   }
+  const shorten = (id) => id.slice(0, 12) + "…" + id.slice(-4);
   return {
     server: endpoint.host,
-    target:
-      target.length > 18
-        ? target.slice(0, 12) + "…" + target.slice(-4)
-        : target,
+    target: shorten(target),
+    host: target === host ? null : shorten(host),
   };
 }
 function confirmLink(raw) {
-  const { server, target } = shareDetails(raw);
+  const { server, target, host } = shareDetails(raw);
   incomingLink = raw;
   if (!current) chooseRoute("link");
   else notice("已收到新的共享链接。结束本次连接后即可查看并确认。");
   el("link-hint").textContent =
-    "服务器 " + server + "，目标设备 " + target + "。确认后开始连接。";
+    "服务器 " +
+    server +
+    "，目标设备 " +
+    target +
+    (host ? "，媒体主机 " + host : "") +
+    "。确认后开始连接。";
 }
 if (incomingLink) {
   try {
