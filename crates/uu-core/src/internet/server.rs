@@ -43,7 +43,8 @@ pub(crate) enum Request {
     RedeemLink {version:u32, target:String, id:uuid::Uuid, secret:String, card:crate::device_trust::PublicDevice},
     Proof {signature:String},
     ApproveLink {signature:String,permit:browser::HostPermit},
-    CreateLink {version:u32, lifetime_seconds:u32, web_origin:String},
+    CreateLink {version:u32, lifetime_seconds:u32, web_origin:String,
+        #[serde(default,skip_serializing_if="Option::is_none")] profile:Option<super::browser_grants::BrowserShareProfile>},
     RevokeLink {id:Option<uuid::Uuid>},
     Assistance { rotate:bool },
     Probe { version: u32, devices: Vec<String> },
@@ -222,6 +223,8 @@ impl State {
         if let ViewerAccess::Link{id,view}=&access {
             let Event::Session{session,stun,turn}=to_host else {anyhow::bail!("invalid guest grant")};
             let (_,permit)=host.links.as_ref().and_then(|h|h.invite.as_ref()).filter(|(_,permit)|permit.grant==*id).context("invalid host permit")?;
+            ensure!(view.permissions() == permit.profile.as_ref().map_or(crate::device_trust::Permissions::VIEW, |profile| profile.permissions()),
+                "browser permit permissions do not match the granted scope");
             to_host=Event::BrowserSession{session,stun,turn,viewer:view.browser().into(),permit:permit.clone()};
         }
         let to_viewer=self.connected(&session,"viewer",password)?;

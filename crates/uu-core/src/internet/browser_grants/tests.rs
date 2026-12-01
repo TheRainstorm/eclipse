@@ -49,7 +49,7 @@ impl Lab {
         TrustStore::open(self._dir.0.join(name)).unwrap()
     }
     fn invite(&self, aud: Audience, ttl: Duration) -> Invitation {
-        let challenge = self.broker.prepare(&self.owner, aud, ttl).unwrap();
+        let challenge = self.broker.prepare(&self.owner, aud, ttl, None).unwrap();
         let proof = self.host_key.sign(challenge.signing_bytes());
         self.broker.issue(&self.owner, challenge, &proof).unwrap()
     }
@@ -129,6 +129,31 @@ async fn single_use_holder_link_atomically_binds_exactly_one_proven_browser() {
 }
 
 #[tokio::test]
+async fn scoped_share_uses_the_configured_deadline_and_limited_input() {
+    let lab = Lab::new();
+    let options = BrowserShareProfile {
+        monitor: Some("fixture-output".into()), bounds: Some([640, 360]), fps: Some(30),
+        bitrate: Some(BrowserShareBitrate { target_kbps: 1_000, peak_kbps: Some(1_500) }),
+        control: true,
+    };
+    let start = Instant::now();
+    let challenge = lab.broker.prepare(&lab.owner, Audience::FirstBrowser, Duration::from_secs(180),
+        Some((&options, "https://controller.example.test"))).unwrap();
+    let proof = lab.host_key.sign(challenge.signing_bytes());
+    let invite = lab.broker.issue(&lab.owner, challenge, &proof).unwrap();
+    assert_eq!(invite.claim_by, invite.view_until);
+    assert!(invite.claim_by >= start + Duration::from_secs(180));
+    let browser = lab.browser("controlled");
+    let claim = lab.challenge(&invite, &browser).unwrap();
+    let proof = browser.sign(claim.signing_bytes());
+    let lease = lab.broker.redeem(claim, &proof).unwrap();
+    let rights = lease.permissions().details();
+    assert!(rights.mouse && rights.keyboard && !rights.gamepad && !rights.clipboard && !rights.manage_server);
+    assert!(lease.active());
+    assert!(lab.challenge(&invite, &browser).is_err());
+}
+
+#[tokio::test]
 async fn both_signatures_service_target_and_recipient_are_bound() {
     let lab = Lab::new();
     let first = lab.browser("expected");
@@ -137,17 +162,17 @@ async fn both_signatures_service_target_and_recipient_are_bound() {
     assert!(lab.broker.owner(&lab.host_token, card.clone()).is_err());
     let a = lab
         .broker
-        .prepare(&lab.owner, Audience::FirstBrowser, MAX_LIFETIME)
+        .prepare(&lab.owner, Audience::FirstBrowser, MAX_LIFETIME, None)
         .unwrap();
     assert!(lab.broker.issue(&lab.owner, a, &"00".repeat(64)).is_err());
     let a = lab
         .broker
-        .prepare(&lab.owner, Audience::FirstBrowser, MAX_LIFETIME)
+        .prepare(&lab.owner, Audience::FirstBrowser, MAX_LIFETIME, None)
         .unwrap();
     let old = lab.host_key.sign(a.signing_bytes());
     let newer = lab
         .broker
-        .prepare(&lab.owner, Audience::Device(card.id()), MAX_LIFETIME)
+        .prepare(&lab.owner, Audience::Device(card.id()), MAX_LIFETIME, None)
         .unwrap();
     assert!(lab.broker.issue(&lab.owner, newer, &old).is_err());
     assert!(lab
@@ -155,7 +180,8 @@ async fn both_signatures_service_target_and_recipient_are_bound() {
         .prepare(
             &lab.owner,
             Audience::FirstBrowser,
-            MAX_LIFETIME + Duration::from_secs(1)
+            MAX_LIFETIME + Duration::from_secs(1),
+            None,
         )
         .is_err());
     let invite = lab.invite(Audience::Device(card.id()), MAX_LIFETIME);
@@ -180,7 +206,7 @@ async fn both_signatures_service_target_and_recipient_are_bound() {
         .is_err());
     let foreign = BrowserGrants::new("wss://separate.example.test", lab.db.clone()).unwrap();
     assert!(foreign
-        .prepare(&lab.owner, Audience::FirstBrowser, MAX_LIFETIME)
+        .prepare(&lab.owner, Audience::FirstBrowser, MAX_LIFETIME, None)
         .is_err());
     let claim = lab.challenge(&invite, &first).unwrap();
     let proof = first.sign(claim.signing_bytes());
@@ -266,7 +292,7 @@ async fn account_policy_and_identity_revocation_apply_at_issue_claim_and_during_
     );
     assert!(lab
         .broker
-        .prepare(&lab.owner, Audience::FirstBrowser, MAX_LIFETIME)
+        .prepare(&lab.owner, Audience::FirstBrowser, MAX_LIFETIME, None)
         .is_err());
 }
 fn grant_id(key: &TrustStore) -> String {

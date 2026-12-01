@@ -158,7 +158,10 @@ async fn serve_authenticated_connection(
     if first["payload"]["direct_only"] == true {
         connection.ice = connection.ice.with_path(crate::internet::PathPolicy::DirectOnly)?;
     }
-    let browser = connection.transport.browser_grant().map(|(id,key)|(id.to_owned(),zeroize::Zeroizing::new(key.to_vec())));
+    let browser = connection.transport.browser_grant().map(|grant| {
+        (grant.viewer.to_owned(), zeroize::Zeroizing::new(grant.key.to_vec()), grant.profile.cloned())
+    });
+    let browser_share = browser.as_ref().map(|(_, _, profile)| profile.clone().unwrap_or_default());
     let assistance = connection.transport.assistance_key().map(|key| zeroize::Zeroizing::new(key.to_vec()));
     let ice = connection.ice.clone();
     let mut bootstrap = tokio::select! {
@@ -167,8 +170,9 @@ async fn serve_authenticated_connection(
     };
     let result = async {
         let authentication = async {
-            if let Some((id,key))=browser {
-                return device_auth::assistance::view_link(&mut bootstrap.io,&access.store,&access.name,&bootstrap.binding,&key,&id,&access.pairing).await;
+            if let Some((id,key,profile))=browser {
+                return device_auth::assistance::browser_link(&mut bootstrap.io,&access.store,&access.name,
+                    &bootstrap.binding,&key,&id,&access.pairing,profile.as_ref()).await;
             }
             match assistance {
                 Some(key) => device_auth::assistance::authenticate(&mut bootstrap.io, &access.store, &access.name,
@@ -189,15 +193,22 @@ async fn serve_authenticated_connection(
             return Ok(native::HostReport::default());
         }
         drop(pending_authentication);
+        let defaults=access.sessions.administration.lock().unwrap().as_ref().map(|admin|admin.defaults());
+        if let Some(defaults)=&defaults {sharing=defaults.native();}
+        if let Some(profile) = &browser_share {
+            if let Err(error) = profile.apply(&mut sharing) {
+                bootstrap.reject_media().await;
+                return Err(error);
+            }
+        }
         let lease=match access.claim_authenticated(&mut authorized) {Ok(lease)=>lease,Err(error)=>{bootstrap.reject_media().await;return Err(error);}};
         if let Some(route)=ice.ip_route{lease.source(crate::connection_history::Source::Ip,Some(route.peer));}
         else{lease.source(crate::connection_history::Source::Internet,None);}
         if let Some(admitted)=admitted{let _=admitted.send(peer.clone());}
         let cancellation = access.cancellation(&lease, &peer, Some(authorized.permissions), stop);
-        let defaults=access.sessions.administration.lock().unwrap().as_ref().map(|admin|admin.defaults());
-        if let Some(defaults)=&defaults {sharing=defaults.native();}
         sharing.allow_input &= authorized.permissions.control;
-        sharing.session=Some(crate::shared_host::SessionContext{access:Arc::new(access.clone()),peer:peer.clone(),permissions:authorized.permissions,session_id:Some(lease.id().to_owned())});
+        sharing.session=Some(crate::shared_host::SessionContext{access:Arc::new(access.clone()),peer:peer.clone(),
+            permissions:authorized.permissions,session_id:Some(lease.id().to_owned()),browser_share});
         let clipboard=if authorized.permissions.details().clipboard && defaults.as_ref().is_none_or(|settings|settings.clipboard) {clipboard}else{None};
         if let Some(factory) = clipboard {
             match factory(lease.id()) {

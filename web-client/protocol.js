@@ -236,6 +236,8 @@ async function openSocket(url, signal) {
 }
 async function expect(wire, type, signal, ms = 20000) {
   const result = await wire.receive(ms, signal);
+  if (result.type === "error" && result.code === "invalid_invitation")
+    throw new Error("这个分享链接已过期、已使用或已撤销，请向分享者索取新链接。");
   if (result.type === "error")
     throw new Error(
       "服务器拒绝请求：" + String(result.code || "unknown").slice(0, 100),
@@ -447,8 +449,12 @@ async function deviceAuth(
       ),
       "临时分享证明不匹配",
     );
-    const proof = await expect(wire, "proof", signal);
-    const permissions = { view: true, control: false };
+    const scoped = options.shareProtocol === 2;
+    const proof = await expect(wire, scoped ? "granted" : "proof", signal);
+    const permissions = scoped ? validatePermissions(proof.permissions) : { view: true, control: false };
+    const details = permissions.details;
+    assert(!permissions.control || (details?.mouse && details?.keyboard &&
+      !details.gamepad && !details.clipboard && !details.manage_server), "分享链接的控制范围无效");
     await verify(
       remote,
       auth.device_proof(ctx, true, JSON.stringify(permissions)),
@@ -896,7 +902,7 @@ class Session {
   mediaReady() {
     if (this.closed || this.mediaStarted) return;
     this.mediaStarted = true;
-    this.requestPrivacy(this.privacyNext++, "Inspect");
+    if (!this.options.sharedLink) this.requestPrivacy(this.privacyNext++, "Inspect");
   }
   setPrivacy(kind, enabled) {
     if (
@@ -1332,10 +1338,13 @@ export async function connectLink(fragment, options = {}) {
   await initialized;
   const signal = options.signal;
   const params = new URLSearchParams(String(fragment).replace(/^#/, ""));
+  const fields = ["server", "target", "host", "id", "secret", "key"];
+  const version = params.get("v") === "2" ? 2 : 1;
+  if (version === 2) fields.push("v", "expires");
   assert(
-    ["server", "target", "host", "id", "secret", "key"].every(
-      (k) => params.getAll(k).length === 1,
-    ) && Array.from(params.keys()).length === 6,
+    fields.every((k) => params.getAll(k).length === 1) &&
+      Array.from(params.keys()).length === fields.length &&
+      (version === 1 || /^[1-9]\d{0,11}$/.test(params.get("expires"))),
     "临时分享链接格式无效",
   );
   const origin = normalizeAddress(params.get("server"));
@@ -1361,7 +1370,7 @@ export async function connectLink(fragment, options = {}) {
     assert(challenge.service === origin, "分享服务器身份不匹配");
     wire.send({
       type: "redeem_link",
-      version: 1,
+      version,
       target,
       id,
       secret,
@@ -1374,14 +1383,14 @@ export async function connectLink(fragment, options = {}) {
     assert(
       Array.isArray(transcript) &&
         transcript.length === 8 &&
-        transcript[0] === "eclipse-browser-redeem-v1" &&
+        transcript[0] === `eclipse-browser-redeem-v${version}` &&
         transcript[1] === origin &&
         typeof transcript[2] === "string" &&
         /^[0-9a-f-]{36}$/i.test(transcript[2]) &&
         transcript[3] === id &&
         transcript[4] === target &&
         transcript[5] === local.id &&
-        transcript[6] === "view",
+        transcript[6] === (version === 2 ? "screen" : "view"),
       "分享授权证明不匹配",
     );
     unhex(transcript[7], 32);
@@ -1393,7 +1402,7 @@ export async function connectLink(fragment, options = {}) {
       local,
       mediaHost,
       false,
-      { ...options, sharedLink: true },
+      { ...options, sharedLink: true, shareProtocol: version },
       key,
     );
   } catch (error) {

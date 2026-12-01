@@ -241,12 +241,18 @@ impl Role {
 
 #[async_trait::async_trait]
 pub trait Transport: Send {
-    fn browser_grant(&self)->Option<(&str,&[u8])>{None}
+    fn browser_grant(&self) -> Option<BrowserGrant<'_>> { None }
     /// Set only by the authenticated self-hosted assistance handshake.
     fn assistance_key(&self) -> Option<&[u8]> { None }
     async fn send(&mut self, message: Value) -> Result<()>;
     async fn receive(&mut self) -> Result<Value>;
     async fn close(&mut self);
+}
+
+pub struct BrowserGrant<'a> {
+    pub viewer: &'a str,
+    pub key: &'a [u8],
+    pub profile: Option<&'a account_client::BrowserShareProfile>,
 }
 
 pub struct Connection {

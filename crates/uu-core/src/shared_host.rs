@@ -54,6 +54,7 @@ pub struct SessionContext {
     pub permissions: Permissions,
     /// The authenticated session lease, independent of peer/device identity.
     pub session_id: Option<String>,
+    pub browser_share: Option<crate::internet::account_client::BrowserShareProfile>,
 }
 struct Active { peer: String, record: crate::connection_history::Record, stop: watch::Sender<bool>, status: crate::native::HostStatus, completed: Option<bool>, explicit_end: bool, exit_lock: Option<bool>, control: Option<Arc<crate::native_control::HostControl>>, input: crate::device_trust::InputPermissions, guest: bool }
 #[derive(Default)]

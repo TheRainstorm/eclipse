@@ -222,6 +222,12 @@ struct BrowserProof {
     viewer: String,
     key: zeroize::Zeroizing<Vec<u8>>,
     deadline: Instant,
+    profile: Option<super::account_client::BrowserShareProfile>,
+}
+impl BrowserProof {
+    fn grant(&self) -> super::BrowserGrant<'_> {
+        super::BrowserGrant { viewer: &self.viewer, key: &self.key, profile: self.profile.as_ref() }
+    }
 }
 struct LocalPermits {
     root: zeroize::Zeroizing<Vec<u8>>,
@@ -256,10 +262,10 @@ impl LocalPermits {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs();
-        ensure!(
-            permit.expires > now && permit.expires - now <= 900,
-            "expired host permit"
-        );
+        let maximum = if permit.profile.is_some() {
+            u64::from(super::account_client::MAX_BROWSER_SHARE_SECONDS)
+        } else { 900 };
+        ensure!(permit.expires > now && permit.expires - now <= maximum, "expired host permit");
         ensure!(permit.media_host == self.media, "wrong media host");
         self.card.verify(
             &super::server::browser::permit_message(
@@ -269,6 +275,7 @@ impl LocalPermits {
                 self.instance,
                 permit.grant,
                 permit.expires,
+                permit.profile.as_ref(),
             )?,
             &permit.signature,
         )?;
@@ -282,6 +289,7 @@ impl LocalPermits {
             viewer,
             key: super::account_client::browser_link_key(&self.root, permit.grant)?,
             deadline: Instant::now() + Duration::from_secs(permit.expires - now),
+            profile: permit.profile,
         })
     }
 }
@@ -414,7 +422,7 @@ struct SelfTransport {
 }
 #[async_trait::async_trait]
 impl Transport for SelfTransport {
-    fn browser_grant(&self)->Option<(&str,&[u8])>{self.browser.as_ref().map(|p|(p.viewer.as_str(),p.key.as_slice()))}
+    fn browser_grant(&self) -> Option<super::BrowserGrant<'_>> { self.browser.as_ref().map(BrowserProof::grant) }
     fn assistance_key(&self) -> Option<&[u8]> { self.assistance.as_ref().map(|s| s.as_slice()) }
     async fn send(&mut self, body: Value) -> Result<()> {
         self.socket
@@ -551,7 +559,7 @@ struct RoutedTransport {
 }
 #[async_trait::async_trait]
 impl Transport for RoutedTransport {
-    fn browser_grant(&self)->Option<(&str,&[u8])>{self.browser.as_ref().map(|p|(p.viewer.as_str(),p.key.as_slice()))}
+    fn browser_grant(&self) -> Option<super::BrowserGrant<'_>> { self.browser.as_ref().map(BrowserProof::grant) }
     fn assistance_key(&self) -> Option<&[u8]> { self.assistance.as_ref().map(|s| s.as_slice()) }
     async fn send(&mut self, body: Value) -> Result<()> {
         ensure!(!self.closed, "signaling session closed");

@@ -12,14 +12,14 @@ let route = "ip",
   login = null,
   protocol = null;
 let incomingLink = location.hash;
-if (incomingLink)
-  history.replaceState(history.state, "", location.pathname + location.search);
 const supported =
   location.protocol === "https:" &&
   window.isSecureContext &&
   "RTCPeerConnection" in window &&
   "MediaStream" in window &&
   "WebSocket" in window;
+if (incomingLink && supported)
+  history.replaceState(history.state, "", location.pathname + location.search);
 
 function status(state, label) {
   el("connection-status").dataset.state = state;
@@ -112,6 +112,8 @@ function shareDetails(raw) {
   const target = params.get("target"),
     host = params.get("host");
   const required = ["server", "target", "host", "id", "secret", "key"];
+  const scoped = params.get("v") === "2";
+  if (scoped) required.push("v", "expires");
   if (
     endpoint.protocol !== "wss:" ||
     endpoint.username ||
@@ -120,6 +122,7 @@ function shareDetails(raw) {
     !required.every(
       (name) => params.getAll(name).length === 1 && params.get(name),
     ) ||
+    (scoped && !/^[1-9]\d{0,11}$/.test(params.get("expires"))) ||
     !/^[a-f0-9]{64}$/.test(target || "") ||
     !/^[a-f0-9]{64}$/.test(host || "")
   ) {
@@ -130,6 +133,7 @@ function shareDetails(raw) {
     server: endpoint.host,
     target: shorten(target),
     host: target === host ? null : shorten(host),
+    expires: scoped ? Number(params.get("expires")) * 1000 : null,
   };
 }
 function confirmLink(raw) {
@@ -148,18 +152,22 @@ function confirmLink(raw) {
 if (incomingLink) {
   try {
     confirmLink(incomingLink);
+    if (supported) queueMicrotask(openShare);
   } catch (error) {
     incomingLink = "";
     chooseRoute("link");
+    status("error", "链接无效");
     notice(readable(error));
   }
 }
 window.addEventListener("hashchange", () => {
   const hash = location.hash;
   if (!hash) return;
-  history.replaceState(history.state, "", location.pathname + location.search);
+  if (supported)
+    history.replaceState(history.state, "", location.pathname + location.search);
   try {
     confirmLink(hash);
+    if (supported && !current) openShare();
   } catch (error) {
     notice(readable(error));
   }
@@ -292,6 +300,7 @@ function controls(s) {
   updateDisplays(s);
   const connected = Boolean(s.handle);
   const grant = s.handle?.permissions;
+  el("privacy").hidden = Boolean(s.share);
   const keyboard = Boolean(
     grant?.control && (!grant.details || grant.details.keyboard),
   );
@@ -445,10 +454,10 @@ function onControl(s, packet) {
   } else if (packet.type === "privacy_state" && packet.reply?.status) {
     s.privacy = packet.reply.status;
     if (s.privacyPending?.id === packet.reply.id) {
+      if (packet.reply.error) notice(readable(packet.reply.error));
       s.privacyPending = null;
       clearTimeout(s.privacyTimer);
     }
-    if (packet.reply.error) notice(readable(packet.reply.error));
   }
   controls(s);
 }
@@ -705,6 +714,8 @@ function stop(s, error = "", message = "已断开") {
   clearTimeout(s.frameTimer);
   clearTimeout(s.inputTimer);
   clearTimeout(s.privacyTimer);
+  clearInterval(s.shareClock);
+  el("share-expiry").hidden = true;
   if (s.frameCallback != null) video.cancelVideoFrameCallback(s.frameCallback);
   try {
     s.handle?.close()?.catch?.(() => {});
@@ -718,7 +729,7 @@ function stop(s, error = "", message = "已断开") {
   el("pair-pin").textContent = "";
   el("pair-hint").textContent = "";
   el("resolution").textContent = "";
-  el("stage").textContent = "等待设备连接";
+  el("stage").textContent = s.share ? "分享已结束" : "等待设备连接";
   el("control-state").textContent = "未连接";
   el("placeholder").hidden = false;
   el("play").hidden = true;
@@ -731,7 +742,8 @@ function stop(s, error = "", message = "已断开") {
     document.exitFullscreen().catch(() => {});
   else if (video.webkitDisplayingFullscreen) video.webkitExitFullscreen();
   if (incomingLink) chooseRoute("link");
-  status(error ? "error" : "closed", error ? "连接失败" : message);
+  const expired = s.share?.expires && s.share.expires <= Date.now();
+  status(error ? "error" : "closed", expired ? "分享已到期" : error ? "连接失败" : message);
   notice(error);
   routeUI();
   fullscreenUI();
@@ -753,7 +765,7 @@ const stages = {
   negotiating: "协商串流",
   connected: "等待视频首帧",
 };
-async function connect(name, factory, lan = false) {
+async function connect(name, factory, lan = false, share = null) {
   if (current) return;
   const s = {
     life: new AbortController(),
@@ -764,9 +776,20 @@ async function connect(name, factory, lan = false) {
     hasFrame: false,
     playing: false,
     closing: false,
+    share,
   };
   current = s;
   document.body.dataset.session = "active";
+  if (share?.expires) {
+    const clock = el("share-expiry");
+    clock.hidden = false;
+    const update = () => {
+      const n = Math.max(0, Math.ceil((share.expires - Date.now()) / 1000));
+      clock.textContent = `剩余 ${Math.floor(n / 60)}:${String(n % 60).padStart(2, "0")}`;
+    };
+    update();
+    s.shareClock = setInterval(update, 1000);
+  }
   notice();
   el("peer-name").textContent = name;
   el("stage").textContent = "连接信令服务";
@@ -793,7 +816,7 @@ async function connect(name, factory, lan = false) {
       pairingPassword,
       replaceLanPeer,
       signal: s.life.signal,
-      privacy: { blank_screen: false, mute_speakers: true },
+      privacy: { blank_screen: false, mute_speakers: !share },
       onStatus(state, detail) {
         if (current !== s) return;
         if (state === "closed") {
@@ -843,6 +866,8 @@ async function connect(name, factory, lan = false) {
       return;
     }
     s.handle = handle;
+    if (handle.peer?.name) el("peer-name").textContent = handle.peer.name;
+    s.resumeInput = Boolean(share && handle.permissions.control);
     el("pairing").hidden = true;
     el("pair-pin").textContent = "";
     el("pair-hint").textContent = "";
@@ -882,27 +907,36 @@ el("ip-form").addEventListener("submit", async (e) => {
     notice(error instanceof TypeError ? "请输入有效的主机名或 IP 地址。" : readable(error));
   }
 });
-el("link-form").addEventListener("submit", (e) => {
-  e.preventDefault();
-  if (!incomingLink) {
-    const value = el("link-value").value.trim();
-    el("link-value").value = "";
-    try {
-      const raw = value.startsWith("#") ? value : new URL(value).hash;
-      confirmLink(raw);
-    } catch (error) {
-      notice(readable(error));
-    }
-    return;
-  }
+function openShare() {
+  if (!incomingLink || current || !supported || document.prerendering ||
+      document.visibilityState !== "visible") return;
   let fragment = incomingLink;
   incomingLink = "";
-  const { server, target } = shareDetails(fragment);
-  connect(target + " · " + server, (options, sdk) => {
+  const details = shareDetails(fragment);
+  connect("临时共享", (options, sdk) => {
     const result = sdk.connectLink(fragment, options);
     fragment = "";
     return result;
-  });
+  }, false, details);
+}
+document.addEventListener("visibilitychange", () => {
+  if (route === "link") openShare();
+});
+el("link-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  if (incomingLink) {
+    openShare();
+    return;
+  }
+  const value = el("link-value").value.trim();
+  el("link-value").value = "";
+  try {
+    const raw = value.startsWith("#") ? value : new URL(value).hash;
+    confirmLink(raw);
+    openShare();
+  } catch (error) {
+    notice(readable(error));
+  }
 });
 window.addEventListener("pagehide", () => {
   incomingLink = "";
@@ -912,7 +946,9 @@ window.addEventListener("pagehide", () => {
 if (!supported) {
   closeAccount();
   status("error", "无法连接");
-  notice("需要支持 WebRTC 的浏览器与可信 HTTPS 网站。");
+  notice(incomingLink
+    ? "此浏览器无法播放分享。请在微信消息中将原链接用系统浏览器打开。"
+    : "需要支持 WebRTC 的浏览器与可信 HTTPS 网站。");
   for (const button of document.querySelectorAll("form button"))
     button.disabled = true;
 }

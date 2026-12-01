@@ -117,13 +117,14 @@ async fn browser_origin_account_proof_and_single_use_link_share_real_wss_leases(
     assert_ne!(a.is_ok(), b.is_ok());
     let (mut ws, session, turn) = a.or(b)?;
     let mut offered = timeout(Duration::from_secs(5), host.accept()).await??;
-    let (bound, key) = offered
+    let grant = offered
         .transport
         .browser_grant()
         .context("missing host grant")?;
-    assert_eq!(bound, user.card("Test").id());
+    assert_eq!(grant.viewer, user.card("Test").id());
+    assert!(grant.profile.is_none());
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-    assert!(URL_SAFE_NO_PAD.encode(key) == fields["key"]);
+    assert!(URL_SAFE_NO_PAD.encode(grant.key) == fields["key"]);
     assert_eq!(session, offered.session);
     self_hosted::send_request(
         &mut ws,

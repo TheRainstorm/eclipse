@@ -1,4 +1,4 @@
-//! Internal authorization for temporary, view-only browser invitations.
+//! Authorization for temporary browser invitations.
 //!
 //! The registered native host owns an Owner for the life of its online registration.
 //! Its local UI signs a fresh IssueChallenge only after explicit user approval.
@@ -14,9 +14,10 @@
 #![allow(dead_code, reason = "internal model awaiting the browser transport")]
 
 use super::accounts::{AccessSnapshot, BrowserIdentity, Store};
-use crate::device_trust::PublicDevice;
+use crate::device_trust::{PermissionDetails, Permissions, PublicDevice};
 use anyhow::{ensure, Context, Result};
 use rand::{rngs::OsRng, RngCore};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -29,9 +30,78 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const MAX_LIFETIME: Duration = Duration::from_secs(15 * 60);
+pub const MAX_BROWSER_SHARE_SECONDS: u32 = 60 * 60;
 const CLAIM_WINDOW: Duration = Duration::from_secs(2 * 60);
 const CHALLENGE_TTL: Duration = Duration::from_secs(30);
 const MAX_INVITATIONS: usize = 128;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BrowserShareProfile {
+    pub monitor: Option<String>,
+    pub bounds: Option<[u32; 2]>,
+    pub fps: Option<u32>,
+    pub bitrate: Option<BrowserShareBitrate>,
+    pub control: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserShareBitrate {
+    pub target_kbps: u32,
+    pub peak_kbps: Option<u32>,
+}
+
+impl BrowserShareProfile {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(self.monitor.as_ref().is_none_or(|name| !name.is_empty()
+            && name.len() <= 384 && !name.chars().any(char::is_control)), "分享显示器名称无效");
+        crate::native_quality::Request {
+            fps: self.fps.unwrap_or(30),
+            bounds: self.bounds,
+            bitrate_kbps: self.bitrate.map(|bitrate| bitrate.target_kbps),
+            codec: None,
+        }.validate()?;
+        if let Some(bitrate) = self.bitrate {
+            ensure!(bitrate.peak_kbps.is_none_or(|peak| {
+                (bitrate.target_kbps..=crate::native_quality::MAX_BITRATE_KBPS).contains(&peak)
+            }), "分享峰值码率无效");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn permissions(&self) -> Permissions {
+        if self.control {
+            Permissions::CONTROL.with_details(PermissionDetails {
+                keyboard: true, mouse: true, ..Default::default()
+            })
+        } else {
+            Permissions::VIEW
+        }
+    }
+
+    pub(crate) fn apply(&self, sharing: &mut crate::native::SharingConfig) -> Result<()> {
+        use crate::native::CaptureSource;
+        sharing.source = match (&sharing.source, &self.monitor) {
+            (CaptureSource::Desktop { initial_monitor }, requested) => requested.as_ref()
+                .or(initial_monitor.as_ref()).map_or(CaptureSource::Primary, |name| CaptureSource::Monitor(name.clone())),
+            (CaptureSource::Monitor(current), Some(requested)) if current == requested => sharing.source.clone(),
+            (_, Some(_)) => anyhow::bail!("已选显示器超出主机当前的共享范围"),
+            (_, None) => sharing.source.clone(),
+        };
+        if let Some(fps) = self.fps {
+            sharing.fps = fps;
+        }
+        if let Some(bitrate) = self.bitrate {
+            sharing.bitrate_kbps = bitrate.target_kbps;
+            sharing.rate_control = bitrate.peak_kbps.map_or(uu_media::encoder::RateControl::Cbr,
+                |peak_kbps| uu_media::encoder::RateControl::Vbr { peak_kbps });
+        }
+        sharing.allow_input &= self.control;
+        sharing.clipboard = None;
+        Ok(())
+    }
+}
 
 #[derive(Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -61,6 +131,8 @@ pub(crate) struct IssueChallenge {
     owner_instance: Uuid,
     audience: Audience,
     lifetime: Duration,
+    scoped: bool,
+    permissions: Permissions,
     challenge_by: Instant,
     message: Vec<u8>,
 }
@@ -118,6 +190,8 @@ struct Grant {
     owner_instance: Uuid,
     owner_digest: [u8; 32],
     audience: Audience,
+    scoped: bool,
+    permissions: Permissions,
     phase: Phase,
     deadline: Instant,
     view_until: Instant,
@@ -226,6 +300,7 @@ pub(crate) struct ViewLease {
     id: Uuid,
     target: String,
     viewer: String,
+    permissions: Permissions,
     expires: Instant,
     book: Weak<Book>,
     cancelled: watch::Receiver<bool>,
@@ -239,7 +314,7 @@ impl ViewLease {
         &self.viewer
     }
     pub fn permissions(&self) -> crate::device_trust::Permissions {
-        crate::device_trust::Permissions::VIEW
+        self.permissions
     }
     pub fn active(&self) -> bool {
         !*self.cancelled.borrow() && Instant::now() < self.expires
@@ -343,13 +418,17 @@ impl BrowserGrants {
         owner: &Owner,
         audience: Audience,
         lifetime: Duration,
+        scope: Option<(&BrowserShareProfile, &str)>,
     ) -> Result<IssueChallenge> {
         let policy = self.book.store.access_snapshot()?;
         self.check_owner(owner, &policy)?;
-        ensure!(
-            !lifetime.is_zero() && lifetime <= MAX_LIFETIME,
-            "invalid invitation lifetime"
-        );
+        let maximum = if let Some((profile, _)) = scope {
+            profile.validate()?;
+            Duration::from_secs(u64::from(MAX_BROWSER_SHARE_SECONDS))
+        } else {
+            MAX_LIFETIME
+        };
+        ensure!(!lifetime.is_zero() && lifetime <= maximum, "invalid invitation lifetime");
         if let Audience::Device(id) = &audience {
             ensure!(
                 id.len() == 64
@@ -361,22 +440,23 @@ impl BrowserGrants {
             );
         }
         let id=Uuid::new_v4();
-        let message = serde_json::to_vec(&(
-            "eclipse-browser-issue-v1",
-            &self.book.service,
-            self.book.id,
-            owner.instance,
-            &owner.target,
-            &audience,
-            "view",
-            lifetime.as_nanos() as u64,
-            random_secret().as_str(),id,
-        ))?;
+        let nonce = random_secret();
+        let message = if let Some((profile, origin)) = scope {
+            serde_json::to_vec(&("eclipse-browser-issue-v2", &self.book.service, self.book.id,
+                owner.instance, &owner.target, &audience, "screen", lifetime.as_nanos() as u64,
+                nonce.as_str(), id, profile, origin))?
+        } else {
+            serde_json::to_vec(&("eclipse-browser-issue-v1", &self.book.service, self.book.id,
+                owner.instance, &owner.target, &audience, "view", lifetime.as_nanos() as u64,
+                nonce.as_str(), id))?
+        };
         Ok(IssueChallenge {
             id,
             owner_instance: owner.instance,
             audience,
             lifetime,
+            scoped: scope.is_some(),
+            permissions: scope.map_or(Permissions::VIEW, |(profile, _)| profile.permissions()),
             challenge_by: Instant::now() + CHALLENGE_TTL,
             message,
         })
@@ -410,7 +490,8 @@ impl BrowserGrants {
         );
         let id = challenge.id;
         let secret = random_secret();
-        let claim_by = now + challenge.lifetime.min(CLAIM_WINDOW);
+        let claim_by = if challenge.scoped { now + challenge.lifetime }
+            else { now + challenge.lifetime.min(CLAIM_WINDOW) };
         let view_until = now + challenge.lifetime;
         grants.insert(
             owner.target.clone(),
@@ -419,6 +500,8 @@ impl BrowserGrants {
                 owner_instance: owner.instance,
                 owner_digest: owner.digest,
                 audience: challenge.audience,
+                scoped: challenge.scoped,
+                permissions: challenge.permissions,
                 phase: Phase::Offered {
                     secret_digest: Sha256::digest(secret.as_bytes()).into(),
                 },
@@ -465,13 +548,13 @@ impl BrowserGrants {
             "invalid invitation"
         );
         let message = serde_json::to_vec(&(
-            "eclipse-browser-redeem-v1",
+            if g.scoped { "eclipse-browser-redeem-v2" } else { "eclipse-browser-redeem-v1" },
             &self.book.service,
             self.book.id,
             id,
             target,
             &browser,
-            "view",
+            if g.scoped { "screen" } else { "view" },
             random_secret().as_str(),
         ))?;
         Ok(ClaimChallenge {
@@ -519,6 +602,7 @@ impl BrowserGrants {
             id: g.id,
             target: challenge.target,
             viewer: browser,
+            permissions: g.permissions,
             expires: g.deadline,
             book: Arc::downgrade(&self.book),
             cancelled,

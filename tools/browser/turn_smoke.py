@@ -22,7 +22,7 @@ import urllib.parse
 import urllib.request
 
 import websockets
-from unified_smoke import DevTools, PageHandler, certificate, stop
+from unified_smoke import DevTools, FixtureDisplay, PageHandler, certificate, stop
 
 
 def cert_pin(path):
@@ -51,6 +51,8 @@ async def run(args):
         origin=f"https://127.0.0.1:{server.server_port}"
         fixture=tmp/"account";fixture.mkdir(mode=0o700)
         env=os.environ.copy();env.update(ECLIPSE_BROWSER_ACCOUNT_FIXTURE=str(fixture),ECLIPSE_BROWSER_WEB_URL=origin+"/")
+        desktop=FixtureDisplay(tmp) if args.controlled_link else None
+        if desktop:env.update(desktop.env,ECLIPSE_BROWSER_FIXTURE_CONTROL="1")
         if args.fixture_exe:
             command=[str(args.fixture_exe)]
         elif args.test_exe:
@@ -64,7 +66,7 @@ async def run(args):
         # print secrets, but do not assume that when reporting a failure.
         lines=[]
         threading.Thread(target=lambda:lines.extend(host.stdout),daemon=True).start()
-        browser=None
+        browser=pointer_observer=None
         try:
             await wait_file(fixture/"ready.json",host)
             ready=json.loads((fixture/"ready.json").read_text())
@@ -104,6 +106,7 @@ async def run(args):
                   }})()
                 """)
                 await c.call("Emulation.setDeviceMetricsOverride",width=390,height=844,deviceScaleFactor=1,mobile=True)
+                await c.call("Emulation.setTouchEmulationEnabled",enabled=True,maxTouchPoints=2)
                 await c.call("Page.navigate",url=origin+"/")
                 await c.wait("document.readyState==='complete'&&!!document.querySelector('#turn-form')")
                 await c.evaluate("document.querySelector('[data-route=turn]').click();true")
@@ -128,7 +131,12 @@ async def run(args):
                       return {frames:v.getVideoPlaybackQuality().totalVideoFrames,width:v.videoWidth,height:v.videoHeight,time:v.currentTime,
                         audioTracks:v.srcObject?.getAudioTracks().length||0,
                         hash:Array.from(ctx.getImageData(0,0,32,18).data).reduce((a,b)=>Math.imul(a^b,16777619)>>>0,2166136261)};})()"""
-                    first=await c.evaluate(result);await asyncio.sleep(1.4);second=await c.evaluate(result)
+                    first=await c.evaluate(result)
+                    if desktop:
+                        desktop.blue=not getattr(desktop,"blue",False)
+                        desktop.color("#2266cc" if desktop.blue else "#cc2222")
+                    await asyncio.sleep(1.4)
+                    second=await c.evaluate(result)
                     assert second["frames"]>first["frames"]+5 and second["hash"]!=first["hash"],(first,second)
                     # The Rust fixture transmits only a generated tone, not
                     # desktop audio. Verify real decoded audio, not just a
@@ -173,11 +181,26 @@ async def run(args):
                 if link.startswith("#"):link=origin+"/"+link
                 assert urllib.parse.urlsplit(link).netloc==urllib.parse.urlsplit(origin).netloc
                 await c.call("Page.navigate",url=link)
-                await c.wait("document.readyState==='complete'&&!document.querySelector('#link-form').hidden")
-                assert await c.evaluate("location.hash===''")
-                await c.evaluate("document.querySelector('#link-form').requestSubmit();true")
                 guest=await video()
-                assert await c.evaluate("document.querySelector('#enable-input').disabled")
+                assert await c.evaluate("location.hash==='' && document.querySelector('#display-select').hidden")
+                if desktop:
+                    assert (guest["second"]["width"],guest["second"]["height"])==(640,360),guest
+                    await c.wait("document.querySelector('#enable-input').getAttribute('aria-pressed')==='true'",12)
+                    assert await c.evaluate("!document.querySelector('#share-expiry').hidden && document.querySelector('#privacy').hidden")
+                    pointer_observer=subprocess.Popen(["stdbuf","-oL","xev","-root","-event","button"],
+                        env={**os.environ,**desktop.env},stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True)
+                    await asyncio.sleep(.2)
+                    point=await c.evaluate("""(()=>{const r=document.querySelector('#remote-video').getBoundingClientRect();
+                        return {x:r.x+r.width/2,y:r.y+r.height/2,id:1};})()""")
+                    await c.call("Input.dispatchTouchEvent",type="touchStart",touchPoints=[point])
+                    await asyncio.sleep(.08)
+                    await c.call("Input.dispatchTouchEvent",type="touchEnd",touchPoints=[])
+                    await asyncio.sleep(.3)
+                    stop(pointer_observer)
+                    events=pointer_observer.stdout.read()
+                    assert "ButtonPress event" in events and "ButtonRelease event" in events,"touch did not click the isolated desktop"
+                else:
+                    assert await c.evaluate("document.querySelector('#enable-input').disabled")
                 await c.screenshot(args.output/"link-mobile.png")
                 # Revocation must end a live media path, not only prevent
                 # subsequent use of the invitation.
@@ -185,11 +208,20 @@ async def run(args):
                 await wait_file(fixture/"revoked",host,20)
                 await c.wait("!document.querySelector('#remote-video').srcObject",15)
                 await c.call("Page.navigate",url=link)
-                await c.wait("document.readyState==='complete'&&!document.querySelector('#link-form').hidden")
-                await c.evaluate("document.querySelector('#link-form').requestSubmit();true")
                 await c.wait("document.querySelector('#connection-status').dataset.state==='error'",15)
                 assert await c.evaluate("!document.querySelector('#remote-video').srcObject")
-                receipt={"account":"passed","link":"passed","guest_view_only":True,"live_revoke":True,
+                if desktop:
+                    (fixture/"expire-link").touch()
+                    await wait_file(fixture/"expiring-link",host,15)
+                    fresh=(fixture/"expiring-link").read_text()
+                    await c.call("Page.navigate",url=fresh)
+                    await c.wait("document.querySelector('#connection-status').dataset.state==='streaming'",12)
+                    await c.wait("!document.querySelector('#remote-video').srcObject",18)
+                    await c.call("Page.navigate",url=fresh)
+                    await c.wait("document.querySelector('#connection-status').dataset.state==='error'",15)
+                receipt={"account":"passed","link":"passed","guest_view_only":not args.controlled_link,"live_revoke":True,
+                         "automatic_link_playback":True,"touch_to_isolated_desktop":args.controlled_link,
+                         "active_link_expiry":args.controlled_link,
                          "replay_rejected":True,"foreign_origin_rejected":True,"normal":normal,"guest":guest}
                 (args.output/"receipt.json").write_text(json.dumps(receipt,indent=2)+"\n")
                 print(json.dumps(receipt))
@@ -197,12 +229,14 @@ async def run(args):
             host.wait(timeout=12)
             assert host.returncode==0,"Rust account fixture did not stop cleanly"
         finally:
+            stop(pointer_observer)
             stop(browser)
             if host.poll() is None:
                 (fixture/"stop").touch()
                 try: host.wait(timeout=8)
                 except subprocess.TimeoutExpired:stop(host)
             server.shutdown();server.server_close()
+            if desktop:desktop.close()
 
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
@@ -213,4 +247,5 @@ if __name__=="__main__":
     p.add_argument("--chrome",default=shutil.which("google-chrome") or shutil.which("chromium"))
     p.add_argument("--output",type=Path,required=True)
     p.add_argument("--force-relay",action="store_true",help="test actual TURN relay without direct ICE fallback")
+    p.add_argument("--controlled-link",action="store_true",help="verify scoped touch input and expiry in a private Xvfb desktop")
     asyncio.run(run(p.parse_args()))

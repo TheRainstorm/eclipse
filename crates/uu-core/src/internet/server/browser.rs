@@ -3,7 +3,7 @@
 use super::{account, Event, Membership, Request, State, ViewerAccess};
 use crate::{
     device_trust::PublicDevice,
-    internet::browser_grants::{Audience, BrowserGrants, Owner},
+    internet::browser_grants::{Audience, BrowserGrants, BrowserShareProfile, Owner},
 };
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -51,6 +51,8 @@ pub(crate) struct HostPermit {
     pub expires: u64,
     pub signature: String,
     pub media_host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<BrowserShareProfile>,
 }
 pub(crate) fn permit_message(
     service: &str,
@@ -59,7 +61,14 @@ pub(crate) fn permit_message(
     instance: Uuid,
     grant: Uuid,
     expires: u64,
+    profile: Option<&BrowserShareProfile>,
 ) -> Result<Vec<u8>> {
+    if let Some(profile) = profile {
+        profile.validate()?;
+        return Ok(serde_json::to_vec(&(
+            "eclipse-browser-host-permit-v2", service, target, media, instance, grant, expires, profile,
+        ))?);
+    }
     Ok(serde_json::to_vec(&(
         "eclipse-browser-host-permit-v1",
         service,
@@ -196,12 +205,12 @@ pub(super) async fn signal<S: AsyncRead + AsyncWrite + Unpin>(
             .await
         }
         Request::RedeemLink {
-            version: 1,
+            version,
             target,
             id,
             secret,
             card,
-        } => {
+        } if matches!(version, 1 | 2) => {
             let app = web.context("trusted web origin required")?;
             let prepared = (|| -> Result<_> {
                 let rooms = state.rooms.lock().unwrap();
@@ -212,7 +221,8 @@ pub(super) async fn signal<S: AsyncRead + AsyncWrite + Unpin>(
                         && link
                             .invite
                             .as_ref()
-                            .is_some_and(|(site, permit)| permit.grant == id && site == &app),
+                            .is_some_and(|(site, permit)| permit.grant == id && site == &app
+                                && (version == 2) == permit.profile.is_some()),
                     "invalid link"
                 );
                 link.grants.challenge(&target, id, &secret, card)
@@ -279,10 +289,11 @@ pub(super) async fn share_control<S: AsyncRead + AsyncWrite + Unpin>(
     let id = &account.device;
     match request {
         Request::CreateLink {
-            version: 1,
+            version,
             lifetime_seconds,
             web_origin,
-        } => {
+            profile,
+        } if matches!((version, profile.is_some()), (1, false) | (2, true)) => {
             let web = https_origin(&web_origin)?;
             ensure!(
                 account.allows_origin(&web),
@@ -300,6 +311,7 @@ pub(super) async fn share_control<S: AsyncRead + AsyncWrite + Unpin>(
                         &link.owner,
                         Audience::FirstBrowser,
                         Duration::from_secs(u64::from(lifetime_seconds)),
+                        profile.as_ref().map(|profile| (profile, web.as_str())),
                     )?,
                     link.media_host.clone(),
                 )
@@ -320,7 +332,7 @@ pub(super) async fn share_control<S: AsyncRead + AsyncWrite + Unpin>(
                 anyhow::bail!("expected local host approval")
             };
             ensure!(
-                permit.grant == c.id && permit.media_host == media_host,
+                permit.grant == c.id && permit.media_host == media_host && permit.profile == profile,
                 "invalid host approval"
             );
             let event = {

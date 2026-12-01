@@ -15,9 +15,10 @@ import os
 from pathlib import Path
 import queue
 import secrets
-import select
 import shutil
+import socket
 import ssl
+import struct
 import subprocess
 import tempfile
 import threading
@@ -153,23 +154,30 @@ class Host:
 
 
 class FixtureDisplay:
-    def __init__(self):
+    def __init__(self, tmp):
         self.p=None
-        reader,writer=os.pipe()
+        number=next((n for n in range(200,300) if not Path(f"/tmp/.X{n}-lock").exists()
+                     and not Path(f"/tmp/.X11-unix/X{n}").exists()),None)
+        if number is None:raise RuntimeError("no free Xvfb display")
+        authority=tmp/"Xauthority"
+        authority.touch(mode=0o600,exist_ok=False)
+        def field(value):return struct.pack(">H",len(value))+value
+        authority.write_bytes(struct.pack(">H",256)+field(socket.gethostname().encode())
+            +field(str(number).encode())+field(b"MIT-MAGIC-COOKIE-1")+field(secrets.token_bytes(16)))
+        self.env={"DISPLAY":f":{number}","XAUTHORITY":str(authority),"XDG_SESSION_TYPE":"x11","WAYLAND_DISPLAY":""}
         try:
-            self.p=subprocess.Popen(["Xvfb","-displayfd",str(writer),"-screen","0","1280x720x24","-nolisten","tcp","-noreset","-ac"],
-                                   pass_fds=(writer,),stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-            os.close(writer);writer=None
-            if not select.select([reader],[],[],10)[0]:raise RuntimeError("Xvfb startup timeout")
-            n=os.read(reader,32).decode().strip()
-            assert n.isdigit()
-            self.env={"DISPLAY":":"+n,"XDG_SESSION_TYPE":"x11","WAYLAND_DISPLAY":""}
+            self.p=subprocess.Popen(["Xvfb",self.env["DISPLAY"],"-screen","0","1280x720x24",
+                "-nolisten","tcp","-noreset","-auth",str(authority)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            lock=Path(f"/tmp/.X{number}-lock")
+            for _ in range(100):
+                if lock.exists() and lock.read_text().strip()==str(self.p.pid) and Path(f"/tmp/.X11-unix/X{number}").exists():break
+                if self.p.poll() is not None:raise RuntimeError("fixture Xvfb exited")
+                time.sleep(.05)
+            else:raise TimeoutError("fixture Xvfb startup timeout")
+            self.env["UU_INPUT_TEST_SERVER_PID"]=str(self.p.pid)
             self.color("#cc2222")
         except BaseException:
             self.close();raise
-        finally:
-            os.close(reader)
-            if writer is not None:os.close(writer)
     def color(self,value):
         subprocess.run(["xsetroot","-solid",value],env={**os.environ,**self.env},check=True,
                        stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
@@ -217,7 +225,7 @@ async def run(args):
         desktop=host=browser=None
         try:
             if args.switch_display:desktop=FixtureOutputs(tmp)
-            elif args.desktop:desktop=FixtureDisplay()
+            elif args.desktop:desktop=FixtureDisplay(tmp)
             host=Host(args.exe,tmp,cert,key,origin,desktop,args.lan_ws,args.switch_display)
             # Reject a different site before any device/auth/desktop action.
             sslctx=ssl.create_default_context(cafile=str(cert))

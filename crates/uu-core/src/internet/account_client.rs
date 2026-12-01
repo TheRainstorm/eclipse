@@ -413,6 +413,7 @@ pub struct BrowserLink {
     pub url: Zeroizing<String>,
     pub id: uuid::Uuid,
 }
+pub use super::browser_grants::{BrowserShareBitrate, BrowserShareProfile, MAX_BROWSER_SHARE_SECONDS};
 fn service_endpoint(service: &Service) -> Endpoint {
     Endpoint {
         url: service.address.clone(),
@@ -425,6 +426,25 @@ pub async fn create_browser_link(
     service: &Service,
     web_url: &str,
     lifetime_seconds: u32,
+) -> Result<BrowserLink> {
+    create_link(service, web_url, lifetime_seconds, None).await
+}
+
+pub async fn create_browser_share(
+    service: &Service,
+    web_url: &str,
+    lifetime_seconds: u32,
+    profile: BrowserShareProfile,
+) -> Result<BrowserLink> {
+    profile.validate()?;
+    create_link(service, web_url, lifetime_seconds, Some(profile)).await
+}
+
+async fn create_link(
+    service: &Service,
+    web_url: &str,
+    lifetime_seconds: u32,
+    profile: Option<BrowserShareProfile>,
 ) -> Result<BrowserLink> {
     use super::server::{Event, Request};
     let endpoint = service_endpoint(service);
@@ -440,10 +460,10 @@ pub async fn create_browser_link(
             && page.query().is_none(),
         "expected an HTTPS viewer page URL"
     );
-    ensure!(
-        (1..=900).contains(&lifetime_seconds),
-        "invalid invitation lifetime"
-    );
+    let scoped = profile.is_some();
+    let limit = if scoped { MAX_BROWSER_SHARE_SECONDS } else { 900 };
+    ensure!((1..=limit).contains(&lifetime_seconds), "invalid invitation lifetime");
+    let web_origin = page.origin().ascii_serialization();
     let root = local_root(&endpoint)?;
     let mut ws = self_hosted::authenticated(&endpoint).await?;
     let origin = url::Url::parse(&endpoint.url)?
@@ -452,9 +472,10 @@ pub async fn create_browser_link(
     self_hosted::send_request(
         &mut ws,
         &Request::CreateLink {
-            version: 1,
+            version: if scoped { 2 } else { 1 },
             lifetime_seconds,
-            web_origin: page.origin().ascii_serialization(),
+            web_origin: web_origin.clone(),
+            profile: profile.clone(),
         },
     )
     .await?;
@@ -468,13 +489,17 @@ pub async fn create_browser_link(
     let bytes = URL_SAFE_NO_PAD.decode(message)?;
     let fields: serde_json::Value = serde_json::from_slice(&bytes)?;
     let f = fields.as_array().context("invalid host approval")?;
+    let (domain, scope, length) = if scoped {
+        ("eclipse-browser-issue-v2", "screen", 12)
+    } else {
+        ("eclipse-browser-issue-v1", "view", 10)
+    };
     ensure!(
-        f.len() == 10
-            && f[0] == "eclipse-browser-issue-v1"
+        f.len() == length && f[0] == domain
             && f[1] == origin
             && f[4] == id
             && f[5] == "first_browser"
-            && f[6] == "view"
+            && f[6] == scope
             && f[7].as_u64() == Some(u64::from(lifetime_seconds) * 1_000_000_000)
             && f[8].as_str().is_some_and(valid_device)
             && [2, 3].iter().all(|&i: &usize| f[i]
@@ -482,6 +507,10 @@ pub async fn create_browser_link(
                 .is_some_and(|s| uuid::Uuid::parse_str(s).is_ok())),
         "invalid host approval scope"
     );
+    if let Some(profile) = &profile {
+        ensure!(f[10] == serde_json::to_value(profile)? && f[11] == web_origin,
+            "server changed the requested browser share");
+    }
     let uuid = |i: usize| {
         uuid::Uuid::parse_str(f[i].as_str().context("invalid host approval")?)
             .map_err(anyhow::Error::from)
@@ -500,12 +529,14 @@ pub async fn create_browser_link(
         instance,
         issued,
         expires,
+        profile.as_ref(),
     )?);
     let permit = super::server::browser::HostPermit {
         grant: issued,
         expires,
         signature: sig,
         media_host: media_host.clone(),
+        profile,
     };
     self_hosted::send_request(
         &mut ws,
@@ -528,15 +559,18 @@ pub async fn create_browser_link(
         "invalid issued browser link"
     );
     let key = browser_link_key(&root, grant)?;
-    let fragment = url::form_urlencoded::Serializer::new(String::new())
+    let mut fragment = url::form_urlencoded::Serializer::new(String::new());
+    fragment
         .append_pair("server", &origin)
         .append_pair("target", &id)
         .append_pair("host", &media_host)
         .append_pair("id", &grant.to_string())
         .append_pair("secret", &secret)
-        .append_pair("key", &URL_SAFE_NO_PAD.encode(key.as_slice()))
-        .finish();
-    page.set_fragment(Some(&fragment));
+        .append_pair("key", &URL_SAFE_NO_PAD.encode(key.as_slice()));
+    if scoped {
+        fragment.append_pair("v", "2").append_pair("expires", &expires.to_string());
+    }
+    page.set_fragment(Some(&fragment.finish()));
     Ok(BrowserLink {
         url: Zeroizing::new(page.into()),
         id: grant,

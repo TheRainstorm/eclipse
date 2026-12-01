@@ -4,7 +4,7 @@
 
 0.13 开发版的客户端默认、每设备多个配置、预览和服务运行规则见[客户端与服务端设置](client-and-server-settings.md)。
 
-浏览器可通过统一 WSS 的 IP 地址、账号 TURN 目录或临时只读链接连接。原生端仍可选用社区 DHT 和独立协议插件。见[浏览器连接指南](browser-controller.md)。
+浏览器可用局域网 IP、可信 WSS 地址、账号 TURN 目录或一次性分享链接连接。原生端还可选用社区 DHT 和独立协议插件。见[浏览器连接指南](browser-controller.md)。
 
 ## 连接提醒与历史
 

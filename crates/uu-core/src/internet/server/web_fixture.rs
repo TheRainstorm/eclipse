@@ -1,5 +1,8 @@
 //! Isolated browser account fixture, shared by the WSS regression and the CLI example.
 use super::*;
+#[cfg(target_os = "linux")]
+#[path = "../../../../../tools/native/owned_display.rs"]
+mod owned_display;
 fn private_write(path: &Path, data: &[u8]) -> Result<()> {
     use std::io::Write;
     let mut temp =
@@ -170,22 +173,31 @@ pub(super) async fn run() -> Result<()> {
     let (stop, rx) = watch::channel(false);
     let (status, mut ready) = watch::channel(EndpointStatus::Starting);
     let (progress, _) = watch::channel(native::HostStatus::Starting);
+    let controlled = std::env::var_os("ECLIPSE_BROWSER_FIXTURE_CONTROL").is_some();
+    let source = if controlled {
+        #[cfg(target_os = "linux")]
+        {
+            owned_display::check(&std::env::var("DISPLAY")?)?;
+            ensure!(!uu_capture::uses_wayland(), "control fixture requires its Xvfb desktop");
+            native::CaptureSource::Desktop { initial_monitor: None }
+        }
+        #[cfg(not(target_os = "linux"))]
+        anyhow::bail!("control fixture requires an owned Linux Xvfb desktop");
+    } else {
+        native::CaptureSource::Synthetic { width: 320, height: 180, fps: 30 }
+    };
     let sharing = native::SharingConfig {
         codec: native::VideoCodec::H264,
         video_policy: None,
         encoder_tuning: Default::default(),
         session: None,
         rate_control: Default::default(),
-        source: native::CaptureSource::Synthetic {
-            width: 320,
-            height: 180,
-            fps: 30,
-        },
+        source,
         fps: 30,
         bitrate_kbps: 600,
         encoder: native::EncoderPreference::Software,
         session_limit: None,
-        allow_input: false,
+        allow_input: controlled,
         audio: Some(native::AudioSource::Synthetic),
         clipboard: None,
     };
@@ -204,7 +216,19 @@ pub(super) async fn run() -> Result<()> {
         ready.wait_for(|s| matches!(s, EndpointStatus::Ready)),
     )
     .await??;
-    let link = account_client::create_browser_link(&owner, &page, 600).await?;
+    let profile = if controlled {
+        Some(account_client::BrowserShareProfile {
+            monitor: Some(native::monitors()?.into_iter().next().context("fixture monitor not found")?.name),
+            bounds: Some([640, 360]),
+            fps: Some(30),
+            bitrate: Some(account_client::BrowserShareBitrate { target_kbps: 1600, peak_kbps: None }),
+            control: true,
+        })
+    } else { None };
+    let link = match &profile {
+        Some(profile) => account_client::create_browser_share(&owner, &page, 180, profile.clone()).await?,
+        None => account_client::create_browser_link(&owner, &page, 600).await?,
+    };
     let ready_doc = serde_json::json!({"server":lab.server,"email":lab.email,"password":lab.password.as_str(),"target":owner.published_name,"host":media,"link":link.url.as_str(),"web_origin":app});
     private_write(&root.join("ready.json"), &serde_json::to_vec(&ready_doc)?)?;
     let until = tokio::time::Instant::now() + Duration::from_secs(600);
@@ -213,6 +237,12 @@ pub(super) async fn run() -> Result<()> {
         if root.join("revoke").exists() && !root.join("revoked").exists() {
             account_client::revoke_browser_link(&owner, Some(link.id)).await?;
             private_write(&root.join("revoked"), b"ok")?;
+        }
+        if let Some(profile) = profile.as_ref().filter(|_| {
+            root.join("expire-link").exists() && !root.join("expiring-link").exists()
+        }) {
+            let link = account_client::create_browser_share(&owner, &page, 12, profile.clone()).await?;
+            private_write(&root.join("expiring-link"), link.url.as_bytes())?;
         }
         if waiting.is_none() {
             waiting = requests.try_recv().ok();

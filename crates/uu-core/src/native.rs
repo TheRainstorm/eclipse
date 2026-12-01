@@ -509,13 +509,16 @@ async fn send_video(
 ) -> Result<HostReport> {
     let refresh = Arc::new(AtomicBool::new(false));
     let preparation_started=Instant::now();
-    let dynamic=crate::native_quality::runtime_requested(&offer.sdp)?;
-    let rate_request:Option<crate::native_quality::RateRequest>=crate::native_quality::get(&offer.sdp,crate::native_quality::RATE_ATTRIBUTE)?;
+    let share = config.session.as_ref().and_then(|session| session.browser_share.as_ref());
+    let dynamic=share.is_none() && crate::native_quality::runtime_requested(&offer.sdp)?;
+    let rate_request:Option<crate::native_quality::RateRequest>=if share.is_none() {
+        crate::native_quality::get(&offer.sdp,crate::native_quality::RATE_ATTRIBUTE)?
+    } else { None };
     let default_rate=crate::native_quality::RateMode::from_encoder(config.rate_control);
     if let Some(mode)=rate_request.and_then(|r|r.selection).filter(|_|config.video_policy.is_some()) {
         config.rate_control=mode.encoder(config.bitrate_kbps);
     }
-    let request=crate::native_quality::Request::read(&offer.sdp)?;
+    let request=if share.is_none() { crate::native_quality::Request::read(&offer.sdp)? } else { None };
     let fallback=config.video_policy.is_some()&&crate::native_quality::get::<bool>(&offer.sdp,crate::native_quality::FALLBACK_REQUEST)?.unwrap_or(false);
     let policy=config.video_policy.clone();
     let request=if policy.is_some(){request}else{None};
@@ -602,7 +605,7 @@ async fn send_video(
     // lifetime cleans up its leases, even if the viewer closes during setup.
     if *stop.borrow() {return Ok(HostReport::default());}
     let (fps,kbps,preference,rate_control)=(config.fps,config.bitrate_kbps,config.encoder,config.rate_control);
-    let bounds=request.as_ref().and_then(|r|r.bounds);
+    let bounds=share.and_then(|profile| profile.bounds).or_else(|| request.as_ref().and_then(|r|r.bounds));
     let automatic=request.as_ref().is_some_and(|r|r.bitrate_kbps.is_none());
     let requested_codec=request.as_ref().and_then(|r|r.codec);
     struct CancelCaptureOpen(Arc<AtomicBool>);
@@ -1337,7 +1340,7 @@ mod tests {
         let local_access=access.clone();
         let _lease=access.claim(&client.id()).unwrap();
         let (mut config,file)=config();
-        config.session=Some(SessionContext{access,peer:client.id(),permissions,session_id:None});
+        config.session=Some(SessionContext{access,peer:client.id(),permissions,session_id:None,browser_share:None});
         let (host_stop,rx)=watch::channel(false);let host=tokio::spawn(serve(config,rx));
         let invite=invitation(&file).await;
         let stats=Arc::new(MediaStats::default());let observed=stats.clone();
@@ -1382,7 +1385,7 @@ mod tests {
         let access=Arc::new(Access{store:trust,name:"Generated host".into(),pairing:Arc::new(PairingControl::new(sender)),sessions:Arc::new(SessionGate::default())});
         access.sessions.desktop.enable(Arc::new(Desktop),crate::host_lock::Policy::Restore);
         let lease=access.sessions.claim("generated-client").unwrap();
-        let (mut config,file)=config();config.session=Some(SessionContext{access:access.clone(),peer:"generated-client".into(),permissions:Permissions::VIEW,session_id:Some(lease.id().into())});
+        let (mut config,file)=config();config.session=Some(SessionContext{access:access.clone(),peer:"generated-client".into(),permissions:Permissions::VIEW,session_id:Some(lease.id().into()),browser_share:None});
         let (host_stop,rx)=watch::channel(false);let host=tokio::spawn(serve(config,rx));
         let invite=invitation(&file).await;let stats=Arc::new(MediaStats::default());let observed=stats.clone();
         let (frames,_images)=frame_channel();let (stop,rx)=watch::channel(false);

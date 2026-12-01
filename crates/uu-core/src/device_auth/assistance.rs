@@ -20,14 +20,19 @@ pub(crate) async fn authenticate(
         mouse: true,
         ..Default::default()
     });
-    authenticate_scoped(io,store,name,binding,key,host_pairing,permissions,None).await
+    authenticate_scoped(io,store,name,binding,key,host_pairing,permissions,None,false).await
 }
-pub(crate) async fn view_link(io:&mut dyn AuthIo,store:&TrustStore,name:&str,binding:&[u8],
-    key:&[u8],expected_viewer:&str,pairing:&PairingControl)->Result<AuthenticatedPeer>{
-    authenticate_scoped(io,store,name,binding,key,Some(pairing),Permissions::VIEW,Some(expected_viewer)).await
+pub(crate) async fn browser_link(io:&mut dyn AuthIo,store:&TrustStore,name:&str,binding:&[u8],
+    key:&[u8],expected_viewer:&str,pairing:&PairingControl,
+    profile: Option<&crate::internet::account_client::BrowserShareProfile>,
+)->Result<AuthenticatedPeer>{
+    let permissions = profile.map_or(Permissions::VIEW, |profile| profile.permissions());
+    authenticate_scoped(io,store,name,binding,key,Some(pairing),permissions,Some(expected_viewer),profile.is_some()).await
 }
 async fn authenticate_scoped(io:&mut dyn AuthIo,store:&TrustStore,name:&str,binding:&[u8],
-    key:&[u8],host_pairing:Option<&PairingControl>,permissions:Permissions,expected_viewer:Option<&str>)->Result<AuthenticatedPeer>{
+    key:&[u8],host_pairing:Option<&PairingControl>,permissions:Permissions,expected_viewer:Option<&str>,
+    describe_permissions: bool,
+)->Result<AuthenticatedPeer>{
     let host = host_pairing.is_some();
     let card = store.card(name);
     let our_nonce = nonce();
@@ -58,8 +63,11 @@ async fn authenticate_scoped(io:&mut dyn AuthIo,store:&TrustStore,name:&str,bind
         context(binding, &card, &remote, &our_nonce, &remote_nonce)?
     };
     let payload = proof(&ctx, host, host.then_some(permissions))?;
-    let our_proof = Message::Proof {
-        signature: store.sign(&payload),
+    let signature = store.sign(&payload);
+    let our_proof = if describe_permissions {
+        Message::Granted { signature, permissions }
+    } else {
+        Message::Proof { signature }
     };
     let our_tag = Message::Confirm {
         tag: hex::encode(tag(key, &ctx, host)?.finalize().into_bytes()),
