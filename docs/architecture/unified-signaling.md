@@ -1,4 +1,4 @@
-# 统一 WSS 信令与 Web 控制端架构
+# 设备会合、媒体传输与 Web 控制端架构
 
 本开发分支的原生 IP 入口和账号 TURN 入口均使用标准 WSS。原生与 Web 控制端沿同一设备认证和媒体通路进入正常共享会话。网页由独立 HTTPS 静态站点提供，主机运行 Eclipse 的普通共享服务。[浏览器使用与部署](../guides/browser-controller.md)
 
@@ -12,6 +12,16 @@
 | 社区 DHT | 原生端通过 UDP、签名节点查找及短期 QUIC 会合找到对端。 | 仅尝试直连；当前网页不提供这个入口。 |
 
 IP 默认使用 TCP 48998 接受 WSS，UDP 48999 用于原生局域网发现。普通 IP 串流不再为每个会话创建额外的 TCP 媒体信令监听器。原生两端在本机 UDP 49000–49009 中分配引导和媒体所需的套接字，浏览器的本地 UDP 端口由其 ICE 实现选择。当前 IP 线路与 0.25.1 的旧 TCP 信令不能混用；账号主机、控制端和账号服务器也应一起更新。[IP 端口与部署](native-lan.md)
+
+## 连接入口的取舍
+
+账号会合适合作为网页的日常入口。被控端向账号服务发布在线状态，浏览器通过同一服务选中设备。两端用 ICE 检查可用路径。同一局域网也可以经账号服务交换信令后直接传媒体，无须手输被控端 IP。直连不可用时，只要双方可以访问配置好的 TURN/UDP 监听和分配端口，就可使用中继。网页和账号域名的证书保障 HTTPS 与 WSS；被控端的 ICE 地址不需要匹配账号服务器的证书。浏览器的地址隐私策略、局域网权限、NAT 和防火墙会影响可用候选。当前 TURN 转发路径使用 UDP，只有 TCP 可用的网络可能登录成功但无法串流。[部署与路由](../guides/turn-accounts.md) · [WebRTC 地址处理](https://www.rfc-editor.org/rfc/rfc8828.html)
+
+账号会合和 TURN 转发的职责不同。WSS 保护账号入网密码、设备目录、会话参数和临时 TURN 凭据。当前账号入网在 TLS 内提交密码，因此公网账号入口继续使用 WSS。中继只能看到地址、报文大小、时序和流量，WebRTC 在直连和中继上均使用 SRTP 保护音视频、DTLS 保护数据通道。公网 IP 固定可以省略 DNS 寻址，链路加密仍可防止通信路径上的窥读和篡改。受信任的证书也可以用 IP SAN 标识服务器。[WebRTC 安全](https://www.rfc-editor.org/rfc/rfc8827.html#section-6.5) · [TLS IP 校验](https://www.rfc-editor.org/rfc/rfc9525.html#section-6.4)
+
+独立局域网入口用于账号服务器不可达或本来就没有账号服务的场景。当前 IP WSS 连接先验证主机证书，再执行 Eclipse 配对。使用裸 IP 时，浏览器要求证书的 IP SAN 匹配。原生客户端可以自行观察和钉扎主机证书，网页的 WebSocket API 使用浏览器的证书信任策略。WebTransport 可以接收预先交付的证书指纹，但只凭 IP 和配对密码无法得到一个可信的指纹。[WebTransport 证书指纹](https://www.w3.org/TR/webtransport/#dom-webtransportoptions-servercertificatehashes)
+
+局域网 WS 的设计是保留可信的 HTTPS 网页，通过受限的 `ws://` 入口交换公开设备信息和第一条 WebRTC 连接参数。首连使用主机已配置的密码做 SPAKE2，密码在本机参与计算，网上传输一次性证明。设备证明绑定完整的引导协商以及双方的公钥。配对成功后，浏览器保存主机公钥，重连时验证该公钥；换身份须显式重新配对。WSS 路线仍可使用原有配对方式。WS 信令可被旁观，影音和控制继续使用加密的 WebRTC。局域网 WS 取决于浏览器的本地网络授权和混合内容策略，HTTPS 网页连接公网 `ws://` 不适用这个权限路径。[Chrome 本地网络访问](https://developer.chrome.com/docs/modern-web-guidance/guides/security/local-network-access)
 
 ## 从连接到出帧
 
