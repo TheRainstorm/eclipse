@@ -13,6 +13,7 @@ use std::{
 use zeroize::Zeroize;
 
 pub mod accounts;
+pub(crate) mod browser_grants;
 pub mod relay;
 #[cfg(test)]
 pub(crate) mod test_support;

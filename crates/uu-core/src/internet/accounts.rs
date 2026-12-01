@@ -315,7 +315,31 @@ impl Store {
 }
 
 pub struct AccessSnapshot(Database);
+
+/// Server-side identity binding. The digest is never a signaling credential.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BrowserIdentity {
+    Unknown,
+    Unavailable,
+    Enrolled { digest: [u8; 32], can_host: bool },
+}
+
 impl AccessSnapshot {
+    pub(super) fn browser_identity(&self, id: &str) -> BrowserIdentity {
+        if let Some(device) = self.0.devices.get(id) {
+            if let (Some(digest), Some(account)) = (device.token_digest, self.0.accounts.get(&device.email)) {
+                if account.enabled {
+                    return BrowserIdentity::Enrolled { digest, can_host: account.permissions.host };
+                }
+            }
+            return BrowserIdentity::Unavailable;
+        }
+        if self.0.accounts.values().any(|account| account.permits.contains_key(id)) {
+            BrowserIdentity::Unavailable
+        } else {
+            BrowserIdentity::Unknown
+        }
+    }
     pub fn authenticate(&self, token: &str) -> Result<Principal> {
         self.0.authenticate(token)
     }
