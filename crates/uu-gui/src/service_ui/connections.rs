@@ -129,6 +129,13 @@ impl State {
     ) -> Option<Result<String, String>> {
         match result {
             Ok(Response::Connections { snapshot }) => {
+                let changed_verification = self.snapshot.as_ref().is_some_and(|previous|
+                    snapshot.entries.iter().any(|entry|
+                        previous.entries.iter().any(|old| old.address == entry.address
+                            && old.insecure_skip_verify != entry.insecure_skip_verify)));
+                if changed_verification {
+                    self.servers.verification_changed();
+                }
                 if self.removing.is_none() {
                     if let Some(removal) = &mut self.removal {
                         if !snapshot.entries.iter().any(|entry| entry.id == removal.id) {
@@ -136,7 +143,9 @@ impl State {
                         }
                     }
                 }
-                let message = if snapshot.restart_required {
+                let message = if changed_verification {
+                    "本次运行的证书校验选择已更新。"
+                } else if snapshot.restart_required {
                     "服务器配置已保存；重启服务后使用新入口。"
                 } else {
                     "服务器配置已保存。"
@@ -238,6 +247,12 @@ impl State {
                     revision: snapshot.revision.clone(),
                     id,
                     enabled,
+                })
+            }
+            crate::connection_service_ui::ServerAction::SetVerification { id, insecure_skip_verify } => {
+                snapshot.entries.iter().find(|entry| entry.id == id)?;
+                Some(Command::SetVerification {
+                    revision: snapshot.revision.clone(), id, insecure_skip_verify,
                 })
             }
         }

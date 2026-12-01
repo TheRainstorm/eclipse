@@ -24,6 +24,7 @@ impl From<&uu_core::device_book::Service> for Server {
 }
 pub(crate) enum ServerAction {
     SetEnabled { id: String, enabled: bool },
+    SetVerification { id: String, insecure_skip_verify: bool },
     Remove { id: String },
 }
 struct AliasDraft {
@@ -140,6 +141,10 @@ impl Servers {
     }
     pub(crate) fn refresh_directory(&mut self) {
         self.directory.reset();
+    }
+    pub(crate) fn verification_changed(&mut self) {
+        self.directory.reset();
+        self.assistance = Default::default();
     }
     pub(crate) fn join_mut(&mut self) -> &mut Join {
         &mut self.join
@@ -298,8 +303,14 @@ impl Servers {
                                 ui.weak(uu_i18n::text("账号网络"));
                                 ui.label(&server.name);
                             });
-                            super::certificate_status(ui, server.insecure_skip_verify);
                         });
+                    let mut skip = server.insecure_skip_verify;
+                    if super::runtime_certificate_choice(ui, &mut skip, enabled) {
+                        action = Some(ServerAction::SetVerification {
+                            id: server.id.clone(),
+                            insecure_skip_verify: skip,
+                        });
+                    }
                     if ui.button(uu_i18n::text("管理账号网络")).clicked() {
                         self.join.open_account(config, &server.address);
                     }

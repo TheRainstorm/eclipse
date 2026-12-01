@@ -2422,7 +2422,8 @@ impl Workspace {
             } else if assist {
                 let prepare=|| -> anyhow::Result<crate::sessions::StreamTarget> {
                     let config=self.service_config.as_ref().ok_or_else(||anyhow::anyhow!("{}",uu_i18n::text("无法读取连接配置目录")))?;
-                    let service=self.book.services.iter().find(|s|s.id==editor.service)
+                    let current=self.store.as_ref().ok_or_else(||anyhow::anyhow!("{}",uu_i18n::text("设备配置不可用")))?.read()?;
+                    let service=current.services.iter().find(|s|s.id==editor.service)
                         .ok_or_else(||anyhow::anyhow!("{}",uu_i18n::text("请选择服务器")))?;
                     let path=uu_core::internet::account_client::prepare_assist(config,service,editor.assist_id.trim(),editor.assist_password.trim())?;
                     Ok(crate::sessions::StreamTarget {connection:crate::sessions::ConnectionTarget::NativeInternet(path),

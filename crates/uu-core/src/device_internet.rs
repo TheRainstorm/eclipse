@@ -216,7 +216,16 @@ pub async fn listen(
     stream_status: watch::Sender<HostStatus>,
     clipboard: Option<crate::native_lan::ClipboardFactory>,
 ) {
-    listen_concurrent(Entrance::Internet(settings), config, sharing, access, stop, status, stream_status, clipboard).await;
+    listen_with_verification(settings, config, sharing, access, stop, status, stream_status, clipboard, None).await;
+}
+
+pub(crate) async fn listen_with_verification(
+    settings: Settings, config: Config, sharing: SharingConfig, access: Arc<Access>,
+    stop: watch::Receiver<bool>, status: watch::Sender<EndpointStatus>,
+    stream_status: watch::Sender<HostStatus>, clipboard: Option<crate::native_lan::ClipboardFactory>,
+    verification: Option<watch::Receiver<bool>>,
+) {
+    listen_concurrent(Entrance::Internet(settings), config, sharing, access, stop, status, stream_status, clipboard, verification).await;
 }
 
 pub(crate) async fn listen_community_mesh(
@@ -224,7 +233,7 @@ pub(crate) async fn listen_community_mesh(
     stop: watch::Receiver<bool>, status: watch::Sender<EndpointStatus>, stream_status: watch::Sender<HostStatus>,
     clipboard: Option<crate::native_lan::ClipboardFactory>,
 ) {
-    listen_concurrent(Entrance::CommunityMesh(seeds), config, sharing, access, stop, status, stream_status, clipboard).await;
+    listen_concurrent(Entrance::CommunityMesh(seeds), config, sharing, access, stop, status, stream_status, clipboard, None).await;
 }
 
 enum Entrance { Internet(Settings), CommunityMesh(Vec<internet::community::mesh::Point>) }
@@ -234,7 +243,7 @@ enum Listener {
     Community(internet::community::Listener),
 }
 impl Listener {
-    async fn online(entrance: &Entrance, config: &Config, access: &Access) -> Result<Self> {
+    async fn online(entrance: &Entrance, config: &Config, access: &Access, verification: Option<bool>) -> Result<Self> {
         let settings = match entrance {
             Entrance::Internet(settings) => settings,
             Entrance::CommunityMesh(manual) => {
@@ -244,7 +253,13 @@ impl Listener {
         };
         match &settings.provider {
             Provider::Plugin(id)=>Ok(Self::Plugin(crate::plugins::registry().get(id)?.listen(config,settings.development_relay).await?)),
-            Provider::SelfHosted=>Ok(Self::SelfHosted(internet::self_hosted::Listener::online_named(&settings.self_hosted()?,&settings.device,&access.name).await?)),
+            Provider::SelfHosted=>{
+                let mut endpoint = settings.self_hosted()?;
+                if let Some(skip) = verification {
+                    endpoint.insecure_skip_verify = skip;
+                }
+                Ok(Self::SelfHosted(internet::self_hosted::Listener::online_named(&endpoint,&settings.device,&access.name).await?))
+            },
         }
     }
     fn availability(&self) -> Option<watch::Receiver<bool>> {
@@ -266,15 +281,32 @@ impl Listener {
     }
 }
 
+async fn verification_changed(verification: &mut Option<watch::Receiver<bool>>) {
+    if let Some(receiver) = verification {
+        if receiver.changed().await.is_ok() { return; }
+    }
+    std::future::pending::<()>().await;
+}
+
+fn verification_pending(verification: &Option<watch::Receiver<bool>>, active: Option<bool>) -> bool {
+    verification.as_ref().is_some_and(|receiver| Some(*receiver.borrow()) != active)
+}
+
 async fn listen_concurrent(entrance: Entrance, config: Config, sharing: SharingConfig, access: Arc<Access>, mut stop: watch::Receiver<bool>,
-    status: watch::Sender<EndpointStatus>, stream_status: watch::Sender<HostStatus>, clipboard: Option<crate::native_lan::ClipboardFactory>) {
+    status: watch::Sender<EndpointStatus>, stream_status: watch::Sender<HostStatus>, clipboard: Option<crate::native_lan::ClipboardFactory>,
+    mut verification: Option<watch::Receiver<bool>>) {
     while !*stop.borrow() {
         status.send_replace(EndpointStatus::Starting);
-        let opening=async { tokio::time::timeout(Duration::from_secs(20),Listener::online(&entrance,&config,&access)).await.context(uu_i18n::text("连接服务上线超时"))? };
-        let opened=tokio::select! { result=opening=>result, _=cancelled(&mut stop)=>break };
+        let active_verification = verification.as_mut().map(|receiver| *receiver.borrow_and_update());
+        let opening=async { tokio::time::timeout(Duration::from_secs(20),Listener::online(&entrance,&config,&access,active_verification)).await.context(uu_i18n::text("连接服务上线超时"))? };
+        let opened=tokio::select! {
+            result=opening=>result,
+            _=cancelled(&mut stop)=>break,
+            _=verification_changed(&mut verification)=>continue,
+        };
         let mut listener=match opened {
             Ok(listener)=>listener,
-            Err(error)=>{status.send_replace(EndpointStatus::Error(format!("{error:#}")));tokio::select!{_=cancelled(&mut stop)=>break,_=tokio::time::sleep(Duration::from_secs(3))=>{}}continue;}
+            Err(error)=>{status.send_replace(EndpointStatus::Error(format!("{error:#}")));tokio::select!{_=cancelled(&mut stop)=>break,_=tokio::time::sleep(Duration::from_secs(3))=>{},_=verification_changed(&mut verification)=>{}}continue;}
         };
         let mut availability = listener.availability();
         status.send_replace(if availability.as_ref().is_none_or(|health| *health.borrow()) {
@@ -282,9 +314,20 @@ async fn listen_concurrent(entrance: Entrance, config: Config, sharing: SharingC
         } else { EndpointStatus::Starting });
         let mut sessions=tokio::task::JoinSet::new();
         let pending_authentication=Arc::new(Semaphore::new(MAX_PENDING_DEVICE_AUTH));
+        let mut draining_verification = false;
         loop {
+            // A host's long-lived WSS transport owns the already admitted
+            // sessions. Retire this entrance only after they finish; never
+            // admit a new session through the superseded verification policy.
+            let changed = verification_pending(&verification, active_verification);
+            if changed && sessions.is_empty() { break; }
+            if changed != draining_verification {
+                draining_verification = changed;
+                status.send_replace(if changed { EndpointStatus::Starting } else { EndpointStatus::Ready });
+            }
             tokio::select! {
                 _=cancelled(&mut stop)=>break,
+                _=verification_changed(&mut verification)=>{},
                 ready=async {
                     let health = availability.as_mut().unwrap();
                     health.changed().await.ok().map(|_| *health.borrow_and_update())
@@ -299,6 +342,12 @@ async fn listen_concurrent(entrance: Entrance, config: Config, sharing: SharingC
                 },
                 connection=listener.accept()=>{
                     let connection=match connection {Ok(connection)=>connection,Err(error)=>{status.send_replace(EndpointStatus::Error(format!("{error:#}")));break;}};
+                    if verification_pending(&verification, active_verification) {
+                        if let crate::plugins::Incoming::Native(mut connection)=connection {
+                            connection.transport.close().await;
+                        }
+                        continue;
+                    }
                     let pending=if let crate::plugins::Incoming::Native(_)=&connection {
                         match pending_authentication.clone().try_acquire_owned() {
                             Ok(permit)=>Some(permit),

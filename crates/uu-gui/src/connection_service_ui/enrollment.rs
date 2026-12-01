@@ -330,7 +330,7 @@ pub(super) fn join(config: &Config, invitation: &Enrollment) -> Result<Joined, S
             .map_err(|e| e.to_string())?;
         let service = uu_core::internet::enrollment::import(&directory, invitation, true)
         .map_err(|e| format!("{e:#}"))?;
-        let changed = !book.services.iter().any(|old| old == &service);
+        let changed = !book.services.iter().any(|old| old.same_saved_configuration(&service));
         Ok(Joined {
             service,
             activation: if changed {
@@ -523,13 +523,13 @@ mod tests {
         let mut restored = invitation.clone();
         restored.insecure_skip_verify = true;
         let changed = super::join(&config, &restored).unwrap();
-        assert!(changed.service.insecure_skip_verify && changed.activation == Activation::Deferred);
+        assert!(changed.service.insecure_skip_verify && changed.activation == Activation::Applied);
         assert_eq!(changed.service.id, first.service.id);
         let strict_again = super::join(&config, &invitation).unwrap();
         assert_eq!(strict_again.service.id, first.service.id);
         assert!(
             !strict_again.service.insecure_skip_verify
-                && strict_again.activation == Activation::Deferred
+                && strict_again.activation == Activation::Applied
         );
         std::fs::remove_dir_all(root).unwrap();
     }

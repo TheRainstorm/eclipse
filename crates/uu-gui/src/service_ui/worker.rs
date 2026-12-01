@@ -26,6 +26,24 @@ fn endpoint_poll_result(result: &anyhow::Result<Response>) -> PollResult {
     }
 }
 
+/// The protected host owns its live verification choices. Only mirror a
+/// confirmed response to matching locally saved account endpoints.
+fn mirror_connection_verification(result: Result<Response, String>) -> Result<Response, String> {
+    if let Ok(Response::Connections { snapshot }) = &result {
+        let mirror = (|| -> anyhow::Result<()> {
+            let config = uu_core::Config::from_env()?;
+            let store = uu_core::device_book::Store::open(config.at("device-trust"))?;
+            store.mirror_temporary_verifications(snapshot.entries.iter()
+                .map(|entry| (entry.address.as_str(), entry.insecure_skip_verify)))?;
+            Ok(())
+        })();
+        if let Err(error) = mirror {
+            return Err(uu_i18n::format!("后台已确认，但本机临时证书校验选择同步失败：{error:#}"));
+        }
+    }
+    result
+}
+
 pub(super) enum Job {
     Refresh,
     Start,
@@ -115,6 +133,7 @@ impl Worker {
                         let result = runtime
                             .block_on(request_owner(request))
                             .map_err(|e| format!("{e:#}"));
+                        let result = if connections { mirror_connection_verification(result) } else { result };
                         let _ = send.send(if trust {
                             Event::Trust {
                                 completed: true,
@@ -213,6 +232,7 @@ impl Worker {
                             request: uu_core::service_admin::connections::Request::Inspect,
                         }))
                         .map_err(|e| format!("{e:#}"));
+                    let result = mirror_connection_verification(result);
                     if send
                         .send(Event::Connections {
                             completed: false,

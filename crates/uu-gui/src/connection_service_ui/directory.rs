@@ -185,6 +185,10 @@ impl Directory {
         }
     }
     pub(crate) fn reset(&mut self) {
+        // A fresh account/verification configuration must never start a new
+        // query from the previously cached local service snapshot.
+        self.local_book = None;
+        self.entries.clear();
         self.pending.clear();
         self.key.clear();
         self.due.clear();

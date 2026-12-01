@@ -1,4 +1,10 @@
 {
+  "后台已确认，但本机临时证书校验选择同步失败：{error:#}": "The background host confirmed the change, but mirroring the temporary certificate choice failed: {error:#}",
+  "本次运行的证书校验选择已更新。": "Updated the certificate verification choice for this run.",
+  "此服务器的后续信令连接不会验证服务器身份。": "Subsequent signaling connections to this server will not verify its identity.",
+  "仅影响后续实际设备连接；本机共享入口将在已有会话结束后按新策略重新上线。": "Applies to later device connections. The local host entrance reconnects with the new policy after existing sessions finish.",
+  "仅用于当前账号登录窗口的后续请求，不保存证书校验选择。": "Only applies to subsequent requests in this account login window. This certificate choice is not saved.",
+  "不校验服务器证书（本次运行）": "Skip server certificate verification (this run)",
   "社区设备码缺少节点": "The community device code has no node hints",
   "请先登录 TURN 账号服务器": "Sign in to the TURN account server first",
   "无效的账号服务器设备标识": "Invalid account server device identity",

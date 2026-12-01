@@ -236,7 +236,8 @@ async fn unified_device_wss_listener_republishes_and_reconnects_with_the_same_gr
         audio: Some(native::AudioSource::Synthetic),
         clipboard: None,
     };
-    let hosting = tokio::spawn(crate::device_internet::listen(
+    let (verification, verification_rx) = watch::channel(true);
+    let hosting = tokio::spawn(crate::device_internet::listen_with_verification(
         settings.clone(),
         cfg("host"),
         sharing,
@@ -245,6 +246,7 @@ async fn unified_device_wss_listener_republishes_and_reconnects_with_the_same_gr
         status,
         progress,
         None,
+        Some(verification_rx),
     ));
     for attempt in 0..2 {
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -329,6 +331,15 @@ async fn unified_device_wss_listener_republishes_and_reconnects_with_the_same_gr
         assert_eq!(second_stats.errors.load(Ordering::Acquire),0);
         second_stop.send_replace(true);
         tokio::time::timeout(Duration::from_secs(5),second).await.unwrap().unwrap().unwrap();
+        if attempt == 0 {
+            // Turning verification back on drains this entrance, not the
+            // already authenticated media session. The next attempt waits
+            // for the replacement WSS connection to be verified.
+            verification.send_replace(false);
+            tokio::time::timeout(Duration::from_secs(3),
+                endpoint.wait_for(|state| matches!(state, EndpointStatus::Starting)))
+                .await.unwrap().unwrap();
+        }
         let before=stats.decoded_total.load(Ordering::Acquire);
         tokio::time::timeout(Duration::from_secs(6),async {
             while stats.decoded_total.load(Ordering::Acquire)<before+12 {
@@ -363,6 +374,48 @@ async fn unified_device_wss_listener_republishes_and_reconnects_with_the_same_gr
         .unwrap();
     lab.close().await;
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn temporary_verification_retries_only_the_selected_host_entrance() {
+    use crate::{device_internet::EndpointStatus, internet::{self, Provider, Settings}};
+    let root = tempfile::tempdir().unwrap();
+    let lab = internet::test_support::AccountLab::start(root.path(), None).await.unwrap();
+    let host = lab.enroll("Temporary TLS host").unwrap();
+    let device = internet::account_client::device_id(&host.url).unwrap();
+    let config = crate::Config {
+        data_dir: root.path().join("host"), state_dir: root.path().join("state"),
+        signaling_host: "fixture.invalid".into(),
+    };
+    let settings = Settings {
+        provider: Provider::SelfHosted, device_auth: true,
+        server: host.url, server_token: host.token_file, device,
+        server_ca: None, // The loopback server uses an untrusted test certificate.
+        ..Default::default()
+    };
+    let (access, _) = access(root.path());
+    let (stop, receive) = watch::channel(false);
+    let (status, mut state) = watch::channel(EndpointStatus::Starting);
+    let (progress, _) = watch::channel(native::HostStatus::Starting);
+    let (choice, choice_rx) = watch::channel(false);
+    let task = tokio::spawn(crate::device_internet::listen_with_verification(
+        settings, config, crate::device_book::Sharing::default().native(), access,
+        receive, status, progress, None, Some(choice_rx),
+    ));
+    tokio::time::timeout(Duration::from_secs(8),
+        state.wait_for(|s| matches!(s, EndpointStatus::Error(_)))).await.unwrap().unwrap();
+    choice.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(8),
+        state.wait_for(|s| matches!(s, EndpointStatus::Ready))).await.unwrap().unwrap();
+    choice.send_replace(false);
+    tokio::time::timeout(Duration::from_secs(8),
+        state.wait_for(|s| matches!(s, EndpointStatus::Error(_)))).await.unwrap().unwrap();
+    choice.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(8),
+        state.wait_for(|s| matches!(s, EndpointStatus::Ready))).await.unwrap().unwrap();
+    stop.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
+    lab.close().await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unified_device_tls_concurrent_streams_survive_revoking_another_viewer() {

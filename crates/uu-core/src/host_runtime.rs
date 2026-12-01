@@ -61,7 +61,7 @@ pub struct Runner {
     access: Arc<Access>,
     factory: Option<lan::ClipboardFactory>,
     ip_status: watch::Sender<EndpointStatus>,
-    services: Vec<(Settings, watch::Sender<EndpointStatus>)>,
+    services: Vec<(Settings, watch::Sender<EndpointStatus>, Option<watch::Receiver<bool>>)>,
     community_mesh: Option<watch::Sender<EndpointStatus>>,
     emit: Arc<dyn Fn(Event) + Send + Sync>,
     _owner: HostOwner,
@@ -138,9 +138,10 @@ fn prepare_inner(
     }
     crate::virtual_display::Manager::shared().register_host(&access.sessions);
     crate::virtual_display::Manager::shared().set_limit(book.sharing.virtual_display_limit)?;
+    let store = Store::open(config.at("device-trust"))?;
     *access.sessions.administration.lock().unwrap() =
         Some(Arc::new(crate::host_admin::Service::new(
-            Store::open(config.at("device-trust"))?,
+            store.clone(),
             book.sharing.clone(),
             restart,
         )));
@@ -158,8 +159,10 @@ fn prepare_inner(
     let mut add = |name: String, identity: EndpointIdentity, settings: Settings| {
         let (status, state) = watch::channel(EndpointStatus::Starting);
         let provider=match &settings.provider {Provider::Plugin(id)=>Some(id.clone()),Provider::SelfHosted=>None};
+        let verification = matches!(settings.provider, Provider::SelfHosted)
+            .then(|| store.subscribe_verification(&settings.server));
         endpoints.push(Endpoint { name, state,provider,identity });
-        services.push((settings, status));
+        services.push((settings, status, verification));
     };
     for (id,name) in providers {
         add(
@@ -321,7 +324,7 @@ impl Runner {
                 }
             }
         }
-        for (settings, status) in services {
+        for (settings, status, verification) in services {
             let config = config.clone();
             let defaults = sharing.native();
             let access = access.clone();
@@ -329,8 +332,9 @@ impl Runner {
             let phase = stream.clone();
             let factory = factory.clone();
             tasks.spawn(async move {
-                crate::device_internet::listen(
+                crate::device_internet::listen_with_verification(
                     settings, config, defaults, access, stop, status, phase, factory,
+                    verification,
                 )
                 .await;
                 Ok(())

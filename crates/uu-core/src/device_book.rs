@@ -6,7 +6,8 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::{path::{Path, PathBuf}, sync::Arc};
+mod tls_choices;
 pub use uu_media::encoder::{AmdQuality,LowPower,Tuning as EncoderTuning};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,6 +162,8 @@ pub struct Service {
     pub id: String,
     pub name: String,
     pub address: String,
+    /// Effective choice for this process or an immutable launch snapshot.
+    /// Device-book storage never persists an opt-out.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub insecure_skip_verify: bool,
     pub token_file: PathBuf,
@@ -168,6 +171,16 @@ pub struct Service {
     #[serde(default)]
     pub host_enabled: bool,
     pub published_name: String,
+}
+impl Service {
+    /// Long-lived host configuration is independent of the live TLS choice.
+    pub fn same_saved_configuration(&self, other: &Self) -> bool {
+        let mut left = self.clone();
+        let mut right = other.clone();
+        left.insecure_skip_verify = false;
+        right.insecure_skip_verify = false;
+        left == right
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -541,6 +554,7 @@ impl Launch {
 #[derive(Clone)]
 pub struct Store {
     directory: PathBuf,
+    verification: Arc<tls_choices::Choices>,
 }
 // Both authenticated binding and route deduplication retain the canonical
 // profile's preferences. Callers establish compatible identities beforehand.
@@ -665,13 +679,46 @@ impl Store {
     pub fn open(directory: impl Into<PathBuf>) -> Result<Self> {
         let directory = directory.into();
         std::fs::create_dir_all(&directory).with_context(|| format!("创建设备连接配置目录失败：{}", directory.display()))?;
-        let value = Self { directory };
+        let verification = tls_choices::for_store(&directory)?;
+        let value = Self { directory, verification };
         value.read()?;
         Ok(value)
     }
     pub fn read(&self) -> Result<Book> {
-        Ok(crate::config_file::read_private_with(&self.directory.join("connections.yaml"), 1024*1024,
-            |format,bytes| Self::decode_at(&self.directory,format,bytes))?.unwrap_or_default())
+        let mut book = crate::config_file::read_private_with(&self.directory.join("connections.yaml"), 1024*1024,
+            |format,bytes| Self::decode_at(&self.directory,format,bytes))?.unwrap_or_default();
+        for service in &mut book.services {
+            service.insecure_skip_verify = self.verification.skip(&service.address);
+        }
+        Ok(book)
+    }
+    /// A temporary user choice never edits the saved device book or its credentials.
+    pub fn set_temporary_verification(&self, id: &str, skip: bool) -> Result<bool> {
+        self.set_verification_checked(id, skip, |_| Ok(()))
+    }
+    pub(crate) fn set_verification_checked(
+        &self, id: &str, skip: bool, check: impl FnOnce(&Book) -> Result<()>,
+    ) -> Result<bool> {
+        let _lock = TrustStore::lock_at(&self.directory)?;
+        let book = self.read()?;
+        check(&book)?;
+        Ok(self.verification.set(&book.service(id)?.address, skip))
+    }
+    /// Apply a confirmed owner-side choice to its matching local client entry.
+    /// The same account URL, not either process's local record ID, binds them.
+    pub fn mirror_temporary_verifications<'a>(&self, choices: impl IntoIterator<Item=(&'a str, bool)>) -> Result<bool> {
+        let _lock = TrustStore::lock_at(&self.directory)?;
+        let book = self.read()?;
+        let choices: std::collections::HashMap<_, _> = choices.into_iter().collect();
+        let mut changed = false;
+        for service in &book.services {
+            changed |= self.verification.set(&service.address,
+                choices.get(service.address.as_str()).copied().unwrap_or(false));
+        }
+        Ok(changed)
+    }
+    pub(crate) fn subscribe_verification(&self, address: &str) -> tokio::sync::watch::Receiver<bool> {
+        self.verification.subscribe(address)
     }
     pub(crate) fn decode_at(directory:&Path,format:crate::config_file::Format,bytes:&[u8])->Result<Book> {
         let mut value:Book = format.decode(bytes)
@@ -705,6 +752,9 @@ impl Store {
             value.remove_service(&id);
         }
         for service in &mut value.services {
+            // A saved opt-out from an earlier build does not grant permission
+            // in a new process. Existing private CA files remain usable.
+            service.insecure_skip_verify = false;
             for file in std::iter::once(&mut service.token_file).chain(service.certificate.iter_mut()) {
                 if file.is_relative() {
                     ensure!(!file.as_os_str().is_empty() && file.components().all(|part| matches!(part, std::path::Component::Normal(_))),
@@ -719,6 +769,7 @@ impl Store {
     pub fn edit(&self, f: impl FnOnce(&mut Book) -> Result<()>) -> Result<()> {
         let _lock = TrustStore::lock_at(&self.directory)?;
         let mut value = self.read()?;
+        let previous_addresses: Vec<_> = value.services.iter().map(|service| service.address.clone()).collect();
         f(&mut value)?;
         value.validate()?;
         // Managed files move with the store. Callers and launch snapshots see
@@ -735,6 +786,7 @@ impl Store {
             value.remove_service(&id);
         }
         for service in &mut value.services {
+            service.insecure_skip_verify = false;
             for file in std::iter::once(&mut service.token_file).chain(service.certificate.iter_mut()) {
                 if let Ok(relative) = file.strip_prefix(&self.directory) {
                     if !relative.as_os_str().is_empty()
@@ -761,6 +813,11 @@ impl Store {
         }
         crate::private_file::write_atomic(&original, &encoded)
             .with_context(|| format!("保存设备连接配置失败：{}", original.display()))?;
+        for address in previous_addresses {
+            if !value.services.iter().any(|service| service.address == address) {
+                self.verification.set(&address, false);
+            }
+        }
         Ok(())
     }
     pub fn sharing(&self, sharing: Sharing) -> Result<()> {
@@ -1150,6 +1207,46 @@ mod tests {
         let root=std::env::temp_dir().join(format!("eclipse-device-upsert-{}",uuid::Uuid::new_v4()));
         let store=Store::open(&root).unwrap();
         (root,store)
+    }
+    #[test]
+    fn live_verification_is_not_written_and_a_launch_freezes_its_choice() {
+        let (root, store) = upsert_fixture();
+        let service = Service {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: "Account".into(),
+            address: format!("wss://signal.example/v1/signal?account={}", "11".repeat(32)),
+            insecure_skip_verify: true, // A saved opt-out has no lifetime.
+            token_file: root.join("generated-token.json"),
+            certificate: None, host_enabled: true, published_name: "11".repeat(32),
+        };
+        store.save_service(service.clone()).unwrap();
+        assert!(!store.read().unwrap().services[0].insecure_skip_verify);
+        let profile = Profile::new("Remote", Destination::Vps {
+            service: service.id.clone(), device: "22".repeat(32),
+        });
+        store.save_device(profile.clone()).unwrap();
+        let saved = std::fs::read(root.join("connections.yaml")).unwrap();
+        let mut watch = store.subscribe_verification(&service.address);
+        assert!(store.set_temporary_verification(&service.id, true).unwrap());
+        assert!(*watch.borrow_and_update());
+        assert_eq!(std::fs::read(root.join("connections.yaml")).unwrap(), saved);
+        let launch = store.launch(&profile.id).unwrap();
+        assert!(launch.service.as_ref().unwrap().insecure_skip_verify);
+        store.edit(|_| Ok(())).unwrap();
+        let file: serde_json::Value = crate::config_file::from_yaml(&std::fs::read(root.join("connections.yaml")).unwrap()).unwrap();
+        assert_ne!(file["services"][0]["insecure_skip_verify"].as_bool(), Some(true));
+        // A new process owns fresh choices, despite the same saved book.
+        let fresh = Store { directory: root.clone(), verification: Arc::default() };
+        assert!(!fresh.read().unwrap().services[0].insecure_skip_verify);
+        assert!(store.set_temporary_verification(&service.id, false).unwrap());
+        assert!(!*watch.borrow_and_update());
+        assert!(!store.launch(&profile.id).unwrap().service.unwrap().insecure_skip_verify);
+        assert!(launch.service.unwrap().insecure_skip_verify);
+        store.set_temporary_verification(&service.id, true).unwrap();
+        store.remove_service(&service.id).unwrap();
+        store.save_service(service).unwrap();
+        assert!(!store.read().unwrap().services[0].insecure_skip_verify);
+        std::fs::remove_dir_all(root).unwrap();
     }
     fn generated_ip(index:u8) -> Destination {Destination::Ip {address:format!("192.0.2.{index}:48998"),legacy_device:None}}
     #[test]

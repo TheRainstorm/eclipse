@@ -131,10 +131,12 @@ pub fn import(directory: &Path, invitation: &Enrollment, host_enabled: bool) -> 
                 Some(path)
             }
         } else {
-            None
+            // A temporary bypass during enrollment is not a request to
+            // discard an already configured trust anchor.
+            previous.as_ref().and_then(|service| service.certificate.clone())
         };
         let service = Service {
-            insecure_skip_verify: invitation.insecure_skip_verify,
+            insecure_skip_verify: false,
             id,
             name: invitation.name.clone(),
             address: address.clone(),
@@ -165,12 +167,37 @@ pub fn import(directory: &Path, invitation: &Enrollment, host_enabled: bool) -> 
         }
     }
     result?;
-    imported.context("连接服务没有保存成功")
+    let mut service = imported.context("连接服务没有保存成功")?;
+    store.set_temporary_verification(&service.id, invitation.insecure_skip_verify)?;
+    service.insecure_skip_verify = invitation.insecure_skip_verify;
+    Ok(service)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn temporary_bypass_does_not_discard_the_existing_private_ca() {
+        crate::install_crypto_provider();
+        let root = tempfile::tempdir().unwrap();
+        let cert = rcgen::generate_simple_self_signed(vec!["example.test".into()]).unwrap();
+        let mut enrollment = Enrollment::new(
+            "Account".into(),
+            format!("wss://example.test/v1/signal?account={}", "11".repeat(32)),
+            Zeroizing::new("ab".repeat(32)),
+            Some(cert.cert.pem()),
+        ).unwrap();
+        let original = import(root.path(), &enrollment, true).unwrap();
+        enrollment.ca = None;
+        enrollment.insecure_skip_verify = true;
+        let current = import(root.path(), &enrollment, true).unwrap();
+        assert_eq!(original.certificate, current.certificate);
+        assert_eq!(original.token_file, current.token_file);
+        assert!(current.insecure_skip_verify);
+        let bytes = std::fs::read(root.path().join("connections.yaml")).unwrap();
+        let saved: serde_json::Value = crate::config_file::from_yaml(&bytes).unwrap();
+        assert!(saved["services"][0]["insecure_skip_verify"].as_bool() != Some(true));
+    }
     #[test]
     fn only_account_enrollment_is_accepted() {
         let root =

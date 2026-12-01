@@ -42,9 +42,9 @@ pub(crate) fn remove(
             anyhow::ensure!(
                 !book.services.iter().any(|service| originals
                     .iter()
-                    .any(|original| original.id == service.id && original != service)
+                    .any(|original| original.id == service.id && !original.same_saved_configuration(service))
                     || (super::address_key(&service.address) == super::address_key(address)
-                        && !originals.iter().any(|original| original == service))),
+                        && !originals.iter().any(|original| original.same_saved_configuration(service)))),
                 "{}",
                 uu_i18n::text("客户端服务器配置已被其他窗口修改，已保留该配置，请刷新后重试")
             );

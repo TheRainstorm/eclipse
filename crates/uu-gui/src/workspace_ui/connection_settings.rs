@@ -160,6 +160,7 @@ impl Workspace {
                 self.servers
                     .show(ui, self.service_config.as_ref(), &servers, !locked)
             {
+                let temporary = matches!(&action, crate::connection_service_ui::ServerAction::SetVerification { .. });
                 let result = self
                     .store
                     .as_ref()
@@ -168,6 +169,8 @@ impl Workspace {
                         crate::connection_service_ui::ServerAction::Remove { id } => {
                             store.remove_service(&id)
                         }
+                        crate::connection_service_ui::ServerAction::SetVerification { id, insecure_skip_verify } =>
+                            store.set_temporary_verification(&id, insecure_skip_verify).map(|_| ()),
                         crate::connection_service_ui::ServerAction::SetEnabled { id, enabled } => {
                             store.edit(|book| {
                                 let service = book
@@ -185,9 +188,17 @@ impl Workspace {
                 match result {
                     Ok(()) => self.feedback.success(
                         self.service_scope(),
-                        uu_i18n::text("服务器配置已保存；重启服务后使用新入口。"),
+                        uu_i18n::text(if temporary {
+                            "本次运行的证书校验选择已更新。"
+                        } else {
+                            "服务器配置已保存；重启服务后使用新入口。"
+                        }),
                     ),
                     Err(error) => self.feedback.error(self.service_scope(), error.to_string()),
+                }
+                if temporary {
+                    self.servers.verification_changed();
+                    self.presence.refresh();
                 }
                 self.refresh();
             }

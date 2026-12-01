@@ -19,6 +19,11 @@ pub enum Request {
         id: String,
         enabled: bool,
     },
+    SetVerification {
+        revision: String,
+        id: String,
+        insecure_skip_verify: bool,
+    },
     Remove {
         revision: String,
         id: String,
@@ -55,7 +60,13 @@ pub struct Imported {
     pub device: String,
 }
 fn revision(services: &[Service]) -> Result<String> {
-    Ok(hex::encode(Sha256::digest(serde_json::to_vec(services)?)))
+    // Verification choices are live entrance policy, not configuration or
+    // credential revisions. A live choice must not demand a host restart.
+    let mut saved = services.to_vec();
+    for service in &mut saved {
+        service.insecure_skip_verify = false;
+    }
+    Ok(hex::encode(Sha256::digest(serde_json::to_vec(&saved)?)))
 }
 fn snapshot(store: &Store, active: &[Service]) -> Result<Snapshot> {
     let book = store.read()?;
@@ -102,6 +113,11 @@ pub fn execute(directory: &Path, active: &[Service], request: Request) -> Result
             book.services.iter_mut().find(|s| s.id == id).unwrap().host_enabled = enabled;
             Ok(())
         }),
+        Request::SetVerification { revision: expected, id, insecure_skip_verify } =>
+            store.set_verification_checked(&id, insecure_skip_verify, |book| {
+                ensure!(revision(&book.services)? == expected, "{}", uu_i18n::text("服务器配置已被其他窗口修改，请刷新后重试"));
+                Ok(())
+            }).map(|_| ()),
         Request::Remove { revision: expected, id } => store.edit(|book| {
             ensure!(revision(&book.services)? == expected, "{}", uu_i18n::text("服务器配置已被其他窗口修改，请刷新后重试"));
             book.service(&id)?;
@@ -141,6 +157,26 @@ mod tests {
             Zeroizing::new("ab".repeat(32)),
             None,
         ).unwrap()
+    }
+    #[test]
+    fn temporary_verification_updates_live_choice_without_a_saved_revision_or_credentials() {
+        let f = Fixture::new();
+        let first = f.request(&[], Request::Import { enrollment: enrollment() }).unwrap();
+        let active = f.store().read().unwrap().services;
+        let saved = std::fs::read(f.0.join("connections.yaml")).unwrap();
+        let id = first.entries[0].id.clone();
+        let changed = f.request(&active, Request::SetVerification {
+            revision: first.revision.clone(), id: id.clone(), insecure_skip_verify: true,
+        }).unwrap();
+        assert!(changed.entries[0].insecure_skip_verify && !changed.restart_required);
+        assert_eq!(changed.revision, first.revision);
+        assert_eq!(std::fs::read(f.0.join("connections.yaml")).unwrap(), saved);
+        assert!(f.store().read().unwrap().services[0].insecure_skip_verify);
+        let strict = f.request(&active, Request::SetVerification {
+            revision: changed.revision, id, insecure_skip_verify: false,
+        }).unwrap();
+        assert!(!strict.entries[0].insecure_skip_verify && !strict.restart_required);
+        assert_eq!(f.store().read().unwrap().services, active);
     }
     #[test]
     fn account_entrances_import_rotate_enable_and_remove_without_exposing_credentials() {

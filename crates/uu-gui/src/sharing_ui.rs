@@ -337,7 +337,8 @@ impl HostUi {
     }
     #[cfg(not(windows))]
     pub fn connection_services_current(&self, saved: &[uu_core::device_book::Service]) -> bool {
-        self.running() && !self.stopping && self.active_services == saved
+        self.running() && !self.stopping && self.active_services.len() == saved.len()
+            && self.active_services.iter().zip(saved).all(|(active, saved)| active.same_saved_configuration(saved))
     }
     pub fn uses_provider(&self,id:&str) -> bool {
         self.endpoints.iter().any(|entry|entry.provider.as_deref()==Some(id))

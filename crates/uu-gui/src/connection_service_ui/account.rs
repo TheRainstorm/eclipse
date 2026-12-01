@@ -60,7 +60,7 @@ impl Account {
                 origin: url::Url::parse(address)?.origin().ascii_serialization(),
                 saved_ca: service.certificate,
                 email: service.name,
-                insecure_skip_verify: service.insecure_skip_verify,
+                insecure_skip_verify: false,
                 password: Default::default(),
             },
             ..Default::default()
@@ -132,18 +132,12 @@ impl Account {
                     ui.weak(&self.login.origin);
                     logout = ui.button(text("退出登录")).clicked();
                 });
+                super::certificate_choice(ui, &mut self.login.insecure_skip_verify);
                 ui.separator();
                 request = self.network.show(ui, view);
             } else {
                 if self.management_only {
                     ui.label(&self.login.origin);
-                    super::certificate_status(ui, self.login.insecure_skip_verify);
-                    if self.login.insecure_skip_verify {
-                        ui.colored_label(
-                            theme::palette(ui.visuals()).danger,
-                            text(super::CERTIFICATE_RISK),
-                        );
-                    }
                 } else {
                     ui.label(text("服务器地址"));
                     if ui
@@ -156,8 +150,8 @@ impl Account {
                     {
                         self.login.insecure_skip_verify = false;
                     }
-                    super::certificate_choice(ui, &mut self.login.insecure_skip_verify);
                 }
+                super::certificate_choice(ui, &mut self.login.insecure_skip_verify);
                 if !self.management_only {
                     ui.horizontal_wrapped(|ui| {
                         theme::tab_value(ui, &mut self.guest, false, text("账号登录"));
@@ -240,6 +234,7 @@ impl Account {
         }
         if logout {
             self.login.password = Default::default();
+            self.login.insecure_skip_verify = false;
             self.view = None;
             self.network = Default::default();
             self.error.clear();
@@ -298,4 +293,32 @@ pub(super) fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn management_login_starts_strict_even_when_the_device_entrance_skips_verification() {
+        let root = std::env::temp_dir().join(format!("eclipse-account-ui-{}", uuid::Uuid::new_v4()));
+        let config = Config { data_dir: root.join("data"), state_dir: root.join("state"), signaling_host: String::new() };
+        let store = Store::open(config.at("device-trust")).unwrap();
+        let service = uu_core::device_book::Service {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: "owner@example.test".into(),
+            address: format!("wss://signal.example:9443/v1/signal?account={}", "11".repeat(32)),
+            insecure_skip_verify: false,
+            token_file: config.at("device-trust/generated-token.json"),
+            certificate: None, host_enabled: true, published_name: "11".repeat(32),
+        };
+        store.save_service(service.clone()).unwrap();
+        store.set_temporary_verification(&service.id, true).unwrap();
+        let mut first = Account::for_service(Some(&config), &service.address).unwrap();
+        assert!(!first.login.insecure_skip_verify && first.login.password.is_empty());
+        first.login.insecure_skip_verify = true;
+        let second = Account::for_service(Some(&config), &service.address).unwrap();
+        assert!(!second.login.insecure_skip_verify && second.login.password.is_empty());
+        assert!(store.read().unwrap().services[0].insecure_skip_verify);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
