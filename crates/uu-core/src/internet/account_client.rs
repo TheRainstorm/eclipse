@@ -63,21 +63,118 @@ pub fn login_identity(address: &str, email: &str) -> Result<(String, String)> {
     ))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Delegation {
+    pub card: crate::device_trust::PublicDevice,
+    pub key: String,
+    pub signature: String,
+}
+fn delegate_message(
+    origin: &str,
+    card: &crate::device_trust::PublicDevice,
+    bearer: &str,
+    key: &str,
+) -> Vec<u8> {
+    format!(
+        "eclipse-account-signer-v1\n{origin}\n{}\n{bearer}\n{key}",
+        card.id()
+    )
+    .into_bytes()
+}
+impl Delegation {
+    pub(super) fn verify(&self, origin: &str, id: &str, bearer: &str) -> Result<()> {
+        ensure!(
+            self.card.id() == id && valid_device(&self.key),
+            "invalid account signing delegation"
+        );
+        self.card.verify(
+            &delegate_message(origin, &self.card, bearer, &self.key),
+            &self.signature,
+        )
+    }
+}
+fn delegated_key(root: &[u8]) -> Result<ring::signature::Ed25519KeyPair> {
+    let seed = mac(root, b"eclipse-account-delegate-ed25519-v1\0", b"")?;
+    ring::signature::Ed25519KeyPair::from_seed_unchecked(&seed)
+        .map_err(|_| anyhow::anyhow!("invalid delegated key"))
+}
+pub(super) fn registration_card(endpoint: &Endpoint) -> Result<crate::device_trust::PublicDevice> {
+    let record = local_record(endpoint)?;
+    match record.delegation {
+        Some(cert) => {
+            let origin = url::Url::parse(&endpoint.url)?
+                .origin()
+                .ascii_serialization();
+            cert.verify(
+                &origin,
+                &device_id(&endpoint.url).context("invalid account device")?,
+                &wire_token(endpoint)?,
+            )?;
+            Ok(cert.card)
+        }
+        None => Ok(self_hosted::identity(endpoint)?.card("Eclipse")),
+    }
+}
+pub(super) fn sign_signal(
+    endpoint: &Endpoint,
+    nonce: &str,
+    origin: &str,
+    token: &str,
+) -> Result<(
+    crate::device_trust::PublicDevice,
+    Option<Delegation>,
+    String,
+)> {
+    use ring::signature::KeyPair;
+    let id = device_id(&endpoint.url).context("invalid account device")?;
+    let message = uu_proto::auth::signal_proof(nonce, origin, &id, token);
+    let local = local_record(endpoint)?;
+    if let Some(cert) = local.delegation {
+        cert.verify(origin, &id, token)?;
+        let root = Zeroizing::new(hex::decode(local.root.as_str())?);
+        let key = delegated_key(&root)?;
+        ensure!(
+            hex::encode(key.public_key().as_ref()) == cert.key,
+            "invalid delegated signer"
+        );
+        let proof = hex::encode(key.sign(&message).as_ref());
+        return Ok((cert.card.clone(), Some(cert), proof));
+    }
+    let identity = self_hosted::identity(endpoint)?;
+    Ok((identity.card("Eclipse"), None, identity.sign(&message)))
+}
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LocalCredential {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delegation: Option<Delegation>,
     endpoint: String,
     root: Zeroizing<String>,
 }
 pub(crate) fn credential_record(address: &str, root: &str) -> Result<Zeroizing<Vec<u8>>> {
-    ensure!(device_id(address).is_some() && root.len() == 64 && root.bytes().all(|b| b.is_ascii_hexdigit()),
-        "无效的账号设备凭据");
+    ensure!(
+        device_id(address).is_some()
+            && root.len() == 64
+            && root.bytes().all(|b| b.is_ascii_hexdigit()),
+        "无效的账号设备凭据"
+    );
+    credential_with_delegation(address, root, None)
+}
+pub(super) fn credential_with_delegation(
+    address: &str,
+    root: &str,
+    delegation: Option<Delegation>,
+) -> Result<Zeroizing<Vec<u8>>> {
     Ok(Zeroizing::new(serde_json::to_vec(&LocalCredential {
+        delegation,
         endpoint: address.into(),
         root: root.to_owned().into(),
     })?))
 }
-pub(super) fn local_root(config: &Endpoint) -> Result<Zeroizing<Vec<u8>>> {
+
+
+fn local_record(config:&Endpoint)->Result<LocalCredential>{
     ensure!(device_id(&config.url).is_some(), "请填写 TURN 账号服务器地址");
     let bytes = crate::device_trust::read_private(&config.token_file)?;
     let local: LocalCredential = serde_json::from_slice(&bytes).context("账号凭据文件无效")?;
@@ -85,7 +182,10 @@ pub(super) fn local_root(config: &Endpoint) -> Result<Zeroizing<Vec<u8>>> {
         local.endpoint == config.url && local.root.len() == 64,
         "设备凭据与账号服务器不匹配"
     );
-    Ok(Zeroizing::new(hex::decode(local.root.as_str())?))
+    Ok(local)
+}
+pub(super) fn local_root(config:&Endpoint)->Result<Zeroizing<Vec<u8>>>{
+    Ok(Zeroizing::new(hex::decode(local_record(config)?.root.as_str())?))
 }
 
 fn mac(root: &[u8], domain: &[u8], value: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
@@ -96,9 +196,7 @@ fn mac(root: &[u8], domain: &[u8], value: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
 }
 
 fn bearer(root: &[u8]) -> Result<Zeroizing<String>> {
-    Ok(Zeroizing::new(hex::encode(
-        mac(root, b"eclipse-account-wss-bearer-v1", b"")?.as_slice(),
-    )))
+    Ok(Zeroizing::new(uu_proto::auth::bearer(root)?))
 }
 
 pub(super) fn wire_token(config: &Endpoint) -> Result<Zeroizing<String>> {
@@ -259,6 +357,10 @@ async fn register(
     let wire = bearer(secret.as_ref())?;
     let proof = store.sign(&enrollment_proof_message(&nonce, email, &card, &wire));
     let email = email.trim().to_string();
+    use ring::signature::KeyPair;
+    let origin=endpoint(address,"/v1/signal")?.origin().ascii_serialization();
+    let key=hex::encode(delegated_key(secret.as_ref())?.public_key().as_ref());
+    let delegation=Delegation{card:card.clone(),signature:store.sign(&delegate_message(&origin,&card,&wire,&key)),key};
     let req = match password {
         Some(pw) => ControlRequest::Enroll {
             email: email.clone(),
@@ -281,7 +383,7 @@ async fn register(
     let mut url = endpoint(address, "/v1/signal")?;
     url.set_query(Some(&format!("account={id}")));
     Ok(Enrollment {
-        insecure_skip_verify: !verify_certificate,
+        delegation:Some(delegation),        insecure_skip_verify: !verify_certificate,
         name: email.chars().take(64).collect(),
         url: url.into(),
         token: Zeroizing::new(hex::encode(secret.as_ref())),
@@ -301,6 +403,156 @@ pub(super) fn derive_assistance(root: &[u8], code: &str) -> Result<Zeroizing<Vec
     key.truncate(16);
     Ok(key)
 }
+pub(super) fn browser_link_key(root: &[u8], id: uuid::Uuid) -> Result<Zeroizing<Vec<u8>>> {
+    let mut key = mac(root, b"eclipse-browser-readonly-link-v1\0", id.as_bytes())?;
+    key.truncate(16);
+    Ok(key)
+}
+
+pub struct BrowserLink {
+    pub url: Zeroizing<String>,
+    pub id: uuid::Uuid,
+}
+fn service_endpoint(service: &Service) -> Endpoint {
+    Endpoint {
+        url: service.address.clone(),
+        ca_file: service.certificate.clone(),
+        insecure_skip_verify: service.insecure_skip_verify,
+        token_file: service.token_file.clone(),
+    }
+}
+pub async fn create_browser_link(
+    service: &Service,
+    web_url: &str,
+    lifetime_seconds: u32,
+) -> Result<BrowserLink> {
+    use super::server::{Event, Request};
+    let endpoint = service_endpoint(service);
+    let identity = self_hosted::identity(&endpoint)?;
+    let id = identity.card("Eclipse").id();
+    let mut page = url::Url::parse(web_url)?;
+    ensure!(
+        page.scheme() == "https"
+            && page.host().is_some()
+            && page.username().is_empty()
+            && page.password().is_none()
+            && page.fragment().is_none()
+            && page.query().is_none(),
+        "expected an HTTPS viewer page URL"
+    );
+    ensure!(
+        (1..=900).contains(&lifetime_seconds),
+        "invalid invitation lifetime"
+    );
+    let root = local_root(&endpoint)?;
+    let mut ws = self_hosted::authenticated(&endpoint).await?;
+    let origin = url::Url::parse(&endpoint.url)?
+        .origin()
+        .ascii_serialization();
+    self_hosted::send_request(
+        &mut ws,
+        &Request::CreateLink {
+            version: 1,
+            lifetime_seconds,
+            web_origin: page.origin().ascii_serialization(),
+        },
+    )
+    .await?;
+    let Event::HostApproval {
+        message,
+        media_host,
+    } = self_hosted::receive(&mut ws).await?
+    else {
+        bail!("浏览器入口未获准或主机离线")
+    };
+    let bytes = URL_SAFE_NO_PAD.decode(message)?;
+    let fields: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let f = fields.as_array().context("invalid host approval")?;
+    ensure!(
+        f.len() == 10
+            && f[0] == "eclipse-browser-issue-v1"
+            && f[1] == origin
+            && f[4] == id
+            && f[5] == "first_browser"
+            && f[6] == "view"
+            && f[7].as_u64() == Some(u64::from(lifetime_seconds) * 1_000_000_000)
+            && f[8].as_str().is_some_and(valid_device)
+            && [2, 3].iter().all(|&i: &usize| f[i]
+                .as_str()
+                .is_some_and(|s| uuid::Uuid::parse_str(s).is_ok())),
+        "invalid host approval scope"
+    );
+    let uuid = |i: usize| {
+        uuid::Uuid::parse_str(f[i].as_str().context("invalid host approval")?)
+            .map_err(anyhow::Error::from)
+    };
+    let instance = uuid(3)?;
+    let issued = uuid(9)?;
+    let expires = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs()
+        + u64::from(lifetime_seconds);
+    ensure!(valid_device(&media_host), "invalid media host identity");
+    let sig = identity.sign(&super::server::browser::permit_message(
+        &origin,
+        &id,
+        &media_host,
+        instance,
+        issued,
+        expires,
+    )?);
+    let permit = super::server::browser::HostPermit {
+        grant: issued,
+        expires,
+        signature: sig,
+        media_host: media_host.clone(),
+    };
+    self_hosted::send_request(
+        &mut ws,
+        &Request::ApproveLink {
+            signature: identity.sign(&bytes),
+            permit,
+        },
+    )
+    .await?;
+    let Event::LinkCreated {
+        id: grant,
+        target,
+        secret,
+    } = self_hosted::receive(&mut ws).await?
+    else {
+        bail!("浏览器链接未能创建")
+    };
+    ensure!(
+        grant == issued && target == id && valid_device(&secret),
+        "invalid issued browser link"
+    );
+    let key = browser_link_key(&root, grant)?;
+    let fragment = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("server", &origin)
+        .append_pair("target", &id)
+        .append_pair("host", &media_host)
+        .append_pair("id", &grant.to_string())
+        .append_pair("secret", &secret)
+        .append_pair("key", &URL_SAFE_NO_PAD.encode(key.as_slice()))
+        .finish();
+    page.set_fragment(Some(&fragment));
+    Ok(BrowserLink {
+        url: Zeroizing::new(page.into()),
+        id: grant,
+    })
+}
+pub async fn revoke_browser_link(service: &Service, id: Option<uuid::Uuid>) -> Result<()> {
+    use super::server::{Event, Request};
+    let mut ws = self_hosted::authenticated(&service_endpoint(service)).await?;
+    self_hosted::send_request(&mut ws, &Request::RevokeLink { id }).await?;
+    ensure!(
+        matches!(self_hosted::receive(&mut ws).await?, Event::LinkRevoked),
+        "浏览器链接未能撤销"
+    );
+    Ok(())
+}
+
 fn valid_code(code: &str) -> bool {
     (6..=128).contains(&code.len())
         && code
@@ -329,27 +581,9 @@ pub async fn assist(service: &Service, rotate: bool) -> Result<Assistance> {
         token_file: service.token_file.clone(),
     };
     let root = local_root(&endpoint)?;
-    let token = bearer(&root)?;
-    let (socket, _) = open(
-        &endpoint.url,
-        endpoint.ca_file.as_deref(),
-        Some(&token),
-        !endpoint.insecure_skip_verify,
-    )
-    .await?;
-    let req = if rotate {
-        ControlRequest::AssistRotate
-    } else {
-        ControlRequest::AssistStatus
-    };
-    let ControlEvent::Assist {
-        device,
-        password,
-        busy,
-    } = request(socket, req).await?
-    else {
-        bail!("远程协助响应无效")
-    };
+    let mut socket=self_hosted::authenticated(&endpoint).await?;
+    self_hosted::send_request(&mut socket,&super::server::Request::Assistance{rotate}).await?;
+    let super::server::Event::Assistance{device,password,busy}=self_hosted::receive(&mut socket).await? else {bail!("远程协助响应无效")};
     ensure!(
         Some(&device) == device_id(&endpoint.url).as_ref(),
         "远程协助设备身份错误"

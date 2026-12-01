@@ -65,6 +65,7 @@ async fn control(
 struct Device {
     id: String,
     token: String,
+    trust: TrustStore,
 }
 impl Device {
     async fn enroll(base: &str, ca: &Path, dir: &Path, email: &str) -> Self {
@@ -83,16 +84,34 @@ impl Device {
         Device {
             id: card.id(),
             token,
+            trust,
         }
     }
     async fn signal(&self, base: &str, ca: &Path, request: Request) -> Socket {
-        let mut ws = connect(
-            &format!("{base}/v1/signal?account={}", self.id),
-            Some(ca),
-            Some(&self.token),
+        let mut ws = connect(&format!("{base}/v1/signal"), Some(ca), None)
+            .await
+            .unwrap();
+        let Event::BrowserChallenge { nonce, service } = receive(&mut ws).await else {
+            panic!()
+        };
+        let card = self.trust.card("Fixture");
+        send(
+            &mut ws,
+            &Request::Authenticate {
+                version: 1,
+                delegate: None,
+                proof: self.trust.sign(&uu_proto::auth::signal_proof(
+                    &nonce,
+                    &service,
+                    &card.id(),
+                    &self.token,
+                )),
+                card,
+                bearer: self.token.clone(),
+            },
         )
-        .await
-        .unwrap();
+        .await;
+        assert!(matches!(receive(&mut ws).await,Event::Authenticated{device} if device==self.id));
         send(&mut ws, &request).await;
         ws
     }
@@ -135,6 +154,7 @@ async fn account_wss_enforces_device_scope_rotates_assistance_and_revokes_active
             certificate: ca.clone(),
             private_key: key,
             stun: vec![],
+            trusted_web_origins: vec!["https://viewer.example.test".into()],
         },
         db,
         Some(crate::internet::relay::Config {
@@ -179,6 +199,8 @@ async fn account_wss_enforces_device_scope_rotates_assistance_and_revokes_active
             &base,
             &ca,
             Request::Host {
+                instance: uuid::Uuid::new_v4(),
+                media_host: host.id.clone(),
                 version: 3,
                 device: host.id.clone(),
             },
@@ -190,6 +212,8 @@ async fn account_wss_enforces_device_scope_rotates_assistance_and_revokes_active
             &base,
             &ca,
             Request::Host {
+                instance: uuid::Uuid::new_v4(),
+                media_host: host.id.clone(),
                 version: 3,
                 device: host.id.clone(),
             },
@@ -282,12 +306,13 @@ async fn account_wss_enforces_device_scope_rotates_assistance_and_revokes_active
     .await;
     assert!(matches!(disabled, ControlEvent::Managed { .. }));
     assert!(matches!(receive(&mut hosting).await, Event::Ended{session} if session==ordinary_id));
-    let status = || {
-        control(&base, &ca, Some(&host.token), |_| {
-            ControlRequest::AssistStatus
-        })
+    let status = || async {
+        let mut ws = host
+            .signal(&base, &ca, Request::Assistance { rotate: false })
+            .await;
+        receive::<Event>(&mut ws).await
     };
-    let ControlEvent::Assist {
+    let Event::Assistance {
         password: Some(code),
         busy: false,
         ..
@@ -326,7 +351,7 @@ async fn account_wss_enforces_device_scope_rotates_assistance_and_revokes_active
     );
     assert!(matches!(
         status().await,
-        ControlEvent::Assist {
+        Event::Assistance {
             password: None,
             busy: true,
             ..
@@ -340,7 +365,7 @@ async fn account_wss_enforces_device_scope_rotates_assistance_and_revokes_active
     )
     .await;
     assert!(matches!(receive(&mut hosting).await,Event::Ended{session:s} if s==session));
-    let ControlEvent::Assist {
+    let Event::Assistance {
         password: Some(rotated),
         busy: false,
         ..
@@ -401,29 +426,55 @@ async fn only_account_endpoints_and_current_versions_are_accepted() {
     let host = lab.enroll("Host").unwrap();
     let viewer = lab.enroll("Viewer").unwrap();
     let id = account_client::device_id(&host.url).unwrap();
-    let token = account_client::wire_token(&host).unwrap();
     let ca = host.ca_file.as_deref();
+    let token = account_client::wire_token(&host).unwrap();
     let mut retired = url::Url::parse(&host.url).unwrap();
     retired.set_query(Some("group=00000000-0000-0000-0000-000000000001"));
     assert!(connect(retired.as_str(), ca, Some(&token)).await.is_err());
     retired.set_query(None);
     assert!(connect(retired.as_str(), ca, Some(&token)).await.is_err());
 
-    let mut socket = connect(&host.url, ca, Some(&token)).await.unwrap();
-    send(&mut socket, &Request::Host { version: 2, device: id.clone() }).await;
-    assert!(matches!(receive::<Event>(&mut socket).await, Event::Error { code } if code == "unsupported_version"));
-    let mut listener = self_hosted::Listener::online_named(&host, &id, "Account host").await.unwrap();
-    let viewer_token = account_client::wire_token(&viewer).unwrap();
-    let mut retired_join = connect(&viewer.url, viewer.ca_file.as_deref(), Some(&viewer_token)).await.unwrap();
-    send(&mut retired_join, &Request::Join { version: 1, device: id.clone() }).await;
-    assert!(matches!(receive::<Event>(&mut retired_join).await, Event::Error { code } if code == "unsupported_version"));
+    let mut socket = self_hosted::authenticated(&host).await.unwrap();
+    send(
+        &mut socket,
+        &Request::Host {
+            version: 2,
+            device: id.clone(),
+            instance: uuid::Uuid::new_v4(),
+            media_host: id.clone(),
+        },
+    )
+    .await;
+    assert!(
+        matches!(receive::<Event>(&mut socket).await, Event::Error { code } if code == "unsupported_version")
+    );
+    let mut listener = self_hosted::Listener::online_named(&host, &id, "Account host")
+        .await
+        .unwrap();
+
+    let mut retired_join = self_hosted::authenticated(&viewer).await.unwrap();
+    send(
+        &mut retired_join,
+        &Request::Join {
+            version: 1,
+            device: id.clone(),
+        },
+    )
+    .await;
+    assert!(
+        matches!(receive::<Event>(&mut retired_join).await, Event::Error { code } if code == "unsupported_version")
+    );
 
     let mut routes = Vec::new();
     for marker in 0..6 {
         let mut peer = self_hosted::join(&viewer, &id).await.unwrap();
         let mut incoming = listener.accept().await.unwrap();
         assert_eq!(peer.session, incoming.session);
-        incoming.transport.send(serde_json::json!({"route": marker})).await.unwrap();
+        incoming
+            .transport
+            .send(serde_json::json!({"route": marker}))
+            .await
+            .unwrap();
         assert_eq!(peer.transport.receive().await.unwrap()["route"], marker);
         routes.push((peer, incoming));
     }
@@ -431,8 +482,14 @@ async fn only_account_endpoints_and_current_versions_are_accepted() {
     first_viewer.transport.close().await;
     first_host.transport.close().await;
     for (marker, (peer, incoming)) in routes.iter_mut().enumerate() {
-        peer.transport.send(serde_json::json!({"remaining": marker})).await.unwrap();
-        assert_eq!(incoming.transport.receive().await.unwrap()["remaining"], marker);
+        peer.transport
+            .send(serde_json::json!({"remaining": marker}))
+            .await
+            .unwrap();
+        assert_eq!(
+            incoming.transport.receive().await.unwrap()["remaining"],
+            marker
+        );
         peer.transport.close().await;
         incoming.transport.close().await;
     }

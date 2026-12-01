@@ -473,6 +473,7 @@ mod tests {
         let ca =
             include_str!("../../../../vendor/webrtc-dtls/examples/certificates/server.pub.pem");
         let invitation = Enrollment {
+            delegation:None,
             name: "desktop@example.test".into(),
             url: format!("wss://signal.example.invalid/v1/signal?account={client_id}"),
             token: Zeroizing::new("ab".repeat(32)),

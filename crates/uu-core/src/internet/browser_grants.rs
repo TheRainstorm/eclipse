@@ -57,6 +57,7 @@ pub(crate) struct Invitation {
 }
 
 pub(crate) struct IssueChallenge {
+    pub(super) id:Uuid,
     owner_instance: Uuid,
     audience: Audience,
     lifetime: Duration,
@@ -230,6 +231,7 @@ pub(crate) struct ViewLease {
     cancelled: watch::Receiver<bool>,
 }
 impl ViewLease {
+    pub(super) fn cancellation(&self)->watch::Receiver<bool>{self.cancelled.clone()}
     pub fn target(&self) -> &str {
         &self.target
     }
@@ -305,6 +307,10 @@ impl BrowserGrants {
     /// Attach only to an authenticated, online host registration. Dropping its
     /// handle invalidates that instance's grant even after a rapid reconnect.
     pub fn owner(&self, bearer: &str, card: PublicDevice) -> Result<Owner> {
+        self.owner_instance(bearer,card,Uuid::new_v4())
+    }
+
+    pub(super) fn owner_instance(&self,bearer:&str,card:PublicDevice,instance:Uuid)->Result<Owner> {
         card.validate()?;
         let target = card.id();
         let policy = self.book.store.access_snapshot()?;
@@ -315,7 +321,7 @@ impl BrowserGrants {
         );
         let digest = Sha256::digest(bearer.as_bytes()).into();
         Ok(Owner {
-            instance: Uuid::new_v4(),
+            instance,
             book: Arc::downgrade(&self.book),
             card,
             target,
@@ -354,6 +360,7 @@ impl BrowserGrants {
                 "ineligible recipient"
             );
         }
+        let id=Uuid::new_v4();
         let message = serde_json::to_vec(&(
             "eclipse-browser-issue-v1",
             &self.book.service,
@@ -363,9 +370,10 @@ impl BrowserGrants {
             &audience,
             "view",
             lifetime.as_nanos() as u64,
-            random_secret().as_str(),
+            random_secret().as_str(),id,
         ))?;
         Ok(IssueChallenge {
+            id,
             owner_instance: owner.instance,
             audience,
             lifetime,
@@ -400,7 +408,7 @@ impl BrowserGrants {
             grants.len() < MAX_INVITATIONS && !grants.contains_key(&owner.target),
             "invitation already active or at capacity"
         );
-        let id = Uuid::new_v4();
+        let id = challenge.id;
         let secret = random_secret();
         let claim_by = now + challenge.lifetime.min(CLAIM_WINDOW);
         let view_until = now + challenge.lifetime;
@@ -517,6 +525,10 @@ impl BrowserGrants {
         })
     }
 
+    pub(super) fn current(&self,owner:&Owner)->Option<Uuid>{
+        let grants=self.book.grants.lock().unwrap();
+        grants.get(&owner.target).filter(|g|g.owner_instance==owner.instance && Instant::now()<g.deadline).map(|g|g.id)
+    }
     pub fn revoke(&self, owner: &Owner, id: Uuid) -> Result<()> {
         let policy = self.book.store.access_snapshot()?;
         self.check_owner(owner, &policy)?;

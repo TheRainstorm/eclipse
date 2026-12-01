@@ -1,4 +1,12 @@
 {
+  "收起浏览器链接": "Hide browser links",
+  "浏览器只读链接": "View-only browser link",
+  "链接已创建，首次打开后绑定一个浏览器": "Link created. The first browser to redeem it is bound to this session.",
+  "浏览器链接已撤销": "Browser link revoked",
+  "可信 HTTPS 网页客户端地址": "Trusted HTTPS viewer page URL",
+  "创建 15 分钟只读链接": "Create 15-minute view-only link",
+  "复制浏览器链接": "Copy browser link",
+  "撤销当前浏览器链接": "Revoke current browser link",
   "未能记住登录凭据：{error}": "Could not remember the login credential: {error}",
   "未能忘记登录凭据：{error}": "Could not forget the login credential: {error}",
   "无法读取已记住的登录凭据：{error}": "Cannot read the remembered login credential: {error}",

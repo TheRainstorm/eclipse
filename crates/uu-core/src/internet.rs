@@ -241,6 +241,7 @@ impl Role {
 
 #[async_trait::async_trait]
 pub trait Transport: Send {
+    fn browser_grant(&self)->Option<(&str,&[u8])>{None}
     /// Set only by the authenticated self-hosted assistance handshake.
     fn assistance_key(&self) -> Option<&[u8]> { None }
     async fn send(&mut self, message: Value) -> Result<()>;
@@ -592,7 +593,10 @@ mod tests {
         let root=Fixture(std::env::temp_dir().join(format!("eclipse-cancel-{}",uuid::Uuid::new_v4())));
         std::fs::create_dir(&root.0).unwrap();let key=root.0.join("key");AccessKey::create(&key).unwrap();
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let id = "11".repeat(32);
+        // Use a genuine enrolled local identity so startup reaches the
+        // stalled TLS handshake instead of failing device ownership checks.
+        let identity = crate::device_trust::TrustStore::open(root.0.clone()).unwrap();
+        let id = identity.card("TLS cancellation fixture").id();
         let server = format!("wss://{}/v1/signal?account={id}", listener.local_addr().unwrap());
         let token_file = root.0.join("account-credential.json");
         crate::private_file::write_atomic(&token_file, &account_client::credential_record(&server, &"ab".repeat(32)).unwrap()).unwrap();

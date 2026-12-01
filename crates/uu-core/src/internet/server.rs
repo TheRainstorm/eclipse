@@ -25,6 +25,7 @@ use tokio_tungstenite::{
     },
 };
 pub mod account;
+pub(crate) mod browser;
 use super::relay;
 use webrtc::ice_transport::ice_server::RTCIceServer;
 
@@ -38,9 +39,16 @@ pub struct Device {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Request {
+    Authenticate {version:u32, card:crate::device_trust::PublicDevice, bearer:String, proof:String, #[serde(default)] delegate:Option<super::account_client::Delegation>},
+    RedeemLink {version:u32, target:String, id:uuid::Uuid, secret:String, card:crate::device_trust::PublicDevice},
+    Proof {signature:String},
+    ApproveLink {signature:String,permit:browser::HostPermit},
+    CreateLink {version:u32, lifetime_seconds:u32, web_origin:String},
+    RevokeLink {id:Option<uuid::Uuid>},
+    Assistance { rotate:bool },
     Probe { version: u32, devices: Vec<String> },
     Directory { version: u32 },
-    Host { version: u32, device: String },
+    Host { version: u32, device: String, instance:uuid::Uuid, media_host:String },
     Join { version: u32, device: String },
     JoinAssist { version: u32, device: String, password: String },
     Signal { session: String, body: Value },
@@ -50,6 +58,14 @@ pub(crate) enum Request {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Event {
+    BrowserChallenge {nonce:String, service:String},
+    Authenticated {device:String},
+    BrowserProof {message:String},
+    HostApproval {message:String,media_host:String},
+    LinkCreated {id:uuid::Uuid, target:String, secret:String},
+    LinkRevoked,
+    Assistance {device:String,password:Option<String>,busy:bool},
+    BrowserSession {session:String, stun:Vec<String>, turn:Vec<RTCIceServer>, viewer:String, permit:browser::HostPermit},
     Presence { online: Vec<String> },
     Directory { devices: Vec<Device> },
     Ready,
@@ -76,7 +92,11 @@ struct Viewer {
     session: String,
     tx: Sender,
     _lease: Option<RelayLease>,
-    account: account::Binding,
+    access: ViewerAccess,
+}
+enum ViewerAccess {
+    Account(account::Binding),
+    Link {id:uuid::Uuid, view:super::browser_grants::ViewLease},
 }
 struct Host {
     id: uuid::Uuid,
@@ -85,6 +105,7 @@ struct Host {
     name: String,
     account: account::Binding,
     assist: account::Assist,
+    links: Option<browser::Host>,
 }
 impl Host {
     fn remove_session(&mut self, session: &str) -> Option<Viewer> {
@@ -146,7 +167,7 @@ impl State {
         let rooms=self.rooms.lock().unwrap();
         Ok(devices.iter().filter(|id|rooms.hosts.get(*id).is_some_and(|host|!host.tx.is_closed())).cloned().collect())
     }
-    fn register(&self, request: Request, tx: Sender, account: &account::Binding) -> Result<Membership> {
+    fn register(&self, request: Request, tx: Sender, account: &account::Binding, login:&browser::Login) -> Result<Membership> {
         let (request, password) = match request {
             Request::JoinAssist {version, device, password} => {
                 ensure!(version == 2, "unsupported_version");
@@ -158,7 +179,7 @@ impl State {
         // Serialize registered grants with the active-route reconciliation after a policy write.
         account.authorize_registration(&request, password.is_some())?;
         match request {
-            Request::Host { version, device } => {
+            Request::Host { version, device,instance,media_host } => {
                 validate_identity(version, &device, 3)?;
                 ensure!(!rooms.hosts.contains_key(&device), "device_already_online");
                 ensure!(rooms.hosts.len() < 128, "server_full");
@@ -173,6 +194,7 @@ impl State {
                         name: device.clone(),
                         account: account.clone(),
                         assist: account::Assist::new(),
+                        links:account.link_host(login,instance,media_host)?,
                     },
                 );
                 Ok(Membership::Host { device, id })
@@ -185,34 +207,28 @@ impl State {
                 if let Some(pass) = &password {
                     host.assist.verify(pass)?;
                 }
-                let id = uuid::Uuid::new_v4();
-                let session = uuid::Uuid::new_v4().to_string();
-                // Reserve both event slots before issuing a grant or consuming its code.
-                let host_slot = host.tx.try_reserve()?;
-                let viewer_slot = tx.try_reserve()?;
-                let lease = self.turn.as_ref().map(|relay| RelayLease {
-                    relay: relay.clone(), session: session.clone(),
-                });
-                let to_host = self.connected(&session, "host", password.as_deref())?;
-                let to_viewer = self.connected(&session, "viewer", password.as_deref())?;
-                if password.is_some() { host.assist.claim(&session); }
-                host_slot.send(to_host);
-                viewer_slot.send(to_viewer);
-                host.viewers.insert(session.clone(), Viewer {
-                    id,
-                    session: session.clone(),
-                    tx,
-                    _lease: lease,
-                    account: account.clone(),
-                });
-                Ok(Membership::Viewer {
-                    device,
-                    id,
-                    session,
-                })
+                self.join_room(host, device, tx, ViewerAccess::Account(account.clone()), password.as_deref())
             }
             _ => anyhow::bail!("registration_required"),
         }
+    }
+    fn join_room(&self,host:&mut Host,device:String,tx:Sender,access:ViewerAccess,password:Option<&str>)->Result<Membership>{
+        let id=uuid::Uuid::new_v4();
+        let session=uuid::Uuid::new_v4().to_string();
+        let host_slot=host.tx.try_reserve()?;
+        let viewer_slot=tx.try_reserve()?;
+        let lease=self.turn.as_ref().map(|relay| RelayLease {relay:relay.clone(),session:session.clone()});
+        let mut to_host=self.connected(&session,"host",password)?;
+        if let ViewerAccess::Link{id,view}=&access {
+            let Event::Session{session,stun,turn}=to_host else {anyhow::bail!("invalid guest grant")};
+            let (_,permit)=host.links.as_ref().and_then(|h|h.invite.as_ref()).filter(|(_,permit)|permit.grant==*id).context("invalid host permit")?;
+            to_host=Event::BrowserSession{session,stun,turn,viewer:view.browser().into(),permit:permit.clone()};
+        }
+        let to_viewer=self.connected(&session,"viewer",password)?;
+        if password.is_some(){host.assist.claim(&session);}
+        host_slot.send(to_host);viewer_slot.send(to_viewer);
+        host.viewers.insert(session.clone(),Viewer{id,session:session.clone(),tx,access,_lease:lease});
+        Ok(Membership::Viewer{device,id,session})
     }
     fn route(&self, member: &Membership, request: Request) -> Result<()> {
         let mut rooms = self.rooms.lock().unwrap();
@@ -323,17 +339,18 @@ pub struct ListenerConfig {
     pub certificate: PathBuf,
     pub private_key: PathBuf,
     pub stun: Vec<String>,
+    pub trusted_web_origins: Vec<String>,
 }
 
 enum Endpoint {
-    Device(account::Binding),
-    Control(Option<account::Binding>),
+    Signal {origin:String, web: Option<String>},
+    Control(bool),
 }
 
 pub async fn serve_accounts(
     mut config: ListenerConfig, accounts_file: PathBuf, relay_config: Option<relay::Config>, stop: watch::Receiver<bool>,
 ) -> Result<()> {
-    let service = account::Service::new(accounts_file)?;
+    let service = account::Service::new(accounts_file, &config.trusted_web_origins)?;
     let relay = match relay_config {
         Some(relay_config) => {
             let public_ip = relay_config.public_ip;
@@ -385,8 +402,8 @@ async fn serve_listener(
                                 .status(401).body(Some("unauthorized".into())).unwrap())}
                         },Some(ws_config()))).await??;
                         match endpoint.context("missing authenticated endpoint")? {
-                            Endpoint::Device(binding) => handle(ws, state, binding).await,
-                            Endpoint::Control(binding) => access.control(ws, state, peer.ip(), binding).await,
+                            Endpoint::Signal{origin, web} => browser::signal(ws,state,access,origin,web,peer.ip()).await,
+                            Endpoint::Control(web) => access.control(ws, state, peer.ip(), web).await,
                         }
                     }.await;
                     if result.is_err(){tracing::debug!("signaling connection ended");}
@@ -404,12 +421,28 @@ async fn handle<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     mut ws: tokio_tungstenite::WebSocketStream<S>,
     state: State,
     account: account::Binding,
+    login: browser::Login,
 ) -> Result<()> {
     let first = timeout(Duration::from_secs(10), ws.next())
         .await?
         .context("closed before registration")??;
     let request = serde_json::from_str::<Request>(first.to_text()?)
         .map_err(|_| anyhow::anyhow!("invalid registration"))?;
+    if login.web.is_some() && !matches!(&request,Request::Directory{..}|Request::Probe{..}|Request::Join{..}) {
+        ws.send(Message::Text(serde_json::to_string(&Event::Error{code:"browser_viewer_required".into()})?)).await?;
+        return Ok(());
+    }
+    if let Request::Assistance{rotate}=&request {
+        let reply=account.assist(&state,*rotate).unwrap_or_else(|e|Event::Error{code:account::public_error(&e)});
+        ws.send(Message::Text(serde_json::to_string(&reply)?)).await?;
+        return Ok(());
+    }
+    if matches!(request,Request::CreateLink{..}|Request::RevokeLink{..}){
+        if let Err(e)=browser::share_control(&mut ws,&state,&account,request).await {
+            ws.send(Message::Text(serde_json::to_string(&Event::Error{code:account::public_error(&e)})?)).await?;
+        }
+        let _=ws.close(None).await;return Ok(());
+    }
     // Authenticated metadata only: a probe never joins a room, consumes a host
     // session or wakes its desktop/capture/pairing paths.
     if let Request::Probe{version,devices}=&request {
@@ -427,7 +460,7 @@ async fn handle<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     }
     let (tx, mut rx) = mpsc::channel(16);
     let assisted = matches!(request, Request::JoinAssist { .. });
-    let member = match state.register(request, tx, &account) {
+    let member = match state.register(request, tx, &account,&login) {
         Ok(member) => member,
         Err(error) => {
             ws.send(Message::Text(
@@ -440,6 +473,13 @@ async fn handle<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             return Ok(());
         }
     };
+    pump(ws,state,member,rx,Some((account,assisted)),None).await
+}
+
+async fn pump<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    mut ws:tokio_tungstenite::WebSocketStream<S>,state:State,member:Membership,mut rx:mpsc::Receiver<Event>,
+    account: Option<(account::Binding,bool)>,mut cancelled:Option<watch::Receiver<bool>>,
+)->Result<()> {
     let guard = MemberGuard { state, member };
     let mut recheck = interval(Duration::from_secs(1));
     let mut heartbeat = interval(Duration::from_secs(10));
@@ -448,16 +488,19 @@ async fn handle<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     let mut signal_window = tokio::time::Instant::now();
     loop {
         tokio::select! {
+            _=async { if let Some(stop)=&mut cancelled{let _=stop.wait_for(|v|*v).await;}else{std::future::pending::<()>().await;} }=>break,
             _=recheck.tick()=>{
                 ensure!(guard.state.contains_member(&guard.member), "retired account route");
-                account.check_member(&guard.member, assisted)?;
+                if let Some((binding,assisted))=&account {binding.check_member(&guard.member,*assisted)?;}
+                ensure!(cancelled.as_ref().is_none_or(|stop| !*stop.borrow()),"guest grant ended");
             },
             _=heartbeat.tick()=>{
                 ensure!(seen.elapsed()<Duration::from_secs(35),"signaling heartbeat timed out");
                 timeout(Duration::from_secs(5), ws.send(Message::Ping(Vec::new()))).await??;
             },
             Some(event)=rx.recv()=>{
-                account.check_member(&guard.member, assisted)?;
+                if let Some((binding,assisted))=&account {binding.check_member(&guard.member,*assisted)?;}
+                ensure!(cancelled.as_ref().is_none_or(|stop| !*stop.borrow()),"guest grant ended");
                 timeout(Duration::from_secs(5), ws.send(Message::Text(serde_json::to_string(&event)?))).await??;
             },
             message=ws.next()=>{
@@ -468,7 +511,8 @@ async fn handle<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                         signals+=1;ensure!(signals<=32,"signaling negotiation limit exceeded");
                         let request=serde_json::from_str::<Request>(&text).map_err(|_|anyhow::anyhow!("invalid signal"))?;
                         let leave=matches!(request,Request::Leave{..});
-                        account.check_member(&guard.member, assisted)?;
+                        if let Some((binding,assisted))=&account {binding.check_member(&guard.member,*assisted)?;}
+                ensure!(cancelled.as_ref().is_none_or(|stop| !*stop.borrow()),"guest grant ended");
                         guard.state.route(&guard.member,request)?;
                         if leave && matches!(guard.member,Membership::Viewer{..}) {break;}
                     },
@@ -485,3 +529,6 @@ async fn handle<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
 
 #[cfg(test)]
 mod account_tests;
+
+#[cfg(test)]
+mod web_tests;

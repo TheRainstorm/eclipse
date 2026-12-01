@@ -41,6 +41,7 @@ impl AccountLab {
                 certificate: ca.clone(),
                 private_key: key,
                 stun: vec![],
+            trusted_web_origins: vec!["https://viewer.example.test".into()],
             },
             accounts,
             relay,
@@ -77,7 +78,7 @@ impl AccountLab {
         )?;
         let id = identity.card(name).id();
         let url = format!("{}/v1/signal?account={id}", self.base);
-        let token_file = self.root.join(format!("fixture-{id}.json"));
+        let token_file = identity.directory().join(format!("fixture-{id}.json"));
         let record =
             account_client::credential_record(&url, &hex::encode(rand::random::<[u8; 32]>()))?;
         crate::private_file::write_atomic(&token_file, &record)?;

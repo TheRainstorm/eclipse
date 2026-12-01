@@ -41,8 +41,6 @@ pub enum ControlRequest {
         password: String,
         action: Action,
     },
-    AssistStatus,
-    AssistRotate,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -57,11 +55,6 @@ pub enum ControlEvent {
     Managed {
         view: View,
     },
-    Assist {
-        device: String,
-        password: Option<String>,
-        busy: bool,
-    },
     Error {
         code: String,
     },
@@ -74,16 +67,12 @@ pub fn enrollment_proof_message(
     card: &PublicDevice,
     bearer: &str,
 ) -> Vec<u8> {
-    format!(
-        "eclipse-account-enroll-v1\n{nonce}\n{}\n{}\n{bearer}",
-        email.trim().to_ascii_lowercase(),
-        card.id()
-    )
-    .into_bytes()
+    uu_proto::auth::enrollment_proof(nonce,email,&card.id(),bearer)
 }
 
 pub(super) struct Service {
     store: Store,
+    pub(super) origins: std::collections::HashSet<String>,
     attempts: Mutex<HashMap<String, (Instant, u8)>>,
     password_workers: Arc<Semaphore>,
 }
@@ -92,10 +81,42 @@ pub(super) struct Service {
 pub(super) struct Binding {
     service: Arc<Service>,
     token: Arc<Zeroizing<String>>,
-    device: String,
+    pub(super) device: String,
 }
 
 impl Binding {
+    pub(super) fn assist(&self,state:&State,rotate:bool)->Result<super::Event>{
+        let binding=self;
+        binding.verify()?;
+        let mut rooms = state.rooms.lock().unwrap();
+        let host = rooms
+            .hosts
+            .get_mut(&binding.device)
+            .context("device_offline")?;
+        host.account.verify()?;
+        let assist = &mut host.assist;
+        let busy = assist.session.is_some();
+        if rotate {
+            ensure!(!busy, "assistance_busy");
+            *assist = Assist::new();
+        }
+        Ok(super::Event::Assistance {
+            device: binding.device.clone(),
+            password: (!busy).then(|| assist.password.to_string()),
+            busy,
+        })
+    }
+
+
+    pub(super) fn link_host(&self, login:&super::browser::Login,instance:uuid::Uuid,media_host:String)->Result<Option<super::browser::Host>> {
+        ensure!(super::super::account_client::valid_device(&media_host),"invalid media identity");
+        if self.service.origins.is_empty(){return Ok(None);}
+        let grants=crate::internet::browser_grants::BrowserGrants::new(&login.service,self.service.store.clone())?;
+        let owner=grants.owner_instance(&self.token,login.card.clone(),instance)?;
+        Ok(Some(super::browser::Host{grants,owner,origin:login.service.clone(),media_host,invite:None}))
+    }
+    pub(super) fn allows_origin(&self,origin:&str)->bool{self.service.origins.contains(origin)}
+
     fn principal(&self) -> Result<Principal> {
         let principal = self.service.store.authenticate(&self.token)?;
         ensure!(principal.device == self.device, "unauthorized");
@@ -197,11 +218,13 @@ impl Assist {
 }
 
 impl Service {
-    pub(super) fn new(path: PathBuf) -> Result<Self> {
+    pub(super) fn new(path: PathBuf, origins:&[String]) -> Result<Self> {
         let store = Store::new(path);
         store.validate()?;
+        ensure!(origins.len()<=64, "too many trusted web origins");
+        let origins=origins.iter().map(|o|super::browser::https_origin(o)).collect::<Result<_>>()?;
         Ok(Self {
-            store,
+            store, origins,
             attempts: Mutex::default(),
             password_workers: Arc::new(Semaphore::new(4)),
         })
@@ -209,7 +232,7 @@ impl Service {
 
     // Only failed or in-progress password operations cost a slot. A single source
     // cannot keep a bounded worker busy with guesses while the listener is idle.
-    fn attempt(&self, key: String, limit: u8) -> Result<()> {
+    pub(super) fn attempt(&self, key: String, limit: u8) -> Result<()> {
         let mut entries = self.attempts.lock().unwrap();
         entries.retain(|_, (start, _)| start.elapsed() < Duration::from_secs(60));
         ensure!(
@@ -222,59 +245,33 @@ impl Service {
         Ok(())
     }
 
+    pub(super) fn succeeded(&self,key:&str){
+        if let Some((_,count))=self.attempts.lock().unwrap().get_mut(key){*count=count.saturating_sub(1);}
+    }
     pub(super) fn endpoint(self: &Arc<Self>, req: &HttpRequest) -> Option<Endpoint> {
-        let control = req.uri().path() == "/v1/account" && req.uri().query().is_none();
-        if !control && req.uri().path() != "/v1/signal" {
-            return None;
+        if req.uri().query().is_some(){return None;}
+        let origins=req.headers().get_all("origin");
+        if origins.iter().count()>1{return None;}
+        let web=if let Some(h)=origins.iter().next(){
+            let value=h.to_str().ok()?;
+            if !self.origins.contains(value){return None;}
+            Some(value.to_owned())
+        }else{None};
+        let header=req.headers().get("authorization");
+        match req.uri().path(){
+            "/v1/signal" if header.is_none()=>{
+                let host=req.headers().get("host")?.to_str().ok()?;
+                Some(Endpoint::Signal{origin:super::browser::service_origin(host).ok()?,web})
+            }
+            "/v1/account" if header.is_none()=>Some(Endpoint::Control(web.is_some())),
+            _=>None,
         }
-        let header = req.headers().get("authorization");
-        if control && header.is_none() {
-            return Some(Endpoint::Control(None));
-        }
-        let token = header?.to_str().ok()?.strip_prefix("Bearer ")?;
-        if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        let principal = self.store.authenticate(token).ok()?;
-        let binding = Binding {
-            service: self.clone(),
-            token: Arc::new(token.to_owned().into()),
-            device: principal.device,
-        };
-        if control {
-            return Some(Endpoint::Control(Some(binding)));
-        }
-        if req.uri().query()?.strip_prefix("account=")? != binding.device {
-            return None;
-        }
-        Some(Endpoint::Device(binding))
     }
 
-    fn assist(
-        &self,
-        state: &State,
-        binding: Option<&Binding>,
-        rotate: bool,
-    ) -> Result<ControlEvent> {
-        let binding = binding.context("device_credential_required")?;
-        binding.verify()?;
-        let mut rooms = state.rooms.lock().unwrap();
-        let host = rooms
-            .hosts
-            .get_mut(&binding.device)
-            .context("device_offline")?;
-        host.account.verify()?;
-        let assist = &mut host.assist;
-        let busy = assist.session.is_some();
-        if rotate {
-            ensure!(!busy, "assistance_busy");
-            *assist = Assist::new();
-        }
-        Ok(ControlEvent::Assist {
-            device: binding.device.clone(),
-            password: (!busy).then(|| assist.password.to_string()),
-            busy,
-        })
+    pub(super) fn bind(self:&Arc<Self>,token:&str)->Result<Binding>{
+        ensure!(super::super::account_client::valid_device(token),"unauthorized");
+        let principal=self.store.authenticate(token)?;
+        Ok(Binding{service:self.clone(),token:Arc::new(token.to_owned().into()),device:principal.device})
     }
 
     // The successful control response is a publication boundary: an authorization
@@ -283,6 +280,7 @@ impl Service {
         let mut rooms = state.rooms.lock().unwrap();
         let snapshot = self.store.access_snapshot().ok();
         rooms.hosts.retain(|device, host| {
+            if let Some(links)=&host.links {let _=links.grants.reconcile();}
             let can_host = snapshot
                 .as_ref()
                 .and_then(|s| host.account.current(s))
@@ -294,13 +292,10 @@ impl Service {
                     let granted = can_host
                         && snapshot.as_ref().is_some_and(|s| {
                             let assisted = host.assist.session.as_ref() == Some(session);
-                            viewer
-                                .account
-                                .current(s)
-                                .is_some_and(|p| {
-                                    p.permissions.connect
-                                        && (assisted || s.allowed(&p.device, device))
-                                })
+                            match &viewer.access {
+                                super::ViewerAccess::Account(a)=>a.current(s).is_some_and(|p|p.permissions.connect && (assisted||s.allowed(&p.device,device))),
+                                super::ViewerAccess::Link{view,..}=>view.active(),
+                            }
                         });
                     (!granted).then(|| session.clone())
                 })
@@ -321,13 +316,7 @@ impl Service {
         nonce: String,
         source: IpAddr,
         state: &State,
-        binding: Option<&Binding>,
     ) -> Result<ControlEvent> {
-        match request {
-            ControlRequest::AssistStatus => return self.assist(state, binding, false),
-            ControlRequest::AssistRotate => return self.assist(state, binding, true),
-            _ => {}
-        }
         let changes_policy = !matches!(
             &request,
             ControlRequest::Manage {
@@ -380,7 +369,6 @@ impl Service {
                         .claim(&email, &card.id(), &card.name, &bearer)
                         .map(|token| ControlEvent::Enrolled { token })
                 }
-                _ => unreachable!(),
             };
             // A requester may close the socket while a durable update is running.
             // Reconcile here so cancelling its response cannot skip the revocation.
@@ -403,7 +391,7 @@ impl Service {
         mut ws: WebSocketStream<S>,
         state: State,
         source: IpAddr,
-        binding: Option<Binding>,
+        web: bool,
     ) -> Result<()> {
         let mut random = [0; 32];
         OsRng.fill_bytes(&mut random);
@@ -420,8 +408,9 @@ impl Service {
             ensure!(text.len() <= 16 * 1024, "account_request_too_large");
             let request = serde_json::from_str(text)
                 .map_err(|_| anyhow::anyhow!("invalid_account_request"))?;
+            ensure!(!web || matches!(&request,ControlRequest::Enroll{..}|ControlRequest::Claim{..}),"browser_viewer_required");
             let event = self
-                .dispatch(request, nonce, source, &state, binding.as_ref())
+                .dispatch(request, nonce, source, &state)
                 .await
                 .unwrap_or_else(|e| ControlEvent::Error {
                     code: public_error(&e),

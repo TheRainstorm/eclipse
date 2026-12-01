@@ -158,6 +158,7 @@ async fn serve_authenticated_connection(
     if first["payload"]["direct_only"] == true {
         connection.ice = connection.ice.with_path(crate::internet::PathPolicy::DirectOnly)?;
     }
+    let browser = connection.transport.browser_grant().map(|(id,key)|(id.to_owned(),zeroize::Zeroizing::new(key.to_vec())));
     let assistance = connection.transport.assistance_key().map(|key| zeroize::Zeroizing::new(key.to_vec()));
     let ice = connection.ice.clone();
     let mut bootstrap = tokio::select! {
@@ -166,6 +167,9 @@ async fn serve_authenticated_connection(
     };
     let result = async {
         let authentication = async {
+            if let Some((id,key))=browser {
+                return device_auth::assistance::view_link(&mut bootstrap.io,&access.store,&access.name,&bootstrap.binding,&key,&id,&access.pairing).await;
+            }
             match assistance {
                 Some(key) => device_auth::assistance::authenticate(&mut bootstrap.io, &access.store, &access.name,
                     &bootstrap.binding, &key, Some(&access.pairing)).await,
@@ -177,12 +181,6 @@ async fn serve_authenticated_connection(
         // A successful device proof leaves the bounded provisional population.
         // The session lease below owns media/revocation through full cleanup.
         let peer = authorized.device.id();
-        let lease=match access.claim_authenticated(&mut authorized) {Ok(lease)=>lease,Err(error)=>{bootstrap.reject_media().await;return Err(error);}};
-        if let Some(route)=ice.ip_route{lease.source(crate::connection_history::Source::Ip,Some(route.peer));}
-        else{lease.source(crate::connection_history::Source::Internet,None);}
-        if let Some(admitted)=admitted{let _=admitted.send(peer.clone());}
-        let cancellation = access.cancellation(&lease, &peer, Some(authorized.permissions), stop);
-        let defaults=access.sessions.administration.lock().unwrap().as_ref().map(|admin|admin.defaults());
         if ice.ip_route.is_some_and(|r|r.pair_only) {
             use crate::device_auth::AuthIo;
             AuthIo::send(&mut bootstrap.io,serde_json::json!({"stage":"paired"})).await?;
@@ -191,6 +189,12 @@ async fn serve_authenticated_connection(
             return Ok(native::HostReport::default());
         }
         drop(pending_authentication);
+        let lease=match access.claim_authenticated(&mut authorized) {Ok(lease)=>lease,Err(error)=>{bootstrap.reject_media().await;return Err(error);}};
+        if let Some(route)=ice.ip_route{lease.source(crate::connection_history::Source::Ip,Some(route.peer));}
+        else{lease.source(crate::connection_history::Source::Internet,None);}
+        if let Some(admitted)=admitted{let _=admitted.send(peer.clone());}
+        let cancellation = access.cancellation(&lease, &peer, Some(authorized.permissions), stop);
+        let defaults=access.sessions.administration.lock().unwrap().as_ref().map(|admin|admin.defaults());
         if let Some(defaults)=&defaults {sharing=defaults.native();}
         sharing.allow_input &= authorized.permissions.control;
         sharing.session=Some(crate::shared_host::SessionContext{access:Arc::new(access.clone()),peer:peer.clone(),permissions:authorized.permissions,session_id:Some(lease.id().to_owned())});
@@ -201,14 +205,14 @@ async fn serve_authenticated_connection(
                 Err(error) => { bootstrap.reject_media().await; return Err(error); }
             }
         }
+        // The media owner takes the backend only after this final send succeeds.
+        let mut pending_clipboard = native::ClipboardLifetime(sharing.clipboard.take());
         bootstrap.ready(true).await?;
+        sharing.clipboard = pending_clipboard.0.take();
         let (progress,mut observe)=watch::channel(HostStatus::Starting);
         let mut disconnected=bootstrap.closed_signal();
         let serving = native::serve_direct_with_authority(
-        // The media owner takes the backend only after this final send succeeds.
-        let mut pending_clipboard = native::ClipboardLifetime(sharing.clipboard.take());
             &mut bootstrap, &ice, sharing, cancellation.receiver.clone(), Some(progress), access.sessions.input.clone(),
-        sharing.clipboard = pending_clipboard.0.take();
         );
         tokio::pin!(serving);
         let mut observing=true;

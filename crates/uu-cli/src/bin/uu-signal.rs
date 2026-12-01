@@ -229,6 +229,7 @@ async fn main() -> Result<()> {
                 certificate: args.certificate.context("--certificate is required")?,
                 private_key: args.private_key.context("--private-key is required")?,
                 stun: args.stun,
+                trusted_web_origins: vec![],
             },
             accounts_file: args.accounts_file.context("--accounts-file is required")?,
             relay,

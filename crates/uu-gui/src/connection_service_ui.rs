@@ -3,6 +3,7 @@ mod account;
 mod remembered_login;
 mod account_network;
 mod assistance;
+mod browser_link;
 mod directory;
 mod enrollment;
 mod servers;

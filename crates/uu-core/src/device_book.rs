@@ -619,9 +619,13 @@ impl Store {
     pub(crate) fn store_account_credential(&self, id: &str, address: &str, root: &str) -> Result<PathBuf> {
         valid_id(id)?;
         let record = crate::internet::account_client::credential_record(address, root)?;
+        self.store_account_record(id,&record)
+    }
+    pub(crate) fn store_account_record(&self,id:&str,record:&[u8])->Result<PathBuf>{
+        valid_id(id)?;
         // Existing stream snapshots retain their own credential version.
         let path = self.directory.join(format!("account-device-{id}-{}.json", uuid::Uuid::new_v4()));
-        crate::private_file::write_atomic(&path, &record)?;
+        crate::private_file::write_atomic(&path, record)?;
         Ok(path)
     }
     pub fn launch(&self, id: &str) -> Result<Launch> {

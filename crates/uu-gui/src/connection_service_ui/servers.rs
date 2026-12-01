@@ -58,6 +58,7 @@ impl AliasDraft {
 pub(crate) struct Servers {
     join: Join,
     assistance: super::assistance::Assistance,
+    browser_links:super::browser_link::Links,
     directory: Directory,
     labels: Labels,
     drafts: std::collections::HashMap<String, AliasDraft>,
@@ -145,6 +146,7 @@ impl Servers {
     pub(crate) fn verification_changed(&mut self) {
         self.directory.reset();
         self.assistance = Default::default();
+        self.browser_links=Default::default();
     }
     pub(crate) fn join_mut(&mut self) -> &mut Join {
         &mut self.join
@@ -315,6 +317,7 @@ impl Servers {
                         self.join.open_account(config, &server.address);
                     }
                     self.assistance.show(ui, config, &server.address);
+                    self.browser_links.show(ui,config,&server.address);
                     if let Some(target) = self.directory.show_service(ui, config, &server.address) {
                         self.open = Some(target);
                     }

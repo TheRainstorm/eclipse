@@ -71,7 +71,7 @@ impl ServerCertVerifier for UnverifiedServer {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{connect, open, Config, Request};
+    use super::super::{connect, connect_with_verification, send_request, Config, Request};
     use super::*;
     use futures_util::StreamExt;
     use rcgen::generate_simple_self_signed;
@@ -174,9 +174,8 @@ mod tests {
         assert!(endpoint.validate_local().is_err());
         endpoint.insecure_skip_verify = true;
         endpoint.validate_local().unwrap();
-        open(&endpoint, Request::Directory { version: 1 })
-            .await
-            .unwrap();
+        let mut ws=connect_with_verification(&endpoint.url,endpoint.ca_file.as_deref(),None,!endpoint.insecure_skip_verify).await.unwrap();
+        send_request(&mut ws,&Request::Directory{version:1}).await.unwrap();
         std::fs::remove_file(endpoint.token_file).unwrap();
         assert!(connect(&url, None, None).await.is_err());
         assert_eq!(accepting.await.unwrap(), 1);

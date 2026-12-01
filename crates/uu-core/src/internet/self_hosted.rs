@@ -89,17 +89,79 @@ pub(super) async fn connect_with_verification(
     .context("self-hosted signaling connection timed out")??;
     Ok(socket)
 }
-async fn open(config: &Config, request: Request) -> Result<Socket> {
+pub(super) fn identity(config: &Config) -> Result<crate::device_trust::TrustStore> {
+    let dir = config
+        .token_file
+        .parent()
+        .context("missing device trust directory")?;
+    ensure!(
+        dir.join("identity.pk8").is_file(),
+        "registered device key not found"
+    );
+    let trust = crate::device_trust::TrustStore::open(dir)?;
+    ensure!(
+        super::account_client::device_id(&config.url).as_deref()
+            == Some(&trust.card("Eclipse").id()),
+        "credential belongs to a different device key"
+    );
+    Ok(trust)
+}
+
+pub(super) async fn authenticated(config: &Config) -> Result<Socket> {
     let token = super::account_client::wire_token(config)?;
+
+    let mut url = url::Url::parse(&config.url)?;
+    url.set_query(None);
     let mut socket = connect_with_verification(
-        &config.url, config.ca_file.as_deref(), Some(&token), !config.insecure_skip_verify,
-    ).await?;
+        url.as_str(),
+        config.ca_file.as_deref(),
+        None,
+        !config.insecure_skip_verify,
+    )
+    .await?;
+    let Event::BrowserChallenge { nonce, service } = receive(&mut socket).await? else {
+        bail!("missing device challenge")
+    };
+    ensure!(
+        super::account_client::valid_device(&nonce)
+            && service == url.origin().ascii_serialization(),
+        "invalid service challenge"
+    );
+    let (card, delegate, proof) =
+        super::account_client::sign_signal(config, &nonce, &service, &token)?;
+    let id = card.id();
+    send_request(
+        &mut socket,
+        &Request::Authenticate {
+            version: 1,
+            card,
+            bearer: token.to_string(),
+            proof,
+            delegate,
+        },
+    )
+    .await?;
+    ensure!(
+        matches!(receive(&mut socket).await?, Event::Authenticated{device} if device==id),
+        "account device authentication rejected"
+    );
+    Ok(socket)
+}
+pub(super) async fn send_request(socket: &mut Socket, request: &Request) -> Result<()> {
+    socket
+        .send(Message::Text(serde_json::to_string(request)?))
+        .await?;
+    Ok(())
+}
+
+async fn open(config: &Config, request: Request) -> Result<Socket> {
+    let mut socket=authenticated(config).await?;
     socket
         .send(Message::Text(serde_json::to_string(&request)?.into()))
         .await?;
     Ok(socket)
 }
-async fn receive(socket: &mut Socket) -> Result<Event> {
+pub(super) async fn receive(socket: &mut Socket) -> Result<Event> {
     loop {
         match timeout(Duration::from_secs(35), socket.next())
             .await
@@ -119,6 +181,7 @@ async fn receive(socket: &mut Socket) -> Result<Event> {
 }
 pub struct Host {
     socket: Option<Socket>,
+    grants: LocalPermits,
 }
 pub use super::server::Device;
 /// The service credential reveals presence, never desktop authorization.
@@ -134,9 +197,9 @@ pub async fn directory(config:&Config)->Result<Vec<Device>> {
     };
     let _=socket.close(None).await;result
 }
-async fn register(config:&Config,device:&str,name:&str)->Result<Socket> {
+async fn register(config:&Config,device:&str,name:&str,instance:uuid::Uuid,media_host:&str)->Result<Socket> {
     ensure!(super::account_client::device_id(&config.url).as_deref() == Some(device), "host identity does not match account credential");
-    let mut socket = open(config, Request::Host { version: 3, device: device.into() }).await?;
+    let mut socket = open(config, Request::Host { version: 3, device: device.into(),instance,media_host:media_host.into() }).await?;
     match receive(&mut socket).await? {
         Event::Ready => {
             let label: String = name.trim().chars().filter(|c| !c.is_control()).take(64).collect();
@@ -155,6 +218,121 @@ fn session(event:Event)->Result<(String,crate::direct_ice::InternetIce)> {
         _=>bail!("unexpected signaling session response"),
     }
 }
+struct BrowserProof {
+    viewer: String,
+    key: zeroize::Zeroizing<Vec<u8>>,
+    deadline: Instant,
+}
+struct LocalPermits {
+    root: zeroize::Zeroizing<Vec<u8>>,
+    card: crate::device_trust::PublicDevice,
+    service: String,
+    media: String,
+    instance: uuid::Uuid,
+    used: std::collections::HashMap<uuid::Uuid, u64>,
+}
+impl LocalPermits {
+    fn new(c: &Config) -> Result<Self> {
+        Ok(Self {
+            root: super::account_client::local_root(c)?,
+            card: super::account_client::registration_card(c)?,
+            media: crate::device_trust::TrustStore::open(
+                c.token_file
+                    .parent()
+                    .context("invalid credential location")?,
+            )?
+            .card("Media host")
+            .id(),
+            service: url::Url::parse(&c.url)?.origin().ascii_serialization(),
+            instance: uuid::Uuid::new_v4(),
+            used: Default::default(),
+        })
+    }
+    fn accept(
+        &mut self,
+        permit: super::server::browser::HostPermit,
+        viewer: String,
+    ) -> Result<BrowserProof> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        ensure!(
+            permit.expires > now && permit.expires - now <= 900,
+            "expired host permit"
+        );
+        ensure!(permit.media_host == self.media, "wrong media host");
+        self.card.verify(
+            &super::server::browser::permit_message(
+                &self.service,
+                &self.card.id(),
+                &self.media,
+                self.instance,
+                permit.grant,
+                permit.expires,
+            )?,
+            &permit.signature,
+        )?;
+        self.used.retain(|_, until| *until > now);
+        ensure!(
+            self.used.len() < 1024 && !self.used.contains_key(&permit.grant),
+            "used host permit"
+        );
+        self.used.insert(permit.grant, permit.expires);
+        Ok(BrowserProof {
+            viewer,
+            key: super::account_client::browser_link_key(&self.root, permit.grant)?,
+            deadline: Instant::now() + Duration::from_secs(permit.expires - now),
+        })
+    }
+}
+
+type InboundSession = (
+    String,
+    crate::direct_ice::InternetIce,
+    Option<zeroize::Zeroizing<Vec<u8>>>,
+    Option<BrowserProof>,
+);
+fn incoming_session(event: Event, grants: &mut LocalPermits) -> Result<InboundSession> {
+    match event {
+        Event::BrowserSession {
+            session,
+            stun,
+            turn,
+            viewer,
+            permit,
+        } => {
+            ensure!(
+                super::account_client::valid_device(&viewer),
+                "invalid guest identity"
+            );
+            Ok((
+                session,
+                crate::direct_ice::InternetIce::automatic(stun, turn)?,
+                None,
+                Some(grants.accept(permit, viewer)?),
+            ))
+        }
+        Event::AssistSession {
+            session,
+            stun,
+            turn,
+            password,
+        } => Ok((
+            session,
+            crate::direct_ice::InternetIce::automatic(stun, turn)?,
+            Some(super::account_client::derive_assistance(
+                &grants.root,
+                &password,
+            )?),
+            None,
+        )),
+        event => {
+            let (session, ice) = session(event)?;
+            Ok((session, ice, None, None))
+        }
+    }
+}
+
 /// Read presence using the service credential, without creating a viewer or
 /// asking the host to start a media/authentication session.
 pub async fn presence(config:&Config,devices:&[String])->Result<Vec<String>> {
@@ -172,7 +350,7 @@ pub async fn presence(config:&Config,devices:&[String])->Result<Vec<String>> {
 }
 impl Host {
     pub async fn online(config: &Config, device: &str) -> Result<Self> {
-        Ok(Self { socket: Some(register(config,device,device).await?) })
+        let grants=LocalPermits::new(config)?;Ok(Self {socket:Some(register(config,device,device,grants.instance,&grants.media).await?),grants})
     }
     pub async fn accept(&mut self) -> Result<Connection> {
         let socket = self
@@ -181,18 +359,10 @@ impl Host {
             .context("host session already consumed")?;
         loop {
             match receive(socket).await? {
-                event @ Event::Session { .. } => {
-                    let (session,ice)=session(event)?;
-                    return Ok(Connection {
-                        transport: Box::new(SelfTransport {
-                    assistance: None,
-                            socket: self.socket.take().unwrap(),
-                            session: session.clone(),
-                            seen: Instant::now(),
-                        }),
-                        session,
-                        ice,
-                    });
+                event @ (Event::Session{..}|Event::AssistSession{..}|Event::BrowserSession{..}) => {
+                    let (session,ice,assistance,browser)=incoming_session(event,&mut self.grants)?;
+                    return Ok(Connection {transport:Box::new(SelfTransport {assistance,browser,
+                        socket:self.socket.take().unwrap(),session:session.clone(),seen:Instant::now()}),session,ice});
                 }
                 Event::Error { code } => bail!("signaling connection rejected: {code}"),
                 _ => bail!("unexpected signaling host event"),
@@ -211,7 +381,7 @@ pub async fn join(config: &Config, device: &str) -> Result<Connection> {
     let (session,ice)=session(event)?;
     Ok(Connection {
                 transport: Box::new(SelfTransport {
-                    assistance: None,
+                    assistance: None, browser:None,
                     socket,
                     session: session.clone(),
                     seen: Instant::now(),
@@ -231,18 +401,20 @@ pub(super) async fn join_assist(config: &Config, device: &str, password: &str) -
         _ => bail!("远程协助授权响应无效"),
     };
     let transport = Box::new(SelfTransport {
-        assistance: Some(key), socket, session: session.clone(), seen: Instant::now(),
+        assistance: Some(key), browser:None, socket, session: session.clone(), seen: Instant::now(),
     });
     Ok(Connection { session, ice, transport })
 }
 struct SelfTransport {
     assistance: Option<zeroize::Zeroizing<Vec<u8>>>,
+    browser:Option<BrowserProof>,
     socket: Socket,
     session: String,
     seen: Instant,
 }
 #[async_trait::async_trait]
 impl Transport for SelfTransport {
+    fn browser_grant(&self)->Option<(&str,&[u8])>{self.browser.as_ref().map(|p|(p.viewer.as_str(),p.key.as_slice()))}
     fn assistance_key(&self) -> Option<&[u8]> { self.assistance.as_ref().map(|s| s.as_slice()) }
     async fn send(&mut self, body: Value) -> Result<()> {
         self.socket
@@ -258,7 +430,8 @@ impl Transport for SelfTransport {
     }
     async fn receive(&mut self) -> Result<Value> {
         loop {
-            let event = receive(&mut self.socket).await?;
+            let next=receive(&mut self.socket);
+            let event=if let Some(guest)=&self.browser{tokio::time::timeout_at(guest.deadline,next).await.context("expired host permit")??}else{next.await?};
             self.seen = Instant::now();
             match event {
                 Event::Signal { session, body } => {
@@ -301,8 +474,8 @@ impl Listener {
         Self::online_named(config,device,device).await
     }
     pub async fn online_named(config:&Config,device:&str,name:&str)->Result<Self> {
-        let mut socket = register(config,device,name).await?;
-        let account_root = super::account_client::local_root(config)?;
+        let mut grants=LocalPermits::new(config)?;
+        let mut socket=register(config,device,name,grants.instance,&grants.media).await?;
         let (outgoing, mut requests) = tokio::sync::mpsc::channel::<Request>(128);
         let (accepted, incoming) = tokio::sync::mpsc::channel(INCOMING_QUEUE_CAPACITY);
         let task = tokio::spawn(async move {
@@ -317,19 +490,22 @@ impl Listener {
                     },
                     event=receive(&mut socket)=>{
                         match event {
-                            Ok(event @ (Event::Session{..} | Event::AssistSession{..}))=>{
-                                let (session, ice, assistance) = if let Event::AssistSession { session, stun, turn, password } = event {
-                                    let Ok(key) = super::account_client::derive_assistance(&account_root, &password) else {break};
-                                    let Ok(ice) = crate::direct_ice::InternetIce::automatic(stun, turn) else {break};
-                                    (session, ice, Some(key))
-                                } else {
-                                    let Ok((session,ice))=session(event) else{break;};
-                                    (session, ice, None)
+                            Ok(event @ (Event::Session{..}|Event::AssistSession{..}|Event::BrowserSession{..}))=>{
+                                let routed_id = match &event {
+                                    Event::Session{session,..}|Event::AssistSession{session,..}|Event::BrowserSession{session,..} => session.clone(),
+                                    _=>unreachable!(),
+                                };
+                                let Ok((session,ice,assistance,browser))=incoming_session(event,&mut grants) else{
+                                    if !sessions.contains_key(&routed_id) {
+                                        let leave=Request::Leave{session:routed_id};
+                                        if socket.send(Message::Text(serde_json::to_string(&leave).unwrap())).await.is_err(){break;}
+                                    }
+                                    continue;
                                 };
                                 if sessions.contains_key(&session) {break;}
                                 let (send,receive)=tokio::sync::mpsc::channel(64);
                                 sessions.insert(session.clone(),send);
-                                let connection=Connection{transport:Box::new(RoutedTransport{assistance,outgoing:outgoing.clone(),incoming:receive,session:session.clone(),closed:false}),session:session.clone(),ice};
+                                let connection=Connection{transport:Box::new(RoutedTransport{assistance,browser,outgoing:outgoing.clone(),incoming:receive,session:session.clone(),closed:false}),session:session.clone(),ice};
                                 if accepted.try_send(connection).is_err(){
                                     sessions.remove(&session);
                                     let request=Request::Leave{session};
@@ -367,6 +543,7 @@ impl Listener {
 impl Drop for Listener { fn drop(&mut self) { self.task.abort(); } }
 struct RoutedTransport {
     assistance: Option<zeroize::Zeroizing<Vec<u8>>>,
+    browser:Option<BrowserProof>,
     outgoing: tokio::sync::mpsc::Sender<Request>,
     incoming: tokio::sync::mpsc::Receiver<Value>,
     session: String,
@@ -374,12 +551,17 @@ struct RoutedTransport {
 }
 #[async_trait::async_trait]
 impl Transport for RoutedTransport {
+    fn browser_grant(&self)->Option<(&str,&[u8])>{self.browser.as_ref().map(|p|(p.viewer.as_str(),p.key.as_slice()))}
     fn assistance_key(&self) -> Option<&[u8]> { self.assistance.as_ref().map(|s| s.as_slice()) }
     async fn send(&mut self, body: Value) -> Result<()> {
         ensure!(!self.closed, "signaling session closed");
         timeout(Duration::from_secs(1), self.outgoing.send(Request::Signal{session:self.session.clone(),body})).await.context("signaling queue timed out")?.context("signaling listener closed")
     }
-    async fn receive(&mut self) -> Result<Value> { self.incoming.recv().await.context("native peer disconnected") }
+    async fn receive(&mut self) -> Result<Value> {
+        let next=self.incoming.recv();
+        if let Some(guest)=&self.browser{return tokio::time::timeout_at(guest.deadline,next).await.context("expired host permit")?.context("native peer disconnected");}
+        next.await.context("native peer disconnected")
+    }
     async fn close(&mut self) {
         if !self.closed {
             self.closed=true;
@@ -450,7 +632,7 @@ mod tests {
         let acceptor=tokio_rustls::TlsAcceptor::from(Arc::new(tls));
         let tcp=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address=tcp.local_addr().unwrap();
-        let host_id = "11".repeat(32);
+        let host_id = crate::device_trust::TrustStore::open(&root).unwrap().card("Test").id();
         let url = format!("wss://{address}/v1/signal?account={host_id}");
         crate::private_file::write_atomic(&token_file,
             &super::super::account_client::credential_record(&url, &"ab".repeat(32)).unwrap()).unwrap();
@@ -459,6 +641,10 @@ mod tests {
         let server=tokio::spawn(async move {
             let (tcp,_)=tcp.accept().await.unwrap();
             let mut socket=tokio_tungstenite::accept_async(acceptor.accept(tcp).await.unwrap()).await.unwrap();
+            socket.send(Message::Text(serde_json::to_string(&Event::BrowserChallenge{nonce:"ba".repeat(32),service:format!("wss://{address}")}).unwrap())).await.unwrap();
+            let proof=socket.next().await.unwrap().unwrap();
+            let Request::Authenticate{card,..}=serde_json::from_str(proof.to_text().unwrap()).unwrap() else{panic!("missing device proof")};
+            socket.send(Message::Text(serde_json::to_string(&Event::Authenticated{device:card.id()}).unwrap())).await.unwrap();
             let registration=socket.next().await.unwrap().unwrap();
             assert!(matches!(serde_json::from_str::<Request>(registration.to_text().unwrap()).unwrap(),Request::Host{version:3,..}));
             socket.send(Message::Text(serde_json::to_string(&Event::Ready).unwrap().into())).await.unwrap();

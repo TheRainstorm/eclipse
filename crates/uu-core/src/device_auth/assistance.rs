@@ -4,12 +4,7 @@
 use super::*;
 
 fn tag(key: &[u8], ctx: &[u8], host: bool) -> Result<Hmac<Sha256>> {
-    ensure!(key.len() == 16, "无效的协助密钥");
-    let mut mac = Hmac::<Sha256>::new_from_slice(key)?;
-    mac.update(b"eclipse-assist-proof-v1\0");
-    mac.update(ctx);
-    mac.update(&[u8::from(host)]);
-    Ok(mac)
+    uu_proto::auth::assistance_confirmation(key,ctx,host)
 }
 
 pub(crate) async fn authenticate(
@@ -20,6 +15,19 @@ pub(crate) async fn authenticate(
     key: &[u8],
     host_pairing: Option<&PairingControl>,
 ) -> Result<AuthenticatedPeer> {
+    let permissions = Permissions::CONTROL.with_details(crate::device_trust::PermissionDetails {
+        keyboard: true,
+        mouse: true,
+        ..Default::default()
+    });
+    authenticate_scoped(io,store,name,binding,key,host_pairing,permissions,None).await
+}
+pub(crate) async fn view_link(io:&mut dyn AuthIo,store:&TrustStore,name:&str,binding:&[u8],
+    key:&[u8],expected_viewer:&str,pairing:&PairingControl)->Result<AuthenticatedPeer>{
+    authenticate_scoped(io,store,name,binding,key,Some(pairing),Permissions::VIEW,Some(expected_viewer)).await
+}
+async fn authenticate_scoped(io:&mut dyn AuthIo,store:&TrustStore,name:&str,binding:&[u8],
+    key:&[u8],host_pairing:Option<&PairingControl>,permissions:Permissions,expected_viewer:Option<&str>)->Result<AuthenticatedPeer>{
     let host = host_pairing.is_some();
     let card = store.card(name);
     let our_nonce = nonce();
@@ -38,6 +46,7 @@ pub(crate) async fn authenticate(
         send(io, our_hello).await?;
         hello(receive(io).await?, true)?
     };
+    ensure!(expected_viewer.is_none_or(|id|id==remote.id()),"claimed browser identity mismatch");
     ensure!(card.id() != remote.id(), "不能远程协助本机");
     ensure!(
         !store.peer(&remote.id())?.is_some_and(|p| p.revoked),
@@ -48,11 +57,6 @@ pub(crate) async fn authenticate(
     } else {
         context(binding, &card, &remote, &our_nonce, &remote_nonce)?
     };
-    let permissions = Permissions::CONTROL.with_details(crate::device_trust::PermissionDetails {
-        keyboard: true,
-        mouse: true,
-        ..Default::default()
-    });
     let payload = proof(&ctx, host, host.then_some(permissions))?;
     let our_proof = Message::Proof {
         signature: store.sign(&payload),

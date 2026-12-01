@@ -37,6 +37,8 @@ struct TurnConfig {
     relay: Option<RelayConfig>,
     #[serde(default)]
     stun: Vec<String>,
+    #[serde(default)]
+    trusted_web_origins: Vec<String>,
     stun_bind: Option<SocketAddr>,
 }
 
@@ -227,6 +229,7 @@ impl Deployment {
                 certificate: resolve(base, turn.certificate),
                 private_key: resolve(base, turn.private_key),
                 stun: turn.stun,
+                trusted_web_origins: turn.trusted_web_origins,
             },
             accounts_file,
             relay,

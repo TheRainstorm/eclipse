@@ -6,6 +6,8 @@ turn:
   certificate: /etc/eclipse-signal/server.pem
   private_key: /etc/eclipse-signal/server.key
   accounts_file: /var/lib/eclipse-signal/accounts.json
+  # Exact HTTPS origins of browser viewers permitted to use this service.
+  trusted_web_origins: []
   relay:
     public_ip: 203.0.113.10
     bind: "0.0.0.0:3478"

@@ -56,6 +56,7 @@ async fn account_assistance_crosses_networks_decodes_then_retires_with_revocatio
             certificate: pem.clone(),
             private_key: key,
             stun: vec![],
+            trusted_web_origins: vec!["https://viewer.example.test".into()],
         },
         db,
         Some(internet::relay::Config {

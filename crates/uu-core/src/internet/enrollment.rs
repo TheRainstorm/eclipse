@@ -10,6 +10,8 @@ use zeroize::Zeroizing;
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Enrollment {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub delegation: Option<super::account_client::Delegation>,
     pub name: String,
     pub url: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -26,6 +28,7 @@ impl Enrollment {
         ca: Option<String>,
     ) -> Result<Self> {
         let value = Self {
+            delegation:None,
             insecure_skip_verify: false,
             name: name.trim().into(),
             url: normalize_url(&url)?,
@@ -104,7 +107,7 @@ pub fn import(directory: &Path, invitation: &Enrollment, host_enabled: bool) -> 
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let published_name =
             super::account_client::device_id(&address).context("无效的账号设备标识")?;
-        let record = super::account_client::credential_record(&address, &invitation.token)?;
+        let record = super::account_client::credential_with_delegation(&address,&invitation.token,invitation.delegation.clone())?;
         let token_file = if let Some(service) = previous.as_ref().filter(|s| {
             crate::device_trust::read_private(&s.token_file)
                 .ok()
@@ -113,7 +116,7 @@ pub fn import(directory: &Path, invitation: &Enrollment, host_enabled: bool) -> 
         }) {
             service.token_file.clone()
         } else {
-            let path = store.store_account_credential(&id, &address, &invitation.token)?;
+            let path = store.store_account_record(&id,&record)?;
             created.push(path.clone());
             path
         };
