@@ -99,6 +99,9 @@ async def run(args):
                     window.__eclipseFixturePeers=[];
                     window.RTCPeerConnection=class extends Peer {{
                       constructor(config={{}}) {{
+                        if ({json.dumps(args.strict_udp_urls)} && config.iceServers?.some(
+                          server => [server.urls].flat().some(url => /^turn:/i.test(url) && url.includes("?"))
+                        )) throw new DOMException("Invalid TURN URL query string", "SyntaxError");
                         super({{...config,iceTransportPolicy:{json.dumps(policy)}}});
                         window.__eclipseFixturePeers.push(this);
                       }}
@@ -304,6 +307,7 @@ async def run(args):
                          "active_link_expiry":args.controlled_link,"layout_320px_and_landscape":True,
                          "landscape_picture_height":landscape_height,
                          "sustained_playback_seconds":args.hold_seconds,
+                         "strict_udp_urls":args.strict_udp_urls,
                          "immersive_fallback":True,
                          "without_webcrypto_ed25519":args.without_webcrypto_ed25519,
                          "replay_rejected":True,"foreign_origin_rejected":True,"normal":normal,"guest":guest}
@@ -333,6 +337,7 @@ if __name__=="__main__":
     p.add_argument("--force-relay",action="store_true",help="test actual TURN relay without direct ICE fallback")
     p.add_argument("--controlled-link",action="store_true",help="verify scoped touch input and expiry in a private Xvfb desktop")
     p.add_argument("--without-webcrypto-ed25519",action="store_true",help="exercise guest key fallback in the browser")
+    p.add_argument("--strict-udp-urls",action="store_true",help="exercise browser builds that reject TURN query strings")
     p.add_argument("--hold-seconds",default=0,type=int,help="check playback progress while holding the guest session, up to 90 seconds")
     args=p.parse_args()
     if not 0<=args.hold_seconds<=90:

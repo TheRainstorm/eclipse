@@ -17,6 +17,8 @@
 
 内置浏览器可能支持 WebRTC 而缺少 WebCrypto 的 Ed25519。单次链接在此情况下用 WASM 创建临时 Ed25519 身份，种子来自浏览器的安全随机源，握手结束后释放临时密钥。会合与媒体主机仍验证同一协议里的设备签名。[Chrome Ed25519 支持说明](https://developer.chrome.com/release-notes/137#ed25519_in_web_cryptography)
 
+部分 WebKit 构建会拒绝带显式 `?transport=udp` 的 TURN 地址。网页将 Eclipse 的 UDP TURN 地址以不带可选查询串的形式交给浏览器，保留地址、端口和临时凭据。Chromium 与 Linux WebKit 均已验证可通过仅监听 UDP 的测试中继出画面。[TURN URI 语法](https://www.rfc-editor.org/rfc/rfc7065.html#section-3.1)
+
 ## 可重复的检查
 
 先构建与前端同一修订的原生 CLI 和 Web 静态目录，准备 Chromium。普通 IP 回归使用独立配置、独立网页 origin、测试证书和真实主机配对批准。两条命令分别检查生成画面与私有 Xvfb 桌面，后者需要 X11 测试工具。输出路径用本次测试的新目录。
@@ -34,7 +36,7 @@ python3 tools/browser/unified_smoke.py --exe target/release/eclipse-cli --lan-ws
 ~~~sh
 cargo build --release --locked -p uu-core --example browser_account_fixture
 python3 tools/browser/turn_smoke.py --fixture-exe target/release/examples/browser_account_fixture --force-relay --output artifacts/web-turn-relay
-python3 tools/browser/turn_smoke.py --fixture-exe target/release/examples/browser_account_fixture --force-relay --controlled-link --without-webcrypto-ed25519 --hold-seconds 60 --output artifacts/web-turn-touch
+python3 tools/browser/turn_smoke.py --fixture-exe target/release/examples/browser_account_fixture --force-relay --controlled-link --without-webcrypto-ed25519 --strict-udp-urls --hold-seconds 60 --output artifacts/web-turn-touch
 ~~~
 
 ## 已验证的边界

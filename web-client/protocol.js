@@ -572,7 +572,10 @@ function iceConfig(session) {
       "无效 TURN 配置",
     );
     servers.push({
-      urls,
+      // The account relay serves UDP. Browsers use the default for a
+      // queryless turn: URI, including WebKit builds that reject the
+      // otherwise valid explicit transport parameter.
+      urls: urls.map((url) => url.replace(/^(turn:[^?#]+)\?transport=udp$/i, "$1")),
       username: server.username,
       credential: server.credential,
     });
