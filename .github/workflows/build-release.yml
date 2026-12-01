@@ -199,7 +199,7 @@ jobs:
       - name: Install Linux development libraries
         if: matrix.platform == 'linux-x86_64'
         run: |
-          sudo apt-get install --no-install-recommends -y libasound2-dev libpulse-dev pulseaudio pulseaudio-utils libva-dev libgbm-dev libdrm-dev libepoxy-dev libwayland-dev libwayland-bin libclang-dev libxkbcommon-dev libxkbcommon-x11-dev libpipewire-0.3-dev pipewire pipewire-bin libpipewire-0.3-modules python3-dbus python3-gi python3-yaml dbus-daemon sway foot grim xvfb libegl1 libgl1-mesa-dri
+          sudo apt-get install --no-install-recommends -y libasound2-dev libpulse-dev pulseaudio pulseaudio-utils libva-dev libgbm-dev libdrm-dev libepoxy-dev libwayland-dev libwayland-bin libclang-dev libxext-dev libxkbcommon-dev libxkbcommon-x11-dev libpipewire-0.3-dev pipewire pipewire-bin libpipewire-0.3-modules python3-dbus python3-gi python3-yaml dbus-daemon sway foot grim xvfb libegl1 libgl1-mesa-dri
       - name: Install Windows cross toolchain
         if: matrix.platform == 'windows-x64'
         run: |
@@ -237,6 +237,14 @@ jobs:
                   # Derived CMake outputs only; preserve the verified source archive and Cargo cache.
                   shutil.rmtree(cache.parent)
           PYCODE
+      - name: Pin registry inputs for the immutable 0.25.1 consumer
+        if: github.event_name == 'workflow_dispatch' && inputs.release_tag == 'v0.25.1'
+        env:
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          TARGET: ${{ matrix.platform == 'linux-x86_64' && 'x86_64-unknown-linux-gnu' || 'x86_64-pc-windows-gnu' }}
+        run: |
+          git show "$WORKFLOW_SHA:tools/release/consumer_lock.py" > "$RUNNER_TEMP/consumer_lock.py"
+          python3 "$RUNNER_TEMP/consumer_lock.py" --engine "$PWD" --target "$TARGET" --vendor "$RUNNER_TEMP/approved-registry"
       - name: Test and package Linux
         if: matrix.platform == 'linux-x86_64'
         env:

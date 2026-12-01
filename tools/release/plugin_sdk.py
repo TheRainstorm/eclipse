@@ -19,19 +19,30 @@ def contract(root,target,features=()):
     packages={package['id']:package for package in metadata['packages']}
     nodes={node['id']:node for node in metadata['resolve']['nodes']}
     sdk=next(key for key,value in packages.items() if value['name']=='uu-plugin-sdk')
-    pending=[sdk];seen=set()
+    def identity(key):
+        package = packages[key]
+        source = package.get('source')
+        if source is None:
+            source = Path(package['manifest_path']).parent.relative_to(Path(root).resolve()).as_posix()
+        return package['name'] + '@' + package['version'] + ' (' + source + ')'
+
+    result = {}
+    pending = [sdk]
     while pending:
-        key=pending.pop()
-        if key in seen:continue
-        seen.add(key)
-        pending.extend(dependency['pkg'] for dependency in nodes[key]['deps']
-                       if any(kind['kind'] is None for kind in dependency['dep_kinds']))
-    return {packages[key]['name']+'@'+packages[key]['version']:nodes[key]['features'] for key in seen}
+        key = pending.pop()
+        identifier = identity(key)
+        if identifier in result:
+            continue
+        dependencies = [dep for dep in nodes[key]['deps'] if any(kind['kind'] is None for kind in dep['dep_kinds'])]
+        result[identifier] = (sorted(nodes[key]['features']),
+                              sorted((dep['name'], identity(dep['pkg'])) for dep in dependencies))
+        pending.extend(dep['pkg'] for dep in dependencies)
+    return result
 
 
 def verify_consumer(engine,consumer,target,features=()):
     expected=contract(engine,target,features);actual=contract(consumer,target,features)
-    mismatches=[key for key in expected if actual.get(key)!=expected[key]]
+    mismatches=[key for key in expected.keys() | actual.keys() if actual.get(key)!=expected.get(key)]
     if mismatches:
         raise RuntimeError('consumer changes shared SDK dependency versions/features: '+', '.join(sorted(mismatches)))
 
