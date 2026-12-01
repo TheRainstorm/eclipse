@@ -89,6 +89,20 @@ async def run(args):
             async with websockets.connect(tab["webSocketDebuggerUrl"],max_size=20<<20) as socket:
                 c=DevTools(socket)
                 await c.call("Page.enable");await c.call("Runtime.enable")
+                # Test-only ICE policy and stats tap. Both peers remain real
+                # browser WebRTC sessions; the application is unmodified.
+                policy="relay" if args.force_relay else "all"
+                await c.call("Page.addScriptToEvaluateOnNewDocument",source=f"""
+                  (()=>{{const Peer=window.RTCPeerConnection;
+                    window.__eclipseFixturePeers=[];
+                    window.RTCPeerConnection=class extends Peer {{
+                      constructor(config={{}}) {{
+                        super({{...config,iceTransportPolicy:{json.dumps(policy)}}});
+                        window.__eclipseFixturePeers.push(this);
+                      }}
+                    }};
+                  }})()
+                """)
                 await c.call("Emulation.setDeviceMetricsOverride",width=390,height=844,deviceScaleFactor=1,mobile=True)
                 await c.call("Page.navigate",url=origin+"/")
                 await c.wait("document.readyState==='complete'&&!!document.querySelector('#turn-form')")
@@ -136,7 +150,18 @@ async def run(args):
                       }return peak;}finally{await context.close();}
                     })()""")
                     assert rms>0.001, "negotiated audio did not decode the fixture tone"
-                    return {"first":first,"second":second,"decoded_tone_rms":rms}
+                    routes=await c.evaluate("""(async()=>Promise.all(window.__eclipseFixturePeers
+                      .filter(p=>p.connectionState==="connected").map(async p=>{
+                        const report=await p.getStats();const routes=[];
+                        for(const value of report.values()){
+                          if(value.type!=="transport"||!value.selectedCandidatePairId)continue;
+                          const pair=report.get(value.selectedCandidatePairId);
+                          if(pair)routes.push({local:report.get(pair.localCandidateId)?.candidateType,
+                            remote:report.get(pair.remoteCandidateId)?.candidateType});
+                        }return routes;})))()""")
+                    assert len(routes)==2 and all(routes),routes
+                    if args.force_relay:assert all(route["local"]=="relay" for pc in routes for route in pc),routes
+                    return {"first":first,"second":second,"decoded_tone_rms":rms,"selected_ice_paths":routes}
                 normal=await video()
                 await c.screenshot(args.output/"turn-mobile.png")
                 await c.evaluate("document.querySelector('#disconnect').click();true")
@@ -187,4 +212,5 @@ if __name__=="__main__":
     p.add_argument("--page",type=lambda x:Path(x).resolve(),default=Path("dist/web-client").resolve())
     p.add_argument("--chrome",default=shutil.which("google-chrome") or shutil.which("chromium"))
     p.add_argument("--output",type=Path,required=True)
+    p.add_argument("--force-relay",action="store_true",help="test actual TURN relay without direct ICE fallback")
     asyncio.run(run(p.parse_args()))
