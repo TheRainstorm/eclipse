@@ -16,6 +16,7 @@ class PrepareTests(unittest.TestCase):
     def setUp(self):
         self.fixture = test_download.DownloadTests()
         self.fixture.setUp()
+        self.fixture.make_server()
         self.addCleanup(self.fixture.doCleanups)
         self.output = self.fixture.base / 'published'
 
@@ -24,11 +25,14 @@ class PrepareTests(unittest.TestCase):
 
     def test_both_assets_and_linux_directory_use_tag_and_preserve_payloads(self):
         old_windows = download.digest(self.fixture.assets / self.fixture.windows)
+        original_server = download.digest(self.fixture.assets / self.fixture.server)
         old_linux = download.linux_manifest(self.fixture.assets / self.fixture.linux)
         result = self.prepare('v1.2.3-rc.1')
         names = {r['archive'] for r in result['assets']}
-        self.assertEqual(names, {'eclipse-windows-x64-v1.2.3-rc.1.zip', 'eclipse-linux-x86_64-v1.2.3-rc.1.tar.gz'})
+        self.assertEqual(names, {'eclipse-windows-x64-v1.2.3-rc.1.zip', 'eclipse-linux-x86_64-v1.2.3-rc.1.tar.gz',
+                                     'eclipse-signal-linux-x86_64-v1.2.3-rc.1.tar.gz'})
         self.assertEqual(download.digest(self.output / 'eclipse-windows-x64-v1.2.3-rc.1.zip'), old_windows)
+        self.assertEqual(download.digest(self.output / 'eclipse-signal-linux-x86_64-v1.2.3-rc.1.tar.gz'), original_server)
         linux = self.output / 'eclipse-linux-x86_64-v1.2.3-rc.1.tar.gz'
         self.assertEqual(download.linux_manifest(linux), old_linux)
         with tarfile.open(linux) as archive:
@@ -38,6 +42,30 @@ class PrepareTests(unittest.TestCase):
         for name in names:
             self.assertEqual(sums[name], download.digest(self.output / name))
         self.assertTrue((self.fixture.assets / self.fixture.windows).exists())
+
+    def test_missing_server_or_duplicate_server_is_not_published(self):
+        server = self.fixture.assets / self.fixture.server
+        data = server.read_bytes()
+        server.unlink()
+        with self.assertRaisesRegex(ValueError, 'standalone Linux server'):
+            self.prepare()
+        server.write_bytes(data)
+        (self.fixture.assets / 'eclipse-signal-linux-x86_64-v1.2.3.tar.gz').write_bytes(data)
+        with self.assertRaisesRegex(ValueError, 'Duplicate'):
+            self.prepare()
+        self.assertFalse(self.output.exists())
+
+    def test_invalid_server_is_not_published(self):
+        for changes in ({'corrupt': True}, {'wrong_mode': True}, {'duplicate': True}, {'link': True},
+                        {'omit': 'server.example.yaml'}, {'omit': 'libstd-0123456789abcdef.so'},
+                        {'extra': '../another'}, {'extra': 'libstd-second.so'}, {'bad_arch': True},
+                        {'manifest_update': {'target': 'aarch64-unknown-linux-gnu'}},
+                        {'manifest_update': {'source_commit': 'b' * 40}}):
+            with self.subTest(changes=changes):
+                self.fixture.make_server(**changes)
+                with self.assertRaises(ValueError):
+                    self.prepare()
+                self.assertFalse(self.output.exists())
 
     def test_missing_platform_never_publishes_an_incomplete_directory(self):
         (self.fixture.assets / self.fixture.linux).unlink()
@@ -124,7 +152,7 @@ class PrepareTests(unittest.TestCase):
         self.plugin('x86_64-unknown-linux-gnu')
         result = self.prepare()
         names = {r['archive'] for r in result['assets']}
-        self.assertEqual(len(names), 4)
+        self.assertEqual(len(names), 5)
         self.assertIn('eclipse-plugin-wallpaper-collects-x86_64-pc-windows-gnu-v1.2.3.zip', names)
         self.assertIn('eclipse-plugin-wallpaper-collects-x86_64-unknown-linux-gnu-v1.2.3.zip', names)
         self.assertEqual(set(download.checksums((self.output / 'SHA256SUMS').read_text())), names)

@@ -19,11 +19,12 @@ spec = importlib.util.spec_from_file_location('release_source', ROOT / 'tools/re
 source = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(source)
 SOURCES = ['Cargo.toml', 'Cargo.lock', 'rust-toolchain', 'rust-toolchain.toml', '.cargo',
-           'crates', 'vendor', 'assets', 'tools/internet', 'tools/release/source.py', 'docs/guides/turn-accounts.md',
+           'crates', 'vendor', 'assets', 'tools/internet', 'tools/release/source.py', 'tools/release/server_archive.py', 'docs/guides/turn-accounts.md',
            'LICENSE', 'LICENSE-MIT', 'LICENSE-APACHE', 'THIRD-PARTY-NOTICES.txt']
-PAYLOAD = ['eclipse-signal', 'LICENSE', 'LICENSE-MIT', 'LICENSE-APACHE',
-           'THIRD-PARTY-NOTICES.txt', 'eclipse-accounts.service', 'eclipse-community-mesh.service',
-           'turn-accounts.md', 'community.yaml', 'server.example.yaml']
+sys.path.insert(0, str(ROOT / 'tools/release'))
+import server_archive
+
+PAYLOAD = server_archive.PAYLOAD
 
 
 def digest(path):
@@ -94,28 +95,6 @@ def verify_directory(directory, revision):
     return manifest
 
 
-def verify_archive(archive, directory_name, manifest):
-    expected = {directory_name + '/' + name: checksum for name, checksum in manifest['files'].items()}
-    manifest_name = directory_name + '/version.json'
-    with tarfile.open(archive, 'r:gz') as bundle:
-        members = bundle.getmembers()
-        if (len({member.name for member in members}) != len(members)
-                or {member.name for member in members} != set(expected) | {manifest_name}):
-            raise RuntimeError('Server archive contains duplicate, missing or unexpected paths')
-        for member in members:
-            if not member.isfile():
-                raise RuntimeError('Server archive payload must contain regular files only')
-            mode = 0o755 if member.name == directory_name + '/eclipse-signal' else 0o644
-            if member.mode & 0o777 != mode:
-                raise RuntimeError('Server archive payload has incorrect permissions')
-            with bundle.extractfile(member) as stream:
-                if member.name == manifest_name:
-                    if member.size > 1024 * 1024 or json.load(stream) != manifest:
-                        raise RuntimeError('Server archive manifest mismatch')
-                elif hashlib.file_digest(stream, 'sha256').hexdigest() != expected[member.name]:
-                    raise RuntimeError('Server archive payload checksum mismatch')
-
-
 def build(target):
     result = subprocess.run(['cargo', 'build', '--release', '--locked', '--target', target,
                              '-p', 'uu-cli', '--bin', 'eclipse-signal',
@@ -184,7 +163,8 @@ def main():
         with tarfile.open(pending, 'w:gz') as bundle:
             for filename in sorted([*files, 'version.json']):
                 bundle.add(staging / filename, arcname=name + '/' + filename, recursive=False)
-        verify_archive(pending, name, manifest)
+        if server_archive.verify(pending, revision, manifest['platform'], target) != manifest:
+            raise RuntimeError('Server archive manifest differs from its build manifest')
         if source_revision() != revision:
             raise RuntimeError('Source changed during packaging; the archive was not published')
         destination.mkdir(exist_ok=True)

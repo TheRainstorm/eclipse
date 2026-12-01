@@ -7,7 +7,7 @@
 1. **Source and release preflight** 先解析源码提交、检查标签格式、版本与发行说明，再统一执行源码和发行工具测试。
 2. **Build Linux / Windows** 构建目标提交并运行平台测试；Linux 同时验证隔离桌面、采集、输入、音频和托盘生命周期。媒体快速验证及 Windows 安装器验证独立运行。
 3. **Windows executable smoke test** 在 Windows runner 实际加载完整包，验证加密音视频、输入、配置和剪贴板等。
-4. **Publish tagged release** 核对标签对应的提交与两端压缩包，生成以版本命名的附件及 `SHA256SUMS`，然后发布。
+4. **Publish tagged release** 核对标签对应的提交、Windows 和 Linux 桌面包、独立 Linux VPS 服务包及插件，生成以版本命名的附件及 `SHA256SUMS`。从 0.25.1 开始，新发布必须包含服务包。使用 `python3 tools/release/download.py --tag v0.25.1 --platform all --include-server` 可复验三个主包，单独验证服务包使用 `--platform server`。
 
 主分支提交与 PR 运行完整构建。如果一次原子推送同时更新主分支和指向同一提交的正式标签，主分支执行源码检查，完整双平台验证由该标签工作流负责。手动验证仍执行完整构建。标签与手动重建同一标签共用并发组，已有正式资产保持不变。
 

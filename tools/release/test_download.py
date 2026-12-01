@@ -11,6 +11,7 @@ from unittest.mock import patch
 import zipfile
 
 import download
+import server_archive
 
 
 class DownloadTests(unittest.TestCase):
@@ -65,6 +66,39 @@ class DownloadTests(unittest.TestCase):
                     info.linkname = '/outside'
                     info.size = 0
                 archive.addfile(info, io.BytesIO(data))
+
+    def make_server(self, *, corrupt=False, omit=None, extra=None, wrong_mode=False,
+                    manifest_update=None, duplicate=False, link=False, bad_arch=False):
+        root = 'eclipse-signal-linux-x86_64-' + self.revision[:12]
+        self.server = root + '.tar.gz'
+        runtime = 'libstd-0123456789abcdef.so'
+        files = {name: ('fixture ' + name).encode() for name in server_archive.PAYLOAD}
+        elf = bytes.fromhex('7f454c46020101' + '00' * 9 + '03003e00')
+        files.update({'eclipse-signal': elf + b'exe', runtime: elf + b'runtime'})
+        if bad_arch:
+            files['eclipse-signal'] = elf[:18] + b'\xb7\x00' + b'exe'
+        if omit:
+            del files[omit]
+        if extra:
+            files[extra] = b'extra'
+        record = dict(format_version=1, source_commit=self.revision, platform='x86_64',
+                      target='x86_64-unknown-linux-gnu', files={n: hashlib.sha256(b).hexdigest() for n, b in files.items()})
+        record.update(manifest_update or {})
+        files['version.json'] = json.dumps(record).encode()
+        if corrupt:
+            files['server.example.yaml'] = b'changed'
+        with tarfile.open(self.assets / self.server, 'w:gz') as archive:
+            for name, data in files.items():
+                info = tarfile.TarInfo(root + '/' + name)
+                info.mode = 0o755 if name == 'eclipse-signal' else 0o644
+                info.size = len(data)
+                if name == 'LICENSE' and wrong_mode:
+                    info.mode = 0o4644
+                if name == 'LICENSE' and link:
+                    info.type, info.linkname, info.size = tarfile.SYMTYPE, '..', 0
+                archive.addfile(info, io.BytesIO(data))
+                if name == 'version.json' and duplicate:
+                    archive.addfile(info, io.BytesIO(data))
 
     def hashes(self, extra=()):
         (self.assets / 'SHA256SUMS').write_text(''.join(
@@ -162,6 +196,29 @@ class DownloadTests(unittest.TestCase):
         self.assertEqual((self.output / 'windows-latest.json').read_bytes(), previous)
         self.assertFalse((self.output / self.windows).exists())
         self.assertFalse(list(self.output.glob('.release-download-*')))
+
+    def test_server_can_be_required_with_both_desktops_or_downloaded_separately(self):
+        self.make_server()
+        self.hashes(extra=(self.server,))
+        with patch.object(download, 'gh', side_effect=self.fake_gh):
+            self.assertEqual(set(download.download('example/project', None, self.output, include_server=True)['packages']),
+                             {'windows', 'linux', 'server'})
+            record = download.download('example/project', None, self.base / 'server-only', 'server')
+        self.assertEqual(set(record['packages']), {'server'})
+        self.assertEqual(download.digest(self.assets / self.server), download.digest(self.base / 'server-only' / self.server))
+
+    def test_required_server_rejects_missing_checksum_or_corrupt_contents(self):
+        with patch.object(download, 'gh', side_effect=self.fake_gh):
+            with self.assertRaisesRegex(ValueError, 'missing'):
+                download.download('example/project', None, self.output, include_server=True)
+            self.make_server()
+            with self.assertRaisesRegex(ValueError, 'Archive hash'):
+                download.download('example/project', None, self.output, include_server=True)
+            self.make_server(corrupt=True)
+            self.hashes(extra=(self.server,))
+            with self.assertRaisesRegex(ValueError, 'checksum'):
+                download.download('example/project', None, self.output, include_server=True)
+        self.assertFalse(list(self.output.glob('*latest.json')))
 
     def test_shared_checksums_allow_signal_asset_without_selecting_it_as_desktop(self):
         signal = 'eclipse-signal-linux-x86_64-' + self.revision[:12] + '.tar.gz'

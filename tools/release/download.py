@@ -24,7 +24,7 @@ _linux_spec.loader.exec_module(_linux_installer)
 TAG = re.compile(r'v\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?')
 LABEL = rf'(?:[0-9a-f]{{12}}|{TAG.pattern})'
 ARCHIVE = re.compile(rf'(?:eclipse|uu-client)-(windows-x64|linux-x86_64)-({LABEL})\.(zip|tar\.gz)')
-SIGNAL_ARCHIVE = re.compile(rf'eclipse-signal-linux-x86_64-{LABEL}\.tar\.gz')
+SIGNAL_ARCHIVE = re.compile(rf'eclipse-signal-linux-x86_64-({LABEL})\.tar\.gz')
 PLUGIN_ARCHIVE = re.compile(rf'eclipse-plugin-([a-z0-9][a-z0-9-]{{0,63}})-(x86_64-pc-windows-gnu|x86_64-unknown-linux-gnu)-({LABEL})\.zip')
 
 
@@ -88,7 +88,7 @@ def linux_manifest(path):
         return manifest
 
 
-def download(repo, tag, output, platform='all'):
+def download(repo, tag, output, platform='all', include_server=False):
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*', repo):
         raise ValueError('Repository must be OWNER/NAME')
     if tag is not None and not TAG.fullmatch(tag):
@@ -101,19 +101,30 @@ def download(repo, tag, output, platform='all'):
     revision = gh(['api', f'repos/{repo}/commits/{tag}', '--jq', '.sha']).strip()
     if not re.fullmatch('[0-9a-f]{40}', revision):
         raise ValueError('Release tag did not resolve to a commit')
+    targets = {'windows', 'linux'} if platform == 'all' else {platform}
+    if include_server:
+        if platform != 'all':
+            raise ValueError('--include-server requires --platform all')
+        targets.add('server')
     selected = {}
     for asset in release['assets']:
         name = asset['name']
+        signal = SIGNAL_ARCHIVE.fullmatch(name)
+        if signal and 'server' in targets:
+            if 'server' in selected or signal[1] not in (revision[:12], tag):
+                raise ValueError('Server archive does not match its tag')
+            selected['server'] = name
+            continue
         match = ARCHIVE.fullmatch(name)
         if not match:
             continue
         target = 'windows' if match[1] == 'windows-x64' else 'linux'
-        if platform != 'all' and target != platform:
+        if target not in targets:
             continue
         if target in selected or match[2] not in (revision[:12], tag) or match[3] != ('zip' if target == 'windows' else 'tar.gz'):
             raise ValueError('Release archive does not match its tag')
         selected[target] = name
-    if set(selected) != ({'windows', 'linux'} if platform == 'all' else {platform}):
+    if set(selected) != targets:
         raise ValueError('Requested platform package is missing')
     if not any(asset['name'] == 'SHA256SUMS' for asset in release['assets']):
         raise ValueError('Release checksums are missing')
@@ -132,7 +143,13 @@ def download(repo, tag, output, platform='all'):
             actual = digest(path)
             if actual != hashes.get(name):
                 raise ValueError('Archive hash mismatch: ' + name)
-            manifest = verify_package(path) if target == 'windows' else linux_manifest(path)
+            if target == 'server':
+                # Older product checkouts have no server release contract. The
+                # verifier overlay can still verify their original desktop packages.
+                import server_archive
+                manifest = server_archive.verify(path, revision)
+            else:
+                manifest = verify_package(path) if target == 'windows' else linux_manifest(path)
             if manifest.get('source_commit') != revision:
                 raise ValueError('Payload source differs from release tag')
             if (output / name).exists() and digest(output / name) != actual:
@@ -152,11 +169,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--tag', help='Published version; defaults to the latest stable release')
     parser.add_argument('--repo', default='TheRainstorm/eclipse')
-    parser.add_argument('--platform', choices=('all', 'windows', 'linux'), default='all')
+    parser.add_argument('--platform', choices=('all', 'windows', 'linux', 'server'), default='all', help='Desktop platforms (all by default) or standalone server')
+    parser.add_argument('--include-server', action='store_true', help='Require the standalone server together with both desktops')
     parser.add_argument('--output-dir', type=Path, default=ROOT / 'artifacts/packages')
     args = parser.parse_args()
     try:
-        result = download(args.repo, args.tag, args.output_dir, args.platform)
+        result = download(args.repo, args.tag, args.output_dir, args.platform, args.include_server)
     except (OSError, ValueError, subprocess.CalledProcessError, tarfile.TarError, zipfile.BadZipFile, RuntimeError) as error:
         parser.exit(1, 'Download failed: ' + str(error) + '\n')
     print(json.dumps(result, ensure_ascii=False, indent=2))

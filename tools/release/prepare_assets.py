@@ -5,7 +5,6 @@ import copy
 import hashlib
 import json
 import zipfile
-import json
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -17,6 +16,7 @@ import tomllib
 
 import check_version
 import download
+import server_archive
 
 
 def prepare(input_dir, output_dir, tag, revision):
@@ -26,6 +26,7 @@ def prepare(input_dir, output_dir, tag, revision):
     if output.exists():
         raise ValueError('Release output directory already exists; use a fresh directory')
     packages = {}
+    server = None
     plugins = []
     manifests = {}
     for path in sorted(Path(input_dir).rglob('*')):
@@ -36,6 +37,13 @@ def prepare(input_dir, output_dir, tag, revision):
             if plugin[3] not in (revision[:12], tag):
                 raise ValueError('Plugin archive does not match release revision: ' + path.name)
             plugins.append((path, plugin[1], plugin[2]))
+            continue
+        signal = download.SIGNAL_ARCHIVE.fullmatch(path.name)
+        if signal:
+            if server is not None or signal[1] not in (revision[:12], tag):
+                raise ValueError('Duplicate or wrong source server archive: ' + path.name)
+            server_archive.verify(path, revision)
+            server = path
             continue
         match = download.ARCHIVE.fullmatch(path.name)
         if not match:
@@ -51,6 +59,8 @@ def prepare(input_dir, output_dir, tag, revision):
         manifests[platform] = manifest
     if set(packages) != {'windows-x64', 'linux-x86_64'}:
         raise ValueError('Release requires one verified Windows and one verified Linux package')
+    if server is None:
+        raise ValueError('Release requires a verified standalone Linux server package')
     output.parent.mkdir(parents=True, exist_ok=True)
     records = []
     with tempfile.TemporaryDirectory(prefix='.release-assets-', dir=output.parent) as temporary:
@@ -78,6 +88,10 @@ def prepare(input_dir, output_dir, tag, revision):
                         archive.addfile(renamed, original.extractfile(member))
                 download.linux_manifest(destination)
             records.append({'archive': destination.name, 'sha256': download.digest(destination)})
+        server_destination = stage / f'eclipse-signal-linux-x86_64-{tag}.tar.gz'
+        shutil.copy2(server, server_destination)
+        server_archive.verify(server_destination, revision)
+        records.append({'archive': server_destination.name, 'sha256': download.digest(server_destination)})
         seen = set()
         for source, plugin_id, target in plugins:
             platform = 'windows-x64' if target == 'x86_64-pc-windows-gnu' else 'linux-x86_64'

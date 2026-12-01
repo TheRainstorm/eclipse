@@ -285,6 +285,10 @@ jobs:
           # cargo test builds test harnesses; the production native binaries need their own build.
           cargo build --release -p uu-gui -p uu-cli --features vaapi --locked
           python3 tools/linux/package.py
+          # Build the VPS attachment when it belongs to this product source.
+          if [ -f tools/release/server_archive.py ]; then
+            python3 tools/internet/package.py
+          fi
           python3 tools/native/smoke.py --exe target/release/eclipse-cli --decoder sw --audio
           python3 "$RUNNER_TEMP/lan-smoke.py" --exe target/release/eclipse-cli --output artifacts/native-lan-cli
           for archive in artifacts/packages/*.tar.gz; do
@@ -619,8 +623,10 @@ jobs:
             # the original product tag and published bytes remain immutable.
             git fetch --no-tags --depth=1 origin "$WORKFLOW_SHA"
             git show "$WORKFLOW_SHA:tools/release/download.py" > tools/release/download.py
+            verify_args=(--platform all)
+            if [ -f tools/release/server_archive.py ]; then verify_args+=(--include-server); fi
             python3 tools/release/download.py --repo "$GH_REPO" --tag "$RELEASE_TAG" \
-              --platform all --output-dir "$RUNNER_TEMP/verified-published-release"
+              "${verify_args[@]}" --output-dir "$RUNNER_TEMP/verified-published-release"
             echo 'Published packages match this tag and their checksums; retaining immutable release assets.'
             exit 0
           fi
