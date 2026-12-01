@@ -11,7 +11,7 @@
 | `web-client/protocol.js` | 打开 WSS 或局域网 WS、驱动设备认证、建立引导及媒体 RTCPeerConnection、换屏时更新媒体并处理 DataChannel。 |
 | `crates/uu-proto` 与 `crates/uu-web-protocol` | 共用设备证明、挑战及会合的规范字节、SPAKE2 和确认标签。浏览器通过 WebCrypto 使用设备密钥签名，WebRTC 实现负责解码。 |
 
-界面沿用一套状态与色彩规则。蓝灰提供上下层区分，浅薄荷色用于主操作及已确认的连接，琥珀色用于等待或到期，结束会话使用低饱和红色。连接时画面占据主视区，手机竖屏和横屏共用触控工具条。控件保留文字、焦点和状态，让操作含义不取决于配色。样式整理参考 Stitch 以视觉层级、语义色彩和组件角色描述界面的方法。[Stitch Skills](https://github.com/google-labs-code/stitch-skills)
+界面沿用一套状态与色彩规则。蓝灰提供上下层区分，浅薄荷色用于主操作及已确认的连接，琥珀色用于等待或到期，结束会话使用低饱和红色。连接时画面占据主视区，手机竖屏将触控工具放在画面下方，较宽的横屏将同一组工具移到侧边，让视频用到更多高度。控件保留文字、焦点和状态，让操作含义不取决于配色。样式整理参考 Stitch 以视觉层级、语义色彩和组件角色描述界面的方法。[Stitch Skills](https://github.com/google-labs-code/stitch-skills)
 
 普通浏览器设备密钥按站点与连接范围保存。支持时，IndexedDB 可保存不可导出的私钥；不可用时，新浏览器会话需再次建立设备身份。TURN 账号密码只用于本次登记。受邀浏览器使用临时身份，分享片段从地址栏移除后只保存在内存。网页不会向账号服务发送端到端分享密钥。传输和授权的完整顺序见[统一 WSS 架构](../architecture/unified-signaling.md)。
 
@@ -26,13 +26,15 @@ cargo build --release --locked -p uu-cli --bin eclipse-cli
 python3 web-client/build.py
 python3 tools/browser/unified_smoke.py --exe target/release/eclipse-cli --output artifacts/web-ip
 python3 tools/browser/unified_smoke.py --exe target/release/eclipse-cli --desktop --output artifacts/web-desktop
+python3 tools/browser/unified_smoke.py --exe target/release/eclipse-cli --lan-ws --switch-display --autoplay-first-frame-timeout --output artifacts/web-lan-switch
 ~~~
 
-账号回归可使用同修订的生成画面测试主机。附加 `--force-relay` 会检查实际选中的 ICE 候选，输出浏览器解码帧、像素变化和音调测量。
+第三条命令使用私有 Sway 合成器生成两个实际输出，验证密码初配、重连、切屏和手动播放后仍无首帧的退出。账号回归可使用同修订的生成画面测试主机。附加 `--force-relay` 会检查实际选中的 ICE 候选，输出浏览器解码帧、像素变化和音调测量。需要测试真实触屏和软键盘事件时，使用私有 Xvfb 的 `--controlled-link`，也可以用 `--hold-seconds 60` 检查在持续观看期间是否一直解码。
 
 ~~~sh
 cargo build --release --locked -p uu-core --example browser_account_fixture
 python3 tools/browser/turn_smoke.py --fixture-exe target/release/examples/browser_account_fixture --force-relay --output artifacts/web-turn-relay
+python3 tools/browser/turn_smoke.py --fixture-exe target/release/examples/browser_account_fixture --force-relay --controlled-link --without-webcrypto-ed25519 --hold-seconds 60 --output artifacts/web-turn-touch
 ~~~
 
 ## 已验证的边界

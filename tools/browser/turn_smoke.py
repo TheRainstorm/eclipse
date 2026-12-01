@@ -249,15 +249,21 @@ async def run(args):
                                      "type":"portraitPrimary" if height>width else "landscapePrimary",
                                      "angle":0 if height>width else 90,
                                  })
-                    layout="""(()=>{const screen=document.querySelector('#surface').getBoundingClientRect();
+                    layout="""(()=>{const v=document.querySelector('#remote-video');
+                        const screen=document.querySelector('#surface').getBoundingClientRect();
+                        const dock=document.querySelector('#session-controls').getBoundingClientRect();
                         const end=document.querySelector('#disconnect').getBoundingClientRect();
                         return {stage:screen.height,right:end.right,bottom:end.bottom,width:innerWidth,height:innerHeight,
+                            dockLeft:dock.left,screenRight:screen.right,
+                            pictureHeight:Math.min(screen.height,screen.width*v.videoHeight/v.videoWidth),
                             scrollWidth:document.documentElement.scrollWidth,scrollHeight:document.documentElement.scrollHeight};})()"""
+                    landscape="&& m.pictureHeight>=270 && m.dockLeft>=m.screenRight-1" if width>height else ""
                     try:
                         await c.wait(f"""((m)=>m.stage>120 && m.right<=m.width && m.bottom<=m.height &&
-                            m.scrollWidth<=m.width && m.scrollHeight<=m.height+1)({layout})""",5)
+                            m.scrollWidth<=m.width && m.scrollHeight<=m.height+1 {landscape})({layout})""",5)
                     except RuntimeError as error:
                         raise AssertionError(await c.evaluate(layout)) from error
+                landscape_height=round((await c.evaluate(layout))["pictureHeight"])
                 await c.screenshot(args.output/"link-landscape.png")
                 await c.evaluate("""document.querySelector('#viewer').requestFullscreen=()=>Promise.reject(new Error('fixture'));
                     document.querySelector('#fullscreen').click();true""")
@@ -296,6 +302,7 @@ async def run(args):
                          "pinch_and_transformed_touch":args.controlled_link,
                          "soft_keyboard_hid_fallback":args.controlled_link,
                          "active_link_expiry":args.controlled_link,"layout_320px_and_landscape":True,
+                         "landscape_picture_height":landscape_height,
                          "sustained_playback_seconds":args.hold_seconds,
                          "immersive_fallback":True,
                          "without_webcrypto_ed25519":args.without_webcrypto_ed25519,

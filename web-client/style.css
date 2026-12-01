@@ -375,3 +375,22 @@ body[data-immersive] .viewer, .viewer:fullscreen {
   .meta { min-height: 25px; }
   .placeholder .orbit { width: 41px; }
 }
+@media (min-width: 620px) and (max-height: 510px) and (orientation: landscape) {
+  body[data-session] .viewer:has(.controls:not([hidden])) {
+    grid-template-columns: minmax(0, 1fr) clamp(145px, 21vw, 184px);
+    grid-template-rows: auto minmax(0, 1fr) auto;
+  }
+  body[data-session] .viewer:has(.controls:not([hidden])) > .viewer-bar { grid-column: 1 / -1; }
+  body[data-session] .viewer:has(.controls:not([hidden])) > .screen { grid-area: 2 / 1; }
+  body[data-session] .viewer:has(.controls:not([hidden])) > .meta { grid-area: 3 / 1; }
+  body[data-session] .viewer:has(.controls:not([hidden])) > .controls {
+    grid-area: 2 / 2 / 4;
+    min-width: 0;
+    min-height: 0;
+    max-height: none;
+    padding: 10px 11px;
+    border-top: 0;
+    border-inline-start: 1px solid var(--line);
+  }
+  body[data-session] .viewer .controls #input-options .toolbar > span { flex-basis: 100%; }
+}
