@@ -418,6 +418,7 @@ function onDisplayChange(s, state) {
   if (s !== current) return;
   if (state === "switching") {
     s.switching = true;
+    s.awaitingDisplay = true;
     s.resumeInput = s.inputWanted;
     s.inputWanted = false;
     s.inputPending = false;
@@ -429,7 +430,7 @@ function onDisplayChange(s, state) {
     s.needsTap = false;
     s.hasFrame = false;
     s.playing = false;
-    clearTimeout(s.frameTimer);
+    clearFrameWait(s);
     clearTimeout(s.inputTimer);
     clearTimeout(s.privacyTimer);
     if (s.frameCallback != null) video.cancelVideoFrameCallback(s.frameCallback);
@@ -448,9 +449,7 @@ function onDisplayChange(s, state) {
   } else if (s.switching) {
     s.switching = false;
     if (s.hasFrame) markFrame(s);
-    if (!s.playing && !s.needsTap) {
-      s.frameTimer = setTimeout(() => stop(s, "切换后未收到新显示器的画面。"), 30000);
-    }
+    waitForFrame(s);
   }
   controls(s);
 }
@@ -622,12 +621,25 @@ async function refreshNetwork(s) {
   }
 }
 
+function clearFrameWait(s) {
+  clearTimeout(s.frameTimer);
+  s.frameTimer = null;
+}
+function waitForFrame(s) {
+  if (s !== current || !s.handle || s.needsTap || s.playing || s.switching || s.frameTimer != null) return;
+  status("connecting", "等待画面");
+  el("stage").textContent = s.awaitingDisplay ? "等待新显示器画面" : "等待视频首帧";
+  s.frameTimer = setTimeout(() => stop(s, s.awaitingDisplay
+    ? "切换后未收到新显示器的画面。"
+    : "媒体已连接，但没有收到可播放的视频帧。"), 30000);
+}
 function markFrame(s) {
   if (s !== current || !s.stream?.getVideoTracks().length || !video.videoWidth || !video.videoHeight) return;
   s.hasFrame = true;
   if (!video.paused && !s.needsTap && !s.switching) {
     s.playing = true;
-    clearTimeout(s.frameTimer);
+    s.awaitingDisplay = false;
+    clearFrameWait(s);
     el("placeholder").hidden = true;
     el("play").hidden = true;
     el("resolution").textContent = video.videoWidth + " × " + video.videoHeight;
@@ -646,7 +658,7 @@ function markFrame(s) {
 }
 function waitForPlay(s) {
   if (s !== current) return;
-  clearTimeout(s.frameTimer);
+  clearFrameWait(s);
   s.needsTap = true;
   s.playing = false;
   el("placeholder").hidden = false;
@@ -657,17 +669,17 @@ function waitForPlay(s) {
 }
 async function play(s) {
   if (s !== current) return;
+  const stream = s.stream;
+  s.needsTap = false;
+  el("play").hidden = true;
+  waitForFrame(s);
   try {
     await video.play();
-    if (s !== current) return;
-    s.needsTap = false;
+    if (s !== current || stream !== s.stream) return;
     if (s.hasFrame) markFrame(s);
-    else {
-      el("play").hidden = true;
-      el("stage").textContent = "等待视频首帧";
-    }
+    else waitForFrame(s);
   } catch (error) {
-    if (s !== current) return;
+    if (s !== current || stream !== s.stream) return;
     if (error.name === "NotAllowedError") waitForPlay(s);
     else stop(s, "浏览器未能播放主机发送的视频。");
   }
@@ -769,7 +781,7 @@ function stop(s, error = "", message = "已断开") {
   input.release();
   current = null;
   s.life.abort();
-  clearTimeout(s.frameTimer);
+  clearFrameWait(s);
   clearTimeout(s.inputTimer);
   clearTimeout(s.privacyTimer);
   clearInterval(s.shareClock);
@@ -935,14 +947,7 @@ async function connect(name, factory, lan = false, share = null) {
     el("pairing").hidden = true;
     el("pair-pin").textContent = "";
     el("pair-hint").textContent = "";
-    if (!s.needsTap && !s.playing) {
-      status("connecting", "等待画面");
-      el("stage").textContent = "等待视频首帧";
-      s.frameTimer = setTimeout(
-        () => stop(s, "媒体已连接，但没有收到可播放的视频帧。"),
-        30000,
-      );
-    }
+    waitForFrame(s);
     controls(s);
     routeUI();
     if (s.hasFrame) markFrame(s);

@@ -345,6 +345,18 @@ async def run(args):
                     await c.wait("document.querySelector('#connection-status').dataset.state==='streaming'",35)
                     await c.evaluate("document.querySelector('#disconnect').click();true")
                     await c.wait("!document.querySelector('#remote-video').srcObject")
+                    if args.autoplay_first_frame_timeout:
+                        await c.evaluate("""const v=document.querySelector('#remote-video');let calls=0;
+                            v.autoplay=false;
+                            v.play=()=>++calls===1
+                              ? Promise.reject(new DOMException('fixture', 'NotAllowedError'))
+                              : new Promise(()=>{});
+                            document.querySelector('#ip-form').requestSubmit();true""")
+                        await c.wait("document.querySelector('#connection-status').dataset.state==='awaiting-play'",20)
+                        await c.evaluate("document.querySelector('#play').click();true")
+                        await c.wait("document.querySelector('#stage').textContent==='等待视频首帧'")
+                        await c.wait("document.querySelector('#notice').textContent.includes('没有收到可播放的视频帧')",35)
+                        assert await c.evaluate("!document.querySelector('#remote-video').srcObject")
                     await c.evaluate("""const key=Object.keys(localStorage).find(k=>k.startsWith('eclipse.web.lan.v1:'));
                         localStorage.setItem(key,'00'.repeat(32));document.querySelector('#ip-form').requestSubmit();true""")
                     await c.wait("document.querySelector('#notice').textContent.includes('主机身份已变更')",15)
@@ -353,6 +365,7 @@ async def run(args):
                         "password_pairing_and_pinned_reconnect":args.lan_ws,
                         "wrong_password_and_changed_pin_rejected":args.lan_ws,
                         "public_origin_local_network_permission":bool(args.public_origin_lan_address),
+                        "autoplay_retry_first_frame_timeout":args.autoplay_first_frame_timeout,
                         "source":"isolated_sway" if args.switch_display else "isolated_xvfb" if desktop else "synthetic",
                         "display_switch":args.switch_display,
                         "first":first,"second":second,"disconnect":"passed",
@@ -379,7 +392,10 @@ if __name__=="__main__":
     p.add_argument("--lan-ws",action="store_true")
     p.add_argument("--public-origin-lan-address",help="test browser local-network permission using a private IPv4 of this test machine")
     p.add_argument("--withhold-frame-callback",action="store_true")
+    p.add_argument("--autoplay-first-frame-timeout",action="store_true")
     args=p.parse_args()
     if args.public_origin_lan_address and not args.lan_ws:
         p.error("--public-origin-lan-address requires --lan-ws")
+    if args.autoplay_first_frame_timeout and not args.lan_ws:
+        p.error("--autoplay-first-frame-timeout requires --lan-ws")
     asyncio.run(run(args))
