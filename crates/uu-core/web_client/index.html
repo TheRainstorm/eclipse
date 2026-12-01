@@ -19,7 +19,7 @@
   </header>
   <main class="page">
     <div class="intro">
-      <div><h1>串流预览</h1><p>使用主机签发的一次性授权码，观看实时测试画面。</p></div>
+      <div><h1>串流预览</h1><p>使用主机签发的一次性授权码，连接本次只读视频。</p></div>
       <div id="connection-status" class="status" data-state="ready" role="status" aria-live="polite"><span aria-hidden="true"></span><strong id="status-text">未连接</strong></div>
     </div>
     <div class="workspace">
@@ -45,14 +45,14 @@
           <button type="button" id="fullscreen" class="tool" hidden><span class="expand-icon" aria-hidden="true"></span><span id="fullscreen-label">全屏</span></button>
         </figcaption>
         <div class="screen">
-          <video id="remote-video" playsinline muted aria-label="主机实时合成测试画面"></video>
+          <video id="remote-video" playsinline muted aria-label="主机授权的视频画面"></video>
           <div class="placeholder" id="placeholder">
             <div class="orbit" aria-hidden="true"><i></i></div>
             <p id="stage-label">等待连接</p>
             <button id="play" type="button" class="secondary" hidden>播放视频</button>
           </div>
         </div>
-        <div class="viewer-meta"><span>合成测试图 <i>·</i> 仅观看</span><output id="resolution" aria-label="实际视频分辨率"></output></div>
+        <div class="viewer-meta"><span><span id="viewer-source" data-source="unknown">视频预览</span> <i>·</i> 仅观看</span><output id="resolution" aria-label="实际视频分辨率"></output></div>
       </figure>
     </div>
   </main>

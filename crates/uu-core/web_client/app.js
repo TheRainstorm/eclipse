@@ -24,6 +24,19 @@ function notice(message = "") {
   byId("notice").hidden = !message;
 }
 
+const sourceLabels = {
+  unknown: ["视频预览", "主机授权的视频画面"],
+  synthetic: ["合成测试图", "主机生成的合成测试画面"],
+  desktop: ["实时桌面", "主机共享的实时桌面"],
+};
+function showSource(kind) {
+  const [label, description] = sourceLabels[kind];
+  const source = byId("viewer-source");
+  source.dataset.source = kind;
+  source.textContent = label;
+  video.setAttribute("aria-label", description);
+}
+
 function checkBrowser() {
   if (location.protocol !== "https:" || !window.isSecureContext) {
     return "请使用主机提供的 HTTPS 地址，并在浏览器中验证服务器证书。";
@@ -84,6 +97,7 @@ function end(session, state, message = "") {
     session.ws.close();
   video.pause();
   video.srcObject = null;
+  showSource("unknown");
   byId("resolution").textContent = "";
   byId("session-info").textContent = "";
   playButton.hidden = true;
@@ -138,7 +152,8 @@ function firstFrame(session) {
   placeholder.hidden = true;
   playButton.hidden = true;
   byId("resolution").textContent = video.videoWidth + " × " + video.videoHeight;
-  byId("session-info").textContent = "本次授权正在接收只读测试画面。";
+  byId("session-info").textContent =
+    "本次连接仅供观看。重新连接时需要新的授权码。";
   setStatus("streaming", "正在播放", "");
   checkFullscreen();
 }
@@ -305,6 +320,9 @@ async function receive(session, event) {
         : "主机拒绝或结束了本次请求，请检查主机提示。";
       end(session, "error", message);
     } else if (msg.type === "ready" && session.phase === "auth") {
+      const kind = msg.source === undefined ? "synthetic" : msg.source;
+      if (kind !== "synthetic" && kind !== "desktop") throw new Error();
+      showSource(kind);
       await offer(session);
     } else if (
       msg.type === "answer" &&
