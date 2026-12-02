@@ -30,6 +30,47 @@ struct AccountForm {
     password: Zeroizing<String>,
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn confirmation_stays_visible_below_a_scrolled_account_list() {
+        let email = "owner@example.test";
+        let view = View {
+            email: email.into(), role: Role::Admin,
+            accounts: vec![uu_core::internet::accounts::AccountView {
+                email: email.into(), role: Role::Admin, permissions: Permissions::default(), enabled: true,
+            }],
+            devices: vec![], zones: vec![], zone_rules: vec![], grants: vec![],
+        };
+        let target = "test network";
+        let mut network = Network {
+            owner: email.into(),
+            confirm: Some((target.into(), Action::DeleteZone { email: email.into(), zone: "fixture".into() })),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(490.0, 280.0));
+        let mut output = Vec::new();
+        for _ in 0..2 {
+            output = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
+                        ui.add_space(400.0);
+                        assert!(network.show(ui, &view).is_none());
+                    });
+                });
+            }).shapes;
+        }
+        for value in [target, text("确认"), text("取消")] {
+            assert!(output.iter().any(|clipped| matches!(&clipped.shape, egui::Shape::Text(label) if
+                label.galley.text() == value && screen.contains(label.pos) && clipped.clip_rect.contains(label.pos)
+            )), "missing visible label {value}");
+        }
+    }
+}
+
 fn pick(
     ui: &mut egui::Ui,
     id: &str,
@@ -64,46 +105,63 @@ impl Network {
             };
         }
         let admin = matches!(view.role, Role::Admin);
-        ui.horizontal_wrapped(|ui| {
-            if admin {
-                let previous = self.owner.clone();
-                pick(
-                    ui,
-                    "network-owner",
-                    "设备网络",
-                    &mut self.owner,
-                    view.accounts
-                        .iter()
-                        .map(|a| (a.email.clone(), a.email.clone())),
-                );
-                if self.owner != previous {
-                    *self = Self {
-                        owner: self.owner.clone(),
-                        ..Default::default()
-                    };
+        let mut action = ui.add_enabled_ui(self.confirm.is_none(), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if admin {
+                    let previous = self.owner.clone();
+                    pick(
+                        ui,
+                        "network-owner",
+                        "设备网络",
+                        &mut self.owner,
+                        view.accounts
+                            .iter()
+                            .map(|a| (a.email.clone(), a.email.clone())),
+                    );
+                    if self.owner != previous {
+                        *self = Self {
+                            owner: self.owner.clone(),
+                            ..Default::default()
+                        };
+                    }
+                } else {
+                    ui.strong(text("设备网络"));
+                    ui.label(&self.owner);
                 }
-            } else {
-                ui.strong(text("设备网络"));
-                ui.label(&self.owner);
-            }
-        });
-        let mut action = None;
-        self.account_controls(ui, view, admin, &mut action);
-        self.devices(ui, view, &mut action);
-        self.zones(ui, view, &mut action);
-        self.grants(ui, view, &mut action);
+            });
+            let mut action = None;
+            self.account_controls(ui, view, admin, &mut action);
+            self.devices(ui, view, &mut action);
+            self.zones(ui, view, &mut action);
+            self.grants(ui, view, &mut action);
+            action
+        }).inner;
         if let Some((label, _)) = &self.confirm {
             let mut confirm = false;
             let mut cancel = false;
-            ui.horizontal_wrapped(|ui| {
-                ui.strong(label);
-                confirm = ui.button(text("确认")).clicked();
-                cancel = ui.button(text("取消")).clicked();
-            });
+            let mut open = true;
+            let enabled = ui.is_enabled();
+            egui::Window::new(text("确认操作"))
+                .id(ui.id().with("account-network-confirm"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .collapsible(false)
+                .resizable(false)
+                .open(&mut open)
+                .show(ui.ctx(), |ui| {
+                    ui.strong(label);
+                    ui.add_space(8.0);
+                    ui.add_enabled_ui(enabled, |ui| {
+                        ui.horizontal(|ui| {
+                            cancel = ui.add(theme::secondary_button(text("取消"))).clicked();
+                            confirm = ui.add(theme::danger_button(text("确认"))).clicked();
+                        });
+                    });
+                });
             if confirm {
                 action = self.confirm.take().map(|(_, a)| a);
             }
-            if cancel {
+            if cancel || !open {
                 self.confirm = None;
             }
         }

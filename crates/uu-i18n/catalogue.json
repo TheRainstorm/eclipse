@@ -1221,6 +1221,7 @@
   "UDP 端口范围须从较小的非零端口开始": "The UDP range must start at a nonzero port and end at or after it.",
   "账号和 IP 直连的独立 UDP 范围不能重叠": "The separate UDP ranges for account connections and direct IP cannot overlap.",
   "密码须为 12–1024 个 UTF-8 字节": "Use 12–1,024 UTF-8 bytes for the password.",
+  "确认操作": "Confirm action",
   "账号验证失败。请核对服务器地址、邮箱和密码，并确认账号已启用。": "Account verification failed. Check the server address, email, and password, and confirm that the account is enabled.",
   "这个邮箱已在当前服务器注册。": "This email is already registered on this server.",
   "账号已验证，但管理员未允许此账号登记设备。": "The account was verified. Its administrator has disabled device enrollment.",
