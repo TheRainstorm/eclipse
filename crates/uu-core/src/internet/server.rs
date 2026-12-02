@@ -1,7 +1,8 @@
 //! Account-authenticated signaling and revocable TURN session grants.
 use anyhow::{ensure, Context, Result};
 use futures_util::{SinkExt, StreamExt};
-use rustls_pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+#[cfg(test)]
+use rustls_pki_types::{pem::PemObject, CertificateDer};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -15,7 +16,6 @@ use tokio::{
     sync::{mpsc, watch, Semaphore},
     time::{interval, timeout},
 };
-use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::{
     accept_hdr_async_with_config,
     tungstenite::{
@@ -26,6 +26,7 @@ use tokio_tungstenite::{
 };
 pub mod account;
 pub(crate) mod browser;
+mod tls_reload;
 use super::relay;
 use webrtc::ice_transport::ice_server::RTCIceServer;
 
@@ -373,13 +374,9 @@ async fn serve_listener(
 ) -> Result<()> {
     crate::install_crypto_provider();
     let stun = crate::direct_ice::InternetIce::new(config.stun)?.urls().to_vec();
-    let chain = CertificateDer::pem_file_iter(&config.certificate)?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    let key = PrivateKeyDer::from_pem_file(&config.private_key)?;
-    let tls = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(chain, key)?;
-    let acceptor = TlsAcceptor::from(Arc::new(tls));
+    let tls_files = tls_reload::Files::new(config.certificate, config.private_key);
+    let mut tls = tls_files.initial().context("load signaling TLS credentials")?;
+    let mut refresh_tls = Box::pin(tls_files.next(tls.digest));
     let listener = crate::listen_socket::tcp(config.bind)
         .context("cannot bind signaling service")?;
     tracing::info!(address=%listener.local_addr()?,turn_configured=turn.is_some(),"native connection signaling listening");
@@ -389,10 +386,15 @@ async fn serve_listener(
     loop {
         tokio::select! {
             _=stop.changed()=>if *stop.borrow()||stop.has_changed().is_err(){break;},
+            renewed = &mut refresh_tls => {
+                tls = renewed;
+                refresh_tls.set(tls_files.next(tls.digest));
+                tracing::info!("signaling TLS certificate reloaded for new connections");
+            },
             accepted=listener.accept()=>{
                 let (tcp,peer)=accepted?;
                 let Ok(permit)=slots.clone().try_acquire_owned() else {continue};
-                let acceptor=acceptor.clone();let access=access.clone();let state=state.clone();
+                let acceptor=tls.acceptor.clone();let access=access.clone();let state=state.clone();
                 tasks.spawn(async move {
                     let _permit=permit;
                     let result=async {
