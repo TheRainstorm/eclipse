@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Test LAN discovery, confirmed pairing and generated video on owned loopback sockets."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -48,6 +49,23 @@ class Process:
         code = self.process.wait(timeout=8)
         if code:
             raise RuntimeError('Owned CLI process returned a failure')
+
+    def pairing_rejected(self, host):
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            status = self.process.poll()
+            if status is not None:
+                if status == 0:
+                    raise RuntimeError('Owned client unexpectedly accepted the incorrect code')
+                return True
+            try:
+                line = host.lines.get(timeout=.05)
+            except queue.Empty:
+                continue
+            # Older releases left the request open and reported the mismatch on the host.
+            if 'Pairing code does not match' in line:
+                return False
+        raise TimeoutError('Owned client did not reject the incorrect pairing code')
 
     def cleanup(self):
         if self.process.poll() is None:
@@ -106,21 +124,30 @@ def main():
         # New hosts accept requests by default, but never auto-approve them.
         # The diagnostic CLI can explicitly close admission independently of
         # remembered authorizations; verify that transition too.
-        host.send('close-pairing')
-        deadline = time.monotonic() + 3
-        while json.loads(run('inspect', endpoint).stdout)['pairing_open']:
-            if time.monotonic() >= deadline:
-                raise TimeoutError('Owned host did not close new pairing admission')
-            time.sleep(.02)
+        def close_admission(host, address):
+            host.send('close-pairing')
+            deadline = time.monotonic() + 3
+            while json.loads(run('inspect', address).stdout)['pairing_open']:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('Owned host did not close new pairing admission')
+                time.sleep(.02)
+        close_admission(host, endpoint)
         run('pair', endpoint, success=False)
         host.send('pair'); host.line('New pairing requests enabled')
-        client = Process([binary, 'lan', 'pair', endpoint], client_env); processes.append(client)
+        def begin_pairing():
+            client = Process([binary, 'lan', 'pair', endpoint], client_env)
+            processes.append(client)
+            code = client.line(r'Enter this code on the host to approve pairing: (\d{4} ?\d{4})$').group(1)
+            host.line('Pairing requested by')
+            return client, code.replace(' ', '')
         # Both ends are controlled fixtures. A production host never auto-approves.
-        code = client.line(r'Enter this code on the host to approve pairing: (\d{4} \d{4})').group(1)
-        host.line('Pairing requested by')
-        host.send('code ' + ('11111111' if code.replace(' ', '') == '00000000' else '00000000'))
-        host.line('Pairing code does not match')
+        client, code = begin_pairing()
+        host.send('code ' + ('11111111' if code == '00000000' else '00000000'))
+        needs_new_handshake = client.pairing_rejected(host)
         assert not (root/'client/data/native-lan/paired-devices.json').exists()
+        if needs_new_handshake:
+            # Current hosts end the handshake on a mismatch.
+            client, code = begin_pairing()
         host.send('code ' + code)
         paired_id = client.line(r'^paired ([a-f0-9-]{36})$').group(1); client.finish()
         del code
@@ -134,12 +161,26 @@ def main():
         host.send('stop'); host.finish()
         host, restarted = start(endpoint)
         assert restarted == endpoint and json.loads(run('inspect', endpoint).stdout)['pairing_open']
+        # Test saved trust separately from fresh approval: a revoked user may
+        # request new, manual pairing only while admission is open.
+        close_admission(host, endpoint)
         report = out/'resumed-probe.json'
         run('probe', paired_id, '--frames', '30', '--report', str(report))
         assert json.loads(report.read_text())['completed']
-        book = json.loads((root/'client/data/native-lan/paired-devices.json').read_text())
-        host.send('revoke ' + book['client_id']); del book
+        trust_file = root/'host/data/native-lan/device-trust/peers.json'
+        if trust_file.is_file():
+            # Current hosts authorize the actual device key, not the old local UUID.
+            peers = json.loads(trust_file.read_text())['peers']
+            assert len(peers) == 1 and peers[0]['inbound'] is not None and not peers[0]['revoked']
+            public_key = bytes.fromhex(peers[0]['device']['public_key'])
+            assert len(public_key) == 32
+            viewer_id = hashlib.sha256(public_key).hexdigest()
+        else:
+            viewer_id = json.loads((root/'client/data/native-lan/paired-devices.json').read_text())['client_id']
+        host.send('revoke ' + viewer_id)
         host.line('Device authorization revoked')
+        if trust_file.is_file():
+            assert json.loads(trust_file.read_text())['peers'][0]['revoked']
         run('probe', paired_id, '--frames', '1', success=False)
         host.send('stop'); host.finish()
         with socket.socket() as sock:
