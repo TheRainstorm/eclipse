@@ -2604,5 +2604,19 @@
   "允许触屏和键鼠控制": "Allow touch, keyboard and mouse control",
   "浏览器分享链接": "Browser share link",
   "创建分享链接": "Create share link",
-  "剩余 {} 分 {:02} 秒": "{} min {:02} sec left"
+  "剩余 {} 分 {:02} 秒": "{} min {:02} sec left",
+  "{} 分钟": "{} min",
+  "本机共享已启用": "Incoming connections enabled",
+  "本机共享已停用": "Incoming connections paused",
+  "分享屏幕": "Share screen",
+  "可触控": "Allow control",
+  "网页播放器地址": "Viewer page address",
+  "访客可使用触屏、键盘和鼠标。": "The guest can use touch, keyboard, and mouse.",
+  "高级设置": "Advanced",
+  "收起高级设置": "Hide advanced",
+  "撤销服务器上的链接": "Revoke the link on this server",
+  "创建链接": "Create link",
+  "复制链接": "Copy link",
+  "撤销链接": "Revoke link",
+  "把链接发给朋友。首次打开后绑定该浏览器，断开或到期即失效。": "Send the link to a friend. It binds to the first browser and ends when disconnected or expired."
 }

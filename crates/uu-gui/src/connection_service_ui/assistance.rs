@@ -25,6 +25,12 @@ pub(super) struct Assistance {
     error: String,
 }
 impl Assistance {
+    pub(super) fn hide_if(&mut self, address: &str) {
+        if self.address == address {
+            *self = Self::default();
+        }
+    }
+
     fn query(&mut self, ctx: &egui::Context, config: &Config, rotate: bool) {
         let config = config.clone();
         let address = self.address.clone();
