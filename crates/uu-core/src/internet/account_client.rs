@@ -210,7 +210,7 @@ async fn response(ws: &mut Socket) -> Result<ControlEvent> {
                 Message::Text(text) => {
                     let event = serde_json::from_str(&text).context("账号服务器响应无效")?;
                     if let ControlEvent::Error { code } = event {
-                        bail!("账号服务器拒绝请求：{code}");
+                        return Err(AccountDenial(code).into());
                     }
                     return Ok(event);
                 }
@@ -224,6 +224,29 @@ async fn response(ws: &mut Socket) -> Result<ControlEvent> {
     .await
     .context("账号服务器响应超时")?
 }
+
+#[derive(Debug)]
+pub struct AccountDenial(String);
+
+impl AccountDenial {
+    pub fn code(&self) -> &str { &self.0 }
+}
+
+impl std::fmt::Display for AccountDenial {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = match self.code() {
+            "account_credentials_invalid" => "账号验证失败。请核对服务器地址、邮箱和密码，并确认账号已启用。",
+            "account_password_length" => super::accounts::PASSWORD_LENGTH_HELP,
+            "account_already_exists" => "这个邮箱已在当前服务器注册。",
+            "account_enrollment_not_allowed" => "账号已验证，但管理员未允许此账号登记设备。",
+            "device_enrolled_to_other_account" => "账号已验证。这台设备已登记在当前服务器的另一个账号下。可以选择「登录管理网络」验证新账号，原设备仍保留现有归属。",
+            "device_enrollment_inactive" => "账号已验证。此设备的登记已撤销或待授权，请联系网络管理员。",
+            _ => return write!(fmt, "{}", uu_i18n::format!("账号服务器拒绝请求：{}", self.code())),
+        };
+        fmt.write_str(uu_i18n::text(text))
+    }
+}
+impl std::error::Error for AccountDenial {}
 
 async fn open(
     address: &str,
@@ -268,6 +291,10 @@ pub async fn manage_with_verification(
     action: Action,
     verify_certificate: bool,
 ) -> Result<View> {
+    if let Action::CreateAccount { password, .. } | Action::SetPassword { password, .. } = &action {
+        ensure!(super::accounts::valid_new_password(password), "{}",
+            uu_i18n::text(super::accounts::PASSWORD_LENGTH_HELP));
+    }
     let (socket, _) = open(address, ca, None, verify_certificate).await?;
     match request(
         socket,

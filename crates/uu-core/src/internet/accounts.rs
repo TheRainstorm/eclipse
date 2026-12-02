@@ -22,6 +22,12 @@ use subtle::ConstantTimeEq;
 
 const ITERATIONS: u32 = 600_000;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
+pub const PASSWORD_LENGTH_HELP: &str = "密码须为 12–1024 个 UTF-8 字节";
+const MAX_PASSWORD_BYTES: usize = 1024;
+
+pub fn valid_new_password(value: &str) -> bool {
+    (12..=MAX_PASSWORD_BYTES).contains(&value.len())
+}
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,10 +37,7 @@ struct Password {
 }
 impl Password {
     fn new(value: &str) -> Result<Self> {
-        ensure!(
-            (12..=1024).contains(&value.len()),
-            "password must be 12 to 1024 bytes"
-        );
+        ensure!(valid_new_password(value), "account_password_length");
         let mut salt = [0; 16];
         OsRng.fill_bytes(&mut salt);
         let mut hash = [0; 32];
@@ -191,8 +194,8 @@ impl Store {
     // The KDF runs outside file locks. Before using the result, callers recheck
     // the exact verifier and active status in the snapshot they act upon.
     fn login(&self, email: &str, password: &str) -> Result<(String, Password)> {
-        ensure!(password.len() <= 1024, "invalid credentials");
-        let email = normalize_email(email).map_err(|_| anyhow::anyhow!("invalid credentials"))?;
+        ensure!(password.len() <= MAX_PASSWORD_BYTES, "account_credentials_invalid");
+        let email = normalize_email(email).map_err(|_| anyhow::anyhow!("account_credentials_invalid"))?;
         let hash = self.query(|db| {
             Ok(db
                 .accounts
@@ -205,7 +208,7 @@ impl Store {
             pbkdf2_sha256: [0; 32],
         };
         let valid = hash.as_ref().unwrap_or(&dummy).matches(password);
-        ensure!(valid && hash.is_some(), "invalid credentials");
+        ensure!(valid && hash.is_some(), "account_credentials_invalid");
         Ok((email, hash.unwrap()))
     }
 
@@ -246,12 +249,13 @@ impl Store {
         let (email, verifier) = self.login(email, password)?;
         self.update(|db| {
             let account = db.check_login(&email, &verifier)?;
-            ensure!(account.permissions.enroll, "enrollment denied");
+            ensure!(account.permissions.enroll, "account_enrollment_not_allowed");
             let (zone, guest) = match db.devices.get(device) {
-                Some(existing) if existing.email == email && existing.token_digest.is_some() => {
+                Some(existing) => {
+                    ensure!(existing.email == email, "device_enrolled_to_other_account");
+                    ensure!(existing.token_digest.is_some(), "device_enrollment_inactive");
                     (existing.zone.clone(), existing.guest)
                 }
-                Some(_) => bail!("device enrollment denied"),
                 None => ("lan".to_owned(), false),
             };
             db.activate(&email, device, name, zone, guest, bearer)?;
@@ -443,7 +447,7 @@ impl Database {
         self.accounts
             .get(email)
             .filter(|a| a.enabled && a.password == *verifier)
-            .context("invalid credentials")
+            .context("account_credentials_invalid")
     }
     fn authenticate(&self, token: &str) -> Result<Principal> {
         ensure!(id_valid(token), "invalid device credential");

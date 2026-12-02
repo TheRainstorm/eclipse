@@ -92,6 +92,14 @@ async fn account_assistance_crosses_networks_decodes_then_retires_with_revocatio
     let protected = root.config("protected");
     let helper = root.config("helper");
     let host_invite = enroll(&gui, &url, Some(&pem), OWNER, PW).await.unwrap();
+    let new_login = manage(&url, Some(&pem), GUEST, PW, Action::List).await.unwrap();
+    assert_eq!(new_login.email, GUEST);
+    let conflict = enroll(&gui, &url, Some(&pem), GUEST, PW)
+        .await.err().expect("an enrolled device must not switch account ownership");
+    assert_eq!(
+        conflict.downcast_ref::<AccountDenial>().map(AccountDenial::code),
+        Some("device_enrolled_to_other_account"),
+    );
     let viewer_invite = enroll(&helper, &url, Some(&pem), GUEST, PW).await.unwrap();
     let install = |cfg: &Config, inv: &Enrollment, host| {
         enrollment::import(

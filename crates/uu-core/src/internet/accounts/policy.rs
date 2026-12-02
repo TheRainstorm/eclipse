@@ -10,7 +10,7 @@ impl Database {
     ) -> Result<()> {
         ensure!(
             !self.accounts.contains_key(&email),
-            "account already exists"
+            "account_already_exists"
         );
         self.accounts.insert(
             email,

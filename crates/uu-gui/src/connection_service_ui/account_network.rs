@@ -1,7 +1,7 @@
 //! Account network controls. Each mutation targets the network shown in the header.
 use crate::theme;
 use eframe::egui;
-use uu_core::internet::accounts::{Action, Permissions, Role, View};
+use uu_core::internet::accounts::{valid_new_password, Action, Permissions, Role, View, PASSWORD_LENGTH_HELP};
 use uu_i18n::text;
 use zeroize::Zeroizing;
 
@@ -163,6 +163,10 @@ impl Network {
                 ui.label(text("新密码"));
                 let response = ui.add(egui::TextEdit::singleline(&mut *form.password).password(true));
                 super::clear_password_history(&response);
+                let valid_password = valid_new_password(&form.password);
+                if !valid_password {
+                    ui.weak(text(PASSWORD_LENGTH_HELP));
+                }
                 if admin {
                     ui.checkbox(&mut form.admin, text("管理员"));
                     if !form.create {
@@ -183,7 +187,7 @@ impl Network {
                     if form.create {
                         if ui
                             .add_enabled(
-                                !form.email.trim().is_empty() && !form.password.is_empty(),
+                                !form.email.trim().is_empty() && valid_password,
                                 theme::primary_button(text("创建账号")),
                             )
                             .clicked()
@@ -208,7 +212,7 @@ impl Network {
                         }
                         if ui
                             .add_enabled(
-                                !form.password.is_empty(),
+                                valid_password,
                                 theme::secondary_button(text("保存新密码")),
                             )
                             .clicked()

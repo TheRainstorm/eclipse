@@ -48,6 +48,15 @@ fn valid<T>(r: Result<T>) {
     r.unwrap();
 }
 #[test]
+fn new_password_length_is_measured_in_utf8_bytes() {
+    assert!(!valid_new_password("short-pass!"));
+    assert!(valid_new_password("十二字节"));
+    assert!(valid_new_password(&"a".repeat(1024)));
+    assert!(!valid_new_password(&"a".repeat(1025)));
+    assert!(Password::new("short-pass!")
+        .err().unwrap().to_string().contains("account_password_length"));
+}
+#[test]
 fn bootstrap_is_exclusive_data_private_and_login_rechecks_current_credentials() {
     let f = Fixture::new();
     assert!(f.store.bootstrap("second@example.test", PASSWORD).is_err());

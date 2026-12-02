@@ -242,6 +242,9 @@ impl Account {
                     && !self.login.email.trim().is_empty()
                     && !self.login.password.is_empty()
                     && !self.remembered.mutating();
+                if !self.management_only {
+                    ui.weak(text("「登录管理网络」只验证账号。将本机加入网络还需该账号允许登记设备。"));
+                }
                 ui.horizontal_wrapped(|ui| {
                     if !self.management_only {
                         enroll = ui
@@ -308,7 +311,14 @@ impl Account {
                         !login.insecure_skip_verify,
                     ))
                 })
-                .map_err(|e| format!("{e:#}"));
+                .map_err(|error| {
+                    if !guest && error.downcast_ref::<account_client::AccountDenial>()
+                        .is_some_and(|denial| denial.code() == "account_request_denied") {
+                        format!("{error}\n{}", text("请用「登录管理网络」单独验证账号。如果能登录，这台设备可能已经登记在该服务器的另一个账号下。"))
+                    } else {
+                        format!("{error:#}")
+                    }
+                });
             let result = invitation.and_then(|invitation| {
                 enrollment::join(&config, &invitation).map_err(|error| {
                     let retry = if guest {
