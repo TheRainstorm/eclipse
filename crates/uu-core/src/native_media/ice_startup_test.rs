@@ -92,3 +92,65 @@ async fn internet_gathers_before_sdp_and_reuses_candidates() {
     assert!(peer.pc.gather_ice_candidates().await.is_err());
     result.unwrap();
 }
+
+#[tokio::test]
+async fn reflexive_gathering_binds_once_per_resolved_udp_destination() {
+    use webrtc::ice::{
+        agent::{agent_config::AgentConfig, Agent},
+        candidate::CandidateType,
+        network_type::NetworkType,
+        url::Url,
+    };
+
+    let shared = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let shared_port = shared.local_addr().unwrap().port();
+    let other_port = other.local_addr().unwrap().port();
+    let urls = [
+        format!("stun:localhost:{shared_port}"),
+        format!("turn:127.0.0.1:{shared_port}?transport=udp"),
+        format!("turn:127.0.0.1:{other_port}?transport=udp"),
+    ]
+    .iter()
+    .map(|uri| Url::parse_url(uri).unwrap())
+    .collect();
+    let agent = Agent::new(AgentConfig {
+        urls,
+        network_types: vec![NetworkType::Udp4],
+        candidate_types: vec![CandidateType::ServerReflexive],
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let (done, mut gathered) = tokio::sync::mpsc::channel(1);
+    agent.on_candidate(Box::new(move |candidate| {
+        if candidate.is_none() {
+            let _ = done.try_send(());
+        }
+        Box::pin(async {})
+    }));
+    let mut responders = tokio::task::JoinSet::new();
+    for server in [shared, other] {
+        responders.spawn(async move {
+            let mut buf = [0; 1280];
+            loop {
+                let (size, client) = server.recv_from(&mut buf).await.unwrap();
+                let mut request = Message::new();
+                request.raw = buf[..size].to_vec();
+                request.decode().unwrap();
+                assert_eq!(request.typ, BINDING_REQUEST);
+                let reply = binding_response(&request, client.port());
+                server.send_to(&reply.raw, client).await.unwrap();
+            }
+        });
+    }
+    agent.gather_candidates().unwrap();
+    let completed = timeout(Duration::from_secs(7), gathered.recv()).await;
+    let candidates = agent.get_local_candidates().await.unwrap();
+    agent.close().await.unwrap();
+    responders.shutdown().await;
+    assert_eq!(completed.unwrap(), Some(()));
+    assert_eq!(candidates.len(), 2);
+    assert_ne!(candidates[0].port(), candidates[1].port());
+}

@@ -1,6 +1,7 @@
+use std::collections::HashSet;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use util::vnet::net::*;
 use util::Conn;
@@ -591,6 +592,7 @@ impl Agent {
         } = params;
 
         let wg = WaitGroup::new();
+        let destinations = Arc::new(Mutex::new(HashSet::new()));
         for network_type in network_types {
             if network_type.is_tcp() {
                 continue;
@@ -602,12 +604,17 @@ impl Agent {
                 let url = url.clone();
                 let net2 = Arc::clone(&net);
                 let agent_internal2 = Arc::clone(&agent_internal);
+                let destinations = Arc::clone(&destinations);
 
                 let w = wg.worker();
                 tokio::spawn(async move {
                     let _d = w;
 
-                    let host_port = format!("{}:{}", url.host, url.port);
+                    let host_port = if url.host.contains(':') {
+                        format!("[{}]:{}", url.host, url.port)
+                    } else {
+                        format!("{}:{}", url.host, url.port)
+                    };
                     let server_addr = match net2.resolve_addr(is_ipv4, &host_port).await {
                         Ok(addr) => addr,
                         Err(err) => {
@@ -620,6 +627,12 @@ impl Agent {
                             return Ok(());
                         }
                     };
+                    // STUN and TURN URLs can resolve to the same Binding
+                    // endpoint. Keep one probe on this agent's wildcard
+                    // socket path. TURN allocations are gathered separately.
+                    if !destinations.lock().unwrap().insert((network_type, server_addr)) {
+                        return Ok(());
+                    }
 
                     let conn: Arc<dyn Conn + Send + Sync> = match listen_udp_in_port_range(
                         &net2,
