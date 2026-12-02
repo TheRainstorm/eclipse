@@ -560,7 +560,8 @@ mod windows {
         let down=message==WM_KEYDOWN||message==WM_SYSKEYDOWN;
         let up=message==WM_KEYUP||message==WM_SYSKEYUP;
         if down||up {
-            let vk=crate::keyboard_capture::sided_vk(wparam as u32,lparam as usize);
+            let key = crate::keyboard_capture::Key::from_window(wparam as u32, lparam as usize);
+            let vk = key.vk;
             if matches!(vk,0x5b|0x5c){WINDOW_WIN_SEEN.fetch_add(1,Relaxed);}
             if matches!(vk,0x12|0xa4|0xa5){WINDOW_ALT_SEEN.fetch_add(1,Relaxed);}
             if vk==0x09 {WINDOW_TAB_SEEN.fetch_add(1,Relaxed);}
@@ -594,7 +595,7 @@ mod windows {
                     nested_passthrough:policy&NESTED!=0,
                 };
                 let remote=route.input && route.foreground && (route.system_capture || !crate::keyboard_capture::local_system_key(vk,modifiers.win()));
-                match keys.event(vk,down,crate::keyboard_capture::WindowRoute{input:remote,..route},&modifiers,lparam as usize&(1<<30)!=0) {
+                match keys.event_key(key,down,crate::keyboard_capture::WindowRoute{input:remote,..route},&modifiers,lparam as usize&(1<<30)!=0) {
                     crate::keyboard_capture::Decision::Forward=>{},
                     crate::keyboard_capture::Decision::Consume=>return 0,
                     event=>{WINDOW_CAPTURED.fetch_add(1,Relaxed);enqueue(event,window,&state,state.session.load(Relaxed));return 0;},
@@ -807,8 +808,9 @@ mod windows {
             let selected=routes().try_read().ok().and_then(|routes|routes.get(&(foreground as isize)).cloned());
             let policy=selected.as_ref().map_or(0,|r|r.policy.load(std::sync::atomic::Ordering::Acquire));
             let session=selected.as_ref().map_or(0,|r|r.session.load(std::sync::atomic::Ordering::Acquire));
-            let vk=crate::keyboard_capture::sided_vk(key.vkCode,
+            let physical = crate::keyboard_capture::Key::from_window(key.vkCode,
                 ((key.scanCode as usize)<<16)|(((key.flags&LLKHF_EXTENDED) as usize)<<24));
+            let vk = physical.vk;
             // Accept injected input from outer remote desktop clients as well.
             // Ownership applies uniformly to every key; no Win-chord exceptions.
             if down||up {
@@ -869,7 +871,7 @@ mod windows {
                         // Its actual hook transition still owns the key.
                         modifiers.observe(vk, down, uptime);
                     }
-                    keys.event(vk,down,crate::keyboard_capture::WindowRoute {
+                    keys.event_key(physical,down,crate::keyboard_capture::WindowRoute {
                         input:active,shortcuts,foreground:owned,system_capture:active,nested_passthrough:nested,
                     },&modifiers.state,already_down)
                 });
@@ -935,10 +937,10 @@ mod windows {
             // Seed a forwarded down, then deliver its native release. Release
             // ownership must survive loss of foreground and policy changes.
             assert_eq!(window.1.keys.lock().unwrap().keys.event_with_shortcuts(0x41,true,true,false,false,false,false),
-                crate::keyboard_capture::Decision::Remote{vk:0x41,pressed:true});
+                crate::keyboard_capture::Decision::virtual_remote(0x41, true));
             unsafe{SendMessageW(window.0,WM_KEYUP,0x41,0);}
             let mut queue=window.1.queue.lock().unwrap();
-            assert_eq!(queue.pop_front(),Some(crate::keyboard_capture::Decision::Remote{vk:0x41,pressed:false}));
+            assert_eq!(queue.pop_front(),Some(crate::keyboard_capture::Decision::virtual_remote(0x41, false)));
             assert!(queue.is_empty());
         }
         enqueue(crate::keyboard_capture::Decision::Shortcut(crate::shortcuts::Action::Stats),a.0,&a.1,11);

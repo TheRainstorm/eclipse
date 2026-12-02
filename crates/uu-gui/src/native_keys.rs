@@ -26,6 +26,10 @@ pub fn hid_for_egui(key: egui::Key) -> Option<u16> {
     };
     KeyCode::from_w3c_code(&code).map(|key| key.0)
 }
+pub fn hid_for_key(key: crate::keyboard_capture::Key) -> Option<u16> {
+    KeyCode::from_windows_scan(key.scan).map(|code| code.0).or_else(|| hid_for_vk(key.vk))
+}
+
 #[cfg(windows)]
 pub fn hid_for_vk(vk: u32) -> Option<u16> {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MapVirtualKeyW, MAPVK_VK_TO_VSC_EX};

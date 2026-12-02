@@ -1,4 +1,5 @@
 //! User intent survives temporary UI/focus/control-channel interruptions.
+use crate::keyboard_capture::{Key, KEY_SLOTS};
 #[derive(Default)]
 pub struct Capture {
     requested: bool,
@@ -65,51 +66,57 @@ pub enum KeyChange {
 const MODIFIER_REPEAT_INTERVAL: std::time::Duration=std::time::Duration::from_millis(30);
 fn is_modifier(vk:u32)->bool {matches!(vk,0x10..=0x12|0x5b|0x5c|0xa0..=0xa5)}
 pub struct RemoteKeys {
-    down: [bool; 256],
+    down: [Option<Key>; KEY_SLOTS],
     last_modifier_repeat: Option<std::time::Instant>,
     forwarded_repeats: u64,
 }
 impl Default for RemoteKeys {
     fn default() -> Self {
-        Self { down: [false; 256], last_modifier_repeat: None, forwarded_repeats: 0 }
+        Self { down: [None; KEY_SLOTS], last_modifier_repeat: None, forwarded_repeats: 0 }
     }
 }
 impl RemoteKeys {
+    #[cfg(test)]
     pub fn event(&mut self, vk: u32, pressed: bool) -> KeyChange {
-        let Some(down) = self.down.get_mut(vk as usize) else {
+        self.event_key(Key::virtual_key(vk), pressed)
+    }
+
+    pub fn event_key(&mut self, key: Key, pressed: bool) -> KeyChange {
+        let Some(slot) = key.slot() else {
             return KeyChange::None;
         };
+        let down = &mut self.down[slot];
         match (*down, pressed) {
-            (false, true) => {
-                *down=true;
-                if is_modifier(vk) {self.last_modifier_repeat=Some(std::time::Instant::now());}
+            (None, true) => {
+                *down = Some(key);
+                if is_modifier(key.vk) {self.last_modifier_repeat=Some(std::time::Instant::now());}
                 KeyChange::Press
             }
-            (true, true) if is_modifier(vk) => KeyChange::None,
-            (true, true) => {
+            (Some(held), true) if is_modifier(held.vk) => KeyChange::None,
+            (Some(_), true) => {
                 self.forwarded_repeats=self.forwarded_repeats.saturating_add(1);
                 KeyChange::Repeat
             }
-            (true, false) => {
-                *down=false;
-                if !self.down.iter().enumerate().any(|(vk,down)|*down&&is_modifier(vk as u32)) {
+            (Some(_), false) => {
+                *down = None;
+                if !self.down[..256].iter().flatten().any(|key| is_modifier(key.vk)) {
                     self.last_modifier_repeat=None;
                 }
                 KeyChange::Release
             }
-            (false, false) => KeyChange::None,
+            (None, false) => KeyChange::None,
         }
     }
     /// One refresh timer for all held modifiers. Windows may stop their
     /// typematic events after a chord key. Protocol adapters explicitly declare
     /// whether their peer needs periodic refresh of held modifiers.
-    pub fn modifier_repeats(&mut self, now: std::time::Instant, refresh_required: bool) -> Vec<u32> {
+    pub fn modifier_repeats(&mut self, now: std::time::Instant, refresh_required: bool) -> Vec<Key> {
         // Native hosts retain successful downs until release/reset. Reinjecting
         // modifiers there starts a new shell chord after e.g. Win+V, so the
         // eventual Win up can open Start and dismiss the clipboard flyout.
         if !refresh_required { return Vec::new(); }
-        let held: Vec<u32>=self.down.iter().enumerate()
-            .filter_map(|(vk,down)|(*down&&is_modifier(vk as u32)).then_some(vk as u32)).collect();
+        let held: Vec<Key> = self.down[..256].iter().flatten().copied()
+            .filter(|key| is_modifier(key.vk)).collect();
         if held.is_empty() {self.last_modifier_repeat=None;return held;}
         let Some(last)=self.last_modifier_repeat else {self.last_modifier_repeat=Some(now);return Vec::new();};
         if now.duration_since(last)<MODIFIER_REPEAT_INTERVAL {return Vec::new();}
@@ -118,22 +125,23 @@ impl RemoteKeys {
         held
     }
     pub fn forwarded_repeats(&self) -> u64 {self.forwarded_repeats}
+    #[cfg(test)]
     pub fn held(&self) -> Vec<u32> {
         let mut keys: Vec<_> = self
             .down
             .iter()
-            .enumerate()
-            .filter_map(|(vk, &down)| down.then_some(vk as u32))
+            .flatten()
+            .map(|key| key.vk)
             .collect();
         // Raise ordinary keys first, then their modifiers, as a chord unwinds.
         keys.sort_by_key(|vk| matches!(*vk,0x10..=0x12|0x5b|0x5c|0xa0..=0xa5));
         keys
     }
     pub fn is_empty(&self) -> bool {
-        !self.down.iter().any(|&down| down)
+        self.down.iter().all(Option::is_none)
     }
     pub fn clear(&mut self) {
-        self.down.fill(false);
+        self.down.fill(None);
         self.last_modifier_repeat=None;
     }
 }
@@ -334,8 +342,8 @@ mod tests {
             let mut sent=Vec::new();
             let mut accept=|vk,down,previous| {
                 match hook.event(vk,down,true,false,previous) {
-                    Decision::Remote{vk,pressed}=>{
-                        if remote.event(vk,pressed)!=KeyChange::None {sent.push((vk,pressed));}
+                    Decision::Remote{key,pressed}=>{
+                        if remote.event_key(key,pressed)!=KeyChange::None {sent.push((key.vk,pressed));}
                     },
                     decision=>panic!("captured transition escaped hook: {decision:?}"),
                 }
@@ -355,9 +363,9 @@ mod tests {
         let mut remote=RemoteKeys::default();
         assert_eq!(remote.event(0xa4,true),KeyChange::Press);
         let due=std::time::Instant::now()+MODIFIER_REPEAT_INTERVAL;
-        assert_eq!(remote.modifier_repeats(due,true),vec![0xa4]);
-        assert_eq!(remote.modifier_repeats(due,true),Vec::<u32>::new());
-        assert_eq!(remote.modifier_repeats(due+MODIFIER_REPEAT_INTERVAL,true),vec![0xa4]);
+        assert_eq!(remote.modifier_repeats(due,true),vec![Key::virtual_key(0xa4)]);
+        assert_eq!(remote.modifier_repeats(due,true),Vec::<Key>::new());
+        assert_eq!(remote.modifier_repeats(due+MODIFIER_REPEAT_INTERVAL,true),vec![Key::virtual_key(0xa4)]);
         assert_eq!(remote.event(0xa4,true),KeyChange::None);
         assert_eq!(remote.event(0xa4,false),KeyChange::Release);
         assert!(remote.modifier_repeats(due+MODIFIER_REPEAT_INTERVAL*2,true).is_empty());

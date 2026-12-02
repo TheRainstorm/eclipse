@@ -1,12 +1,56 @@
 //! Ownership of native key transitions. The hook never performs network I/O.
 use crate::shortcuts::Action;
 
+pub const KEY_SLOTS: usize = 3 * 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Key {
+    pub vk: u32,
+    /// Windows make code, with 0xe0 in the high byte for extended keys.
+    /// Zero denotes an event for which the source supplied no scan code.
+    pub scan: u16,
+}
+
+impl Key {
+    pub fn virtual_key(vk: u32) -> Self {
+        Self { vk, scan: 0 }
+    }
+
+    #[cfg(any(windows, test))]
+    pub fn from_window(vk: u32, bits: usize) -> Self {
+        let code = (bits >> 16) as u8;
+        let extended = bits & (1 << 24) != 0;
+        Self {
+            vk: sided_vk(vk, bits),
+            scan: u16::from(code) | if code != 0 && extended { 0xe000 } else { 0 },
+        }
+    }
+
+    pub fn slot(self) -> Option<usize> {
+        if self.vk >= 256 { return None; }
+        // A recovered modifier up can carry only its sided VK. Both kinds of
+        // observation must retire the same held transition for that modifier.
+        if self.scan == 0 || modifier_index(self.vk).is_some() {
+            return Some(self.vk as usize);
+        }
+        let bank = if self.scan & 0xff00 == 0xe000 { 2 } else { 1 };
+        Some(bank * 256 + usize::from(self.scan as u8))
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Decision {
     Forward,
     Consume,
-    Remote { vk: u32, pressed: bool },
+    Remote { key: Key, pressed: bool },
     Shortcut(Action),
+}
+
+#[cfg(test)]
+impl Decision {
+    pub fn virtual_remote(vk: u32, pressed: bool) -> Self {
+        Self::Remote { key: Key::virtual_key(vk), pressed }
+    }
 }
 /// Right Alt can be AltGr: Windows then also reports a synthetic Ctrl.
 /// Reserve it for remote text input rather than local Ctrl+Alt actions.
@@ -119,27 +163,35 @@ pub struct WindowRoute {
 }
 #[cfg_attr(not(any(windows,test)),allow(dead_code))]
 pub struct Keys {
-    held: [u8; 256],
+    held: [Option<Held>; KEY_SLOTS],
     bindings:uu_core::hotkeys::Bindings,
+}
+
+#[derive(Clone, Copy)]
+enum Held {
+    Remote(Key),
+    Consumed,
 }
 #[cfg_attr(not(any(windows,test)),allow(dead_code))]
 impl Keys {
     pub const fn new() -> Self {
-        Self { held: [0; 256],bindings:uu_core::hotkeys::Bindings::new() }
+        Self { held: [None; KEY_SLOTS],bindings:uu_core::hotkeys::Bindings::new() }
     }
     pub fn down(&self, vk: usize) -> bool {
-        self.held.get(vk) == Some(&1)
+        matches!(self.held.get(vk), Some(Some(Held::Remote(_))))
     }
     /// The previous recipient releases its remote state separately. Physical
     /// repeats and releases still belong to that recipient until they unwind.
     pub fn suspend(&mut self) {
-        for held in &mut self.held { if *held == 1 { *held = 2; } }
+        for held in &mut self.held {
+            if matches!(held, Some(Held::Remote(_))) { *held = Some(Held::Consumed); }
+        }
     }
     fn remote_modifier(&self)->bool {
         MODIFIER_KEYS.into_iter().any(|vk| self.down(vk as usize))
     }
-    fn consume(&mut self,vk:u32,pressed:bool)->Decision {
-        if let Some(held)=self.held.get_mut(vk as usize) { *held=if pressed{2}else{0}; }
+    fn consume(&mut self,key:Key,pressed:bool)->Decision {
+        if let Some(slot) = key.slot() { self.held[slot] = pressed.then_some(Held::Consumed); }
         Decision::Consume
     }
     /// Some input sources deliver window messages without a low-level hook
@@ -150,7 +202,7 @@ impl Keys {
     {
         let remote = route.input && route.foreground
             && (route.system_capture || !local_system_key(vk,modifiers.win()));
-        self.event_with_bindings(vk,pressed,remote,route.shortcuts && route.foreground,
+        self.event_with_bindings(Key::virtual_key(vk),pressed,remote,route.shortcuts && route.foreground,
             route.nested_passthrough,modifiers.shortcut_modifiers(),modifiers.altgr(),already_down)
     }
     #[cfg(test)]
@@ -175,26 +227,24 @@ impl Keys {
         default_chord: bool,
         already_down: bool,
     ) -> Decision {
-        self.event_with_bindings(vk,pressed,remote_active,shortcuts_active,nested_passthrough,
+        self.event_with_bindings(Key::virtual_key(vk),pressed,remote_active,shortcuts_active,nested_passthrough,
             uu_core::hotkeys::Modifiers{ctrl:default_chord,alt:default_chord,..Default::default()},false,already_down)
     }
-    fn event_with_bindings(&mut self,vk:u32,pressed:bool,remote_active:bool,shortcuts_active:bool,nested_passthrough:bool,
+    fn event_with_bindings(&mut self,key:Key,pressed:bool,remote_active:bool,shortcuts_active:bool,nested_passthrough:bool,
         modifiers:uu_core::hotkeys::Modifiers,right_alt:bool,already_down:bool)->Decision {
         if !pressed {
-            return self.release(vk);
+            return self.release(key);
         }
+        let vk = key.vk;
         let altgr = self.down(0xa5);
-        let Some(held) = self.held.get_mut(vk as usize) else {
+        let Some(slot) = key.slot() else {
             return Decision::Forward;
         };
-        if *held == 2 {
-            return Decision::Consume;
-        }
-        if *held == 1 {
-            return if remote_active {
-                Decision::Remote { vk, pressed: true }
-            } else {
-                Decision::Consume
+        let held = &mut self.held[slot];
+        if let Some(owner) = *held {
+            return match owner {
+                Held::Remote(key) if remote_active => Decision::Remote { key, pressed: true },
+                _ => Decision::Consume,
             };
         }
         // Do not steal the release of a key already pressed before capture.
@@ -208,19 +258,19 @@ impl Keys {
         if shortcuts_active {
             let action=self.bindings.find(vk,modifiers,nested_passthrough,true,altgr||right_alt);
             if let Some(action) = action {
-                *held = 2;
+                *held = Some(Held::Consumed);
                 return Decision::Shortcut(action);
             }
         }
         if !remote_active { return Decision::Forward; }
-        *held = 1;
-        Decision::Remote { vk, pressed: true }
+        *held = Some(Held::Remote(key));
+        Decision::Remote { key, pressed: true }
     }
 
-    fn release(&mut self, vk: u32) -> Decision {
-        match self.held.get_mut(vk as usize).map(std::mem::take) {
-            Some(1) => Decision::Remote { vk, pressed: false },
-            Some(2) => Decision::Consume,
+    fn release(&mut self, key: Key) -> Decision {
+        match key.slot().and_then(|slot| self.held[slot].take()) {
+            Some(Held::Remote(key)) => Decision::Remote { key, pressed: false },
+            Some(Held::Consumed) => Decision::Consume,
             _ => Decision::Forward,
         }
     }
@@ -262,22 +312,27 @@ impl RecipientKeys {
 
     #[cfg(any(windows, test))]
     pub fn observed_release(&mut self, vk: u32) -> Decision {
-        self.keys.release(vk)
+        self.keys.release(Key::virtual_key(vk))
     }
 
+    #[cfg(test)]
     pub fn event(&mut self,vk:u32,pressed:bool,route:WindowRoute,modifiers:&Modifiers,already_down:bool)->Decision {
+        self.event_key(Key::virtual_key(vk), pressed, route, modifiers, already_down)
+    }
+
+    pub fn event_key(&mut self,key:Key,pressed:bool,route:WindowRoute,modifiers:&Modifiers,already_down:bool)->Decision {
         let ready=self.ready(modifiers);
         // Recipient changes suspend remote input until the old modifiers
         // unwind. Local commands retain their window ownership and can still
         // match fresh keys, so a held modifier can navigate several sessions.
         // Rebinding still requires releasing the old chord before matching.
-        let decision=self.keys.event_with_bindings(vk,pressed,route.input&&route.foreground&&ready,
+        let decision=self.keys.event_with_bindings(key,pressed,route.input&&route.foreground&&ready,
             route.shortcuts&&route.foreground&&!self.bindings_blocked,
             route.nested_passthrough,modifiers.shortcut_modifiers(),modifiers.altgr(),already_down);
         // Once capture has released, the local desktop owns fresh presses.
         // Repeats and releases of retired presses were handled above.
         if route.input && route.foreground && !ready && self.consume_chord && decision==Decision::Forward {
-            self.keys.consume(vk,pressed)
+            self.keys.consume(key,pressed)
         } else {
             decision
         }
@@ -296,20 +351,55 @@ pub fn sided_vk(vk:u32,lparam:usize)->u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extended_arrows_and_keypad_keep_independent_owners_with_the_same_vk() {
+        use crate::input_capture::{KeyChange, RemoteKeys};
+        use crate::native_keys::hid_for_key;
+
+        let route = WindowRoute {
+            input: true, foreground: true, system_capture: true, shortcuts: false,
+            nested_passthrough: false,
+        };
+        let modifiers = Modifiers::new();
+        let mut keys = RecipientKeys::new();
+        let mut sent = RemoteKeys::default();
+        for (vk, scan, arrow_usage, keypad_usage) in [
+            (0x26, 0x48, 0x52, 0x60),
+            (0x28, 0x50, 0x51, 0x5a),
+            (0x25, 0x4b, 0x50, 0x5c),
+            (0x27, 0x4d, 0x4f, 0x5e),
+        ] {
+            let arrow = Key::from_window(vk, (scan << 16) | (1 << 24));
+            let keypad = Key::from_window(vk, scan << 16);
+            assert_ne!(arrow.slot(), keypad.slot());
+            assert_eq!(hid_for_key(arrow), Some(arrow_usage));
+            assert_eq!(hid_for_key(keypad), Some(keypad_usage));
+            for (key, pressed) in [(arrow, true), (keypad, true), (arrow, false), (keypad, false)] {
+                assert_eq!(
+                    keys.event_key(key, pressed, route, &modifiers, false),
+                    Decision::Remote { key, pressed },
+                );
+                let expected = if pressed { KeyChange::Press } else { KeyChange::Release };
+                assert_eq!(sent.event_key(key, pressed), expected);
+            }
+            assert!(sent.is_empty());
+        }
+    }
     #[test]
     fn navigation_and_remote_arrows_keep_their_original_release_owner() {
         let mut modifiers=Modifiers::new();modifiers.observe(0xa2,true);modifiers.observe(0xa4,true);
         let windowed=WindowRoute{input:true,foreground:true,system_capture:false,shortcuts:true,nested_passthrough:false};
         let captured=WindowRoute{system_capture:true,..windowed};
         let mut keys=Keys::new();
-        assert_eq!(keys.window_event(0x27,true,windowed,&Modifiers::new(),false),Decision::Remote{vk:0x27,pressed:true});
-        assert_eq!(keys.window_event(0x27,true,captured,&modifiers,true),Decision::Remote{vk:0x27,pressed:true});
-        assert_eq!(keys.window_event(0x27,false,captured,&modifiers,false),Decision::Remote{vk:0x27,pressed:false});
+        assert_eq!(keys.window_event(0x27,true,windowed,&Modifiers::new(),false),Decision::virtual_remote(0x27, true));
+        assert_eq!(keys.window_event(0x27,true,captured,&modifiers,true),Decision::virtual_remote(0x27, true));
+        assert_eq!(keys.window_event(0x27,false,captured,&modifiers,false),Decision::virtual_remote(0x27, false));
         assert_eq!(keys.window_event(0x27,true,windowed,&modifiers,false),Decision::Shortcut(Action::NextDisplay));
         assert_eq!(keys.window_event(0x27,true,captured,&modifiers,true),Decision::Consume);
         assert_eq!(keys.window_event(0x27,false,WindowRoute{foreground:false,..windowed},&Modifiers::new(),false),Decision::Consume);
         assert_eq!(keys.window_event(0x27,true,WindowRoute{foreground:false,..windowed},&modifiers,false),Decision::Forward);
-        assert_eq!(keys.window_event(0x27,true,WindowRoute{nested_passthrough:true,..windowed},&modifiers,false),Decision::Remote{vk:0x27,pressed:true});
+        assert_eq!(keys.window_event(0x27,true,WindowRoute{nested_passthrough:true,..windowed},&modifiers,false),Decision::virtual_remote(0x27, true));
     }
     #[test]
     fn default_commands_use_ctrl_alt_and_preserve_release_ownership() {
@@ -317,15 +407,15 @@ mod tests {
         let mut keys=Keys::new();let mut mods=Modifiers::new();
         for vk in [0xa2,0xa4] {mods.observe(vk,true);}
         mods.observe(0xa0,true);
-        assert_eq!(keys.window_event(0x53,true,route,&mods,false),Decision::Remote{vk:0x53,pressed:true});
-        assert_eq!(keys.window_event(0x53,false,route,&mods,true),Decision::Remote{vk:0x53,pressed:false});
+        assert_eq!(keys.window_event(0x53,true,route,&mods,false),Decision::virtual_remote(0x53, true));
+        assert_eq!(keys.window_event(0x53,false,route,&mods,true),Decision::virtual_remote(0x53, false));
         mods.observe(0xa0,false);
         assert_eq!(keys.window_event(0x53,true,route,&mods,false),Decision::Shortcut(Action::Stats));
         for vk in [0xa2,0xa4,0xa0] {mods.observe(vk,false);}
         assert_eq!(keys.window_event(0x53,true,route,&mods,true),Decision::Consume);
         assert_eq!(keys.window_event(0x53,false,WindowRoute{foreground:false,..route},&mods,true),Decision::Consume);
         mods.observe(0xa2,true);mods.observe(0xa4,true);mods.observe(0xa5,true);
-        assert_eq!(keys.window_event(0x53,true,route,&mods,false),Decision::Remote{vk:0x53,pressed:true},"AltGr remains remote");
+        assert_eq!(keys.window_event(0x53,true,route,&mods,false),Decision::virtual_remote(0x53, true),"AltGr remains remote");
     }
     #[test]
     fn configured_native_bindings_preserve_transition_ownership_and_altgr_text() {
@@ -339,7 +429,7 @@ mod tests {
         assert_eq!(keys.event(0x41,true,route,&mods,true),Decision::Consume);
         assert_eq!(keys.event(0x41,false,route,&Modifiers::new(),true),Decision::Consume);
         mods.observe(0xa5,true);
-        assert_eq!(keys.event(0x41,true,route,&mods,false),Decision::Remote{vk:0x41,pressed:true});
+        assert_eq!(keys.event(0x41,true,route,&mods,false),Decision::virtual_remote(0x41, true));
         keys.event(0x41,false,route,&mods,true);
         mods.observe(0xa5,false);
         bindings.set(Action::Stats,vec![uu_core::hotkeys::Chord::ctrl_alt(0x42)]);
@@ -358,9 +448,9 @@ mod tests {
         keys.select((1,1),&modifiers);
         for modifier in [0x5b,0xa2,0xa0] {
             modifiers.observe(modifier,true);
-            assert_eq!(keys.event(modifier,true,route,&modifiers,false),Decision::Remote{vk:modifier,pressed:true});
+            assert_eq!(keys.event(modifier,true,route,&modifiers,false),Decision::virtual_remote(modifier, true));
         }
-        assert_eq!(keys.event(0x56,true,route,&modifiers,false),Decision::Remote{vk:0x56,pressed:true});
+        assert_eq!(keys.event(0x56,true,route,&modifiers,false),Decision::virtual_remote(0x56, true));
         // Switch tabs, then native windows, without any physical release.
         keys.select((1,2),&modifiers);
         keys.select((2,3),&modifiers);
@@ -374,8 +464,8 @@ mod tests {
         }
         modifiers.observe(0xa0,false);
         assert_eq!(keys.event(0xa0,false,route,&modifiers,false),Decision::Consume);
-        assert_eq!(keys.event(0x41,true,route,&modifiers,false),Decision::Remote{vk:0x41,pressed:true});
-        assert_eq!(keys.event(0x41,false,route,&modifiers,false),Decision::Remote{vk:0x41,pressed:false});
+        assert_eq!(keys.event(0x41,true,route,&modifiers,false),Decision::virtual_remote(0x41, true));
+        assert_eq!(keys.event(0x41,false,route,&modifiers,false),Decision::virtual_remote(0x41, false));
     }
     #[test]
     fn old_capture_does_not_consume_fresh_local_keys() {
@@ -388,9 +478,9 @@ mod tests {
         keys.select((1, 1), &modifiers);
         modifiers.observe(0x5b, true);
         assert_eq!(keys.event(0x5b, true, active, &modifiers, false),
-            Decision::Remote { vk: 0x5b, pressed: true });
+            Decision::virtual_remote(0x5b, true));
         assert_eq!(keys.event(0x56, true, active, &modifiers, false),
-            Decision::Remote { vk: 0x56, pressed: true });
+            Decision::virtual_remote(0x56, true));
 
         keys.select((0, 0), &modifiers);
         for local in [WindowRoute { input: false, ..active }, WindowRoute { foreground: false, ..active }] {
@@ -416,19 +506,19 @@ mod tests {
             keys.select((1, 1), &modifiers.state);
             modifiers.observe(win, true, 20);
             assert_eq!(keys.event(win, true, route, &modifiers.state, false),
-                Decision::Remote { vk: win, pressed: true });
+                Decision::virtual_remote(win, true));
             let mut forwarded = Vec::new();
             for at in [30, 31] {
                 modifiers.recover_releases(at, |index| {
                     (if MODIFIER_KEYS[index] == win { 25 } else { 0 }, false)
                 }, |vk| forwarded.push(keys.observed_release(vk)));
             }
-            assert_eq!(forwarded, [Decision::Remote { vk: win, pressed: false }]);
+            assert_eq!(forwarded, [Decision::virtual_remote(win, false)]);
             assert!(!modifiers.state.win());
             for vk in [0xa2, 0xa4] {
                 modifiers.observe(vk, true, 32);
                 assert_eq!(keys.event(vk, true, route, &modifiers.state, false),
-                    Decision::Remote { vk, pressed: true });
+                    Decision::virtual_remote(vk, true));
             }
             assert_eq!(keys.event(0x46, true, route, &modifiers.state, false),
                 Decision::Shortcut(Action::Fullscreen));
@@ -466,7 +556,7 @@ mod tests {
         keys.select((10,1),&modifiers);
         for modifier in [0xa2,0xa4] {
             modifiers.observe(modifier,true);
-            assert_eq!(keys.event(modifier,true,route,&modifiers,false),Decision::Remote{vk:modifier,pressed:true});
+            assert_eq!(keys.event(modifier,true,route,&modifiers,false),Decision::virtual_remote(modifier, true));
         }
         for (session,key,action) in [(2,0x27,Action::NextDisplay),(1,0x25,Action::PreviousDisplay),(2,0x27,Action::NextDisplay)] {
             assert_eq!(keys.event(key,true,route,&modifiers,false),Decision::Shortcut(action));
@@ -487,7 +577,7 @@ mod tests {
             modifiers.observe(modifier,false);
             assert_eq!(keys.event(modifier,false,route,&modifiers,false),Decision::Consume);
         }
-        assert_eq!(keys.event(0x41,true,route,&modifiers,false),Decision::Remote{vk:0x41,pressed:true});
+        assert_eq!(keys.event(0x41,true,route,&modifiers,false),Decision::virtual_remote(0x41, true));
     }
     #[test]
     fn a_local_preheld_chord_stays_local_when_a_recipient_is_selected() {
@@ -500,7 +590,7 @@ mod tests {
         assert_eq!(keys.event(0x56,false,route,&modifiers,false),Decision::Forward);
         modifiers.observe(0x5b,false);
         assert_eq!(keys.event(0x5b,false,route,&modifiers,false),Decision::Forward);
-        assert_eq!(keys.event(0x41,true,route,&modifiers,false),Decision::Remote{vk:0x41,pressed:true});
+        assert_eq!(keys.event(0x41,true,route,&modifiers,false),Decision::virtual_remote(0x41, true));
     }
     #[test]
     fn local_fullscreen_chord_keeps_ownership_across_capture_changes() {
@@ -509,7 +599,7 @@ mod tests {
         let mut window=Keys::new();
         for vk in [0xa2,0xa4] {
             modifiers.observe(vk,true);
-            assert_eq!(hook.event_with_shortcuts(vk,true,true,true,false,modifiers.shortcut_chord(),false),Decision::Remote{vk,pressed:true});
+            assert_eq!(hook.event_with_shortcuts(vk,true,true,true,false,modifiers.shortcut_chord(),false),Decision::virtual_remote(vk, true));
         }
         assert_eq!(hook.event_with_shortcuts(0x46,true,true,true,false,modifiers.shortcut_chord(),false),Decision::Shortcut(Action::Fullscreen));
         // The hook swallowed Ctrl/Alt: Windows async state and the other
@@ -522,10 +612,10 @@ mod tests {
         assert_eq!(hook.event_with_shortcuts(0x46,false,true,true,false,modifiers.shortcut_chord(),false),Decision::Consume);
         // An unreserved letter still traverses the ordinary window route.
         assert_eq!(hook.event_with_shortcuts(0x41,true,false,true,false,modifiers.shortcut_chord(),false),Decision::Forward);
-        assert_eq!(window.event_with_shortcuts(0x41,true,true,true,false,modifiers.shortcut_chord(),false),Decision::Remote{vk:0x41,pressed:true});
+        assert_eq!(window.event_with_shortcuts(0x41,true,true,true,false,modifiers.shortcut_chord(),false),Decision::virtual_remote(0x41, true));
         for vk in [0xa4,0xa2] {
             modifiers.observe(vk,false);
-            assert_eq!(hook.event_with_shortcuts(vk,false,false,true,false,modifiers.shortcut_chord(),false),Decision::Remote{vk,pressed:false});
+            assert_eq!(hook.event_with_shortcuts(vk,false,false,true,false,modifiers.shortcut_chord(),false),Decision::virtual_remote(vk, false));
         }
         assert!(!modifiers.shortcut_chord());
     }
@@ -548,19 +638,19 @@ mod tests {
         let mut keys = Keys::new();
         assert_eq!(
             keys.event_with_shortcuts(0x5b, true, true, false, false, false, true),
-            Decision::Remote { vk: 0x5b, pressed: true }
+            Decision::virtual_remote(0x5b, true)
         );
         assert_eq!(
             keys.event_with_shortcuts(0x56, true, true, false, false, false, false),
-            Decision::Remote { vk: 0x56, pressed: true }
+            Decision::virtual_remote(0x56, true)
         );
         assert_eq!(
             keys.event_with_shortcuts(0x56, false, true, false, false, false, false),
-            Decision::Remote { vk: 0x56, pressed: false }
+            Decision::virtual_remote(0x56, false)
         );
         assert_eq!(
             keys.event_with_shortcuts(0x5b, false, true, false, false, false, false),
-            Decision::Remote { vk: 0x5b, pressed: false }
+            Decision::virtual_remote(0x5b, false)
         );
     }
 
@@ -569,11 +659,11 @@ mod tests {
         let mut keys = Keys::new();
         assert_eq!(
             keys.event_with_shortcuts(0x53, true, true, true, true, true, false),
-            Decision::Remote { vk: 0x53, pressed: true }
+            Decision::virtual_remote(0x53, true)
         );
         assert_eq!(
             keys.event_with_shortcuts(0x53, false, true, true, true, true, false),
-            Decision::Remote { vk: 0x53, pressed: false }
+            Decision::virtual_remote(0x53, false)
         );
         assert_eq!(
             Keys::new().event_with_shortcuts(0x7b, true, true, true, true, true, false),
@@ -587,7 +677,7 @@ mod tests {
         modifiers.observe(0xa2,true);modifiers.observe(0xa5,true);
         assert!(!modifiers.shortcut_chord());
         let mut keys=Keys::new();
-        assert_eq!(keys.event_with_shortcuts(0x46,true,true,true,false,modifiers.shortcut_chord(),false),Decision::Remote{vk:0x46,pressed:true});
+        assert_eq!(keys.event_with_shortcuts(0x46,true,true,true,false,modifiers.shortcut_chord(),false),Decision::virtual_remote(0x46, true));
         modifiers.observe(0xa4,true); // Right Alt remains held: still AltGr.
         assert!(!modifiers.shortcut_chord());
         modifiers.observe(0xa5,false);
@@ -605,17 +695,17 @@ mod tests {
     fn altgr_text_never_exits_or_toggles_the_local_stream() {
         for vk in [0x51,0x53,0x4d,0x48,0x46,0x58,0x5a,0x50,0x43] {
             let mut keys=Keys::new();
-            assert_eq!(keys.event(0xa2,true,true,false,false),Decision::Remote {vk:0xa2,pressed:true});
-            assert_eq!(keys.event(0xa5,true,true,false,false),Decision::Remote {vk:0xa5,pressed:true});
-            assert_eq!(keys.event(vk,true,true,true,false),Decision::Remote {vk,pressed:true});
-            assert_eq!(keys.event(vk,false,true,true,false),Decision::Remote {vk,pressed:false});
+            assert_eq!(keys.event(0xa2,true,true,false,false),Decision::virtual_remote(0xa2, true));
+            assert_eq!(keys.event(0xa5,true,true,false,false),Decision::virtual_remote(0xa5, true));
+            assert_eq!(keys.event(vk,true,true,true,false),Decision::virtual_remote(vk, true));
+            assert_eq!(keys.event(vk,false,true,true,false),Decision::virtual_remote(vk, false));
         }
         // Also protect capture enabled while Right Alt was already held.
         assert!(!shortcut_chord(true,true,true));
         assert!(shortcut_chord(true,true,false));
         let mut keys=Keys::new();
-        assert_eq!(keys.event(0x51,true,true,shortcut_chord(true,true,true),false),Decision::Remote {vk:0x51,pressed:true});
-        assert_eq!(keys.event(0x51,false,true,false,false),Decision::Remote {vk:0x51,pressed:false});
+        assert_eq!(keys.event(0x51,true,true,shortcut_chord(true,true,true),false),Decision::virtual_remote(0x51, true));
+        assert_eq!(keys.event(0x51,false,true,false,false),Decision::virtual_remote(0x51, false));
         assert_eq!(keys.event(0x51,true,true,shortcut_chord(true,true,false),false),Decision::Shortcut(Action::Exit));
     }
     #[test]
@@ -625,15 +715,15 @@ mod tests {
             assert_eq!(keys.event(vk, true, true, true, false), Decision::Shortcut(action));
             assert_eq!(keys.event(vk, true, true, false, false), Decision::Consume);
             assert_eq!(keys.event(vk, false, false, false, false), Decision::Consume);
-            assert_eq!(keys.event(vk, true, true, false, false), Decision::Remote {vk, pressed:true});
+            assert_eq!(keys.event(vk, true, true, false, false), Decision::virtual_remote(vk, true));
         }
     }
     #[test]
     fn native_keys_preserve_oem_punctuation_numpad_functions_and_modifier_sides() {
         for vk in [0xba,0xbb,0xbc,0xbd,0xbe,0xbf,0xc0,0xdb,0xdc,0xdd,0xde,0xe2,0x60,0x6f,0x70,0x87] {
             assert_eq!(sided_vk(vk,0),vk);
-            let mut keys=Keys::new();assert_eq!(keys.event(vk,true,true,false,false),Decision::Remote{vk,pressed:true});
-            assert_eq!(keys.event(vk,false,true,false,false),Decision::Remote{vk,pressed:false});
+            let mut keys=Keys::new();assert_eq!(keys.event(vk,true,true,false,false),Decision::virtual_remote(vk, true));
+            assert_eq!(keys.event(vk,false,true,false,false),Decision::virtual_remote(vk, false));
         }
         assert_eq!(sided_vk(0x10,0x36<<16),0xa1);assert_eq!(sided_vk(0x10,0x2a<<16),0xa0);
         assert_eq!(sided_vk(0x11,1<<24),0xa3);assert_eq!(sided_vk(0x12,1<<24),0xa5);
@@ -644,9 +734,9 @@ mod tests {
         // Win+Shift+arrows, Win alone and Alt+Tab all use the same path.
         for vk in 1..=255 {
             let mut keys=Keys::new();
-            assert_eq!(keys.event(vk,true,true,false,false),Decision::Remote{vk,pressed:true});
-            assert_eq!(keys.event(vk,true,true,false,true),Decision::Remote{vk,pressed:true});
-            assert_eq!(keys.event(vk,false,true,false,true),Decision::Remote{vk,pressed:false});
+            assert_eq!(keys.event(vk,true,true,false,false),Decision::virtual_remote(vk, true));
+            assert_eq!(keys.event(vk,true,true,false,true),Decision::virtual_remote(vk, true));
+            assert_eq!(keys.event(vk,false,true,false,true),Decision::virtual_remote(vk, false));
         }
     }
     #[test]
@@ -660,7 +750,7 @@ mod tests {
                         .chain(chord.iter().rev().copied().map(|vk|(vk,false))) {
                         modifiers.observe(vk,pressed);
                         let event=hook.event(vk,pressed,capture,false,false);
-                        if capture {assert_eq!(event,Decision::Remote{vk,pressed});}
+                        if capture {assert_eq!(event,Decision::virtual_remote(vk, pressed));}
                         else {
                             assert_eq!(event,Decision::Forward);
                             let remote=!local_system_key(vk,modifiers.win());
@@ -682,7 +772,7 @@ mod tests {
                 .chain(chord.iter().rev().copied().map(|vk|(vk,false))) {
                 modifiers.observe(vk,pressed);
                 let event=window.window_event(vk,pressed,route,&modifiers,false);
-                assert_eq!(event,Decision::Remote{vk,pressed});
+                assert_eq!(event,Decision::virtual_remote(vk, pressed));
                 assert_eq!(remote.event(vk,pressed),if pressed {crate::input_capture::KeyChange::Press}else{crate::input_capture::KeyChange::Release});
             }
         }
@@ -694,11 +784,11 @@ mod tests {
             let mut modifiers=Modifiers::new();let mut keys=Keys::new();
             for vk in [0x5b,0xa0,0x25] {
                 modifiers.observe(vk,true);
-                assert_eq!(keys.window_event(vk,true,active,&modifiers,false),Decision::Remote{vk,pressed:true});
+                assert_eq!(keys.window_event(vk,true,active,&modifiers,false),Decision::virtual_remote(vk, true));
             }
             for vk in [0x25,0xa0,0x5b] {
                 modifiers.observe(vk,false);
-                assert_eq!(keys.window_event(vk,false,route,&modifiers,true),Decision::Remote{vk,pressed:false});
+                assert_eq!(keys.window_event(vk,false,route,&modifiers,true),Decision::virtual_remote(vk, false));
                 assert_eq!(keys.window_event(vk,false,route,&modifiers,true),Decision::Forward);
             }
         }
@@ -728,7 +818,7 @@ mod tests {
             modifiers.observe(vk,pressed);
             let mut changes=Vec::new();
             for event in [hook.event(vk,pressed,true,false,false),window.window_event(vk,pressed,route,&modifiers,false)] {
-                if let Decision::Remote{vk,pressed}=event {changes.push(remote.event(vk,pressed));}
+                if let Decision::Remote{key,pressed}=event {changes.push(remote.event_key(key,pressed));}
             }
             assert_eq!(changes,vec![if pressed {crate::input_capture::KeyChange::Press}else{crate::input_capture::KeyChange::Release},crate::input_capture::KeyChange::None]);
         }
@@ -746,10 +836,10 @@ mod tests {
     fn capture_changes_preserve_release_ownership_for_entire_system_chord() {
         let mut keys=Keys::new();
         for vk in [0x5b,0xa0,0x27] {
-            assert_eq!(keys.event(vk,true,true,false,false),Decision::Remote{vk,pressed:true});
+            assert_eq!(keys.event(vk,true,true,false,false),Decision::virtual_remote(vk, true));
         }
         for vk in [0x27,0xa0,0x5b] {
-            assert_eq!(keys.event(vk,false,false,false,true),Decision::Remote{vk,pressed:false});
+            assert_eq!(keys.event(vk,false,false,false,true),Decision::virtual_remote(vk, false));
         }
         let mut modifiers=Modifiers::new();
         for vk in [0x5c,0xa2,0xa4] {modifiers.observe(vk,true);}
@@ -761,31 +851,19 @@ mod tests {
         let mut k = Keys::new();
         assert_eq!(
             k.event(0xa4, true, true, false, false),
-            Decision::Remote {
-                vk: 0xa4,
-                pressed: true
-            }
+            Decision::virtual_remote(0xa4, true)
         );
         assert_eq!(
             k.event(9, true, true, false, false),
-            Decision::Remote {
-                vk: 9,
-                pressed: true
-            }
+            Decision::virtual_remote(9, true)
         );
         assert_eq!(
             k.event(9, false, false, false, false),
-            Decision::Remote {
-                vk: 9,
-                pressed: false
-            }
+            Decision::virtual_remote(9, false)
         );
         assert_eq!(
             k.event(0xa4, false, false, false, false),
-            Decision::Remote {
-                vk: 0xa4,
-                pressed: false
-            }
+            Decision::virtual_remote(0xa4, false)
         );
         assert_eq!(k.event(0x11, true, true, false, true), Decision::Forward);
         assert_eq!(k.event(0x11, false, true, false, false), Decision::Forward);

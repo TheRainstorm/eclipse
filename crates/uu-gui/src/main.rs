@@ -949,8 +949,8 @@ impl App {
     fn forward_keyboard_events(&mut self,ctx:&egui::Context,events:&[egui::Event]) {
         for event in self.platform.captured_keys() {
             match event {
-                keyboard_capture::Decision::Remote{vk,pressed}=> {
-                    if !pressed || self.remote_input_active(ctx) {self.send_key(vk,pressed);}
+                keyboard_capture::Decision::Remote{key,pressed}=> {
+                    if !pressed || self.remote_input_active(ctx) {self.send_key(key,pressed);}
                 },
                 keyboard_capture::Decision::Shortcut(action)=>self.local_shortcut(action,ctx),
                 _=>{},
@@ -991,7 +991,7 @@ impl App {
                             self.send_native(uu_core::native_input::InputCommand::Key{usage,pressed:*pressed});
                         }
                     } else if let Some(vk) = vk_for(physical_key.unwrap_or(*key)) {
-                        self.send_key(vk, *pressed);
+                        self.send_key(keyboard_capture::Key::virtual_key(vk), *pressed);
                     }
                 }
             }
@@ -1115,24 +1115,20 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
     }
 
-    /// Send physical key intents through the shared controller input queue.
-
-    #[track_caller]
-    fn send_key_repeat(&mut self,vk:u32) {
-        if let Some(usage)=native_keys::hid_for_vk(vk){self.send_native(uu_core::native_input::InputCommand::Key{usage,pressed:true});}
-    }
-
     fn send_modifier_repeats(&mut self) {
         let refresh=self.controller.as_ref().is_some_and(|h|h.stats.refresh_modifiers.load(std::sync::atomic::Ordering::Acquire));
-        for vk in self.pressed_vks.modifier_repeats(std::time::Instant::now(), refresh) {
-            self.send_key_repeat(vk);
+        for key in self.pressed_vks.modifier_repeats(std::time::Instant::now(), refresh) {
+            if let Some(usage)=native_keys::hid_for_key(key){self.send_native(uu_core::native_input::InputCommand::Key{usage,pressed:true});}
         }
     }
 
+    /// Send physical key intents through the shared controller input queue.
     #[track_caller]
-    fn send_key(&mut self, vk: u32, pressed: bool) {
-        let change=self.pressed_vks.event(vk,pressed);
+    fn send_key(&mut self, key: keyboard_capture::Key, pressed: bool) {
+        let Some(usage) = native_keys::hid_for_key(key) else { return; };
+        let change=self.pressed_vks.event_key(key,pressed);
         if change==input_capture::KeyChange::None{return;}
+        let vk = key.vk;
         let caller=std::panic::Location::caller();
         if change!=input_capture::KeyChange::Repeat && matches!(vk,0x10..=0x12|0x5b|0x5c|0xa0..=0xa5) {
             if let Some(h)=self.controller.as_ref() {h.stats.diagnostics.record(serde_json::json!({
@@ -1143,7 +1139,7 @@ impl App {
             }));}
         }
         self.kseq=self.kseq.wrapping_add(1);
-        if let Some(usage)=native_keys::hid_for_vk(vk){self.send_native(uu_core::native_input::InputCommand::Key{usage,pressed});}
+        self.send_native(uu_core::native_input::InputCommand::Key{usage,pressed});
     }
 
     fn sync_modifiers(&mut self, modifiers: egui::Modifiers) {
@@ -1158,7 +1154,7 @@ impl App {
             (0x5B, modifiers.mac_cmd && (!cfg!(target_os = "linux") || (self.fullscreen && self.preferences.capture_keyboard)), 3),
         ] {
             if self.mod_state[index] != down {
-                self.send_key(vk, down);
+                self.send_key(keyboard_capture::Key::virtual_key(vk), down);
                 self.mod_state[index] = down;
             }
         }
