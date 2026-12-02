@@ -1,9 +1,11 @@
 # Embedded trusted code; all caller data arrives as JSON on stdin.
+param([string]$RequestJson)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-$inputData = [Console]::In.ReadToEnd() | ConvertFrom-Json
+if (-not $PSBoundParameters.ContainsKey('RequestJson')) { $RequestJson = [Console]::In.ReadToEnd() }
+$inputData = $RequestJson | ConvertFrom-Json
 Import-Module NetSecurity -ErrorAction Stop
 $changes = [Collections.Generic.List[object]]::new()
 function Properties($object) {

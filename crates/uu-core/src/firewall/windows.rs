@@ -85,6 +85,19 @@ impl Drop for ChildProcess {
         let _ = self.0.wait();
     }
 }
+
+// Windows limits the entire CreateProcess command line to 32767 UTF-16 units.
+// Keep only this fixed loader there. The trusted script line and the JSON
+// request are separate stdin records; caller data never becomes PowerShell.
+const BOOTSTRAP: &str = r#"
+$ErrorActionPreference = 'Stop'
+[Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
+$reader = [Console]::In
+$source = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($reader.ReadLine()))
+$request = $reader.ReadToEnd()
+& ([ScriptBlock]::Create($source)) -RequestJson $request
+"#;
+
 fn execute(input: serde_json::Value) -> Result<Reply> {
     use std::os::windows::{ffi::OsStringExt, process::CommandExt};
     // Resolve the OS binary independently of PATH and caller-controlled environment.
@@ -101,9 +114,9 @@ fn execute(input: serde_json::Value) -> Result<Reply> {
     );
     let executable = std::path::PathBuf::from(std::ffi::OsString::from_wide(&directory[..len]))
         .join("WindowsPowerShell/v1.0/powershell.exe");
-    let script = include_str!("windows.ps1");
-    let encoded = base64::engine::general_purpose::STANDARD.encode(
-        script
+    let base64 = base64::engine::general_purpose::STANDARD;
+    let encoded = base64.encode(
+        BOOTSTRAP
             .encode_utf16()
             .flat_map(u16::to_le_bytes)
             .collect::<Vec<_>>(),
@@ -123,7 +136,7 @@ fn execute(input: serde_json::Value) -> Result<Reply> {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()?,
+            .spawn().context("could not start Windows firewall PowerShell")?,
     );
     // A dedicated reader drains both pipes while we enforce a bounded child lifetime.
     let stdout = child.0.stdout.take().unwrap();
@@ -140,12 +153,11 @@ fn execute(input: serde_json::Value) -> Result<Reply> {
         let _ = stderr.take(256 * 1024).read_to_end(&mut b);
         b
     });
-    child
-        .0
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(&serde_json::to_vec(&input)?)?;
+    {
+        let mut stdin = child.0.stdin.take().unwrap();
+        writeln!(stdin, "{}", base64.encode(include_bytes!("windows.ps1")))?;
+        serde_json::to_writer(stdin, &input)?;
+    }
     let deadline = Instant::now() + super::OPERATION_TIMEOUT;
     let status = loop {
         if let Some(status) = child.0.try_wait()? {
