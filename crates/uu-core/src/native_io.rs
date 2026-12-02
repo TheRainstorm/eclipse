@@ -63,10 +63,10 @@ impl Owner {
         ip: IpAddr,
         observation: Option<Arc<crate::socket_trace::Observation>>,
     ) -> Result<(Arc<UDPMuxDefault>, Self)> {
-        Self::start_diagnosed(ip,observation,crate::native_diagnostics::Diagnostics::new(None,false)).await
+        Self::start_diagnosed(ip,Default::default(),observation,crate::native_diagnostics::Diagnostics::new(None,false)).await
     }
-    pub async fn start_diagnosed(ip:IpAddr,observation:Option<Arc<crate::socket_trace::Observation>>,diagnostics:Arc<crate::native_diagnostics::Diagnostics>) -> Result<(Arc<UDPMuxDefault>,Self)> {
-        let (owner, ready) = Self::begin(ip, observation, Some(diagnostics), || {})?;
+    pub async fn start_diagnosed(ip:IpAddr,ports:crate::stream_ports::UdpRange,observation:Option<Arc<crate::socket_trace::Observation>>,diagnostics:Arc<crate::native_diagnostics::Diagnostics>) -> Result<(Arc<UDPMuxDefault>,Self)> {
+        let (owner, ready) = Self::begin(ip, ports, observation, Some(diagnostics), || {})?;
         let mux = tokio::time::timeout(Duration::from_secs(3), ready)
             .await
             .context("dedicated IO startup timeout")?
@@ -76,6 +76,7 @@ impl Owner {
     }
     fn begin(
         ip: IpAddr,
+        ports: crate::stream_ports::UdpRange,
         observation: Option<Arc<crate::socket_trace::Observation>>,
         diagnostics:Option<Arc<crate::native_diagnostics::Diagnostics>>,
         before_ready: impl FnOnce() + Send + 'static,
@@ -94,7 +95,7 @@ impl Owner {
                 let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build()?;
                 runtime.block_on(async {
                     let init=async {
-                        let socket=crate::stream_ports::udp(ip)?;
+                        let socket=crate::stream_ports::udp(ip, ports)?;
                         #[cfg(windows)]
                         super::native_media::configure_udp_probing(&socket)?;
                         let local=socket.local_addr()?;
@@ -306,7 +307,7 @@ mod tests {
         for cancel in [false, true] {
             let (gate_tx, gate_rx) = std::sync::mpsc::channel();
             let (entered_tx, entered_rx) = oneshot::channel();
-            let (owner, ready) = Owner::begin("127.0.0.1".parse().unwrap(), None, None, move || {
+            let (owner, ready) = Owner::begin("127.0.0.1".parse().unwrap(), Default::default(), None, None, move || {
                 let _ = entered_tx.send(());
                 gate_rx.recv_timeout(Duration::from_secs(2)).unwrap();
             })
@@ -331,7 +332,7 @@ mod tests {
     }
     #[tokio::test]
     async fn startup_bind_failure_is_joined_as_failure() {
-        let (owner, ready) = Owner::begin("192.0.2.1".parse().unwrap(), None, None, || {}).unwrap();
+        let (owner, ready) = Owner::begin("192.0.2.1".parse().unwrap(), Default::default(), None, None, || {}).unwrap();
         assert!(ready.await.unwrap().is_err());
         assert!(owner.stop().await.is_err());
         assert!(owner.done.borrow().is_some());

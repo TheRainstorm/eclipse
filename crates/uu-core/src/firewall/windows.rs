@@ -24,6 +24,7 @@ pub struct Report {
     pub profiles: serde_json::Value,
     pub networks: serde_json::Value,
     pub coverage: Vec<Coverage>,
+    pub ip_media: crate::stream_ports::UdpRange,
 }
 impl Report {
     pub fn message(&self) -> String {
@@ -37,7 +38,9 @@ impl Report {
         let label = |complete| uu_i18n::text(if complete { "完整覆盖" } else { "未完整覆盖" });
         let ipv4 = label(complete(false));
         let ipv6 = label(complete(true));
-        let mut text = uu_i18n::format!("{status}：专用/域网络规则 IPv4 {ipv4}，IPv6 {ipv6}；包含服务端口、发现端口和串流 TCP/UDP 49000–49009。未自动开放公用网络。规则覆盖不代表实际可达，仍需从另一台电脑验证连接。");
+        let first = self.ip_media.first;
+        let last = self.ip_media.last;
+        let mut text = uu_i18n::format!("{status}，专用/域网络规则 IPv4 {ipv4}，IPv6 {ipv6}。检查了服务与发现端口、IP 串流 UDP {first}–{last} 以及诊断 TCP 49000–49009。远端实际可达性需另外验证。");
         for warning in &self.warnings {
             text.push_str("\n");
             text.push_str(&warning_message(warning));
@@ -176,44 +179,45 @@ fn run(
     action: &str,
     program: &Path,
     old: Option<&Path>,
-    service_port: u16,
-    discovery_port: u16,
+    ports: super::Ports,
 ) -> Result<(Report, Changes)> {
     ensure!(
         program.is_absolute() && program.is_file(),
         "firewall program must be an existing absolute executable"
     );
     ensure!(
-        service_port != 0 && discovery_port != 0,
+        ports.service != 0 && ports.discovery != 0,
         "firewall service ports must be nonzero"
     );
-    let reply = execute(
-        serde_json::json!({"action":action,"program":program,"oldProgram":old,"servicePort":service_port,"discoveryPort":discovery_port}),
-    )?;
+    ports.ip_media.validate()?;
+    let reply = execute(serde_json::json!({
+        "action":action, "program":program, "oldProgram":old,
+        "servicePort":ports.service, "discoveryPort":ports.discovery,
+        "udpFirst":ports.ip_media.first, "udpLast":ports.ip_media.last,
+    }))?;
     Ok((
         reply.report.context("firewall report missing")?,
         Changes(reply.changes),
     ))
 }
-pub fn inspect(program: &Path, service_port: u16, discovery_port: u16) -> Result<Report> {
-    Ok(run("inspect", program, None, service_port, discovery_port)?.0)
+pub fn inspect(program: &Path, ports: super::Ports) -> Result<Report> {
+    Ok(run("inspect", program, None, ports)?.0)
 }
-pub fn ensure(program: &Path, service_port: u16, discovery_port: u16) -> Result<Report> {
+pub fn ensure(program: &Path, ports: super::Ports) -> Result<Report> {
     crate::service_admin::windows::require_administrator()?;
-    Ok(run("ensure", program, None, service_port, discovery_port)?.0)
+    Ok(run("ensure", program, None, ports)?.0)
 }
 /// Explicit user repair supplements program-scoped dual-stack rules. Automatic
 /// startup and migration keep using `ensure` and preserve existing scopes.
-pub fn repair(program: &Path, service_port: u16, discovery_port: u16) -> Result<Report> {
+pub fn repair(program: &Path, ports: super::Ports) -> Result<Report> {
     crate::service_admin::windows::require_administrator()?;
-    Ok(run("repair", program, None, service_port, discovery_port)?.0)
+    Ok(run("repair", program, None, ports)?.0)
 }
 pub fn migrate(
     old: Option<&Path>,
     program: &Path,
-    service_port: u16,
-    discovery_port: u16,
+    ports: super::Ports,
 ) -> Result<(Report, Changes)> {
     crate::service_admin::windows::require_administrator()?;
-    run("migrate", program, old, service_port, discovery_port)
+    run("migrate", program, old, ports)
 }

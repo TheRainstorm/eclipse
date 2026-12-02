@@ -93,6 +93,11 @@ async fn cancelled(stop: &mut tokio::sync::watch::Receiver<bool>) {
         }
     }
 }
+pub(crate) fn account_udp_range(config: &crate::Config) -> Result<crate::stream_ports::UdpRange> {
+    let store = crate::device_book::Store::open(config.at("device-trust"))?;
+    Ok(store.read()?.sharing.stream_udp_ports.account_range())
+}
+
 pub async fn host(
     settings: Settings,
     config: crate::Config,
@@ -102,6 +107,8 @@ pub async fn host(
 ) -> Result<crate::native::HostReport> {
     sharing.validate()?;
     let key = AccessKey::load(&settings.access_key)?;
+    let account_udp = matches!(settings.provider, Provider::SelfHosted)
+        .then(|| account_udp_range(&config)).transpose()?;
     let mut startup_cancel=stop.clone();
     let accepting = async {
         match &settings.provider {
@@ -133,6 +140,9 @@ pub async fn host(
         Err(error)=>return Err(error),
     };
     connection.ice = connection.ice.with_path(settings.path_policy)?;
+    if let Some(range) = account_udp {
+        connection.ice = connection.ice.with_udp_range(range);
+    }
     let (mut signal, ice) = Authenticated::new(connection, key, Role::Host);
     let result = crate::native::serve_direct(&mut signal, &ice, sharing, stop, status).await;
     signal.close().await;
@@ -167,6 +177,9 @@ pub async fn view(
     connection.ice = connection.ice.with_path(settings.path_policy)?;
     if settings.device_auth {
         return crate::device_internet::view(connection,&settings,&config,frames,stats,stop,input).await;
+    }
+    if matches!(settings.provider, Provider::SelfHosted) {
+        connection.ice = connection.ice.with_udp_range(account_udp_range(&config)?);
     }
     let (mut signal, ice) = Authenticated::new(connection, key.unwrap(), Role::Viewer);
     stats.connection.set_service(match &settings.provider {Provider::Plugin(id)=>crate::plugins::registry().get(id)?.descriptor().name,Provider::SelfHosted=>uu_i18n::text("TURN服务器")});

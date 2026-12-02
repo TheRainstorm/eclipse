@@ -59,8 +59,8 @@ pub async fn view(
                 })
                 .transpose()?;
             let connection = tokio::select! {
-                result=crate::native_lan::connect_device(address,&store,&name,expected.as_deref(),
-                    legacy.as_ref(),true,&stats.pairing)=>result?,
+                result=crate::native_lan::connect_device_with_udp_range(address,&store,&name,expected.as_deref(),
+                    legacy.as_ref(),true,&stats.pairing,book.sharing.stream_udp_ports.ip)=>result?,
                 _=cancelled(&mut stop)=>return Ok(()),
             };
             profiles.bind(&launch.profile,&connection.peer.id())?;

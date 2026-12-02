@@ -335,7 +335,7 @@ async fn main() -> Result<()> {
         Command::Internet{command}=>internet_cli::run(command,config).await,
         Command::Nat { .. } => unreachable!("NAT probe is handled before profile initialization"),
         Command::CommunityNode { .. } => unreachable!("node does not use a desktop profile"),
-        Command::Lan {command} => lan_cli::run(command,config.at("native-lan")).await,
+        Command::Lan {command} => lan_cli::run(command,config).await,
         Command::Probe { h264, frame } => probe(&config, h264.as_deref(), frame.as_deref()),
         Command::NativeSources {json} => native_cli::sources(json),
         Command::NativeHost { video,bind, invitation_file, monitor, all_monitors, synthetic, synthetic_width, synthetic_height, allow_input, audio, synthetic_audio, fps, bitrate_kbps, encoder, pairing_seconds, max_seconds, client_quality } => {

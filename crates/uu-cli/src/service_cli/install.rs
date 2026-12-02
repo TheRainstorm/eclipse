@@ -693,7 +693,7 @@ fn install_from_profile_locked(source: PathBuf, package: PathBuf, require_intera
     let result = (|| -> Result<()> {
         let sharing=uu_core::device_book::Store::open(config.at("device-trust"))?.read()?.sharing;
         let old_program=previous.as_ref().map(|old|paths.binary_directory(old).join(old.cli_name()));
-        let (report,changes)=uu_core::firewall::migrate(old_program.as_deref(),&destination.join(installed.cli_name()),sharing.service_port,sharing.discovery_port)?;
+        let (report,changes)=uu_core::firewall::migrate(old_program.as_deref(),&destination.join(installed.cli_name()),(&sharing).into())?;
         eprintln!("{}",report.message());firewall_changes=Some(changes);
         paths.save_profile(profile.as_ref())?;
         if profile.is_some() { protect(&paths.root.join("active-profile.json"))?; }

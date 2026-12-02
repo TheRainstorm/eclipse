@@ -73,7 +73,7 @@ async fn run_encrypted_twelve_frame_burst_preserves_references_while_a_fast_deco
     let ip:IpAddr="127.0.0.1".parse().unwrap();
     let stats=Arc::new(MediaStats::default());let _=stats.decoder_preference.set(uu_media::DecoderKind::Software);
     let mut host=NativePeer::new(ip,None,true).await.unwrap();
-    let mut viewer=NativePeer::new_lan_io(ip,ip,Some(stats.clone()),false,None,dedicated).await.unwrap();
+    let mut viewer=NativePeer::new_lan_io(ip,ip,Default::default(),Some(stats.clone()),false,None,dedicated).await.unwrap();
     let pause=Arc::new(Pause{entered:false.into(),released:std::sync::Mutex::new(false),ready:Default::default()});
     let release=Release(pause.clone());
     let (frames,mut images)=crate::media::frame_channel();
@@ -140,7 +140,7 @@ async fn run_encrypted_wire_loss_is_repaired_once_after_three_hundred_new_packet
     const LAST: u16 = FIRST + 400;
     let ip: IpAddr = "127.0.0.1".parse().unwrap();
     let mut host = NativePeer::new(ip, None, true).await.unwrap();
-    let mut viewer = NativePeer::new_lan_io(ip,ip,None,false,None,dedicated).await.unwrap();
+    let mut viewer = NativePeer::new_lan_io(ip,ip,Default::default(),None,false,None,dedicated).await.unwrap();
     let relay = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
     let relay_port = relay.local_addr().unwrap().port();
     let retransmitted = Arc::new(AtomicUsize::new(0));
@@ -363,7 +363,7 @@ async fn run_encrypted_fec_recovers_a_lost_keyframe_fragment_when_every_retransm
     let ip:IpAddr="127.0.0.1".parse().unwrap();
     let stats=Arc::new(MediaStats::default());let _=stats.decoder_preference.set(uu_media::DecoderKind::Software);
     let mut host=NativePeer::new(ip,None,true).await.unwrap();
-    let mut viewer=NativePeer::new_lan_io(ip,ip,Some(stats.clone()),false,None,dedicated).await.unwrap();
+    let mut viewer=NativePeer::new_lan_io(ip,ip,Default::default(),Some(stats.clone()),false,None,dedicated).await.unwrap();
     let(frames,mut images)=crate::media::frame_channel();viewer.receiver(frames,stats.clone()).await.unwrap();
     let mut sender=host.sender_for_color(Arc::new(AtomicBool::new(false)),VideoCodec::H264,false).await.unwrap();
     let relay=UdpSocket::bind((ip,0)).await.unwrap();let port=relay.local_addr().unwrap().port();
@@ -445,8 +445,8 @@ async fn encrypted_receiver_generations_keep_connection_owned_observations() {
         let path=root.join(format!("generation-{generation}.json"));
         let trace=(generation<2).then(||Arc::new(crate::socket_trace::Observation::new(path.clone())));
         let weak=trace.as_ref().map(Arc::downgrade);
-        let mut host=NativePeer::new_lan(ip,ip,None,true,None).await.unwrap();
-        let mut viewer=NativePeer::new_lan_io(ip,ip,Some(stats.clone()),false,trace,generation<2).await.unwrap();
+        let mut host=NativePeer::new_lan(ip,ip,Default::default(),None,true,None).await.unwrap();
+        let mut viewer=NativePeer::new_lan_io(ip,ip,Default::default(),Some(stats.clone()),false,trace,generation<2).await.unwrap();
         let (frames,mut images)=crate::media::frame_channel();
         viewer.receiver(frames,stats.clone()).await.unwrap();
         let mut sender=host.sender_for_color(Arc::new(AtomicBool::new(false)),VideoCodec::H264,false).await.unwrap();

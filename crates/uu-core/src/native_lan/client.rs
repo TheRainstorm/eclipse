@@ -146,6 +146,20 @@ pub async fn connect_device(
     media: bool,
     display: &PairingDisplay,
 ) -> Result<DeviceConnection> {
+    connect_device_with_udp_range(endpoint, store, name, expected, old, media, display, Default::default()).await
+}
+
+pub(crate) async fn connect_device_with_udp_range(
+    endpoint: &str,
+    store: &TrustStore,
+    name: &str,
+    expected: Option<&str>,
+    old: Option<&store::Device>,
+    media: bool,
+    display: &PairingDisplay,
+    udp_range: crate::stream_ports::UdpRange,
+) -> Result<DeviceConnection> {
+    udp_range.validate()?;
     let pin = expected
         .map(|id| remembered_pin(store, id, None))
         .transpose()?
@@ -196,7 +210,7 @@ pub async fn connect_device(
         uuid::Uuid::parse_str(&session).is_ok() && stun.is_empty() && turn.is_empty(),
         "invalid IP rendezvous response"
     );
-    let connection = wire::connection(ws, session, route, false);
+    let connection = wire::connection(ws, session, route, udp_range, false);
     let ice = connection.ice.clone();
     let mut bootstrap = Bootstrap::viewer(connection).await?;
     let result = async {
@@ -252,9 +266,19 @@ pub async fn pair(
     name: &str,
     progress: mpsc::UnboundedSender<String>,
 ) -> Result<store::Device> {
+    pair_with_udp_range(endpoint, trust_dir, name, progress, Default::default()).await
+}
+
+pub async fn pair_with_udp_range(
+    endpoint: &str,
+    trust_dir: &Path,
+    name: &str,
+    progress: mpsc::UnboundedSender<String>,
+    udp_range: crate::stream_ports::UdpRange,
+) -> Result<store::Device> {
     let store = TrustStore::open(trust_dir)?;
     let display = PairingDisplay::default();
-    let run = connect_device(endpoint, &store, name, None, None, false, &display);
+    let run = connect_device_with_udp_range(endpoint, &store, name, None, None, false, &display, udp_range);
     tokio::pin!(run);
     let mut shown = None;
     let mut tick = tokio::time::interval(Duration::from_millis(25));
@@ -288,6 +312,14 @@ pub async fn verify_address(device: &store::Device, endpoint: &str) -> Result<st
     Ok(updated)
 }
 pub async fn connect(device: &store::Device, trust_dir: &Path) -> Result<MediaSession> {
+    connect_with_udp_range(device, trust_dir, Default::default()).await
+}
+
+pub async fn connect_with_udp_range(
+    device: &store::Device,
+    trust_dir: &Path,
+    udp_range: crate::stream_ports::UdpRange,
+) -> Result<MediaSession> {
     let store = TrustStore::open(trust_dir)?;
     let id = device
         .peer_id
@@ -297,7 +329,7 @@ pub async fn connect(device: &store::Device, trust_dir: &Path) -> Result<MediaSe
         store.peer(id)?.is_some_and(|p| !p.revoked),
         "IP device is not paired"
     );
-    connect_device(
+    connect_device_with_udp_range(
         &device.endpoint,
         &store,
         "Eclipse",
@@ -305,6 +337,7 @@ pub async fn connect(device: &store::Device, trust_dir: &Path) -> Result<MediaSe
         Some(device),
         true,
         &Default::default(),
+        udp_range,
     )
     .await?
     .media

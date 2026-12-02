@@ -25,7 +25,7 @@ async fn dual_stack_bind_failure_releases_the_other_family() {
     config.bind = (std::net::Ipv4Addr::UNSPECIFIED, port).into();
     let (_, rx) = watch::channel(false);
     let (events, _) = mpsc::unbounded_channel();
-    let error = lan::Server::bind_all_interfaces(config, rx, events, access, true).await.err().unwrap();
+    let error = lan::Server::bind_all_interfaces(config, rx, events, access, true, Default::default()).await.err().unwrap();
     assert!(format!("{error:#}").contains("IPv6"));
     let _released = crate::listen_socket::tcp((std::net::Ipv4Addr::UNSPECIFIED, port).into()).unwrap();
     std::fs::remove_dir_all(root).unwrap();
@@ -44,14 +44,15 @@ async fn dual_stack_host_authenticates_and_streams_both_families_on_one_service_
     config.bind = "0.0.0.0:0".parse().unwrap();
     let (stop, rx) = watch::channel(false);
     let (events, _) = mpsc::unbounded_channel();
-    let (server, _) = lan::Server::bind_all_interfaces(config, rx, events, access.clone(), true).await.unwrap();
+    let ports = crate::stream_ports::UdpRange { first: 50500, last: 50519 };
+    let (server, _) = lan::Server::bind_all_interfaces(config, rx, events, access.clone(), true, ports).await.unwrap();
     let port = server.address().unwrap().port();
     let serving = tokio::spawn(server.run());
     for ip in ["127.0.0.1", "::1"] {
         let address = std::net::SocketAddr::new(ip.parse().unwrap(), port);
         let endpoint = crate::native_discovery::endpoint(&address.to_string()).unwrap();
-        let connection = lan::connect_device(&endpoint, &client, "Generated viewer", Some(&expected),
-            None, true, &PairingDisplay::default()).await.unwrap();
+        let connection = lan::connect_device_with_udp_range(&endpoint, &client, "Generated viewer", Some(&expected),
+            None, true, &PairingDisplay::default(), ports).await.unwrap();
         let invitation = connection.media.unwrap();
         assert_eq!(invitation.address().ip(), address.ip(), "media must retain the signaling family");
         let stats = Arc::new(crate::media::MediaStats::default());
@@ -61,13 +62,17 @@ async fn dual_stack_host_authenticates_and_streams_both_families_on_one_service_
         let observed = stats.clone();
         let viewing = tokio::spawn(async move { invitation.view(frames,observed,viewer_rx,None).await });
         tokio::time::timeout(Duration::from_secs(10), async {
-            while stats.decoded_total.load(Ordering::Acquire) < 12 {
+            while stats.decoded_total.load(Ordering::Acquire) < 12 || stats.connection.snapshot().selected.is_none() {
                 while received.try_recv().is_ok() {}
                 assert!(!viewing.is_finished());
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         }).await.unwrap();
         assert_eq!(stats.errors.load(Ordering::Relaxed), 0);
+        let path = stats.connection.snapshot().selected.unwrap();
+        for port in [path.local.address.port(), path.remote.address.port()] {
+            assert!((ports.first..=ports.last).contains(&port));
+        }
         let notice = connected_notices.try_recv().expect("actual media connection must be announced");
         assert_eq!(notice.name, "Generated viewer");
         assert_eq!(notice.source, crate::connection_history::Source::Ip);
@@ -190,6 +195,7 @@ async fn unified_device_wss_listener_republishes_and_reconnects_with_the_same_gr
     use crate::{
         device_internet::EndpointStatus,
         internet::{self, Provider, Settings},
+        stream_ports::{UdpPorts, UdpRange},
     };
     let root = std::env::temp_dir().join(format!("eclipse-device-wss-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&root).unwrap();
@@ -217,6 +223,19 @@ async fn unified_device_wss_listener_republishes_and_reconnects_with_the_same_gr
         state_dir: root.join(format!("{part}-state")),
         signaling_host: "unused.invalid".into(),
     };
+    let ports = UdpPorts {
+        account: Some(UdpRange::ACCOUNT_TRIAL),
+        ..Default::default()
+    };
+    for part in ["host", "viewer"] {
+        crate::device_book::Store::open(cfg(part).at("device-trust"))
+            .unwrap()
+            .edit(|book| {
+                book.sharing.stream_udp_ports = ports;
+                Ok(())
+            })
+            .unwrap();
+    }
     let (access, mut requests) = access(&root);
     access.pairing.open();
     let (host_stop, host_rx) = watch::channel(false);
@@ -321,7 +340,8 @@ async fn unified_device_wss_listener_republishes_and_reconnects_with_the_same_gr
         let second_settings=viewer_settings.clone();let second_cfg=cfg("viewer");let second_observed=second_stats.clone();
         let second=tokio::spawn(async move{internet::view(second_settings,second_cfg,second_frames,second_observed,second_rx,None).await});
         tokio::time::timeout(Duration::from_secs(12),async {
-            while second_stats.decoded_total.load(Ordering::Acquire)<12 {
+            while second_stats.decoded_total.load(Ordering::Acquire)<12
+                || second_stats.connection.snapshot().selected.is_none() {
                 while received.try_recv().is_ok(){}while second_received.try_recv().is_ok(){}
                 assert!(!viewing.is_finished() && !second.is_finished(),"second WSS viewer must not replace the first");
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -329,6 +349,61 @@ async fn unified_device_wss_listener_republishes_and_reconnects_with_the_same_gr
         }).await.unwrap();
         assert_eq!(access.sessions.sessions().len(),2);
         assert_eq!(second_stats.errors.load(Ordering::Acquire),0);
+        let account_path = second_stats.connection.snapshot().selected.unwrap();
+        assert!(!account_path.relayed());
+        let range = ports.account_range();
+        for port in [account_path.local.address.port(), account_path.remote.address.port()] {
+            assert!((range.first..=range.last).contains(&port));
+        }
+        if attempt == 0 {
+            // The account host becomes an IP viewer while both account streams
+            // stay active. Only the separate fixed IP range is used for it.
+            let (ip_access, _) = self::access(&root.join("ip-target"));
+            let target = ip_access.store.card("IP target");
+            let ip_client = TrustStore::open(cfg("host").at("device-trust")).unwrap();
+            let viewer = ip_client.card("IP viewer");
+            ip_access.store.authorize(viewer, Permissions::VIEW, None).unwrap();
+            ip_client.authorize(target.clone(), Permissions::VIEW, None).unwrap();
+            let (ip_stop, ip_rx) = watch::channel(false);
+            let (ip_events, _receive) = mpsc::unbounded_channel();
+            let (ip_host, _) = lan::Server::bind_with_access(
+                self::config(&root.join("ip-target")), ip_rx, ip_events, ip_access,
+            ).await.unwrap();
+            let address = ip_host.address().unwrap().to_string();
+            let serving_ip = tokio::spawn(ip_host.run());
+            let connection = lan::connect_device_with_udp_range(
+                &address, &ip_client, "IP viewer", Some(&target.id()), None, true,
+                &PairingDisplay::default(), ports.ip,
+            ).await.unwrap();
+            let ip_stats = Arc::new(crate::media::MediaStats::default());
+            let _ = ip_stats.decoder_preference.set(crate::media::DecoderKind::Software);
+            let (ip_frames, mut ip_received) = crate::media::frame_channel();
+            let (ip_viewer_stop, ip_viewer_rx) = watch::channel(false);
+            let observed = ip_stats.clone();
+            let media = connection.media.unwrap();
+            let viewing_ip = tokio::spawn(async move {
+                media.view(ip_frames, observed, ip_viewer_rx, None).await
+            });
+            tokio::time::timeout(Duration::from_secs(8), async {
+                while ip_stats.decoded_total.load(Ordering::Acquire) < 12
+                    || ip_stats.connection.snapshot().selected.is_none()
+                {
+                    assert!(!viewing.is_finished() && !second.is_finished() && !viewing_ip.is_finished());
+                    while ip_received.try_recv().is_ok() {}
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+            let path = ip_stats.connection.snapshot().selected.unwrap();
+            assert!(!path.relayed());
+            for port in [path.local.address.port(), path.remote.address.port()] {
+                assert!((ports.ip.first..=ports.ip.last).contains(&port));
+            }
+            assert_eq!(ip_stats.errors.load(Ordering::Acquire), 0);
+            ip_viewer_stop.send_replace(true);
+            tokio::time::timeout(Duration::from_secs(5), viewing_ip).await.unwrap().unwrap().unwrap();
+            ip_stop.send_replace(true);
+            tokio::time::timeout(Duration::from_secs(5), serving_ip).await.unwrap().unwrap().unwrap();
+        }
         second_stop.send_replace(true);
         tokio::time::timeout(Duration::from_secs(5),second).await.unwrap().unwrap().unwrap();
         if attempt == 0 {

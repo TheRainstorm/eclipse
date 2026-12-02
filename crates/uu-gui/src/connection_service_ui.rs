@@ -1,4 +1,5 @@
 //! Shared enrollment and online-device controls for foreground and installed hosts.
+use eframe::egui;
 mod account;
 mod remembered_login;
 mod account_network;
@@ -12,6 +13,32 @@ pub(crate) mod removal;
 pub(crate) mod device_picker;
 pub(crate) mod endpoint;
 pub(crate) mod community;
+
+pub(crate) fn streaming_udp_ports(ui: &mut egui::Ui, ports: &mut uu_core::stream_ports::UdpPorts) {
+    use uu_core::stream_ports::UdpRange;
+
+    fn range(ui: &mut egui::Ui, label: &str, ports: &mut UdpRange) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(label);
+            crate::theme::number_input(ui, egui::DragValue::new(&mut ports.first).range(1..=65535));
+            ui.label("–");
+            crate::theme::number_input(ui, egui::DragValue::new(&mut ports.last).range(1..=65535));
+        });
+    }
+
+    ui.collapsing(uu_i18n::text("串流 UDP 端口"), |ui| {
+        range(ui, uu_i18n::text("IP 直连范围"), &mut ports.ip);
+        let mut separate = ports.account.is_some();
+        if crate::theme::switch(ui, &mut separate, uu_i18n::text("为 TURN 账号连接单独分配 UDP 端口")).changed() {
+            ports.account = separate.then_some(UdpRange::ACCOUNT_TRIAL);
+        }
+        if let Some(account) = &mut ports.account {
+            range(ui, uu_i18n::text("TURN 账号范围"), account);
+        }
+        ui.weak(uu_i18n::text("IP 直连范围如有变动，请同步检查主机防火墙和既有路由器转发。账号范围在本机按需使用。"));
+    });
+}
+
 #[cfg(any(windows, test))]
 mod pending;
 pub(crate) use directory::Directory;

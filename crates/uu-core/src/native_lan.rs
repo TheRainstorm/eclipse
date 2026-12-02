@@ -10,8 +10,11 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 pub use client::{
-    connect, connect_device, inspect, pair, verify_address, DeviceConnection, Found, MediaSession,
+    connect, connect_device, connect_with_udp_range, inspect, pair, pair_with_udp_range,
+    verify_address, DeviceConnection, Found, MediaSession,
 };
+pub(crate) use client::connect_device_with_udp_range;
+use crate::stream_ports::UdpRange;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -88,6 +91,7 @@ pub type ClipboardFactory =
 struct State {
     access: Arc<crate::shared_host::Access>,
     config: Config,
+    udp_range: UdpRange,
     info: ServerInfo,
     acceptor: TlsAcceptor,
     events: mpsc::UnboundedSender<Event>,
@@ -173,7 +177,15 @@ impl Server {
         stop: watch::Receiver<bool>,
         events: mpsc::UnboundedSender<Event>,
     ) -> Result<(Self, Handle)> {
-        Self::bind_inner(config, stop, events, None, false).await
+        Self::bind_with_udp_range(config, stop, events, UdpRange::default()).await
+    }
+    pub async fn bind_with_udp_range(
+        config: Config,
+        stop: watch::Receiver<bool>,
+        events: mpsc::UnboundedSender<Event>,
+        udp_range: UdpRange,
+    ) -> Result<(Self, Handle)> {
+        Self::bind_inner(config, stop, events, None, false, udp_range).await
     }
     pub async fn bind_with_access(
         config: Config,
@@ -181,7 +193,7 @@ impl Server {
         events: mpsc::UnboundedSender<Event>,
         access: Arc<crate::shared_host::Access>,
     ) -> Result<(Self, Handle)> {
-        Self::bind_inner(config, stop, events, Some(access), false).await
+        Self::bind_inner(config, stop, events, Some(access), false, UdpRange::default()).await
     }
     /// The unified host always serves IPv4 and optionally IPv6 with one identity,
     /// grants, admission limits and session owner. Explicit CLI binds stay local
@@ -192,12 +204,13 @@ impl Server {
         events: mpsc::UnboundedSender<Event>,
         access: Arc<crate::shared_host::Access>,
         ipv6: bool,
+        udp_range: UdpRange,
     ) -> Result<(Self, Handle)> {
         ensure!(
             config.bind.ip() == IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
             "shared IP host requires the IPv4 wildcard address"
         );
-        Self::bind_inner(config, stop, events, Some(access), ipv6).await
+        Self::bind_inner(config, stop, events, Some(access), ipv6, udp_range).await
     }
     async fn bind_inner(
         config: Config,
@@ -205,7 +218,9 @@ impl Server {
         events: mpsc::UnboundedSender<Event>,
         access: Option<Arc<crate::shared_host::Access>>,
         dual_stack: bool,
+        udp_range: UdpRange,
     ) -> Result<(Self, Handle)> {
+        udp_range.validate()?;
         ensure!(
             !config.bind.ip().is_multicast(),
             "invalid LAN listen address"
@@ -287,6 +302,7 @@ impl Server {
         let state = Arc::new(State {
             access,
             config,
+            udp_range,
             info,
             acceptor,
             events,
@@ -525,7 +541,7 @@ async fn serve_socket<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
         pair_only,
         cleartext,
     };
-    let connection = wire::connection(ws, id.clone(), route, true);
+    let connection = wire::connection(ws, id.clone(), route, state.udp_range, true);
     let (cancel, rx) = watch::channel(false);
     state
         .active

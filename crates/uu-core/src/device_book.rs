@@ -64,6 +64,8 @@ pub struct Sharing {
     pub clipboard: bool,
     pub service_port: u16,
     pub discovery_port: u16,
+    #[serde(skip_serializing_if = "crate::stream_ports::UdpPorts::is_default")]
+    pub stream_udp_ports: crate::stream_ports::UdpPorts,
     pub plugin_services: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub community_mesh: Vec<crate::internet::community::mesh::Point>,
@@ -101,6 +103,7 @@ impl Default for Sharing {
             clipboard: true,
             service_port: crate::native_discovery::SERVICE_PORT,
             discovery_port: crate::native_discovery::DISCOVERY_PORT,
+            stream_udp_ports: Default::default(),
             plugin_services: Vec::new(),
             community_mesh: Vec::new(),
             community_mesh_enabled: None,
@@ -135,6 +138,7 @@ impl Sharing {
         }
     }
     pub fn validate(&self) -> Result<()> {
+        self.stream_udp_ports.validate()?;
         crate::internet::community::mesh::validate_points(&self.community_mesh)?;
         ensure!(self.virtual_display_limit<=crate::virtual_display::MAX_DISPLAY_LIMIT,"virtual display limit exceeds the native catalog budget");
         ensure!(self.plugin_services.len()<=64&&self.extensions.len()<=64,"too many extension settings");

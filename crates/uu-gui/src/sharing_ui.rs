@@ -55,7 +55,7 @@ pub(super) fn input_permissions(ui:&mut egui::Ui,value:&mut InputPermissions,max
 mod tests {
     use super::*;
     fn host_ui() -> HostUi {
-        HostUi::with_startup(|_, _| Ok(None))
+        HostUi::with_startup(|_| Ok(None))
     }
     fn poll_until(host: &mut HostUi, ctx: &egui::Context, condition: impl Fn(&HostUi) -> bool) {
         let start = std::time::Instant::now();
@@ -105,7 +105,7 @@ mod tests {
         store.sharing(book.sharing.clone()).unwrap();
         let calls=Arc::new(std::sync::Mutex::new(Vec::new()));
         let observed=calls.clone();
-        let mut host=HostUi::with_startup(move |service,discovery| {
+        let mut host=HostUi::with_startup(move |uu_core::firewall::Ports {service,discovery,..}| {
             let mut calls=observed.lock().unwrap();
             let _new=std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST,service))
                 .expect("startup must finish before the new listener binds");
@@ -229,7 +229,7 @@ mod tests {
         let (entered,waiting)=mpsc::channel();
         let (release,wait)=mpsc::channel();
         let wait=std::sync::Mutex::new(wait);
-        let mut host=HostUi::with_startup(move |_,_| {
+        let mut host=HostUi::with_startup(move |_| {
             entered.send(()).unwrap();
             wait.lock().unwrap().recv_timeout(Duration::from_secs(3)).unwrap();
             Ok(None)
@@ -246,12 +246,12 @@ mod tests {
     }
 }
 #[derive(Clone)]
-struct Startup(Arc<dyn Fn(u16,u16)->anyhow::Result<Option<String>> + Send + Sync>);
+struct Startup(Arc<dyn Fn(uu_core::firewall::Ports)->anyhow::Result<Option<String>> + Send + Sync>);
 impl Default for Startup {
     fn default()->Self {
-        Self(Arc::new(|service,discovery| {
-            #[cfg(windows)] {super::service_ui::prepare_foreground_firewall(service,discovery)}
-            #[cfg(not(windows))] {let _=(service,discovery);Ok(None)}
+        Self(Arc::new(|ports| {
+            #[cfg(windows)] {super::service_ui::prepare_foreground_firewall(ports)}
+            #[cfg(not(windows))] {let _=ports;Ok(None)}
         }))
     }
 }
@@ -317,7 +317,7 @@ pub(super) struct HostUi {
 }
 impl HostUi {
     #[cfg(test)]
-    fn with_startup(startup:impl Fn(u16,u16)->anyhow::Result<Option<String>> + Send + Sync + 'static)->Self {
+    fn with_startup(startup:impl Fn(uu_core::firewall::Ports)->anyhow::Result<Option<String>> + Send + Sync + 'static)->Self {
         Self{startup:Startup(Arc::new(startup)),..Self::default()}
     }
     pub fn running(&self) -> bool {
@@ -528,7 +528,7 @@ impl HostUi {
         let task = std::thread::Builder::new().name("eclipse-shared-host".into()).spawn(move || {
             let result = (|| -> anyhow::Result<()> {
                 let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
-                let result = runtime.block_on(prepared.runner.run_with_startup(receiver, move |service,discovery|(startup.0)(service,discovery)));
+                let result = runtime.block_on(prepared.runner.run_with_startup(receiver, move |ports|(startup.0)(ports)));
                 runtime.shutdown_timeout(Duration::from_secs(2));
                 result
             })();

@@ -307,15 +307,15 @@ impl NativePeer {
         stats: Option<Arc<MediaStats>>,
         sender: bool,
     ) -> Result<Self> {
-        Self::new_lan(local_ip, advertised_ip, stats, sender,
+        Self::new_lan(local_ip, advertised_ip, Default::default(), stats, sender,
             crate::socket_trace::Observation::configured()?).await
     }
-    async fn new_lan(local_ip: IpAddr, advertised_ip: IpAddr, stats: Option<Arc<MediaStats>>,
+    async fn new_lan(local_ip: IpAddr, advertised_ip: IpAddr, ports: crate::stream_ports::UdpRange, stats: Option<Arc<MediaStats>>,
         sender: bool, observation: Option<Arc<crate::socket_trace::Observation>>) -> Result<Self> {
         let dedicated=crate::native_io::requested(sender)?;
-        Self::new_lan_io(local_ip,advertised_ip,stats,sender,observation,dedicated).await
+        Self::new_lan_io(local_ip,advertised_ip,ports,stats,sender,observation,dedicated).await
     }
-    async fn new_lan_io(local_ip: IpAddr,advertised_ip: IpAddr,stats: Option<Arc<MediaStats>>,sender: bool,observation: Option<Arc<crate::socket_trace::Observation>>,dedicated:bool)->Result<Self> {
+    async fn new_lan_io(local_ip: IpAddr,advertised_ip: IpAddr,ports: crate::stream_ports::UdpRange,stats: Option<Arc<MediaStats>>,sender: bool,observation: Option<Arc<crate::socket_trace::Observation>>,dedicated:bool)->Result<Self> {
         crate::install_crypto_provider();
         ensure!(
             !local_ip.is_unspecified() && !local_ip.is_multicast(),
@@ -346,10 +346,10 @@ impl NativePeer {
         #[cfg(all(test,target_os="linux"))]
         let mut original_socket = None;
         let (mux,io,qos_socket,mux_worker)=if dedicated {
-            let (mux,io)=crate::native_io::Owner::start_diagnosed(local_ip,observation.clone(),diagnostics.clone()).await?;
+            let (mux,io)=crate::native_io::Owner::start_diagnosed(local_ip,ports,observation.clone(),diagnostics.clone()).await?;
             (mux,Some(io),None::<Arc<UdpSocket>>,None)
         } else {
-        let socket = crate::stream_ports::udp(local_ip)?;
+        let socket = crate::stream_ports::udp(local_ip, ports)?;
         #[cfg(all(test,target_os="linux"))]
         { original_socket = Some(socket_lifetime_test::capture(&socket)?); }
         #[cfg(windows)]
@@ -408,8 +408,11 @@ impl NativePeer {
     /// Internet mode enumerates interfaces and obtains mapped addresses using
     /// STUN. Unlike LAN mode it does not pin media to a signaling server's IP.
     pub async fn new_direct(ice: &crate::direct_ice::InternetIce, stats: Option<Arc<MediaStats>>, sender: bool) -> Result<Self> {
+        let ports = ice.udp_range;
+        ports.validate()?;
         if let Some(route)=ice.ip_route {
-            let mut peer=Self::new(route.local,stats,sender).await?;
+            let mut peer=Self::new_lan(route.local, route.local, ports, stats, sender,
+                crate::socket_trace::Observation::configured()?).await?;
             peer.ip_route=Some(route);
             return Ok(peer);
         }
@@ -422,7 +425,7 @@ impl NativePeer {
         if ice.path() == PathPolicy::RelayOnly {
             settings.set_relay_acceptance_min_wait(Some(Duration::ZERO));
         }
-        settings.set_udp_network(UDPNetwork::Ephemeral(webrtc::ice::udp_network::EphemeralUDP::new(crate::stream_ports::FIRST, crate::stream_ports::LAST)?));
+        settings.set_udp_network(UDPNetwork::Ephemeral(webrtc::ice::udp_network::EphemeralUDP::new(ports.first, ports.last)?));
         let diagnostics=crate::native_diagnostics::Diagnostics::new(stats.as_ref(),sender);
         let mut peer=Self::build(settings, None, ice.configuration(), stats, sender,diagnostics).await?;
         peer.development_relay=ice.development_relay();
@@ -990,7 +993,7 @@ mod tests {
     fn dropping_peer_outside_runtime_keeps_driver_until_cleanup_then_joins() {
         crate::install_crypto_provider();
         let runtime=tokio::runtime::Runtime::new().unwrap();
-        let peer=runtime.block_on(NativePeer::new_lan_io("127.0.0.1".parse().unwrap(),"127.0.0.1".parse().unwrap(),None,false,None,true)).unwrap();
+        let peer=runtime.block_on(NativePeer::new_lan_io("127.0.0.1".parse().unwrap(),"127.0.0.1".parse().unwrap(),Default::default(),None,false,None,true)).unwrap();
         let mut done=peer.io.as_ref().unwrap().join_observer();
         drop(runtime);drop(peer);
         let runtime=tokio::runtime::Runtime::new().unwrap();
@@ -1004,7 +1007,7 @@ mod tests {
     #[tokio::test]
     async fn failed_connection_drop_joins_its_driver() {
         let ip="127.0.0.1".parse().unwrap();
-        let mut peer=NativePeer::new_lan_io(ip,ip,None,false,None,true).await.unwrap();
+        let mut peer=NativePeer::new_lan_io(ip,ip,Default::default(),None,false,None,true).await.unwrap();
         let mut done=peer.io.as_ref().unwrap().join_observer();
         peer.pc.close().await.unwrap();assert!(peer.connected().await.is_err());drop(peer);
         timeout(Duration::from_secs(3),async {

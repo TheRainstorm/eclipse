@@ -41,11 +41,21 @@ function MatchesProgram($rule, $program) {
     $app = $rule | Get-NetFirewallApplicationFilter
     return [string]::Equals($app.Program, $program, [StringComparison]::OrdinalIgnoreCase)
 }
-function Covers($values, $port) {
-    foreach ($v in $values) {
-        if ($v -eq 'Any') { return $true }
-        if ($v -match '^([0-9]+)-([0-9]+)$' -and $port -ge [int]$Matches[1] -and $port -le [int]$Matches[2]) { return $true }
-        if ($v -eq [string]$port) { return $true }
+function CoversPorts($values, [int]$first, [int]$last) {
+    if ('Any' -in $values) { return $true }
+    $ranges = foreach ($value in $values) {
+        if ($value -match '^([0-9]+)-([0-9]+)$') {
+            @{ First = [int]$Matches[1]; Last = [int]$Matches[2] }
+        } elseif ($value -match '^[0-9]+$') {
+            @{ First = [int]$value; Last = [int]$value }
+        }
+    }
+    $next = $first
+    foreach ($range in @($ranges | Sort-Object -Property { $_.First })) {
+        if ($range.Last -lt $next) { continue }
+        if ($range.First -gt $next) { break }
+        $next = $range.Last + 1
+        if ($next -gt $last) { return $true }
     }
     return $false
 }
@@ -81,16 +91,14 @@ function CoversProtocol($evidence, $profile, $family, $protocol) {
         $r = $_.rule
         "$($r.Direction)" -eq 'Inbound' -and "$($r.Enabled)" -eq 'True' -and "$($r.Action)" -eq 'Allow' -and ("$($r.Profile)" -eq 'Any' -or "$($r.Profile)" -match $profile) -and $_.unrestricted -and (CoversFamily $_.address.LocalAddress $family) -and (CoversFamily $_.address.RemoteAddress $family)
     })
-    $needed = if ($protocol -eq 'TCP') { @($inputData.servicePort) + @(49000..49009) } else { @($inputData.discoveryPort) + @(49000..49009) }
     $protocolValues = if ($protocol -eq 'TCP') { @('TCP','6','Any','256') } else { @('UDP','17','Any','256') }
-    foreach ($port in $needed) {
-        $covered = $false
-        foreach ($e in $candidate) {
-            if ("$($e.port.Protocol)" -in $protocolValues -and (Covers $e.port.LocalPort $port)) { $covered = $true; break }
-        }
-        if (!$covered) { return $false }
+    $ports = @(foreach ($e in $candidate) {
+        if ("$($e.port.Protocol)" -in $protocolValues) { $e.port.LocalPort }
+    })
+    if ($protocol -eq 'TCP') {
+        return (CoversPorts $ports $inputData.servicePort $inputData.servicePort) -and (CoversPorts $ports 49000 49009)
     }
-    return $true
+    return (CoversPorts $ports $inputData.discoveryPort $inputData.discoveryPort) -and (CoversPorts $ports $inputData.udpFirst $inputData.udpLast)
 }
 function Report($program) {
     $rules = @(ProgramRules $program)
@@ -119,7 +127,7 @@ function Report($program) {
     if ($blocks.Count) { $warnings.Add('Explicit inbound Block rules may apply; they were preserved') }
     $restricted = @($evidence | Where-Object { !$_.unrestricted -or ($_.address.RemoteAddress -join ',') -ne 'Any' -or ($_.address.LocalAddress -join ',') -ne 'Any' })
     if ($restricted.Count) { $warnings.Add('Existing address/interface/service/security restrictions were preserved; verify the remote connection') }
-    return @{program=$program; rules=@($rules | Select-Object Name,Enabled,Action,Profile,Direction); profiles=$profiles; networks=$networks; coverage=@($coverage); warnings=@($warnings); changed=$changes.Count; reachability='unknown'}
+    return @{program=$program; rules=@($rules | Select-Object Name,Enabled,Action,Profile,Direction); profiles=$profiles; networks=$networks; coverage=@($coverage); warnings=@($warnings); changed=$changes.Count; reachability='unknown'; ip_media=@{first=$inputData.udpFirst;last=$inputData.udpLast}}
 }
 $mutex = $null; $ownsMutex = $false
 try {
@@ -162,7 +170,13 @@ try {
                 }
             }
             if ($needed) {
-                $ports = if ($protocol -eq 'TCP') {@([string]$inputData.servicePort,'49000-49009')} else {@([string]$inputData.discoveryPort,'49000-49009')}
+                $ports = if ($protocol -eq 'TCP') {
+                    @([string]$inputData.servicePort, '49000-49009')
+                } else {
+                    $range = if ($inputData.udpFirst -eq $inputData.udpLast) { [string]$inputData.udpFirst } else { "$($inputData.udpFirst)-$($inputData.udpLast)" }
+                    @([string]$inputData.discoveryPort, $range)
+                }
+                $ports = @($ports | Select-Object -Unique)
                 $name = 'Eclipse.Stream.' + [guid]::NewGuid().ToString('N')
                 $r = New-NetFirewallRule -PolicyStore PersistentStore -Name $name -DisplayName "Eclipse streaming $protocol" -Group 'Eclipse streaming' -Direction Inbound -Action Allow -Enabled True -Profile Domain,Private -Program $inputData.program -Protocol $protocol -LocalPort $ports -LocalAddress Any -RemoteAddress Any
                 $changes.Add(@{sequence=$changes.Count;name=$name;before=$null;after=(Snapshot (FindLocal $name));oldProgram=$null})

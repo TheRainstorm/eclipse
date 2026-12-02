@@ -1121,6 +1121,7 @@ impl Manager {
                             ui.label(uu_i18n::text("发现端口"));
                             crate::theme::number_input(ui,egui::DragValue::new(&mut self.draft.discovery_port).range(1..=65535));
                         });
+                        crate::connection_service_ui::streaming_udp_ports(ui, &mut self.draft.stream_udp_ports);
                         self.dirty |= self.draft!=before;
                     });
                 });
@@ -1481,11 +1482,10 @@ fn run_manager(virtual_displays: bool) -> eframe::Result {
 
 /// Called on the sharing startup worker, never on the rendering thread.
 pub(super) fn prepare_foreground_firewall(
-    service: u16,
-    discovery: u16,
+    ports: uu_core::firewall::Ports,
 ) -> anyhow::Result<Option<String>> {
     let exe = std::env::current_exe()?;
-    if let Ok(before) = uu_core::firewall::inspect(&exe, service, discovery) {
+    if let Ok(before) = uu_core::firewall::inspect(&exe, ports) {
         if before.rules.as_array().is_some_and(|r| !r.is_empty()) {
             return Ok(Some(before.message()));
         }
@@ -1494,14 +1494,14 @@ pub(super) fn prepare_foreground_firewall(
     // elevated helper rechecks before deciding whether any rule may be created.
     if require_administrator().is_ok() {
         return Ok(Some(
-            uu_core::firewall::ensure(&exe, service, discovery)?.message(),
+            uu_core::firewall::ensure(&exe, ports)?.message(),
         ));
     }
     elevated(
         &exe,
-        &format!("--configure-streaming-firewall {service} {discovery}"),
+        &format!("--configure-streaming-firewall {} {} {} {}", ports.service, ports.discovery, ports.ip_media.first, ports.ip_media.last),
     )?;
-    let after = uu_core::firewall::inspect(&exe, service, discovery)?;
+    let after = uu_core::firewall::inspect(&exe, ports)?;
     anyhow::ensure!(
         after.rules.as_array().is_some_and(|r| !r.is_empty()),
         "Firewall configuration was not visible after administrator repair"
@@ -1563,7 +1563,7 @@ pub(super) fn dispatch() -> Option<eframe::Result> {
         }
     }
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if args.len() == 3 && args[0] == "--configure-streaming-firewall" {
+    if args.len() == 5 && args[0] == "--configure-streaming-firewall" {
         let result = (|| -> anyhow::Result<()> {
             require_administrator()?;
             let exe = std::env::current_exe()?;
@@ -1572,15 +1572,15 @@ pub(super) fn dispatch() -> Option<eframe::Result> {
                     .ok_or_else(|| anyhow::anyhow!("cannot determine package directory"))?,
                 env!("UU_BUILD_COMMIT"),
             )?;
-            let service = args[1]
-                .to_str()
-                .ok_or_else(|| anyhow::anyhow!("invalid service port"))?
-                .parse::<u16>()?;
-            let discovery = args[2]
-                .to_str()
-                .ok_or_else(|| anyhow::anyhow!("invalid discovery port"))?
-                .parse::<u16>()?;
-            uu_core::firewall::ensure(&exe, service, discovery)?;
+            let port = |index: usize| -> anyhow::Result<u16> {
+                Ok(args[index].to_str().ok_or_else(|| anyhow::anyhow!("invalid firewall port"))?.parse()?)
+            };
+            let ports = uu_core::firewall::Ports {
+                service: port(1)?,
+                discovery: port(2)?,
+                ip_media: uu_core::stream_ports::UdpRange { first: port(3)?, last: port(4)? },
+            };
+            uu_core::firewall::ensure(&exe, ports)?;
             Ok(())
         })();
         if let Err(error) = result {

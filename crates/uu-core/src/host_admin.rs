@@ -194,6 +194,7 @@ impl Service {
                 next.ipv6_enabled=active.ipv6_enabled;
                 next.service_port=active.service_port;
                 next.discovery_port=active.discovery_port;
+                next.stream_udp_ports=active.stream_udp_ports;
                 next.plugin_services=active.plugin_services.clone();
                 next.community_mesh=active.community_mesh.clone();
                 next.community_mesh_enabled=active.community_mesh_enabled;

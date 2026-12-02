@@ -166,16 +166,16 @@ pub async fn listen_udp_in_port_range(
     if laddr.port() != 0 || (port_min == 0 && port_max == 0) {
         return bind_candidate_socket(vnet, laddr).await;
     }
-    let i = if port_min == 0 { 1 } else { port_min };
-    let j = if port_max == 0 { 0xFFFF } else { port_max };
+    let i = u32::from(if port_min == 0 { 1 } else { port_min });
+    let j = u32::from(if port_max == 0 { u16::MAX } else { port_max });
     if i > j {
         return Err(Error::ErrPort);
     }
 
-    let port_start = rand::random::<u16>() % (j - i + 1) + i;
+    let port_start = u32::from(rand::random::<u16>()) % (j - i + 1) + i;
     let mut port_current = port_start;
     loop {
-        let laddr = SocketAddr::new(laddr.ip(), port_current);
+        let laddr = SocketAddr::new(laddr.ip(), port_current as u16);
         match bind_candidate_socket(vnet, laddr).await {
             Ok(c) => return Ok(c),
             Err(err) => log::debug!("failed to listen {}: {}", laddr, err),

@@ -89,6 +89,7 @@ pub(super) fn connection<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
     ws: WebSocketStream<S>,
     session: String,
     route: crate::direct_ice::IpRoute,
+    udp_range: crate::stream_ports::UdpRange,
     host: bool,
 ) -> crate::internet::Connection {
     crate::internet::Connection {
@@ -98,7 +99,7 @@ pub(super) fn connection<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
             host,
         }),
         session,
-        ice: crate::direct_ice::InternetIce::for_ip(route),
+        ice: crate::direct_ice::InternetIce::for_ip(route).with_udp_range(udp_range),
     }
 }
 struct Signal<S> {

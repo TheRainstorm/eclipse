@@ -224,18 +224,18 @@ fn prepare_inner(
 
 impl Runner {
     pub async fn run(self, stop: watch::Receiver<bool>) -> Result<()> {
-        self.run_with_startup(stop, |service,discovery| {
+        self.run_with_startup(stop, |ports| {
             #[cfg(windows)] {
                 let exe=std::env::current_exe()?;
                 let report=if crate::service_admin::windows::require_administrator().is_ok() {
-                    crate::firewall::ensure(&exe,service,discovery)?
-                } else {crate::firewall::inspect(&exe,service,discovery)?};
+                    crate::firewall::ensure(&exe,ports)?
+                } else {crate::firewall::inspect(&exe,ports)?};
                 return Ok(Some(report.message()));
             }
-            #[cfg(not(windows))] {let _=(service,discovery);Ok(None)}
+            #[cfg(not(windows))] {let _=ports;Ok(None)}
         }).await
     }
-    pub async fn run_with_startup(self, mut stop: watch::Receiver<bool>, startup:impl FnOnce(u16,u16)->Result<Option<String>> + Send + 'static) -> Result<()> {
+    pub async fn run_with_startup(self, mut stop: watch::Receiver<bool>, startup:impl FnOnce(crate::firewall::Ports)->Result<Option<String>> + Send + 'static) -> Result<()> {
         let Self {
             config,
             book,
@@ -252,8 +252,8 @@ impl Runner {
         } = self;
         let sharing = book.sharing;
         let mut connections = access.sessions.history.subscribe();
-        let service=sharing.service_port; let discovery=sharing.discovery_port;
-        match tokio::task::spawn_blocking(move||startup(service,discovery)).await {
+        let ports = crate::firewall::Ports::from(&sharing);
+        match tokio::task::spawn_blocking(move||startup(ports)).await {
             Ok(Ok(Some(message)))=>emit(Event::Notice(message)),
             Ok(Ok(None))=>{},
             Ok(Err(error))=>emit(Event::Notice(uu_i18n::format!("防火墙配置未完成：{error:#}。共享仍会启动，请检查网络权限。"))),
@@ -302,6 +302,7 @@ impl Runner {
                 lan_events,
                 access.clone(),
                 sharing.ipv6_enabled,
+                sharing.stream_udp_ports.ip,
             )
             .await
             {
@@ -443,7 +444,7 @@ mod tests {
             let state = prepared.endpoints[0].state.clone();
             drop((tcp, udp));
             let (stop, receive) = watch::channel(false);
-            let running = tokio::spawn(prepared.runner.run_with_startup(receive, |_, _| Ok(None)));
+            let running = tokio::spawn(prepared.runner.run_with_startup(receive, |_| Ok(None)));
             tokio::time::timeout(Duration::from_secs(3), async {
                 while matches!(*state.borrow(), EndpointStatus::Starting) {
                     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -476,7 +477,7 @@ mod tests {
             let endpoints=prepared.endpoints;
             let admin=access.sessions.administration.lock().unwrap().as_ref().unwrap().clone();
             let (stop,receive)=watch::channel(false);
-            let running=tokio::spawn(prepared.runner.run_with_startup(receive,|_,_|Ok(None)));
+            let running=tokio::spawn(prepared.runner.run_with_startup(receive,|_|Ok(None)));
             tokio::time::timeout(Duration::from_secs(3),async {
                 while endpoints.iter().any(|e|matches!(*e.state.borrow(),EndpointStatus::Starting)) {
                     tokio::time::sleep(Duration::from_millis(5)).await;

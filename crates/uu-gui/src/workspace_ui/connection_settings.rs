@@ -7,6 +7,7 @@ pub(super) struct Draft {
     ipv6_enabled: bool,
     service_port: u16,
     discovery_port: u16,
+    stream_udp_ports: uu_core::stream_ports::UdpPorts,
     plugin_services: Vec<String>,
     community_mesh_enabled: Option<bool>,
     community_mesh: Vec<uu_core::internet::community::mesh::Point>,
@@ -18,6 +19,7 @@ impl From<&Sharing> for Draft {
             ipv6_enabled: s.ipv6_enabled,
             service_port: s.service_port,
             discovery_port: s.discovery_port,
+            stream_udp_ports: s.stream_udp_ports,
             plugin_services: s.plugin_services.clone(),
             community_mesh: s.community_mesh.clone(),
             community_mesh_enabled: s.community_mesh_enabled,
@@ -33,6 +35,7 @@ impl Draft {
         settings.ipv6_enabled = self.ipv6_enabled;
         settings.service_port = self.service_port;
         settings.discovery_port = self.discovery_port;
+        settings.stream_udp_ports = self.stream_udp_ports;
         settings.plugin_services = self.plugin_services;
         settings.community_mesh = self.community_mesh;
         settings.community_mesh_enabled = self.community_mesh_enabled;
@@ -121,6 +124,7 @@ impl Workspace {
                         );
                         ui.end_row();
                     });
+                crate::connection_service_ui::streaming_udp_ports(ui, &mut draft.stream_udp_ports);
             });
             self.endpoint_state(ui, &uu_core::host_runtime::EndpointIdentity::Ip);
             ui.collapsing(uu_i18n::text("本机地址"), |ui| {

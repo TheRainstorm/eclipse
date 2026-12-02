@@ -68,7 +68,7 @@ pub(crate) async fn view(
 pub(crate) enum ViewerEntrance { Internet(&'static str), Community }
 
 pub(crate) async fn view_via(
-    connection: Connection,
+    mut connection: Connection,
     settings: &Settings,
     config: &Config,
     frames: FrameSender,
@@ -79,7 +79,11 @@ pub(crate) async fn view_via(
 ) -> Result<()> {
     let store = crate::device_trust::TrustStore::open(config.at("device-trust"))?;
     let book = device_book::Store::open(config.at("device-trust"))?;
-    let name = book.read()?.sharing.name;
+    let sharing = book.read()?.sharing;
+    let name = sharing.name;
+    if matches!(entrance, ViewerEntrance::Internet(_)) && matches!(settings.provider, Provider::SelfHosted) {
+        connection.ice = connection.ice.with_udp_range(sharing.stream_udp_ports.account_range());
+    }
     let assistance = connection.transport.assistance_key().map(|key| zeroize::Zeroizing::new(key.to_vec()));
     let ice = connection.ice.clone();
     stats.connection.set_service(match entrance {
@@ -339,6 +343,19 @@ fn verification_pending(verification: &Option<watch::Receiver<bool>>, active: Op
 async fn listen_concurrent(entrance: Entrance, config: Config, sharing: SharingConfig, access: Arc<Access>, mut stop: watch::Receiver<bool>,
     status: watch::Sender<EndpointStatus>, stream_status: watch::Sender<HostStatus>, clipboard: Option<crate::native_lan::ClipboardFactory>,
     mut verification: Option<watch::Receiver<bool>>) {
+    let account_udp = if matches!(&entrance, Entrance::Internet(Settings { provider: Provider::SelfHosted, .. })) {
+        let active = access.sessions.administration.lock().unwrap().as_ref()
+            .map(|admin| admin.defaults().stream_udp_ports.account_range());
+        match active.map_or_else(|| internet::account_udp_range(&config), Ok) {
+            Ok(range) => Some(range),
+            Err(error) => {
+                status.send_replace(EndpointStatus::Error(format!("{error:#}")));
+                return;
+            }
+        }
+    } else {
+        None
+    };
     while !*stop.borrow() {
         status.send_replace(EndpointStatus::Starting);
         let active_verification = verification.as_mut().map(|receiver| *receiver.borrow_and_update());
@@ -410,13 +427,16 @@ async fn listen_concurrent(entrance: Entrance, config: Config, sharing: SharingC
                     let sharing=defaults.as_ref().map_or_else(||sharing.clone(),|s|s.native());
                     let stop=stop.clone();let clipboard=clipboard.clone();let progress=stream_status.clone();
                     sessions.spawn(async move {
-                        let crate::plugins::Incoming::Native(connection)=connection else {
+                        let crate::plugins::Incoming::Native(mut connection)=connection else {
                             if let crate::plugins::Incoming::Protocol(session)=connection {
                                 let clipboard=if defaults.as_ref().is_none_or(|s|s.clipboard){clipboard}else{None};
                                 return session.serve(crate::plugins::HostContext {sharing,sessions:access.sessions.clone(),stop,progress,clipboard}).await;
                             }
                             unreachable!()
                         };
+                        if let Some(range) = account_udp {
+                            connection.ice = connection.ice.with_udp_range(range);
+                        }
                         let (phase,mut updates)=watch::channel(HostStatus::Starting);
                         let serving=serve_connection_with_permit(connection,sharing,&access,stop,Some(phase),clipboard,pending);
                         tokio::pin!(serving);

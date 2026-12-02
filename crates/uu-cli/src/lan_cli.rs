@@ -65,7 +65,12 @@ pub enum Command {
         encoder: super::NativeEncoder,
     },
 }
-pub async fn run(command: Command, dir: PathBuf) -> Result<()> {
+pub async fn run(command: Command, config: uu_core::Config) -> Result<()> {
+    let dir = config.at("native-lan");
+    let udp_range = || -> Result<uu_core::stream_ports::UdpRange> {
+        let store = uu_core::device_book::Store::open(config.at("device-trust"))?;
+        Ok(store.read()?.sharing.stream_udp_ports.ip)
+    };
     let path = dir.join("paired-devices.json");
     match command {
         Command::Discover { target } => {
@@ -97,7 +102,7 @@ pub async fn run(command: Command, dir: PathBuf) -> Result<()> {
             let mut book = Devices::open(&path)?;
             let (progress, mut codes) = mpsc::unbounded_channel();
             let trust_dir = dir.join("device-trust");
-            let pairing = lan::pair(&endpoint, &trust_dir, "Eclipse CLI", progress);
+            let pairing = lan::pair_with_udp_range(&endpoint, &trust_dir, "Eclipse CLI", progress, udp_range()?);
             tokio::pin!(pairing);
             let device = loop {
                 tokio::select! {
@@ -122,7 +127,7 @@ pub async fn run(command: Command, dir: PathBuf) -> Result<()> {
             );
             let book = Devices::open(&path)?;
             let device = book.paired(&id).context("device is not paired")?;
-            let invitation = lan::connect(device, &dir.join("device-trust")).await?;
+            let invitation = lan::connect_with_udp_range(device, &dir.join("device-trust"), udp_range()?).await?;
             super::native_cli::probe_ip(
                 invitation,
                 frames,
@@ -177,17 +182,17 @@ pub async fn run(command: Command, dir: PathBuf) -> Result<()> {
                 allow_input,
                 audio: audio.then_some(native::AudioSource::System),
                 clipboard: None,
-            })
+            }, udp_range()?)
             .await?;
         }
     }
     Ok(())
 }
-async fn host(config: lan::Config) -> Result<()> {
+async fn host(config: lan::Config, udp_range: uu_core::stream_ports::UdpRange) -> Result<()> {
     let (stop, rx) = watch::channel(false);
     let (events, mut incoming) = mpsc::unbounded_channel();
     let permission=if config.allow_input{uu_core::device_trust::Permissions::CONTROL}else{uu_core::device_trust::Permissions::VIEW};
-    let (server, handle) = lan::Server::bind(config, rx, events).await?;
+    let (server, handle) = lan::Server::bind_with_udp_range(config, rx, events, udp_range).await?;
     println!("LAN server listening on {}", server.address()?);
     println!("Commands: pair | code <8 digits from client> | deny | close-pairing | revoke <client-id> | disconnect | stop");
     let (lines, mut input) = mpsc::unbounded_channel();

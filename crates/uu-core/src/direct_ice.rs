@@ -15,6 +15,7 @@ use webrtc::{
 #[derive(Clone, Default)]
 pub struct InternetIce {
     pub(crate) ip_route: Option<IpRoute>,
+    pub(crate) udp_range: crate::stream_ports::UdpRange,
     urls: Vec<String>,
     turn: Vec<RTCIceServer>,
     development_relay: bool,
@@ -60,6 +61,11 @@ impl std::fmt::Debug for InternetIce {
 }
 
 impl InternetIce {
+    pub(crate) fn with_udp_range(mut self, range: crate::stream_ports::UdpRange) -> Self {
+        self.udp_range = range;
+        self
+    }
+
     pub(crate) fn with_path(mut self, path: PathPolicy) -> Result<Self> {
         match path {
             PathPolicy::Automatic => {}
