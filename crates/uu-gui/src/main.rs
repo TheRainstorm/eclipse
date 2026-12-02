@@ -56,6 +56,7 @@ mod stream_tabs_ui;
 mod stream_menu;
 mod ui;
 mod brand;
+mod software_update;
 mod build_info;
 mod audio_controls;
 mod native_ui;
@@ -281,6 +282,7 @@ struct App {
     stream_settings_open: bool,
     settings_section: settings_page::Section,
     about_open: bool,
+    software_updates: software_update::Updates,
     settings_draft: settings::Settings,
     application_settings_watch: settings::ApplicationWatch,
     settings_notice: String,
@@ -578,6 +580,7 @@ impl App {
             stream_settings_open: false,
             settings_section: settings_page::Section::default(),
             about_open: false,
+            software_updates: Default::default(),
             settings_draft: preferences.clone(),
             application_settings_watch:Default::default(),
             settings_notice,
@@ -1439,6 +1442,9 @@ impl App {
         hide_requested
     }
     fn update_frame(&mut self,ctx:&egui::Context,cpu_usage:Option<f32>) {
+        if !cfg!(test) && self.stream_target.is_none() && self.workspace_tabs.is_none() && !self.exit_requested {
+            self.software_updates.tick(ctx);
+        }
         if self.stream_target.is_none() && self.workspace_tabs.is_none() && self.storage.poll(ctx) {
             // Only the prepared helper may turn this into a real exit rather
             // than close-to-tray. It waits for this process before writing.

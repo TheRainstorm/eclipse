@@ -54,7 +54,7 @@ impl super::App {
         self.release_pointer_capture(&self.context.clone());
     }
 
-    pub(super) fn about_content(&self, ui: &mut egui::Ui) {
+    pub(super) fn about_content(&mut self, ui: &mut egui::Ui) {
         ui.add_space(12.0);
         ui.vertical_centered(|ui| {
             let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(64.0), egui::Sense::hover());
@@ -93,6 +93,10 @@ impl super::App {
         if ui.add(crate::theme::secondary_button(uu_i18n::text("复制版本信息"))).clicked() {
             ui.ctx().copy_text(format!("{}\n{} / {}\n{REPOSITORY}",
                 super::build_info::version_tooltip(&self.build_label),std::env::consts::OS,std::env::consts::ARCH));
+        }
+        if self.stream_target.is_none() && self.workspace_tabs.is_none() {
+            ui.add_space(12.0);
+            self.software_updates.show(ui);
         }
     }
 

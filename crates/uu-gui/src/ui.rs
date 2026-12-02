@@ -37,6 +37,7 @@ impl App {
             .iter()
             .any(|(_, status)| matches!(status, uu_core::device_internet::EndpointStatus::Error(_)));
         let navigation_pages=self.plugins.pages(uu_plugin_sdk::Placement::Navigation);
+        let update = self.software_updates.version().map(|tag| uu_i18n::format!("有新版本 {}", tag));
         egui::TopBottomPanel::top("home-title")
             .exact_height(58.0)
             .frame(
@@ -51,7 +52,7 @@ impl App {
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     let title_color = if wallpaper_root { C::WHITE } else { super::theme::palette(ui.visuals()).text };
-                    let count=6+navigation_pages.len();
+                    let count=6+navigation_pages.len()+usize::from(update.is_some());
                     let controls_width=count as f32*super::theme::TOOLBAR_HEIGHT
                         +count.saturating_sub(1) as f32*ui.spacing().item_spacing.x+4.0;
                     let title_width=(ui.available_width()-controls_width-ui.spacing().item_spacing.x).max(0.0);
@@ -119,6 +120,13 @@ impl App {
                         .clicked()
                         {
                             self.select_workspace_page(super::workspace_ui::Page::Settings);
+                        }
+                        if let Some(update) = &update {
+                            let color = if wallpaper_root { C::WHITE } else { super::theme::palette(ui.visuals()).accent };
+                            if icon_button_tinted(ui, Icon::Refresh, update, false, color).clicked() {
+                                self.select_workspace_page(super::workspace_ui::Page::Settings);
+                                self.workspace.route.settings = super::workspace_ui::SettingsView::About;
+                            }
                         }
                         for (id,page) in navigation_pages {
                             let selected=self.workspace.route.page==super::workspace_ui::Page::Plugin&&self.workspace.route.plugin.as_ref()==Some(&(id.clone(),page.id.clone()));
