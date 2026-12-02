@@ -429,6 +429,7 @@ impl Service {
         nonce: String,
         source: IpAddr,
         state: &State,
+        require_admin: bool,
     ) -> Result<ControlEvent> {
         let changes_policy = !matches!(
             &request,
@@ -453,10 +454,15 @@ impl Service {
                     email,
                     password,
                     action,
-                } => service
-                    .store
-                    .manage(&email, &password, action)
-                    .map(|view| ControlEvent::Managed { view }),
+                } => {
+                    let password = Zeroizing::new(password);
+                    let result = if require_admin {
+                        service.store.manage_admin(&email, &password, action)
+                    } else {
+                        service.store.manage(&email, &password, action)
+                    };
+                    result.map(|view| ControlEvent::Managed { view })
+                }
                 ControlRequest::Enroll {
                     email,
                     password,
@@ -499,6 +505,13 @@ impl Service {
         result
     }
 
+    pub(super) async fn web_manage(
+        self: &Arc<Self>, request: ControlRequest, source: IpAddr, state: &State,
+    ) -> Result<ControlEvent> {
+        ensure!(matches!(request, ControlRequest::Manage { .. }), "invalid_account_request");
+        self.dispatch(request, String::new(), source, state, true).await
+    }
+
     pub(super) async fn control<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         self: &Arc<Self>,
         mut ws: WebSocketStream<S>,
@@ -523,7 +536,7 @@ impl Service {
                 .map_err(|_| anyhow::anyhow!("invalid_account_request"))?;
             ensure!(!web || matches!(&request,ControlRequest::Enroll{..}|ControlRequest::Claim{..}),"browser_viewer_required");
             let event = self
-                .dispatch(request, nonce, source, &state)
+                .dispatch(request, nonce, source, &state, false)
                 .await
                 .unwrap_or_else(|e| ControlEvent::Error {
                     code: public_error(&e),

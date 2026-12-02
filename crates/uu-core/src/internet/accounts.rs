@@ -213,10 +213,23 @@ impl Store {
     }
 
     pub fn manage(&self, email: &str, password: &str, action: Action) -> Result<View> {
+        self.manage_inner(email, password, action, false)
+    }
+
+    pub(super) fn manage_admin(&self, email: &str, password: &str, action: Action) -> Result<View> {
+        self.manage_inner(email, password, action, true)
+    }
+
+    fn manage_inner(&self, email: &str, password: &str, action: Action, require_admin: bool) -> Result<View> {
         let (email, verifier) = self.login(email, password)?;
+        let authorize = |db: &Database| -> Result<()> {
+            let account = db.check_login(&email, &verifier)?;
+            ensure!(!require_admin || account.role == Role::Admin, "administrator_required");
+            Ok(())
+        };
         if matches!(action, Action::List) {
             return self.query(|db| {
-                db.check_login(&email, &verifier)?;
+                authorize(db)?;
                 db.view(&email)
             });
         }
@@ -227,7 +240,7 @@ impl Store {
             _ => None,
         };
         self.update(|db| {
-            db.check_login(&email, &verifier)?;
+            authorize(db)?;
             db.apply(&email, &action, new_hash)?;
             db.view(&email)
         })

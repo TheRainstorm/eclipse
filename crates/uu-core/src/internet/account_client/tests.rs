@@ -268,6 +268,7 @@ async fn account_assistance_crosses_networks_decodes_then_retires_with_revocatio
             private_key: key,
             stun: vec![],
             trusted_web_origins: vec!["https://viewer.example.test".into()],
+            admin_web_bind: None,
         },
         db,
         Some(internet::relay::Config {

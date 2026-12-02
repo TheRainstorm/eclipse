@@ -39,6 +39,7 @@ struct TurnConfig {
     stun: Vec<String>,
     #[serde(default)]
     trusted_web_origins: Vec<String>,
+    admin_web_bind: Option<SocketAddr>,
     stun_bind: Option<SocketAddr>,
 }
 
@@ -159,6 +160,8 @@ impl Deployment {
         let config = read_config(path)?;
         let base = path.parent().unwrap_or(Path::new("."));
         let turn = config.turn;
+        ensure!(turn.admin_web_bind.is_none_or(|addr| addr.ip().is_loopback() && addr.port() != 0 && addr.port() != turn.bind.port()),
+            "turn.admin_web_bind must use a loopback address and a separate, nonzero TCP port");
         let accounts_file = resolve(base, turn.accounts_file);
         let relay = turn.relay.map(|relay| relay::Config {
             public_ip: relay.public_ip.into(),
@@ -230,6 +233,7 @@ impl Deployment {
                 private_key: resolve(base, turn.private_key),
                 stun: turn.stun,
                 trusted_web_origins: turn.trusted_web_origins,
+                admin_web_bind: turn.admin_web_bind,
             },
             accounts_file,
             relay,

@@ -25,6 +25,7 @@ use tokio_tungstenite::{
     },
 };
 pub mod account;
+mod admin_web;
 pub(crate) mod browser;
 mod tls_reload;
 use super::relay;
@@ -354,6 +355,7 @@ pub struct ListenerConfig {
     pub private_key: PathBuf,
     pub stun: Vec<String>,
     pub trusted_web_origins: Vec<String>,
+    pub admin_web_bind: Option<SocketAddr>,
 }
 
 enum Endpoint {
@@ -389,9 +391,11 @@ async fn serve_listener(
     let mut refresh_tls = Box::pin(tls_files.next(tls.digest));
     let listener = crate::listen_socket::tcp(config.bind)
         .context("cannot bind signaling service")?;
+    let admin = config.admin_web_bind.map(admin_web::bind).transpose()?;
     tracing::info!(address=%listener.local_addr()?,turn_configured=turn.is_some(),"native connection signaling listening");
     let state = State { stun, turn, rooms: Arc::default() };
     let slots = Arc::new(Semaphore::new(256));
+    let admin_slots = Arc::new(Semaphore::new(16));
     let mut tasks = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
@@ -400,6 +404,22 @@ async fn serve_listener(
                 tls = renewed;
                 refresh_tls.set(tls_files.next(tls.digest));
                 tracing::info!("signaling TLS certificate reloaded for new connections");
+            },
+            accepted = async {
+                match &admin {
+                    Some(local) => local.accept().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let (stream, peer) = accepted?;
+                if let Ok(permit) = admin_slots.clone().try_acquire_owned() {
+                    let access = access.clone();
+                    let state = state.clone();
+                    tasks.spawn(async move {
+                        let _permit = permit;
+                        admin_web::serve(stream, peer.ip(), access, state).await;
+                    });
+                }
             },
             accepted=listener.accept()=>{
                 let (tcp,peer)=accepted?;

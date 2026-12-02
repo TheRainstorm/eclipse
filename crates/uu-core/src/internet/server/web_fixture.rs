@@ -48,6 +48,7 @@ impl Lab {
             certificate: ca.clone(),
             stun: vec![],
             trusted_web_origins: vec![app.into()],
+            admin_web_bind: None,
         };
         let relay = relay::Config {
             bind: (ip, 0).into(),

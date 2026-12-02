@@ -9,12 +9,12 @@ mod community_mesh_cli;
 mod deployment;
 
 #[derive(Parser)]
-#[command(subcommand_negates_reqs = true)]
+#[command(version, subcommand_negates_reqs = true)]
 struct Args {
     #[command(subcommand)]
     command: Option<Action>,
     /// YAML deployment: account TURN plus an optional community DHT node.
-    #[arg(long, conflicts_with_all = ["bind", "certificate", "private_key", "accounts_file", "relay_public_ip", "relay_bind", "relay_min_port", "relay_max_port", "stun", "stun_bind"])]
+    #[arg(long, conflicts_with_all = ["bind", "certificate", "private_key", "accounts_file", "relay_public_ip", "relay_bind", "relay_min_port", "relay_max_port", "stun", "stun_bind", "admin_web_bind"])]
     config: Option<PathBuf>,
     #[arg(long, default_value = "127.0.0.1:8443")]
     bind: SocketAddr,
@@ -39,6 +39,9 @@ struct Args {
     stun: Vec<String>,
     #[arg(long)]
     stun_bind: Option<SocketAddr>,
+    /// Optional local web administration address, e.g. 127.0.0.1:9460.
+    #[arg(long)]
+    admin_web_bind: Option<SocketAddr>,
 }
 
 #[cfg(test)]
@@ -230,6 +233,7 @@ async fn main() -> Result<()> {
                 private_key: args.private_key.context("--private-key is required")?,
                 stun: args.stun,
                 trusted_web_origins: vec![],
+                admin_web_bind: args.admin_web_bind,
             },
             accounts_file: args.accounts_file.context("--accounts-file is required")?,
             relay,

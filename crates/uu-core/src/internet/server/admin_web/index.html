@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Eclipse · 账号管理</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <main>
+    <header class="top">
+      <div><p class="eyebrow">ECLIPSE SIGNAL</p><h1>账号管理</h1></div>
+      <div class="badge" id="version">读取服务端版本…</div>
+    </header>
+    <p id="notice" class="notice" role="status" aria-live="polite"></p>
+    <section class="panel login" id="signin">
+      <h2>管理员登录</h2>
+      <p>使用这台服务器的管理员账号。关闭或刷新页面后需要重新登录。</p>
+      <form id="login">
+        <label>账号邮箱<input name="email" type="email" autocomplete="username" maxlength="254" required></label>
+        <label>账号密码<input name="password" type="password" autocomplete="current-password" maxlength="1024" required></label>
+        <button type="submit" class="primary">登录</button>
+      </form>
+    </section>
+    <div id="dashboard" hidden>
+      <div class="bar"><strong id="operator"></strong><div class="actions"><button id="refresh">刷新</button><button id="logout">退出登录</button></div></div>
+      <div class="layout">
+        <section class="panel">
+          <h2>账号</h2>
+          <label>当前网络<select id="owner"></select></label>
+          <p id="summary"></p>
+          <div id="accounts"></div>
+          <details>
+            <summary>创建账号</summary>
+            <form id="create">
+              <label>新账号邮箱<input name="email" type="email" maxlength="254" autocomplete="off" required></label>
+              <label>新密码<input name="password" type="password" minlength="12" maxlength="1024" autocomplete="new-password" required></label>
+              <button type="submit" class="primary">创建普通账号</button>
+            </form>
+          </details>
+        </section>
+        <section class="panel">
+          <h2>设备</h2>
+          <p class="muted">服务器归属与本机配对独立。撤销后才能解除归属或转移设备。</p>
+          <div id="devices"></div>
+        </section>
+      </div>
+    </div>
+    <footer>本机管理入口 · 远程使用请通过 SSH 隧道</footer>
+  </main>
+  <dialog id="transfer">
+    <form id="transfer-form">
+      <h2>转移到指定账号</h2>
+      <p class="muted" id="transfer-device"></p>
+      <label>目标账号<select name="target" required></select></label>
+      <label>加入区域<select name="zone" required></select></label>
+      <label>设备名称<input name="name" maxlength="64" required></label>
+      <p class="muted">只有持有原设备密钥的设备才能领取新凭据。旧凭据和服务器放行规则不会恢复。</p>
+      <div class="actions"><button type="button" id="cancel-transfer">取消</button><button type="submit" class="primary">确认转移</button></div>
+    </form>
+  </dialog>
+</body>
+</html>

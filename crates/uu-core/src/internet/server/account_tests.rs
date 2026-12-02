@@ -155,6 +155,7 @@ async fn account_wss_enforces_device_scope_rotates_assistance_and_revokes_active
             private_key: key,
             stun: vec![],
             trusted_web_origins: vec!["https://viewer.example.test".into()],
+            admin_web_bind: None,
         },
         db,
         Some(crate::internet::relay::Config {

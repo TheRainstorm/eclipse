@@ -42,6 +42,7 @@ impl AccountLab {
                 private_key: key,
                 stun: vec![],
             trusted_web_origins: vec!["https://viewer.example.test".into()],
+                admin_web_bind: None,
             },
             accounts,
             relay,
