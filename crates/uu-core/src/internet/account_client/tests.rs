@@ -27,6 +27,19 @@ impl Directory {
     }
 }
 
+#[tokio::test]
+async fn account_login_certificate_choice_validates_the_trust_chain() {
+    let root = tempfile::tempdir().unwrap();
+    let lab = internet::test_support::AccountLab::start(root.path(), None).await.unwrap();
+    let endpoint = lab.enroll("Account certificate fixture").unwrap();
+    assert!(open(&endpoint.url, None, None, true).await.is_err());
+    let trusted = open(&endpoint.url, endpoint.ca_file.as_deref(), None, true).await;
+    let skipped = open(&endpoint.url, None, None, false).await;
+    lab.close().await;
+    assert!(trusted.is_ok());
+    assert!(skipped.is_ok());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn account_assistance_crosses_networks_decodes_then_retires_with_revocation() {
     crate::install_crypto_provider();
