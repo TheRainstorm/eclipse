@@ -46,10 +46,16 @@ pub(super) struct Account {
     new_password: Option<Zeroizing<String>>,
     job: Option<mpsc::Receiver<Result<Managed, String>>>,
     error: String,
+    notice: Option<String>,
 }
 struct Managed {
     view: View,
     remembered: Option<Result<bool, String>>,
+    ownership: Option<OwnershipChange>,
+}
+enum OwnershipChange {
+    Released,
+    Transferred { target_email: String },
 }
 impl Account {
     pub(super) fn for_service(config: Option<&Config>, address: &str) -> anyhow::Result<Self> {
@@ -91,6 +97,13 @@ impl Account {
         };
         let replacing = self.new_password.is_some();
         let replacement = self.new_password.clone();
+        let ownership = match &action {
+            Action::ReleaseDevice { .. } => Some(OwnershipChange::Released),
+            Action::TransferDevice { target_email, .. } => Some(OwnershipChange::Transferred {
+                target_email: target_email.clone(),
+            }),
+            _ => None,
+        };
         let remember = if authenticating || replacing {
             self.remembered.save_request()
         } else { None };
@@ -108,17 +121,26 @@ impl Account {
                 ))
             });
             let result = result.map(|view| {
-                let remembered = remember.map(|request| request.authenticated(
-                    replacement.as_ref().map_or(login.password.as_str(), |value| value.as_str()),
-                    replacing,
-                ));
-                Managed { view, remembered }
+                let remembered = remember.map(|request| {
+                    request.authenticated(
+                        replacement
+                            .as_ref()
+                            .map_or(login.password.as_str(), |value| value.as_str()),
+                        replacing,
+                    )
+                });
+                Managed {
+                    view,
+                    remembered,
+                    ownership,
+                }
             });
             let _ = tx.send(result.map_err(|e| format!("{e:#}")));
             ctx.request_repaint();
         });
         self.job = Some(rx);
         self.error.clear();
+        self.notice = None;
     }
 
     pub(super) fn show(
@@ -130,13 +152,31 @@ impl Account {
         if let Some(result) = received(&self.job) {
             self.job = None;
             match result.and_then(|r| r) {
-                Ok(Managed { view, remembered }) => {
+                Ok(Managed {
+                    view,
+                    remembered,
+                    ownership,
+                }) => {
                     if let Some(password) = self.new_password.take() {
                         self.login.password = password;
                     }
                     if let Some(result) = remembered {
                         self.remembered.finish_save(result);
                     }
+                    self.notice = match ownership {
+                        Some(OwnershipChange::Released) => {
+                            Some(text("已解除归属。这台设备可用允许入网的账号重新登记。").into())
+                        }
+                        Some(OwnershipChange::Transferred { target_email }) => {
+                            let notice = uu_i18n::format!(
+                                "已转移到 {}。请在原设备用「已获设备授权」领取新凭据。",
+                                target_email
+                            );
+                            self.network.select_owner(target_email);
+                            Some(notice)
+                        }
+                        None => None,
+                    };
                     self.view = Some(view);
                     self.error.clear();
                 }
@@ -162,6 +202,9 @@ impl Account {
                 super::certificate_choice(ui, &mut self.login.insecure_skip_verify);
                 self.remembered.show(ui, true, &mut self.login.password);
                 ui.separator();
+                if let Some(notice) = &self.notice {
+                    ui.label(notice);
+                }
                 request = self.network.show(ui, view);
             } else {
                 if self.management_only {
@@ -277,6 +320,7 @@ impl Account {
             self.view = None;
             self.network = Default::default();
             self.error.clear();
+            self.notice = None;
         }
         if let Some(action) = request.filter(|_| !self.remembered.mutating()) {
             self.manage(ui.ctx(), action);

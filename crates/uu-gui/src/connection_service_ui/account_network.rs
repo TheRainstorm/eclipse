@@ -1,7 +1,10 @@
 //! Account network controls. Each mutation targets the network shown in the header.
 use crate::theme;
 use eframe::egui;
-use uu_core::internet::accounts::{valid_new_password, Action, Permissions, Role, View, PASSWORD_LENGTH_HELP};
+use uu_core::internet::accounts::{
+    valid_new_password, AccountView, Action, DeviceView, Permissions, Role, View,
+    PASSWORD_LENGTH_HELP,
+};
 use uu_i18n::text;
 use zeroize::Zeroizing;
 
@@ -19,6 +22,7 @@ pub(super) struct Network {
     device_target: String,
     account: Option<AccountForm>,
     confirm: Option<(String, Action)>,
+    transfer: Option<TransferForm>,
 }
 
 struct AccountForm {
@@ -30,9 +34,131 @@ struct AccountForm {
     password: Zeroizing<String>,
 }
 
+struct TransferForm {
+    device: String,
+    source: String,
+    target: String,
+    name: String,
+    zone: String,
+}
+
+fn transfer_targets<'a>(
+    view: &'a View,
+    source: &'a str,
+) -> impl Iterator<Item = &'a AccountView> + 'a {
+    view.accounts
+        .iter()
+        .filter(move |a| a.enabled && a.permissions.enroll && a.email != source)
+}
+
+impl TransferForm {
+    fn new(device: &DeviceView) -> Self {
+        Self {
+            device: device.device.clone(),
+            source: device.email.clone(),
+            target: String::new(),
+            name: device.name.clone(),
+            zone: String::new(),
+        }
+    }
+
+    fn action(&self, view: &View) -> Option<Action> {
+        let name = self.name.trim();
+        if view.role != Role::Admin
+            || !view
+                .devices
+                .iter()
+                .any(|d| d.revoked && d.device == self.device && d.email == self.source)
+            || !transfer_targets(view, &self.source).any(|a| a.email == self.target)
+            || !view
+                .zones
+                .iter()
+                .any(|z| z.email == self.target && z.zone == self.zone)
+            || name.is_empty()
+            || name.chars().count() > 64
+            || name.chars().any(char::is_control)
+        {
+            return None;
+        }
+        Some(Action::TransferDevice {
+            device: self.device.clone(),
+            source_email: self.source.clone(),
+            target_email: self.target.clone(),
+            name: name.into(),
+            zone: self.zone.clone(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uu_core::internet::accounts::ZoneView;
+
+    #[test]
+    fn transfer_needs_a_current_revoked_device_and_an_explicit_eligible_destination() {
+        let source = "source@example.test";
+        let target = "target@example.test";
+        let device = DeviceView {
+            device: "a".repeat(64),
+            email: source.into(),
+            name: String::new(),
+            zone: String::new(),
+            revoked: true,
+            pending: false,
+        };
+        let account = |email: &str, enabled, enroll| AccountView {
+            email: email.into(),
+            enabled,
+            role: Role::Member,
+            permissions: Permissions {
+                enroll,
+                ..Permissions::default()
+            },
+        };
+        let mut view = View {
+            email: source.into(),
+            role: Role::Admin,
+            accounts: vec![
+                account(source, true, true),
+                account(target, true, true),
+                account("inactive@example.test", false, true),
+                account("blocked@example.test", true, false),
+            ],
+            zones: vec![ZoneView {
+                email: target.into(),
+                zone: "studio".into(),
+                within: false,
+            }],
+            devices: vec![device.clone()],
+            zone_rules: vec![],
+            grants: vec![],
+        };
+        assert_eq!(
+            transfer_targets(&view, source)
+                .map(|a| a.email.as_str())
+                .collect::<Vec<_>>(),
+            vec![target]
+        );
+        let mut form = TransferForm::new(&device);
+        assert!(form.action(&view).is_none());
+        form.target = target.into();
+        form.zone = "studio".into();
+        assert!(form.action(&view).is_none());
+        form.name = "  Same workstation  ".into();
+        assert!(
+            matches!(form.action(&view), Some(ref action) if matches!(action,
+                Action::TransferDevice { device: id, source_email, target_email, name, zone }
+                    if id == &device.device && source_email == source && target_email == target
+                        && name == "Same workstation" && zone == "studio"
+            ))
+        );
+        view.role = Role::Member;
+        assert!(form.action(&view).is_none());
+        view.role = Role::Admin;
+        view.devices[0].revoked = false;
+        assert!(form.action(&view).is_none());
+    }
 
     #[test]
     fn confirmation_stays_visible_below_a_scrolled_account_list() {
@@ -97,45 +223,48 @@ fn pick(
 }
 
 impl Network {
+    pub(super) fn select_owner(&mut self, owner: String) {
+        *self = Self {
+            owner,
+            ..Default::default()
+        };
+    }
+
     pub(super) fn show(&mut self, ui: &mut egui::Ui, view: &View) -> Option<Action> {
         if !view.accounts.iter().any(|a| a.email == self.owner) {
-            *self = Self {
-                owner: view.email.clone(),
-                ..Default::default()
-            };
+            self.select_owner(view.email.clone());
         }
         let admin = matches!(view.role, Role::Admin);
-        let mut action = ui.add_enabled_ui(self.confirm.is_none(), |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if admin {
-                    let previous = self.owner.clone();
-                    pick(
-                        ui,
-                        "network-owner",
-                        "设备网络",
-                        &mut self.owner,
-                        view.accounts
-                            .iter()
-                            .map(|a| (a.email.clone(), a.email.clone())),
-                    );
-                    if self.owner != previous {
-                        *self = Self {
-                            owner: self.owner.clone(),
-                            ..Default::default()
-                        };
+        let mut action = ui
+            .add_enabled_ui(self.confirm.is_none() && self.transfer.is_none(), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if admin {
+                        let previous = self.owner.clone();
+                        pick(
+                            ui,
+                            "network-owner",
+                            "设备网络",
+                            &mut self.owner,
+                            view.accounts
+                                .iter()
+                                .map(|a| (a.email.clone(), a.email.clone())),
+                        );
+                        if self.owner != previous {
+                            self.select_owner(self.owner.clone());
+                        }
+                    } else {
+                        ui.strong(text("设备网络"));
+                        ui.label(&self.owner);
                     }
-                } else {
-                    ui.strong(text("设备网络"));
-                    ui.label(&self.owner);
-                }
-            });
-            let mut action = None;
-            self.account_controls(ui, view, admin, &mut action);
-            self.devices(ui, view, &mut action);
-            self.zones(ui, view, &mut action);
-            self.grants(ui, view, &mut action);
-            action
-        }).inner;
+                });
+                let mut action = None;
+                self.account_controls(ui, view, admin, &mut action);
+                self.devices(ui, view, admin, &mut action);
+                self.zones(ui, view, &mut action);
+                self.grants(ui, view, &mut action);
+                action
+            })
+            .inner;
         if let Some((label, _)) = &self.confirm {
             let mut confirm = false;
             let mut cancel = false;
@@ -149,7 +278,8 @@ impl Network {
                 .resizable(false)
                 .open(&mut open)
                 .show(ui.ctx(), |ui| {
-                    ui.strong(label);
+                    ui.set_max_width(440.0);
+                    ui.add(egui::Label::new(egui::RichText::new(label).strong()).wrap());
                     ui.add_space(8.0);
                     ui.add_enabled_ui(enabled, |ui| {
                         ui.horizontal(|ui| {
@@ -164,6 +294,81 @@ impl Network {
             if cancel || !open {
                 self.confirm = None;
             }
+        } else if self.transfer.is_some() {
+            action = self.transfer_window(ui, view);
+        }
+        action
+    }
+
+    fn transfer_window(&mut self, ui: &egui::Ui, view: &View) -> Option<Action> {
+        let form = self.transfer.as_mut()?;
+        let title = text("转移到指定账号");
+        let mut action = None;
+        let mut cancel = false;
+        let mut open = true;
+        let enabled = ui.is_enabled();
+        egui::Window::new(title)
+            .id(ui.id().with("account-network-transfer"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .collapsible(false)
+            .resizable(false)
+            .vscroll(true)
+            .open(&mut open)
+            .show(ui.ctx(), |ui| {
+                ui.set_width(
+                    400.0_f32
+                        .min(ui.ctx().screen_rect().width() - 48.0)
+                        .max(140.0),
+                );
+                ui.add(egui::Label::new(egui::RichText::new(&form.device).monospace()).wrap());
+                ui.label(uu_i18n::format!("原账号 {}", form.source));
+                ui.add_enabled_ui(enabled, |ui| {
+                    let previous = form.target.clone();
+                    pick(
+                        ui,
+                        "transfer-account",
+                        "目标账号",
+                        &mut form.target,
+                        transfer_targets(view, &form.source)
+                            .map(|a| (a.email.clone(), a.email.clone())),
+                    );
+                    if previous != form.target {
+                        form.zone.clear();
+                    }
+                    pick(
+                        ui,
+                        "transfer-zone",
+                        "加入区域",
+                        &mut form.zone,
+                        view.zones
+                            .iter()
+                            .filter(|z| z.email == form.target)
+                            .map(|z| (z.zone.clone(), z.zone.clone())),
+                    );
+                    ui.label(text("设备名称"));
+                    ui.add(
+                        theme::Input::new(&mut form.name)
+                            .char_limit(64)
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.weak(text(
+                        "只有持有原设备密钥的客户端能领取新凭据。旧凭据和原服务器放行规则不会恢复。",
+                    ));
+                    let request = form.action(view);
+                    ui.horizontal_wrapped(|ui| {
+                        cancel = ui.add(theme::secondary_button(text("取消"))).clicked();
+                        if ui
+                            .add_enabled(request.is_some(), theme::primary_button(text("确认转移")))
+                            .clicked()
+                        {
+                            action = request;
+                        }
+                    });
+                });
+            });
+        if cancel || !open || action.is_some() {
+            self.transfer = None;
         }
         action
     }
@@ -304,19 +509,25 @@ impl Network {
             }
         }
     }
-    fn devices(&mut self, ui: &mut egui::Ui, view: &View, action: &mut Option<Action>) {
+    fn devices(
+        &mut self,
+        ui: &mut egui::Ui,
+        view: &View,
+        admin: bool,
+        action: &mut Option<Action>,
+    ) {
         ui.separator();
         let email = &self.owner;
         ui.strong(text("设备"));
         let zones = || view.zones.iter().filter(|z| &z.email == email);
-        for device in view.devices.iter().filter(|d| &d.email == email) {
+        for device in view
+            .devices
+            .iter()
+            .filter(|d| &d.email == email && !d.revoked)
+        {
             ui.push_id(&device.device, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(&device.name).on_hover_text(&device.device);
-                    if device.revoked {
-                        ui.weak(text("已撤销"));
-                        return;
-                    }
                     if device.pending {
                         ui.weak(text("等待设备领取"));
                     }
@@ -324,18 +535,22 @@ impl Network {
                         ui.ctx().copy_text(device.device.clone());
                     }
                     let mut zone = device.zone.clone();
-                    pick(
-                        ui,
-                        "device-zone",
-                        "区域",
-                        &mut zone,
-                        zones().map(|z| (z.zone.clone(), z.zone.clone())),
-                    );
-                    if zone != device.zone {
-                        *action = Some(Action::MoveDevice {
-                            device: device.device.clone(),
-                            zone,
-                        });
+                    if device.pending {
+                        ui.weak(format!("{} · {}", text("区域"), zone));
+                    } else {
+                        pick(
+                            ui,
+                            "device-zone",
+                            "区域",
+                            &mut zone,
+                            zones().map(|z| (z.zone.clone(), z.zone.clone())),
+                        );
+                        if zone != device.zone {
+                            *action = Some(Action::MoveDevice {
+                                device: device.device.clone(),
+                                zone,
+                            });
+                        }
                     }
                     if ui.button(text("撤销设备")).clicked() {
                         self.confirm = Some((
@@ -378,6 +593,55 @@ impl Network {
                 });
             }
         });
+        self.revoked_devices(ui, view, admin);
+    }
+
+    fn revoked_devices(&mut self, ui: &mut egui::Ui, view: &View, admin: bool) {
+        let owner = &self.owner;
+        let orphaned = |device: &DeviceView| {
+            admin && *owner == view.email && !view.accounts.iter().any(|a| a.email == device.email)
+        };
+        let devices = view
+            .devices
+            .iter()
+            .filter(|d| d.revoked && (&d.email == owner || orphaned(d)));
+        let count = devices.clone().count();
+        if count == 0 {
+            return;
+        }
+        egui::CollapsingHeader::new(format!("{} ({count})", text("已撤销设备")))
+            .id_salt(("revoked-devices", owner))
+            .show(ui, |ui| {
+                ui.weak(text("撤销后保留原归属，防止设备自动重新入网。"));
+                for device in devices {
+                    ui.group(|ui| {
+                        if orphaned(device) {
+                            ui.label(uu_i18n::format!("原账号 {}（已删除）", device.email));
+                        }
+                        ui.add(egui::Label::new(egui::RichText::new(&device.device).monospace()).wrap());
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.small_button(text("复制 ID")).clicked() {
+                                ui.ctx().copy_text(device.device.clone());
+                            }
+                            if admin && ui.button(text("解除归属")).clicked() {
+                                self.confirm = Some((
+                                    uu_i18n::format!("解除 {} 下设备 {} 的归属？\n此设备可凭原公钥重新入网，旧凭据仍然无效。", device.email, device.device),
+                                    Action::ReleaseDevice {
+                                        device: device.device.clone(),
+                                        source_email: device.email.clone(),
+                                    },
+                                ));
+                            }
+                            if admin && ui.add_enabled(
+                                transfer_targets(view, &device.email).next().is_some(),
+                                egui::Button::new(text("转移到指定账号")),
+                            ).on_disabled_hover_text(text("请选择另一个已启用且允许设备入网的账号。")).clicked() {
+                                self.transfer = Some(TransferForm::new(device));
+                            }
+                        });
+                    });
+                }
+            });
     }
     fn zones(&mut self, ui: &mut egui::Ui, view: &View, action: &mut Option<Action>) {
         let email = &self.owner;
@@ -481,7 +745,7 @@ impl Network {
         let devices = || {
             view.devices
                 .iter()
-                .filter(|d| &d.email == email && !d.revoked)
+                .filter(|d| &d.email == email && !d.revoked && !d.pending)
         };
         ui.separator();
         ui.strong(text("设备例外规则"));

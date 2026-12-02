@@ -40,6 +40,151 @@ async fn account_login_certificate_choice_validates_the_trust_chain() {
     assert!(skipped.is_ok());
 }
 
+#[tokio::test]
+async fn account_ownership_transfer_requires_the_original_key_and_keeps_local_pairing() {
+    use crate::device_trust::{Permissions, TrustStore};
+    use accounts::{Action, Permissions as AccountPermissions, Role};
+    use internet::test_support::{AccountLab, EMAIL as OWNER, PASSWORD};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = Directory(temp.path().join("clients"));
+    let lab = AccountLab::start(temp.path(), None).await.unwrap();
+    let config = root.config("device");
+    let trust_dir = config.at("device-trust");
+    let trust = TrustStore::open(&trust_dir).unwrap();
+    let other_config = root.config("other-key");
+    let peer = TrustStore::open(other_config.at("device-trust"))
+        .unwrap()
+        .card("paired peer");
+    trust.authorize(peer, Permissions::VIEW, None).unwrap();
+    let key_before = std::fs::read(trust_dir.join("identity.pk8")).unwrap();
+    let pairing_before = std::fs::read(trust_dir.join("peers.json")).unwrap();
+
+    const TARGET: &str = "recipient@example.test";
+    let ca = Some(lab.ca.as_path());
+    let origin = lab.base.as_str();
+    let manage = |action| manage(origin, ca, OWNER, PASSWORD, action);
+    manage(Action::CreateAccount {
+        email: TARGET.into(),
+        password: PASSWORD.into(),
+        role: Role::Member,
+        permissions: AccountPermissions::default(),
+    })
+    .await
+    .unwrap();
+    manage(Action::CreateZone {
+        email: TARGET.into(),
+        zone: "studio".into(),
+        within: false,
+    })
+    .await
+    .unwrap();
+    let old = enroll(&config, origin, ca, OWNER, PASSWORD).await.unwrap();
+    let device = device_id(&old.url).unwrap();
+    assert_eq!(device, trust.card("original device").id());
+    let old_bearer = bearer(&hex::decode(old.token.as_str()).unwrap()).unwrap();
+    let service = enrollment::import(&trust_dir, &old, true).unwrap();
+    let peer_config = lab.enroll("old network peer").unwrap();
+    let peer_id = device_id(&peer_config.url).unwrap();
+    manage(Action::SetDeviceGrant {
+        source: device.clone(),
+        target: peer_id.clone(),
+        allow: true,
+    })
+    .await
+    .unwrap();
+    manage(Action::RevokeDevice {
+        device: device.clone(),
+    })
+    .await
+    .unwrap();
+    assert!(lab.db.authenticate(&old_bearer).is_err());
+
+    let reserved = manage(Action::TransferDevice {
+        device: device.clone(),
+        source_email: OWNER.into(),
+        target_email: TARGET.into(),
+        name: "Transferred workstation".into(),
+        zone: "studio".into(),
+    })
+    .await
+    .unwrap();
+    let pending: Vec<_> = reserved
+        .devices
+        .iter()
+        .filter(|d| d.device == device)
+        .collect();
+    assert_eq!(pending.len(), 1);
+    assert!(pending[0].pending && !pending[0].revoked);
+    assert_eq!(pending[0].email, TARGET);
+    assert_eq!(pending[0].zone, "studio");
+
+    let code = |error: anyhow::Error| {
+        error
+            .downcast_ref::<AccountDenial>()
+            .unwrap()
+            .code()
+            .to_owned()
+    };
+    assert_eq!(
+        code(
+            enroll(&config, origin, ca, OWNER, PASSWORD)
+                .await
+                .err()
+                .unwrap()
+        ),
+        "device_enrolled_to_other_account"
+    );
+    assert_eq!(
+        code(
+            enroll(&config, origin, ca, TARGET, PASSWORD)
+                .await
+                .err()
+                .unwrap()
+        ),
+        "device_enrollment_inactive"
+    );
+    assert_eq!(
+        code(
+            claim(&other_config, origin, ca, TARGET)
+                .await
+                .err()
+                .unwrap()
+        ),
+        "account_request_denied"
+    );
+    assert_eq!(
+        code(claim(&config, origin, ca, OWNER).await.err().unwrap()),
+        "account_request_denied"
+    );
+    assert!(lab
+        .db
+        .claim(TARGET, &device, "original device", &old_bearer)
+        .is_err());
+
+    let new = claim(&config, origin, ca, TARGET).await.unwrap();
+    assert_eq!(device_id(&new.url).as_deref(), Some(device.as_str()));
+    let new_bearer = bearer(&hex::decode(new.token.as_str()).unwrap()).unwrap();
+    assert_eq!(lab.db.authenticate(&new_bearer).unwrap().email, TARGET);
+    assert!(lab.db.authenticate(&old_bearer).is_err());
+    assert!(!lab.db.allowed(&device, &peer_id).unwrap());
+    let view = manage(Action::List).await.unwrap();
+    assert!(view.grants.is_empty());
+    let active = view.devices.iter().find(|d| d.device == device).unwrap();
+    assert!(!active.pending && !active.revoked);
+    assert_eq!(active.zone, "studio");
+    assert_eq!(active.name, "Transferred workstation");
+    let upgraded = enrollment::import(&trust_dir, &new, true).unwrap();
+    assert_eq!(upgraded.id, service.id);
+    assert_ne!(upgraded.token_file, service.token_file);
+    assert!(key_before == std::fs::read(trust_dir.join("identity.pk8")).unwrap());
+    assert_eq!(
+        pairing_before,
+        std::fs::read(trust_dir.join("peers.json")).unwrap()
+    );
+    lab.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn account_assistance_crosses_networks_decodes_then_retires_with_revocation() {
     crate::install_crypto_provider();

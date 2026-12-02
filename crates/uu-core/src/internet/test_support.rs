@@ -7,14 +7,14 @@ use std::{
 };
 use tokio::{sync::watch, task::JoinHandle, time::timeout};
 
-const EMAIL: &str = "fixture@example.test";
-const PASSWORD: &str = "generated-account-test-password";
+pub(super) const EMAIL: &str = "fixture@example.test";
+pub(super) const PASSWORD: &str = "generated-account-test-password";
 
 pub(crate) struct AccountLab {
     root: PathBuf,
-    ca: PathBuf,
-    base: String,
-    db: accounts::Store,
+    pub(super) ca: PathBuf,
+    pub(super) base: String,
+    pub(super) db: accounts::Store,
     stop: watch::Sender<bool>,
     server: Option<JoinHandle<Result<()>>>,
 }

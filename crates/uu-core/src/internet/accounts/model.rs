@@ -77,6 +77,17 @@ pub enum Action {
     RevokeDevice {
         device: String,
     },
+    ReleaseDevice {
+        device: String,
+        source_email: String,
+    },
+    TransferDevice {
+        device: String,
+        source_email: String,
+        target_email: String,
+        name: String,
+        zone: String,
+    },
     PermitDevice {
         email: String,
         device: String,

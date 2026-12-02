@@ -41,7 +41,22 @@ impl Database {
         }
         device.name.clear();
         device.zone.clear();
+        self.clear_grants(id);
+    }
+    fn clear_grants(&mut self, id: &str) {
         self.grants.retain(|g| g.source != id && g.target != id);
+    }
+    fn revoked_owner(&self, admin: bool, id: &str, source: &str) -> Result<String> {
+        ensure!(admin, "administrator_required");
+        let source = normalize_email(source)?;
+        ensure!(
+            self.devices
+                .get(id)
+                .is_some_and(|d| d.email == source && d.token_digest.is_none())
+                && !self.accounts.values().any(|a| a.permits.contains_key(id)),
+            "device_ownership_changed"
+        );
+        Ok(source)
     }
     pub(super) fn apply(
         &mut self,
@@ -198,6 +213,46 @@ impl Database {
                 }
                 ensure!(found, "unknown device");
             }
+            Action::ReleaseDevice {
+                device,
+                source_email,
+            } => {
+                self.revoked_owner(admin, device, source_email)?;
+                // Retired credential digests are independent of device ownership.
+                self.devices.remove(device);
+                self.clear_grants(device);
+            }
+            Action::TransferDevice {
+                device,
+                source_email,
+                target_email,
+                name,
+                zone,
+            } => {
+                let source = self.revoked_owner(admin, device, source_email)?;
+                let target = normalize_email(target_email)?;
+                validate_identity_name(device, name)?;
+                ensure!(target != source, "device_transfer_target_unavailable");
+                let account = self
+                    .accounts
+                    .get_mut(&target)
+                    .filter(|a| a.enabled && a.permissions.enroll)
+                    .context("device_transfer_target_unavailable")?;
+                ensure!(
+                    account.zones.contains_key(zone),
+                    "device_transfer_zone_unavailable"
+                );
+                // Change ownership and reserve the signed claim in the same store update.
+                self.devices.get_mut(device).unwrap().email = target;
+                account.permits.insert(
+                    device.clone(),
+                    Permit {
+                        name: name.trim().to_owned(),
+                        zone: zone.clone(),
+                    },
+                );
+                self.clear_grants(device);
+            }
             Action::PermitDevice {
                 email,
                 device,
@@ -309,10 +364,10 @@ impl Database {
             .iter()
             .filter(|(id, d)| {
                 visible(&d.email)
-                    && self
-                        .accounts
-                        .get(&d.email)
-                        .is_some_and(|a| !a.permits.contains_key(*id))
+                    && match self.accounts.get(&d.email) {
+                        Some(owner) => !owner.permits.contains_key(*id),
+                        None => role == Role::Admin && d.token_digest.is_none(),
+                    }
             })
             .map(|(device, d)| DeviceView {
                 device: device.clone(),

@@ -241,6 +241,10 @@ impl std::fmt::Display for AccountDenial {
             "account_enrollment_not_allowed" => "账号已验证，但管理员未允许此账号登记设备。",
             "device_enrolled_to_other_account" => "账号已验证。这台设备已登记在当前服务器的另一个账号下。可以选择「登录管理网络」验证新账号，原设备仍保留现有归属。",
             "device_enrollment_inactive" => "账号已验证。此设备的登记已撤销或待授权，请联系网络管理员。",
+            "administrator_required" => "此操作仅服务器管理员可用。",
+            "device_ownership_changed" => "设备已不在该账号的已撤销列表中。请刷新后重试。",
+            "device_transfer_target_unavailable" => "请选择另一个已启用且允许设备入网的账号。",
+            "device_transfer_zone_unavailable" => "目标账号没有这个区域。请刷新后重试。",
             _ => return write!(fmt, "{}", uu_i18n::format!("账号服务器拒绝请求：{}", self.code())),
         };
         fmt.write_str(uu_i18n::text(text))

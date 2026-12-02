@@ -263,6 +263,103 @@ fn deletion_removes_grants_and_last_admin_demotion_rolls_back() {
         .enroll(MEMBER, PASSWORD, &key('a'), "device", &key('2'))
         .is_err());
 }
+
+#[test]
+fn releasing_revoked_ownership_does_not_reactivate_credentials_or_grants() {
+    let f = Fixture::new();
+    f.member();
+    let device = key('a');
+    let old = f.enroll(MEMBER, 'a', '1');
+    f.enroll(ADMIN, 'b', '2');
+    let release = || Action::ReleaseDevice {
+        device: device.clone(),
+        source_email: MEMBER.into(),
+    };
+    let revoke = || Action::RevokeDevice {
+        device: device.clone(),
+    };
+    let grant = || Action::SetDeviceGrant {
+        source: device.clone(),
+        target: key('b'),
+        allow: true,
+    };
+    let transfer = |target: &str, zone: &str| Action::TransferDevice {
+        device: device.clone(),
+        source_email: MEMBER.into(),
+        target_email: target.into(),
+        name: "workstation".into(),
+        zone: zone.into(),
+    };
+    let denied = |result: Result<View>, code| assert_eq!(result.err().unwrap().to_string(), code);
+
+    denied(f.admin(release()), "device_ownership_changed");
+    denied(f.admin(transfer(ADMIN, "lan")), "device_ownership_changed");
+    valid(f.admin(grant()));
+    assert!(f.store.allowed(&device, &key('b')).unwrap());
+    valid(f.store.manage(MEMBER, PASSWORD, revoke()));
+    denied(
+        f.store.manage(MEMBER, PASSWORD, release()),
+        "administrator_required",
+    );
+    denied(
+        f.store.manage(MEMBER, PASSWORD, transfer(ADMIN, "lan")),
+        "administrator_required",
+    );
+    denied(
+        f.admin(transfer(MEMBER, "lan")),
+        "device_transfer_target_unavailable",
+    );
+    denied(
+        f.admin(transfer("missing@example.test", "lan")),
+        "device_transfer_target_unavailable",
+    );
+    denied(
+        f.admin(transfer(ADMIN, "missing")),
+        "device_transfer_zone_unavailable",
+    );
+    valid(f.admin(Action::PermitDevice {
+        email: MEMBER.into(),
+        device: device.clone(),
+        name: "workstation".into(),
+        zone: "lan".into(),
+    }));
+    denied(f.admin(release()), "device_ownership_changed");
+    denied(f.admin(transfer(ADMIN, "lan")), "device_ownership_changed");
+
+    valid(f.admin(revoke()));
+    let view = f
+        .admin(Action::DeleteAccount {
+            email: MEMBER.into(),
+        })
+        .unwrap();
+    assert!(view
+        .devices
+        .iter()
+        .any(|d| d.revoked && d.email == MEMBER && d.device == device));
+    assert!(view.grants.is_empty());
+    // A rule drafted while revoked must not follow a key after ownership is removed.
+    valid(f.admin(grant()));
+    let view = f.admin(release()).unwrap();
+    assert!(!view.devices.iter().any(|d| d.device == device));
+    assert!(view.grants.is_empty());
+    denied(f.admin(release()), "device_ownership_changed");
+
+    let reopened = Store::new(f.store.path.clone());
+    assert_eq!(
+        reopened
+            .enroll(ADMIN, PASSWORD, &device, "workstation", &old)
+            .unwrap_err()
+            .to_string(),
+        "credential unavailable"
+    );
+    let new = reopened
+        .enroll(ADMIN, PASSWORD, &device, "workstation", &key('3'))
+        .unwrap();
+    let principal = reopened.authenticate(&new).unwrap();
+    assert_eq!(principal.device, device);
+    assert_eq!(principal.email, ADMIN);
+    assert!(reopened.authenticate(&old).is_err());
+}
 #[test]
 fn independent_file_handles_do_not_lose_concurrent_changes() {
     let f = Fixture::new();
