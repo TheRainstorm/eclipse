@@ -45,8 +45,7 @@ impl TryFrom<String> for Provider {
 }
 impl From<Provider> for String {fn from(value:Provider)->Self {match value {Provider::SelfHosted=>"self_hosted".into(),Provider::Plugin(id)=>id}}}
 
-/// Contains file locations, never secret contents. A shared access key is the
-/// current out-of-band pairing method for both internet providers.
+/// Serialized settings contain file locations, never secret contents.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
@@ -60,6 +59,8 @@ pub struct Settings {
     pub server_ca: Option<std::path::PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub assist_ticket: Option<uuid::Uuid>,
+    #[serde(skip)]
+    pub assistance: Option<account_client::AssistanceCredential>,
     pub development_relay: bool,
     /// Old snapshots keep their explicit PSK behavior. New device routes use
     /// provider-independent public identity authentication instead.
@@ -71,6 +72,20 @@ pub struct Settings {
     pub path_policy: PathPolicy,
 }
 impl Settings {
+    pub fn consume_assistance_ticket(&mut self, config: &crate::Config) -> Result<()> {
+        if self.assist_ticket.is_none() && self.assistance.is_none() {
+            return Ok(());
+        }
+        ensure!(matches!(self.provider, Provider::SelfHosted) && self.device_auth && self.profile.is_none(),
+            "assistance requires a temporary device session");
+        if let Some(ticket) = self.assist_ticket {
+            let password = account_client::take_ticket(config, ticket, &self.self_hosted()?, &self.device)?;
+            self.assistance = Some(account_client::AssistanceCredential::new(password));
+            self.assist_ticket = None;
+        }
+        Ok(())
+    }
+
     pub fn self_hosted(&self) -> Result<self_hosted::Config> {
         let url = enrollment::normalize_url(&self.server)?;
         ensure!(account_client::device_id(&url).is_some(), "请先登录 TURN 账号服务器");
@@ -149,25 +164,22 @@ pub async fn host(
     result
 }
 pub async fn view(
-    settings: Settings,
+    mut settings: Settings,
     config: crate::Config,
     frames: crate::media::FrameSender,
     stats: std::sync::Arc<crate::media::MediaStats>,
     mut stop: tokio::sync::watch::Receiver<bool>,
     input: Option<crate::native_input::NativeInputReceiver>,
 ) -> Result<()> {
+    settings.consume_assistance_ticket(&config)?;
     let key = if settings.device_auth {None}else{Some(AccessKey::load(&settings.access_key)?)};
     let joining = async {
         match &settings.provider {
             Provider::Plugin(id) => crate::plugins::registry().get(id)?.join(&config, &settings.device, settings.development_relay).await,
             Provider::SelfHosted => {
                 let server = settings.self_hosted()?;
-                match settings.assist_ticket {
-                    Some(ticket) => {
-                        ensure!(settings.device_auth && settings.profile.is_none(), "assistance requires a temporary device session");
-                        let password = account_client::take_ticket(&config, ticket, &server, &settings.device)?;
-                        self_hosted::join_assist(&server, &settings.device, &password).await
-                    }
+                match &settings.assistance {
+                    Some(credential) => self_hosted::join_assist(&server, &settings.device, credential.password()).await,
                     None => self_hosted::join(&server, &settings.device).await,
                 }
             }

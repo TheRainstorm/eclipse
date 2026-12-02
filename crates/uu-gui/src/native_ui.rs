@@ -53,9 +53,10 @@ pub(super) struct NativeUi {
     pub(super) fallback:Option<uu_core::native_quality::Fallback>,
     pub(super) feedback:super::ui_feedback::Feedback,
     rate_preference:Option<Option<uu_core::native_quality::RateMode>>,
+    assistance: Option<(PathBuf, uu_core::internet::Settings)>,
 }
 impl Default for NativeUi {
-    fn default()->Self{Self{#[cfg(all(target_os="linux", feature="vaapi"))] hdr_output:None,open:false,path:String::new(),notice:String::new(),request_control:true,fallback:None,feedback:Default::default(),rate_preference:None}}
+    fn default()->Self{Self{#[cfg(all(target_os="linux", feature="vaapi"))] hdr_output:None,open:false,path:String::new(),notice:String::new(),request_control:true,fallback:None,feedback:Default::default(),rate_preference:None,assistance:None}}
 }
 impl NativeUi {
     pub(super) fn live_rate(&mut self,requested:Option<uu_core::native_quality::RateMode>,initial:Option<uu_core::native_quality::RateMode>,response:uu_core::native_quality::RateResponse,current:Option<uu_core::native_quality::RateMode>)->uu_core::native_quality::RateMode {
@@ -326,6 +327,9 @@ impl App {
     pub(super) fn connect_native_profile(&mut self,path:PathBuf){self.connect_native_source(None,None,None,Some(path));}
     fn connect_native_source(&mut self,path:Option<PathBuf>,device:Option<String>,internet:Option<PathBuf>,profile:Option<PathBuf>){
         self.remote_admin_ui=Default::default();
+        if self.native_ui.assistance.as_ref().is_some_and(|(path, _)| Some(path) != internet.as_ref()) {
+            self.native_ui.assistance = None;
+        }
         let stats=self.client_stats("native");
         let requested=!self.view_only && self.displays.ready();
         let initial=self.stream_target.as_ref().and_then(|target|self.displays.initial_request(&target.connection));
@@ -345,7 +349,16 @@ impl App {
         }else if let Some(profile)=internet {
             (|| -> anyhow::Result<_> {
                 let config=self.config.clone().ok_or_else(||anyhow::anyhow!("{}", uu_i18n::format!("无法读取连接配置目录")))?;
-                let settings=super::internet_ui::read_profile(&profile)?;
+                let settings = if let Some((_, cached)) = &self.native_ui.assistance {
+                    cached.clone()
+                } else {
+                    let mut settings = super::internet_ui::read_profile(&profile)?;
+                    settings.consume_assistance_ticket(&config)?;
+                    if settings.assistance.is_some() {
+                        self.native_ui.assistance = Some((profile, settings.clone()));
+                    }
+                    settings
+                };
                 uu_core::native_controller::spawn_internet(settings,config,stats,requested)
             })()
         }else if let Some(id)=device {

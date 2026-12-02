@@ -41,6 +41,59 @@ async fn account_login_certificate_choice_validates_the_trust_chain() {
 }
 
 #[tokio::test]
+async fn timed_assistance_reconnects_with_the_consumed_private_handoff() {
+    let root = tempfile::tempdir().unwrap();
+    let lab = internet::test_support::AccountLab::start(root.path(), None).await.unwrap();
+    let client = Directory(root.path().join("reconnect"));
+    let launcher_config = client.config("viewer");
+    let host = lab.enroll("timed host").unwrap();
+    let viewer = lab.enroll("timed viewer").unwrap();
+    let service = |ep: &self_hosted::Config| Service {
+        id: Uuid::new_v4().to_string(), name: "fixture".into(), address: ep.url.clone(),
+        insecure_skip_verify: false, token_file: ep.token_file.clone(), certificate: ep.ca_file.clone(),
+        host_enabled: true, published_name: device_id(&ep.url).unwrap(),
+    };
+    let publisher = service(&host);
+    let device = &publisher.published_name;
+    let mut listener = self_hosted::Host::online(&host, device).await.unwrap();
+    let issued = assist_status(&publisher, None).await.unwrap();
+    assert_eq!(issued.lifetime, Some(AssistanceLifetime::DEFAULT));
+    let password = issued.password.unwrap();
+    let path = prepare_assist(&launcher_config, &service(&viewer), device, &password).unwrap();
+    let mut settings: internet::Settings = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    settings.consume_assistance_ticket(&launcher_config).unwrap();
+    assert!(!path.exists());
+    assert!(!path.with_extension("ticket").exists());
+    assert!(!serde_json::to_string(&settings).unwrap().contains(&password));
+    assert!(!format!("{settings:?}").contains(&password));
+
+    let first = settings.clone();
+    let mut first = self_hosted::join_assist(&first.self_hosted().unwrap(), device,
+        first.assistance.as_ref().unwrap().password()).await.unwrap();
+    assert!(assist_status(&publisher, None).await.unwrap().busy);
+    first.transport.close().await;
+    let mut second = self_hosted::join_assist(&settings.self_hosted().unwrap(), device,
+        settings.assistance.as_ref().unwrap().password()).await.unwrap();
+    assert_ne!(first.session, second.session);
+    second.transport.close().await;
+    timeout(Duration::from_secs(4), async {
+        loop {
+            let status = assist_status(&publisher, None).await.unwrap();
+            if !status.busy {
+                assert!(status.password.as_deref() == Some(password.as_str()));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    let rotated = assist_status(&publisher, Some(AssistanceLifetime::Once)).await.unwrap();
+    assert_eq!(rotated.lifetime, Some(AssistanceLifetime::Once));
+    assert!(self_hosted::join_assist(&viewer, device, &password).await.is_err());
+    listener.close().await;
+    lab.close().await;
+}
+
+#[tokio::test]
 async fn account_ownership_transfer_requires_the_original_key_and_keeps_local_pairing() {
     use crate::device_trust::{Permissions, TrustStore};
     use accounts::{Action, Permissions as AccountPermissions, Role};

@@ -422,10 +422,23 @@ async fn register(
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AssistanceLifetime {
+    Once,
+    Timed { seconds: u32 },
+}
+
+impl AssistanceLifetime {
+    pub const DEFAULT: Self = Self::Timed { seconds: 3600 };
+}
+
 pub struct Assistance {
     pub device: String,
     pub password: Option<String>,
     pub busy: bool,
+    pub lifetime: Option<AssistanceLifetime>,
+    pub remaining_seconds: Option<u32>,
 }
 
 pub(super) fn derive_assistance(root: &[u8], code: &str) -> Result<Zeroizing<Vec<u8>>> {
@@ -641,16 +654,27 @@ pub(super) fn split_password(password: &str) -> Result<(&str, Zeroizing<Vec<u8>>
 }
 
 pub async fn assist(service: &Service, rotate: bool) -> Result<Assistance> {
-    let endpoint = Endpoint {
-        url: service.address.clone(),
-        ca_file: service.certificate.clone(),
-        insecure_skip_verify: service.insecure_skip_verify,
-        token_file: service.token_file.clone(),
-    };
+    assistance_request(service, super::server::Request::Assistance { rotate }).await
+}
+
+pub async fn assist_status(service: &Service, issue: Option<AssistanceLifetime>) -> Result<Assistance> {
+    assistance_request(service, super::server::Request::AssistanceStatus { issue }).await
+}
+
+async fn assistance_request(service: &Service, request: super::server::Request) -> Result<Assistance> {
+    use super::server::Event;
+    let endpoint = service_endpoint(service);
     let root = local_root(&endpoint)?;
-    let mut socket=self_hosted::authenticated(&endpoint).await?;
-    self_hosted::send_request(&mut socket,&super::server::Request::Assistance{rotate}).await?;
-    let super::server::Event::Assistance{device,password,busy}=self_hosted::receive(&mut socket).await? else {bail!("远程协助响应无效")};
+    let mut socket = self_hosted::authenticated(&endpoint).await?;
+    self_hosted::send_request(&mut socket, &request).await?;
+    let (device, password, busy, lifetime, remaining_seconds) = match self_hosted::receive(&mut socket).await? {
+        Event::Assistance { device, password, busy } => (device, password, busy, None, None),
+        Event::AssistanceStatus { device, password, busy, lifetime, remaining_seconds } => {
+            (device, password, busy, Some(lifetime), remaining_seconds)
+        }
+        Event::Error { code } => bail!("远程协助请求被拒绝：{code}"),
+        _ => bail!("远程协助响应无效"),
+    };
     ensure!(
         Some(&device) == device_id(&endpoint.url).as_ref(),
         "远程协助设备身份错误"
@@ -665,7 +689,30 @@ pub async fn assist(service: &Service, rotate: bool) -> Result<Assistance> {
         device,
         password,
         busy,
+        lifetime,
+        remaining_seconds,
     })
+}
+
+/// The launch handoff is consumed once. Reconnects may use the same password
+/// from the owning stream window, but only while the server still accepts it.
+#[derive(Clone)]
+pub struct AssistanceCredential(std::sync::Arc<Zeroizing<String>>);
+
+impl AssistanceCredential {
+    pub(super) fn new(password: Zeroizing<String>) -> Self {
+        Self(std::sync::Arc::new(password))
+    }
+
+    pub(super) fn password(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl std::fmt::Debug for AssistanceCredential {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.write_str("AssistanceCredential([redacted])")
+    }
 }
 
 #[derive(Serialize, Deserialize)]

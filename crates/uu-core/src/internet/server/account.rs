@@ -85,7 +85,7 @@ pub(super) struct Binding {
 }
 
 impl Binding {
-    pub(super) fn assist(&self,state:&State,rotate:bool)->Result<super::Event>{
+    pub(super) fn assist(&self, state: &State, request: AssistanceRequest) -> Result<super::Event> {
         let binding=self;
         binding.verify()?;
         let mut rooms = state.rooms.lock().unwrap();
@@ -94,17 +94,11 @@ impl Binding {
             .get_mut(&binding.device)
             .context("device_offline")?;
         host.account.verify()?;
-        let assist = &mut host.assist;
-        let busy = assist.session.is_some();
-        if rotate {
-            ensure!(!busy, "assistance_busy");
-            *assist = Assist::new();
-        }
-        Ok(super::Event::Assistance {
-            device: binding.device.clone(),
-            password: (!busy).then(|| assist.password.to_string()),
-            busy,
-        })
+        host.assist.status(request, &binding.device, Instant::now())
+    }
+
+    pub(super) fn assistance_verified(&self) {
+        self.service.succeeded(&format!("assist:{}", self.device));
     }
 
 
@@ -180,27 +174,89 @@ impl Binding {
     }
 }
 
+use super::super::account_client::AssistanceLifetime;
+
+pub(super) enum AssistanceRequest {
+    Legacy { rotate: bool },
+    Status { issue: Option<AssistanceLifetime> },
+}
+
 pub(super) struct Assist {
     password: Zeroizing<String>,
     session: Option<String>,
+    lifetime: AssistanceLifetime,
+    deadline: Option<Instant>,
+    issued: bool,
 }
 
 impl Assist {
     pub(super) fn new() -> Self {
-        let password = OsRng
-            .sample_iter(Alphanumeric)
-            .take(12)
-            .map(char::from)
-            .collect::<String>();
         Self {
-            password: password.into(),
+            password: Self::password(),
             session: None,
+            lifetime: AssistanceLifetime::Once,
+            deadline: None,
+            issued: false,
         }
     }
 
-    pub(super) fn verify(&self, presented: &str) -> Result<()> {
+    fn password() -> Zeroizing<String> {
+        let code: String = OsRng
+            .sample_iter(Alphanumeric)
+            .take(12)
+            .map(char::from)
+            .collect();
+        code.into()
+    }
+
+    fn issue(&mut self, mode: AssistanceLifetime, now: Instant) -> Result<()> {
+        ensure!(!self.busy(), "assistance_busy");
+        self.deadline = match mode {
+            AssistanceLifetime::Once => None,
+            AssistanceLifetime::Timed { seconds } => {
+                ensure!((1..=3600).contains(&seconds), "invalid_assistance_lifetime");
+                Some(now + Duration::from_secs(seconds.into()))
+            }
+        };
+        self.lifetime = mode;
+        self.password = Self::password();
+        self.issued = true;
+        Ok(())
+    }
+
+    fn status(&mut self, request: AssistanceRequest, device: &str, now: Instant) -> Result<super::Event> {
+        let legacy = matches!(request, AssistanceRequest::Legacy { .. });
+        match request {
+            AssistanceRequest::Legacy { rotate: true } => self.issue(AssistanceLifetime::Once, now)?,
+            AssistanceRequest::Legacy { rotate: false } => self.issued = true,
+            AssistanceRequest::Status { issue: Some(mode) } => self.issue(mode, now)?,
+            AssistanceRequest::Status { issue: None } if !self.issued && !self.busy() => {
+                self.issue(AssistanceLifetime::DEFAULT, now)?;
+            }
+            AssistanceRequest::Status { issue: None } => (),
+        }
+        let remaining_seconds = self.deadline.map(|deadline| {
+            let left = deadline.saturating_duration_since(now);
+            left.as_secs() as u32 + u32::from(left.subsec_nanos() != 0)
+        });
+        let busy = self.busy();
+        let password = (!busy && remaining_seconds != Some(0)).then(|| self.password.to_string());
+        let device = device.to_owned();
+        Ok(if legacy {
+            super::Event::Assistance { device, password, busy }
+        } else {
+            super::Event::AssistanceStatus { device, password, busy, lifetime: self.lifetime, remaining_seconds }
+        })
+    }
+
+    pub(super) fn busy(&self) -> bool {
+        self.session.is_some()
+    }
+
+    pub(super) fn verify(&self, presented: &str, now: Instant) -> Result<()> {
         ensure!(
-            self.session.is_none() && self.password.as_bytes().ct_eq(presented.as_bytes()).into(),
+            self.deadline.is_none_or(|deadline| now < deadline)
+                && self.password.as_bytes().ct_eq(presented.as_bytes()).into(),
             "assistance_denied"
         );
         Ok(())
@@ -208,12 +264,69 @@ impl Assist {
 
     pub(super) fn claim(&mut self, session: &str) {
         self.session = Some(session.to_owned());
+        self.issued = true;
     }
 
     pub(super) fn ended(&mut self, session: &str) {
-        if self.session.as_deref().is_none_or(|owner| owner == session) {
-            *self = Self::new();
+        if self.session.as_deref() == Some(session) {
+            self.session = None;
+            if self.lifetime == AssistanceLifetime::Once {
+                self.password = Self::password();
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod assistance_tests {
+    use super::*;
+
+    fn status(issue: Option<AssistanceLifetime>) -> AssistanceRequest {
+        AssistanceRequest::Status { issue }
+    }
+
+    #[test]
+    fn timed_assistance_reuses_password_until_original_deadline_without_rolling_it() {
+        let start = Instant::now();
+        let mut assist = Assist::new();
+        let event = assist.status(status(None), "test-device", start).unwrap();
+        let super::super::Event::AssistanceStatus { password: Some(password), lifetime, remaining_seconds, .. } = event else { panic!("no default timed password") };
+        assert_eq!(lifetime, AssistanceLifetime::DEFAULT);
+        assert_eq!(remaining_seconds, Some(3600));
+
+        let earlier = start + Duration::from_secs(60);
+        assist.verify(&password, earlier).unwrap();
+        assist.claim("first");
+        assert!(assist.busy());
+        assert!(assist.status(status(Some(AssistanceLifetime::Once)), "test-device", earlier).is_err());
+        assist.ended("unrelated");
+        assert!(assist.busy());
+        assist.ended("first");
+        assert!(!assist.busy());
+        assist.verify(&password, earlier).unwrap();
+        assert!(matches!(assist.status(status(None), "test-device", earlier).unwrap(),
+            super::super::Event::AssistanceStatus { remaining_seconds: Some(3540), .. }));
+        let expiry = start + Duration::from_secs(3600);
+        assert!(assist.verify(&password, expiry).is_err());
+        assert!(matches!(assist.status(status(None), "test-device", expiry).unwrap(),
+            super::super::Event::AssistanceStatus { remaining_seconds: Some(0), password: None, .. }));
+        assert!(assist.status(status(Some(AssistanceLifetime::Timed { seconds: 3601 })), "test-device", expiry).is_err());
+        assert!(assist.verify(&password, expiry).is_err());
+    }
+
+    #[test]
+    fn one_time_assistance_retires_only_on_its_own_end_and_legacy_stays_one_time() {
+        let now = Instant::now();
+        let mut assist = Assist::new();
+        let event = assist.status(AssistanceRequest::Legacy { rotate: false }, "test-device", now).unwrap();
+        let super::super::Event::Assistance { password: Some(password), .. } = event else { panic!("no legacy password") };
+        assert!(matches!(assist.status(status(None), "test-device", now).unwrap(),
+            super::super::Event::AssistanceStatus { lifetime: AssistanceLifetime::Once, .. }));
+        assist.ended("unrelated");
+        assist.verify(&password, now).unwrap();
+        assist.claim("ours");
+        assist.ended("ours");
+        assert!(assist.verify(&password, now).is_err());
     }
 }
 

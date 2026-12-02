@@ -6,7 +6,7 @@ use std::{
     sync::mpsc,
     time::{Duration, Instant},
 };
-use uu_core::{device_book::Store, internet::account_client, Config};
+use uu_core::{device_book::Store, internet::account_client::{self, AssistanceLifetime}, Config};
 use uu_i18n::text;
 use zeroize::Zeroizing;
 
@@ -14,6 +14,8 @@ struct Status {
     device: String,
     password: Option<Zeroizing<String>>,
     busy: bool,
+    lifetime: Option<AssistanceLifetime>,
+    remaining_seconds: Option<u32>,
 }
 
 #[derive(Default)]
@@ -22,6 +24,7 @@ pub(super) struct Assistance {
     pending: Option<mpsc::Receiver<Result<Status, String>>>,
     refreshed: Option<Instant>,
     status: Option<Status>,
+    lifetime: Option<AssistanceLifetime>,
     error: String,
 }
 impl Assistance {
@@ -36,6 +39,9 @@ impl Assistance {
         let address = self.address.clone();
         let ctx = ctx.clone();
         let (send, result) = mpsc::channel();
+        let legacy = self.status.as_ref().is_some_and(|s| s.lifetime.is_none());
+        let probe = self.status.is_none() && !rotate;
+        let issue = rotate.then(|| self.lifetime.unwrap_or(AssistanceLifetime::DEFAULT));
         std::thread::spawn(move || {
             let fetch = || -> anyhow::Result<Status> {
                 let service = Store::open(config.at("device-trust"))?
@@ -44,11 +50,21 @@ impl Assistance {
                     .into_iter()
                     .find(|s| s.address == address)
                     .ok_or_else(|| anyhow::anyhow!("{}", text("找不到本机的账号网络凭据")))?;
-                let current = runtime()?.block_on(account_client::assist(&service, rotate))?;
+                let current = runtime()?.block_on(async {
+                    if legacy {
+                        return account_client::assist(&service, rotate).await;
+                    }
+                    match account_client::assist_status(&service, issue).await {
+                        Err(error) if probe => account_client::assist(&service, false).await.or(Err(error)),
+                        result => result,
+                    }
+                })?;
                 Ok(Status {
                     device: current.device,
                     password: current.password.map(Zeroizing::new),
                     busy: current.busy,
+                    lifetime: current.lifetime,
+                    remaining_seconds: current.remaining_seconds,
                 })
             };
             let _ = send.send(fetch().map_err(|e| format!("{e:#}")));
@@ -83,6 +99,9 @@ impl Assistance {
             self.refreshed = Some(Instant::now());
             match reply.and_then(|r| r) {
                 Ok(result) => {
+                    if self.lifetime.is_none() {
+                        self.lifetime = result.lifetime;
+                    }
                     self.status = Some(result);
                     self.error.clear();
                 }
@@ -102,23 +121,58 @@ impl Assistance {
                 }
             });
             if status.busy {
-                ui.label(text("正在远程协助，结束后会生成新密码。"));
-            } else if let Some(password) = &status.password {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(text("临时密码"));
-                    ui.monospace(password.as_str());
-                    if ui.button(text("复制密码")).clicked() {
-                        ui.ctx().copy_text(password.to_string());
-                    }
-                    rotate = ui
-                        .add_enabled(
-                            self.pending.is_none(),
-                            theme::secondary_button(text("更换临时密码")),
-                        )
-                        .clicked();
-                });
+                ui.label(text(if matches!(status.lifetime, Some(AssistanceLifetime::Timed { .. })) {
+                    "正在远程协助，密码仍按原期限有效。"
+                } else {
+                    "正在远程协助，结束后会生成新密码。"
+                }));
             } else {
-                ui.weak(text("临时密码暂不可用，请确认本机共享在线。"));
+                let remaining = status.remaining_seconds.map(|seconds| {
+                    let elapsed = self.refreshed.map_or(0, |t| t.elapsed().as_secs());
+                    u64::from(seconds).saturating_sub(elapsed)
+                });
+                if let Some(lifetime) = status.lifetime {
+                    let selected = self.lifetime.get_or_insert(lifetime);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(text("新密码有效期"));
+                        theme::Select::from_id_salt("assistance-lifetime")
+                            .selected_text(lifetime_label(*selected))
+                            .show_ui(ui, |ui| {
+                                for seconds in [3600, 1800, 900, 300, 60] {
+                                    let mode = AssistanceLifetime::Timed { seconds };
+                                    theme::selectable_value(ui, selected, mode, lifetime_label(mode));
+                                }
+                                theme::selectable_value(ui, selected, AssistanceLifetime::Once,
+                                    lifetime_label(AssistanceLifetime::Once));
+                            });
+                        rotate = ui.add_enabled(self.pending.is_none(),
+                            theme::secondary_button(text("更换临时密码"))).clicked();
+                    });
+                }
+                if let Some(password) = status.password.as_ref().filter(|_| remaining != Some(0)) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(text("临时密码"));
+                        ui.monospace(password.as_str());
+                        if ui.button(text("复制密码")).clicked() {
+                            ui.ctx().copy_text(password.to_string());
+                        }
+                        if let Some(seconds) = remaining {
+                            let clock = format!("{}:{:02}", seconds / 60, seconds % 60);
+                            ui.weak(uu_i18n::format!("剩余 {}", clock));
+                        } else if status.lifetime.is_none() {
+                            rotate = ui.add_enabled(self.pending.is_none(),
+                                theme::secondary_button(text("更换临时密码"))).clicked();
+                        } else {
+                            ui.weak(text("一次性"));
+                        }
+                    });
+                } else {
+                    ui.weak(text(if remaining == Some(0) {
+                        "协助密码已到期，请生成新密码。"
+                    } else {
+                        "临时密码暂不可用，请确认本机共享在线。"
+                    }));
+                }
             }
         }
         if !self.error.is_empty() {
@@ -136,5 +190,13 @@ impl Assistance {
             }
             ui.ctx().request_repaint_after(delay);
         }
+    }
+}
+
+fn lifetime_label(mode: AssistanceLifetime) -> String {
+    match mode {
+        AssistanceLifetime::Once => text("一次性").into(),
+        AssistanceLifetime::Timed { seconds: 3600 } => text("1 小时").into(),
+        AssistanceLifetime::Timed { seconds } => uu_i18n::format!("{} 分钟", seconds / 60),
     }
 }

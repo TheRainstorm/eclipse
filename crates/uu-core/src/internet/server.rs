@@ -49,6 +49,7 @@ pub(crate) enum Request {
     RevokeLink {id:Option<uuid::Uuid>},
     Assistance { rotate:bool },
     Probe { version: u32, devices: Vec<String> },
+    AssistanceStatus { issue: Option<super::account_client::AssistanceLifetime> },
     Directory { version: u32 },
     Host { version: u32, device: String, instance:uuid::Uuid, media_host:String },
     Join { version: u32, device: String },
@@ -68,6 +69,13 @@ pub(crate) enum Event {
     LinkRevoked,
     Assistance {device:String,password:Option<String>,busy:bool},
     BrowserSession {session:String, stun:Vec<String>, turn:Vec<RTCIceServer>, viewer:String, permit:browser::HostPermit},
+    AssistanceStatus {
+        device: String,
+        password: Option<String>,
+        busy: bool,
+        lifetime: super::account_client::AssistanceLifetime,
+        remaining_seconds: Option<u32>,
+    },
     Presence { online: Vec<String> },
     Directory { devices: Vec<Device> },
     Ready,
@@ -207,7 +215,9 @@ impl State {
                 let host = rooms.hosts.get_mut(&device).context(unavailable)?;
                 host.account.verify().map_err(|_| anyhow::anyhow!(unavailable))?;
                 if let Some(pass) = &password {
-                    host.assist.verify(pass)?;
+                    host.assist.verify(pass, std::time::Instant::now())?;
+                    account.assistance_verified();
+                    ensure!(!host.assist.busy(), "assistance_busy");
                 }
                 self.join_room(host, device, tx, ViewerAccess::Account(account.clone()), password.as_deref())
             }
@@ -437,8 +447,13 @@ async fn handle<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         ws.send(Message::Text(serde_json::to_string(&Event::Error{code:"browser_viewer_required".into()})?)).await?;
         return Ok(());
     }
-    if let Request::Assistance{rotate}=&request {
-        let reply=account.assist(&state,*rotate).unwrap_or_else(|e|Event::Error{code:account::public_error(&e)});
+    let assistance = match &request {
+        Request::Assistance { rotate } => Some(account::AssistanceRequest::Legacy { rotate: *rotate }),
+        Request::AssistanceStatus { issue } => Some(account::AssistanceRequest::Status { issue: *issue }),
+        _ => None,
+    };
+    if let Some(request) = assistance {
+        let reply=account.assist(&state,request).unwrap_or_else(|e|Event::Error{code:account::public_error(&e)});
         ws.send(Message::Text(serde_json::to_string(&reply)?)).await?;
         return Ok(());
     }

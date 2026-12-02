@@ -400,18 +400,28 @@ pub async fn join(config: &Config, device: &str) -> Result<Connection> {
 }
 pub(super) async fn join_assist(config: &Config, device: &str, password: &str) -> Result<Connection> {
     let (code, key) = super::account_client::split_password(password)?;
-    let mut socket = open(config, Request::JoinAssist { version: 2, device: device.into(), password: code.into() }).await?;
-    let (session, ice) = match receive(&mut socket).await? {
-        Event::AssistSession { session, stun, turn, password } if password == code => {
-            (session, crate::direct_ice::InternetIce::automatic(stun, turn)?)
+    for attempt in 0..5 {
+        let mut socket = open(config, Request::JoinAssist { version: 2, device: device.into(), password: code.into() }).await?;
+        match receive(&mut socket).await? {
+            Event::AssistSession { session, stun, turn, password } if password == code => {
+                let ice = crate::direct_ice::InternetIce::automatic(stun, turn)?;
+                let transport = Box::new(SelfTransport {
+                    assistance: Some(key), browser:None, socket, session: session.clone(), seen: Instant::now(),
+                });
+                return Ok(Connection { session, ice, transport });
+            }
+            // The previous authenticated connection may still be retiring on the server.
+            Event::Error { code } if code == "assistance_busy" && attempt < 4 => {
+                tokio::time::sleep(Duration::from_millis(160)).await;
+            }
+            Event::Error { code } if code == "assistance_denied" => {
+                bail!("{}", uu_i18n::text("协助密码无效、已用或已到期，请向被控端获取新密码。"));
+            }
+            Event::Error { code } => bail!("远程协助请求被拒绝：{code}"),
+            _ => bail!("远程协助授权响应无效"),
         }
-        Event::Error { code } => bail!("远程协助请求被拒绝：{code}"),
-        _ => bail!("远程协助授权响应无效"),
-    };
-    let transport = Box::new(SelfTransport {
-        assistance: Some(key), browser:None, socket, session: session.clone(), seen: Instant::now(),
-    });
-    Ok(Connection { session, ice, transport })
+    }
+    unreachable!("last assistance attempt returns a result")
 }
 struct SelfTransport {
     assistance: Option<zeroize::Zeroizing<Vec<u8>>>,
