@@ -1780,20 +1780,35 @@ mod tests {
         send.send(update).unwrap();
         manager.poll();
         manager.section = Section::Input;
-        manager.expected_profile = Some("different profile".into());
+        let owner = "a".repeat(64);
+        manager.expected_profile = Some(owner.clone());
+        manager.allow_legacy_profile = false;
+        manager.build = Some(BuildStatus {
+            state: SERVICE_RUNNING, process_id: 42, installed: None, running: None,
+            running_error: None, profile: Some("b".repeat(64)),
+        });
         let mut entry = Entry { manager: Some(manager), ..Default::default() };
         let ctx = egui::Context::default();
-        let mut draw = |announce| {
-            let output = ctx.run(egui::RawInput::default(), |ctx| { assert_eq!(entry.dialogs(ctx), announce); });
-            drawn_text(&output)
+        let draw = |entry: &mut Entry| {
+            let mut announced = false;
+            let output = ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(620.0, 440.0))),
+                ..Default::default()
+            }, |ctx| { announced |= entry.dialogs(ctx); });
+            (drawn_text(&output), announced)
         };
         let title = uu_i18n::format!("{} 希望连接本机", "Fixture controller");
-        assert!(!draw(false).contains(&title));
-        drop(draw);
-        entry.manager.as_mut().unwrap().expected_profile = None;
-        let first = ctx.run(egui::RawInput::default(), |ctx| { assert!(entry.dialogs(ctx)); });
-        let next = ctx.run(egui::RawInput::default(), |ctx| { assert!(!entry.dialogs(ctx)); });
-        assert!(drawn_text(&next).contains(&title) || drawn_text(&first).contains(&title));
+        let (text, announced) = draw(&mut entry);
+        assert!(!announced && !text.contains(&title));
+        let manager = entry.manager.as_mut().unwrap();
+        manager.build.as_mut().unwrap().profile = Some(owner);
+        manager.ready = false;
+        let (text, announced) = draw(&mut entry);
+        assert!(!announced && !text.contains(&title));
+        entry.manager.as_mut().unwrap().ready = true;
+        assert!(draw(&mut entry).1);
+        let (text, announced) = draw(&mut entry);
+        assert!(!announced && text.contains(&title));
         assert!(jobs.try_recv().is_err());
     }
 
