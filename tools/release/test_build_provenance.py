@@ -65,11 +65,11 @@ class BuildProvenanceTests(unittest.TestCase):
                       for line in output.splitlines() if line.startswith('cargo:rustc-env=UU_BUILD_'))
         return values, output
 
-    def test_source_date_epoch_formats_the_build_time_to_utc_seconds(self):
+    def test_source_date_epoch_formats_the_build_time_in_china_standard_time(self):
         _, output = self.run_script(self.workspace(self.root))
         if 'cargo:rustc-env=ECLIPSE_BUILD_TIME=' not in output:
             self.skipTest('historical source does not publish a build timestamp')
-        self.assertIn('cargo:rustc-env=ECLIPSE_BUILD_TIME=2009-02-13 23:31:30 UTC\n', output)
+        self.assertIn('cargo:rustc-env=ECLIPSE_BUILD_TIME=2009-02-14 07:31:30 UTC+08:00\n', output)
 
     def commit_fixture(self):
         self.git('init', '-q')

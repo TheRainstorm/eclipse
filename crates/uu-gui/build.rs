@@ -85,7 +85,8 @@ fn main() {
         Err(env::VarError::NotPresent)=>time::OffsetDateTime::now_utc(),
         Err(error)=>panic!("invalid SOURCE_DATE_EPOCH: {error}"),
     };
-    println!("cargo:rustc-env=ECLIPSE_BUILD_TIME={:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",built_at.year(),built_at.month() as u8,built_at.day(),built_at.hour(),built_at.minute(),built_at.second());
+    let built_at = built_at.to_offset(time::UtcOffset::from_hms(8, 0, 0).unwrap());
+    println!("cargo:rustc-env=ECLIPSE_BUILD_TIME={:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC+08:00",built_at.year(),built_at.month() as u8,built_at.day(),built_at.hour(),built_at.minute(),built_at.second());
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=build_support.rs");
     println!("cargo:rerun-if-changed=../../assets/branding/eclipse.ico");

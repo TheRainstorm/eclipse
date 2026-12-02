@@ -90,7 +90,6 @@ impl super::App {
         ui.add_space(12.0);
         ui.hyperlink_to("GitHub · Eclipse", REPOSITORY);
         ui.add_space(8.0);
-        ui.small(uu_i18n::text("独立开源项目，与所兼容服务的提供方无隶属关系。"));
         if ui.add(crate::theme::secondary_button(uu_i18n::text("复制版本信息"))).clicked() {
             ui.ctx().copy_text(format!("{}\n{} / {}\n{REPOSITORY}",
                 super::build_info::version_tooltip(&self.build_label),std::env::consts::OS,std::env::consts::ARCH));
