@@ -19,9 +19,70 @@ pub(super) fn host_code_settings(ui:&mut egui::Ui,method:u8)->bool {
     }else {
         "控制端连接时选择“临时配对码”，会显示 8 位 PIN。请在本机收到的配对请求中输入该 PIN 并批准；授权仅本次有效，断开后需要重新配对。"
     }));
-    ui.weak(uu_i18n::text("PIN 由控制端在连接时生成，无需在这里预先设置。请保持服务运行，收到的配对请求会显示在本页。"));
+    ui.weak(uu_i18n::text("PIN 由控制端在连接时生成，无需在这里预先设置。请保持服务运行，收到请求时会弹出配对窗口。"));
     if method==3 {ui.weak(uu_i18n::text("选择临时配对会撤销该控制端此前的长期授权。"));}
     true
+}
+
+/// One PIN draft per visible request. The host still owns its lifecycle and
+/// approvals; painting a prompt never sends an authorization on its own.
+#[derive(Default)]
+pub(super) struct IncomingCode {
+    value: Zeroizing<String>,
+    announced: bool,
+    focused: bool,
+}
+
+impl IncomingCode {
+    pub fn announce_once(&mut self) -> bool {
+        !std::mem::replace(&mut self.announced, true)
+    }
+
+    pub fn show(&mut self, ui: &mut egui::Ui) {
+        let field = ui.add(crate::theme::Input::new(&mut *self.value)
+            .hint_text(uu_i18n::text("例如 4827 1936"))
+            .char_limit(12));
+        if ui.is_enabled() && !self.focused {
+            field.request_focus();
+            self.focused = true;
+        }
+        if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), field.id) {
+            state.clear_undoer();
+            egui::TextEdit::store_state(ui.ctx(), field.id, state);
+        }
+    }
+
+    pub fn approve(&self, permissions: Permissions) -> Option<uu_core::device_auth::PairApproval> {
+        uu_core::device_auth::PairApproval::new(&self.value, permissions).ok()
+    }
+
+    pub fn clear(&mut self) {
+        self.value = Zeroizing::default();
+    }
+}
+
+pub(super) fn incoming_dialog(
+    ctx: &egui::Context,
+    id: egui::Id,
+    device_name: &str,
+    cancelable: bool,
+    render: impl FnOnce(&mut egui::Ui),
+) -> bool {
+    let mut open = true;
+    let window = egui::Window::new(uu_i18n::text("允许新设备"))
+        .id(id)
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .default_width(410.0)
+        .collapsible(false)
+        .resizable(false);
+    let window = if cancelable { window.open(&mut open) } else { window };
+    window.show(ctx, |ui| {
+        ui.heading(uu_i18n::format!("{} 希望连接本机", device_name));
+        ui.add_space(8.0);
+        render(ui);
+    });
+    !open
 }
 
 #[derive(Default)]

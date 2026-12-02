@@ -2,7 +2,6 @@
 //! mutations are service RPCs; dropping this frontend never stops the service.
 use eframe::egui;
 use std::{
-    collections::HashMap,
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -96,10 +95,10 @@ impl Entry {
     pub fn servers_dialog_open(&self) -> bool {
         self.requested_server_dialog || self.manager.as_ref().is_some_and(|manager| manager.service_connections.servers.is_open())
     }
-    pub fn dialogs(&mut self, ctx: &egui::Context) {
-        if let Some(manager) = &mut self.manager {
-            manager.service_connections.servers.dialogs(ctx, manager.client_config.as_ref());
-        }
+    pub fn dialogs(&mut self, ctx: &egui::Context) -> bool {
+        let Some(manager) = &mut self.manager else { return false; };
+        manager.service_connections.servers.dialogs(ctx, manager.client_config.as_ref());
+        manager.pairing_dialog(ctx, self.job.is_some())
     }
     pub fn set_loaded_plugins(&mut self,plugins:Vec<uu_plugin_sdk::Manifest>,preferences:Option<uu_core::plugins::Preferences>,automatic_sync:bool) {
         self.loaded_plugins=plugins;
@@ -547,13 +546,19 @@ struct Manager {
     section: Section,
     feedback: super::ui_feedback::Feedback,
     job_section: Option<Section>,
-    codes: HashMap<String, zeroize::Zeroizing<String>>,
-    permissions: HashMap<String, Permissions>,
+    pairing_draft: Option<PairingDraft>,
     pairing: ServicePairing,
     confirm: Option<Confirmation>,
     deployment: Option<Deployment>,
     loaded_plugins: Vec<uu_plugin_sdk::Manifest>,
 }
+
+struct PairingDraft {
+    id: String,
+    code: crate::pairing_ui::IncomingCode,
+    permissions: Permissions,
+}
+
 impl Manager {
     fn new() -> anyhow::Result<Self> {
         let config = uu_core::Config::from_env()?;
@@ -601,8 +606,7 @@ impl Manager {
             section: Section::Management,
             feedback: Default::default(),
             job_section: None,
-            codes: HashMap::new(),
-            permissions: HashMap::new(),
+            pairing_draft: None,
             pairing: Default::default(),
             confirm: None,
             deployment: None,
@@ -725,10 +729,6 @@ impl Manager {
                             self.ready = ready;
                             self.endpoints = endpoints;
                             self.pending = pending;
-                            self.codes
-                                .retain(|id, _| self.pending.iter().any(|p| p.id == *id));
-                            self.permissions
-                                .retain(|id, _| self.pending.iter().any(|p| p.id == *id));
                             self.session_controls.retain(|session| snapshot.connections.iter().any(|connection| connection.id == session.id));
                             if snapshot.connections.is_empty() { self.session_controls_error.clear(); }
                             if !self.dirty {
@@ -1170,53 +1170,75 @@ impl Manager {
                 });
             }
         }
-        for pending in self.pending.clone() {
-            crate::theme::card(ui.visuals()).show(ui, |ui| {
-                ui.strong(uu_i18n::format!("配对请求 · {}", pending.device.name));
-                ui.monospace(pending.device.id());
-                let code = self.codes.entry(pending.id.clone()).or_default();
-                ui.add(
-                    crate::theme::Input::new(&mut **code)
-                        .char_limit(8)
-                        .hint_text(uu_i18n::text("控制端显示的 8 位配对码")),
-                );
-                let permission = self
-                    .permissions
-                    .entry(pending.id.clone())
-                    .or_insert(Permissions::CONTROL);
-                ui.horizontal_wrapped(|ui| {
-                    super::sharing_ui::permissions(ui, permission);
-                });
-                let permission = *permission;
-                let code = code.to_string();
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(
-                            !self.busy && pending.waiting && code.len() == 8,
-                            crate::theme::primary_button(uu_i18n::text("批准配对")),
-                        )
-                        .clicked()
-                    {
-                        self.submit(Job::Rpc(Request::Approve {
-                            id: pending.id.clone(),
-                            code,
-                            permissions: permission,
-                        }));
-                    }
-                    if ui
-                        .add_enabled(
-                            !self.busy,
-                            crate::theme::secondary_button(uu_i18n::text("拒绝")),
-                        )
-                        .clicked()
-                    {
-                        self.submit(Job::Rpc(Request::Reject {
-                            id: pending.id.clone(),
-                        }));
-                    }
-                });
+    }
+    fn pairing_dialog(&mut self, ctx: &egui::Context, deploying: bool) -> bool {
+        if self.state != SERVICE_RUNNING || !self.ready || !self.owns_profile() {
+            self.pairing_draft = None;
+            return false;
+        }
+        let selected = self.pairing_draft.as_ref()
+            .and_then(|draft| self.pending.iter().find(|pairing| pairing.id == draft.id))
+            .or_else(|| self.pending.first());
+        let Some(pending) = selected else {
+            self.pairing_draft = None;
+            return false;
+        };
+        if !self.pairing_draft.as_ref().is_some_and(|draft| draft.id == pending.id) {
+            self.pairing_draft = Some(PairingDraft {
+                id: pending.id.clone(),
+                code: Default::default(),
+                permissions: Permissions::CONTROL,
             });
         }
+        let draft = self.pairing_draft.as_mut().unwrap();
+        let announce = draft.code.announce_once();
+        let can_reply = pending.waiting && !self.busy && !deploying;
+        let temporary = pending.method == uu_core::device_auth::PairingMethod::TemporaryCode;
+        let mut request = None;
+        let closed = crate::pairing_ui::incoming_dialog(
+            ctx, egui::Id::new(("background-device-pairing", &pending.id)),
+            &pending.device.name, can_reply, |ui| {
+                if !pending.waiting {
+                    ui.spinner();
+                    ui.label(uu_i18n::text("正在核验并保存设备身份…"));
+                    return;
+                }
+                ui.collapsing(uu_i18n::text("公钥"), |ui| { ui.monospace(pending.device.id()); });
+                ui.label(uu_i18n::text("输入控制端显示的 8 位配对码："));
+                ui.add_enabled_ui(can_reply, |ui| {
+                    draft.code.show(ui);
+                    ui.horizontal_wrapped(|ui| {
+                        super::sharing_ui::permissions(ui, &mut draft.permissions);
+                    });
+                    ui.weak(if temporary { uu_i18n::text("本次为临时配对。批准后撤销此前长期授权，仅允许这次串流，断开后必须重新配对。") } else { uu_i18n::text("批准后记住这台设备，以后连接不再输入配对码。") });
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add(crate::theme::secondary_button(uu_i18n::text("拒绝"))).clicked() {
+                            request = Some(Request::Reject { id: pending.id.clone() });
+                        }
+                        let approval = draft.code.approve(draft.permissions);
+                        if ui.add_enabled(approval.is_some(), crate::theme::primary_button(if temporary {
+                            uu_i18n::text("允许本次串流")
+                        } else { uu_i18n::text("允许并保存设备") })).clicked() {
+                            if let Some(approval) = approval {
+                                request = Some(Request::Approve {
+                                    id: pending.id.clone(),
+                                    code: approval.code.to_string(),
+                                    permissions: approval.permissions,
+                                });
+                            }
+                        }
+                    });
+                });
+            },
+        );
+        if closed {
+            request = Some(Request::Reject { id: pending.id.clone() });
+        }
+        if let Some(request) = request {
+            draft.code.clear();
+            self.submit(Job::Rpc(request));
+        }
+        announce
     }
     fn connections(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
@@ -1279,7 +1301,11 @@ impl eframe::App for Standalone {
                 self.entry.show(ui, &mut self.host, true);
             });
         });
-        self.entry.dialogs(ctx);
+        if self.entry.dialogs(ctx) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Informational,
+            ));
+        }
         if self.entry.take_session_center() {self.host_sessions.open();}
         let summary=self.entry.session_summary(&self.host);
         self.host_sessions.show(ctx,summary,|ui|self.entry.session_center(ui,&mut self.host));
@@ -1741,6 +1767,36 @@ mod tests {
             }),
         }
     }
+
+    #[test]
+    fn pairing_prompt_outside_pairing_tab_requires_the_ready_owner() {
+        let (mut manager, send, jobs, _stop) = fixture();
+        let mut update = state(true, Sharing::default());
+        let Event::State { response: Ok(Response::Status { pending, .. }), .. } = &mut update else { unreachable!() };
+        pending.push(uu_core::service_admin::Pairing {
+            id: "incoming".into(), device: PublicDevice { name: "Fixture controller".into(), public_key: "a1".repeat(32) },
+            method: uu_core::device_auth::PairingMethod::Code, waiting: true,
+        });
+        send.send(update).unwrap();
+        manager.poll();
+        manager.section = Section::Input;
+        manager.expected_profile = Some("different profile".into());
+        let mut entry = Entry { manager: Some(manager), ..Default::default() };
+        let ctx = egui::Context::default();
+        let mut draw = |announce| {
+            let output = ctx.run(egui::RawInput::default(), |ctx| { assert_eq!(entry.dialogs(ctx), announce); });
+            drawn_text(&output)
+        };
+        let title = uu_i18n::format!("{} 希望连接本机", "Fixture controller");
+        assert!(!draw(false).contains(&title));
+        drop(draw);
+        entry.manager.as_mut().unwrap().expected_profile = None;
+        let first = ctx.run(egui::RawInput::default(), |ctx| { assert!(entry.dialogs(ctx)); });
+        let next = ctx.run(egui::RawInput::default(), |ctx| { assert!(!entry.dialogs(ctx)); });
+        assert!(drawn_text(&next).contains(&title) || drawn_text(&first).contains(&title));
+        assert!(jobs.try_recv().is_err());
+    }
+
     #[test]
     fn tray_management_selection_survives_service_manager_initialization() {
         let ctx=egui::Context::default();let mut entry=Entry::default();
@@ -2147,7 +2203,7 @@ mod tests {
         assert!(!h.has("保存安全连接密码"));
         assert_eq!(&*h.manager.pairing.password, "generated-password");
         h.click("PIN 码配对");
-        assert!(h.has("PIN 由控制端在连接时生成，无需在这里预先设置。请保持服务运行，收到的配对请求会显示在本页。"));
+        assert!(h.has("PIN 由控制端在连接时生成，无需在这里预先设置。请保持服务运行，收到请求时会弹出配对窗口。"));
         assert!(!h.has("保存安全连接密码"));
         h.click("临时 PIN 码");
         assert!(h.has("选择临时配对会撤销该控制端此前的长期授权。"));

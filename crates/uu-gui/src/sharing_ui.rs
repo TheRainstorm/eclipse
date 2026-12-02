@@ -54,6 +54,48 @@ pub(super) fn input_permissions(ui:&mut egui::Ui,value:&mut InputPermissions,max
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incoming_pin_prompt_is_centered_and_reject_advances_to_the_next_request() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(560.0, 350.0));
+        let mut host = host_ui();
+        let mut replies: Vec<_> = ["Fixture first", "Fixture second"].into_iter().map(|name| {
+            let (respond, reply) = tokio::sync::oneshot::channel();
+            let (_state, status) = watch::channel(PairStatus::Waiting);
+            host.pending.push(Pending {
+                id: name.into(), name: name.into(), respond: Some(respond), status,
+                code: Default::default(), control: true, manage: None, temporary: false,
+            });
+            reply
+        }).collect();
+        let mut frame = |events, first| {
+            ctx.run(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| { ui.label("Unrelated launcher page"); });
+                assert_eq!(host.dialogs(ctx), first);
+            })
+        };
+        let _ = frame(vec![], true);
+        let output = frame(vec![], false);
+        let label = |value: &str| output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == value => Some(text.pos + text.galley.rect.center().to_vec2()),
+            _ => None,
+        });
+        let prompt = label(&uu_i18n::format!("{} 希望连接本机", "Fixture first")).unwrap();
+        assert!(screen.contains(prompt) && (prompt.x - screen.center().x).abs() < 150.0);
+        assert!(label(&uu_i18n::format!("{} 希望连接本机", "Fixture second")).is_none());
+        let reject = label(uu_i18n::text("拒绝")).unwrap();
+        let button = |pressed| egui::Event::PointerButton {
+            pos: reject, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        let _ = frame(vec![egui::Event::PointerMoved(reject), button(true)], false);
+        let _ = frame(vec![button(false)], false);
+        assert!(matches!(replies[0].try_recv(), Ok(None)));
+        let _ = frame(vec![], true);
+        assert!(matches!(replies[1].try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+    }
+
     fn host_ui() -> HostUi {
         HostUi::with_startup(|_| Ok(None))
     }
@@ -278,7 +320,7 @@ struct Pending {
     name: String,
     respond: Option<tokio::sync::oneshot::Sender<Option<PairApproval>>>,
     status: watch::Receiver<PairStatus>,
-    code: String,
+    code: crate::pairing_ui::IncomingCode,
     control: bool,
     manage:Option<bool>,
     temporary:bool,
@@ -604,14 +646,11 @@ impl HostUi {
                     name: request.device.name,
                     respond: Some(request.respond),
                     status: request.status,
-                    code: String::new(),
+                    code: Default::default(),
                     control: self.allow_control,
                     manage:None,
                     temporary:request.method==uu_core::device_auth::PairingMethod::TemporaryCode,
                 });
-                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
-                    egui::UserAttentionType::Informational,
-                ));
             }
         }
         self.pending.retain(|p| match *p.status.borrow() {
@@ -656,79 +695,55 @@ impl HostUi {
             }
         }
     }
-    pub fn dialogs(&mut self, ctx: &egui::Context) {
-        let mut remove = None;
-        for (index, pending) in self.pending.iter_mut().enumerate() {
-            let mut open = true;
-            let waiting = *pending.status.borrow() == PairStatus::Waiting;
-            egui::Window::new(uu_i18n::text("允许新设备"))
-                .id(egui::Id::new(("device-pair", &pending.id)))
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .default_width(430.)
-                .show(ctx, |ui| {
-                    ui.heading(uu_i18n::format!("{} 希望连接本机", pending.name));
-                    ui.add_space(8.);
-                    if waiting {
-                        ui.label(uu_i18n::text("输入控制端显示的 8 位配对码："));
-                        ui.add(
-                            crate::theme::Input::new(&mut pending.code)
-                                .hint_text(uu_i18n::text("例如 4827 1936"))
-                                .char_limit(12),
-                        );
-                        ui.add_enabled_ui(self.allow_control, |ui| {
-                            crate::theme::switch(ui,&mut pending.control, uu_i18n::text("允许键盘、鼠标和手柄控制"));
-                        });
-                        ui.weak(if pending.temporary{uu_i18n::text("本次为临时配对。批准后撤销此前长期授权，仅允许这次串流，断开后必须重新配对。")}else{uu_i18n::text("批准后记住这台设备，以后连接不再输入配对码。")});
-                        let permission = if pending.control {
-                            Permissions::CONTROL
-                        } else {
-                            Permissions::VIEW
-                        };
-                        let mut details = permission.details();
-                        let mut manage = pending.manage.unwrap_or(details.manage_server);
-                        if crate::theme::switch(ui,&mut manage,uu_i18n::text("允许管理服务配置和连接权限")).changed() {
-                            pending.manage = Some(manage);
+    pub fn dialogs(&mut self, ctx: &egui::Context) -> bool {
+        let Some(pending) = self.pending.first_mut() else { return false; };
+        let announce = pending.code.announce_once();
+        let waiting = pending.respond.is_some() && *pending.status.borrow() == PairStatus::Waiting;
+        let mut reject = false;
+        let closed = crate::pairing_ui::incoming_dialog(
+            ctx, egui::Id::new(("device-pair", &pending.id)), &pending.name, waiting, |ui| {
+                if !waiting {
+                    ui.spinner();
+                    ui.label(uu_i18n::text("正在核验并保存设备身份…"));
+                    return;
+                }
+                ui.label(uu_i18n::text("输入控制端显示的 8 位配对码："));
+                pending.code.show(ui);
+                ui.add_enabled_ui(self.allow_control, |ui| {
+                    crate::theme::switch(ui, &mut pending.control, uu_i18n::text("允许键盘、鼠标和手柄控制"));
+                });
+                ui.weak(if pending.temporary { uu_i18n::text("本次为临时配对。批准后撤销此前长期授权，仅允许这次串流，断开后必须重新配对。") } else { uu_i18n::text("批准后记住这台设备，以后连接不再输入配对码。") });
+                let mut permission = if pending.control { Permissions::CONTROL } else { Permissions::VIEW };
+                let mut details = permission.details();
+                let mut manage = pending.manage.unwrap_or(details.manage_server);
+                if crate::theme::switch(ui, &mut manage, uu_i18n::text("允许管理服务配置和连接权限")).changed() {
+                    pending.manage = Some(manage);
+                }
+                if let Some(manage) = pending.manage {
+                    details.manage_server = manage;
+                    permission = permission.with_details(details);
+                }
+                let approval = pending.code.approve(permission);
+                ui.horizontal_wrapped(|ui| {
+                    reject = ui.add(crate::theme::secondary_button(uu_i18n::text("拒绝"))).clicked();
+                    if ui.add_enabled(approval.is_some(), crate::theme::primary_button(if pending.temporary {
+                        uu_i18n::text("允许本次串流")
+                    } else { uu_i18n::text("允许并保存设备") })).clicked() {
+                        if let Some(respond) = pending.respond.take() {
+                            let _ = respond.send(approval);
                         }
-                        let permission = if let Some(manage) = pending.manage {
-                            details.manage_server = manage;
-                            permission.with_details(details)
-                        } else {
-                            permission
-                        };
-                        let approval = PairApproval::new(&pending.code, permission);
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add_enabled(
-                                    approval.is_ok(),
-                                    super::theme::primary_button(if pending.temporary{uu_i18n::text("允许本次串流")}else{uu_i18n::text("允许并保存设备")}),
-                                )
-                                .clicked()
-                            {
-                                if let Some(respond) = pending.respond.take() {
-                                    let _ = respond.send(approval.ok());
-                                }
-                            }
-                            if ui.add(crate::theme::secondary_button(uu_i18n::text("拒绝"))).clicked() {
-                                remove = Some(index);
-                            }
-                        });
-                    } else {
-                        ui.spinner();
-                        ui.label(uu_i18n::text("正在核验并保存设备身份…"));
+                        pending.code.clear();
                     }
                 });
-            if !open {
-                remove = Some(index);
-            }
-        }
-        if let Some(index) = remove {
-            let pending = self.pending.remove(index);
+            },
+        );
+        if reject || closed {
+            let pending = self.pending.remove(0);
             if let Some(respond) = pending.respond {
                 let _ = respond.send(None);
             }
         }
+        announce
 
     }
 }

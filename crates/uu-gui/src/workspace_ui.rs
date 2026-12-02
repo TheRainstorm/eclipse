@@ -56,6 +56,7 @@ pub(super) enum Action {
     Open(String, LaunchConfig),
     OpenPrepared(crate::sessions::StreamTarget),
     OpenConnectionServices,
+    PairingPrompt,
     NextWallpaper,
     PreviousWallpaper,
     TodayWallpaper,
@@ -2189,7 +2190,7 @@ impl Workspace {
         #[cfg(windows)]
         {
             if let Some(target) = self.background_service.take_open() { actions.push(Action::OpenPrepared(target)); }
-            self.background_service.dialogs(ctx);
+            if self.background_service.dialogs(ctx) { actions.push(Action::PairingPrompt); }
         }
         #[cfg(not(windows))]
         {
@@ -2197,7 +2198,7 @@ impl Workspace {
             self.servers.dialogs(ctx, self.service_config.as_ref());
         }
         self.statistics.show(ctx,self.service_config.as_ref(),&self.book);
-        self.host.dialogs(ctx);
+        if self.host.dialogs(ctx) { actions.push(Action::PairingPrompt); }
         self.device_menu_dialogs(ctx);
         if let Some(mut editor)=self.client_editor.take() {
             let mut open=true; let mut save=false; let mut cancel=false; let mut remove=false;
@@ -2529,6 +2530,17 @@ impl super::App {
                     #[cfg(windows)] self.workspace.background_service.open_servers();
                     #[cfg(not(windows))] self.workspace.servers.join_mut().open();
                     ctx.request_repaint();
+                }
+                Action::PairingPrompt => {
+                    if !self.exit_requested {
+                        if self.launcher_hidden && !ctx.input(|input| input.viewport().close_requested()) {
+                            self.launcher_hidden = false;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        }
+                        ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                            egui::UserAttentionType::Informational,
+                        ));
+                    }
                 }
                 Action::Open(id, config) => self.open_device_profile(&id, &config),
                 Action::OpenPrepared(target) => {
