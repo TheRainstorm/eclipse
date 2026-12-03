@@ -5,6 +5,7 @@ mod device_management;
 mod device_menus;
 mod device_details;
 mod connection_settings;
+mod assistance;
 use eframe::egui::{self, RichText};
 use std::{
     path::PathBuf,
@@ -92,6 +93,7 @@ struct DeviceEditor {
     assistance: bool,
     assist_id: String,
     assist_password: zeroize::Zeroizing<String>,
+    remember_assist: bool,
 }
 #[derive(Clone)]
 struct ClientEditor {
@@ -175,6 +177,7 @@ pub(super) struct Workspace {
     encoder_vendor_tab:u8,
     editor: Option<DeviceEditor>,
     suspended_editor: Option<DeviceEditor>,
+    assistance_prompt: Option<assistance::Prompt>,
     device_picker: super::connection_service_ui::device_picker::DevicePicker,
     client_editor: Option<ClientEditor>,
     pub client_defaults: uu_core::client_settings::ClientSettings,
@@ -820,6 +823,7 @@ mod tests {
             let editor=h.workspace.editor.as_mut().unwrap();
             editor.assist_id=remote.clone();
             *editor.assist_password=password.clone();
+            editor.remember_assist = false;
         }
         h.frame(vec![]);
         assert!(!h.texts.iter().any(|(s,_)|s=="仅保存"||s=="保存并连接"));
@@ -832,6 +836,68 @@ mod tests {
         assert_eq!(settings.device,remote);
         assert!(settings.assist_ticket.is_some());
         assert!(h.workspace.store.as_ref().unwrap().read().unwrap().devices.is_empty());
+    }
+
+    #[test]
+    fn saved_assistance_reopens_from_the_device_list_with_only_a_new_password() {
+        let mut h = Harness::new();
+        let cfg = h.workspace.service_config.clone().unwrap();
+        let local = "a".repeat(64);
+        let remote = "b".repeat(64);
+        let service = Service { id: uuid::Uuid::new_v4().to_string(), name:"owner@example.test".into(),
+            address:format!("wss://signal.example.invalid:9443/v1/signal?account={local}"),
+            token_file:"generated.token".into(), certificate:None, insecure_skip_verify:false, host_enabled:false, published_name:local };
+        h.workspace.store.as_ref().unwrap().save_service(service.clone()).unwrap();
+        h.workspace.refresh();
+        h.workspace.new_device(None, None);
+        h.workspace.editor.as_mut().unwrap().kind = 2;
+        h.click("远程协助");
+        let editor = h.workspace.editor.as_mut().unwrap();
+        editor.assist_id = remote.clone();
+        editor.name = "Saved assistance".into();
+        assert!(h.click("仅保存").is_empty());
+        assert!(!cfg.at("turn-assist").exists(), "saving an address cannot create a password ticket");
+
+        h.workspace = Workspace::load(Some(&cfg), (47998, 47999));
+        let actions = h.click("Saved assistance");
+        let [Action::Open(id, launch_config)] = actions.as_slice() else {
+            panic!("saved target should use the ordinary device-list action");
+        };
+        let (id, launch_config) = (id.clone(), launch_config.clone());
+        assert!(h.workspace.prepare_device_launch(&id, &launch_config).unwrap().is_none());
+        for _ in 0..3 { h.frame(vec![]); }
+        assert!(h.texts.iter().any(|(s,_)| s == "请输入对方当前的临时密码。"), "{:?}", h.texts);
+        assert!(!h.texts.iter().any(|(s,_)| s == "对方的协助 ID"));
+        assert!(h.click("开始远程协助").is_empty());
+
+        h.workspace.store.as_ref().unwrap().set_temporary_verification(&service.id, true).unwrap();
+        let password = format!("new-fixture1.{}", "A".repeat(22));
+        h.click("粘贴临时密码");
+        h.frame(vec![egui::Event::Text(password.clone())]);
+        let actions = h.click("开始远程协助");
+        let [Action::OpenPrepared(target)] = actions.as_slice() else { panic!("expected one assistance launch"); };
+        assert_eq!(target.alias, "Saved assistance");
+        let crate::sessions::ConnectionTarget::NativeInternet(path) = &target.connection else { panic!("expected internet settings"); };
+        let json = std::fs::read_to_string(path).unwrap();
+        let settings: uu_core::internet::Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(settings.device, remote);
+        assert!(settings.insecure_skip_verify && settings.assist_ticket.is_some());
+        assert!(settings.profile.is_none() && settings.expected_peer.is_none());
+        assert!(target.connection.launch_client().is_some());
+        assert!(!json.contains(&password));
+        let saved = std::fs::read_to_string(cfg.at("device-trust").join("connections.yaml")).unwrap();
+        assert!(!saved.contains(&password) && !saved.contains("assist_ticket"));
+
+        assert!(h.workspace.prepare_device_launch(&id, &launch_config).unwrap().is_none());
+        assert!(h.click("开始远程协助").is_empty(), "opening again must not reuse the password");
+
+        let mut moved = service;
+        moved.address = moved.address.replace("signal.example.invalid", "other.example.invalid");
+        let store = h.workspace.store.as_ref().unwrap();
+        store.save_service(moved).unwrap();
+        let prompt = h.workspace.assistance_prompt.as_ref().unwrap();
+        let error = prompt.prepare(store, &cfg, &h.workspace.client_defaults).unwrap_err();
+        assert!(error.to_string().contains("保存的协助设备已更改"));
     }
 
     #[test]
@@ -1250,6 +1316,7 @@ impl Workspace {
             encoder_vendor_tab:0,
             editor: None,
             suspended_editor: None,
+            assistance_prompt: None,
             device_picker: Default::default(),
             client_editor: None,
             client_defaults:Default::default(),
@@ -1438,6 +1505,9 @@ impl Workspace {
         saved
     }
     fn new_device(&mut self, profile: Option<String>, route: Option<String>) {
+        if profile.as_deref().and_then(|id| self.book.device(id).ok()).is_some_and(Profile::is_assistance) {
+            return;
+        }
         self.suspended_editor = None;
         self.device_picker.reset();
         let mut editor = DeviceEditor {
@@ -1449,6 +1519,7 @@ impl Workspace {
             assistance: false,
             assist_id: String::new(),
             assist_password: Default::default(),
+            remember_assist: true,
             provider:self.providers.first().map(|p|p.id.to_owned()).unwrap_or_default(),
             address: String::new(),
             device: String::new(),
@@ -1479,13 +1550,46 @@ impl Workspace {
                                 editor.kind = 4;
                                 editor.device = contact.encode().unwrap_or_default();
                             }
-                            Destination::LegacyInternet { .. } | Destination::Unavailable(_) => {editor.kind=3;}
+                            Destination::Assistance { .. } | Destination::LegacyInternet { .. } | Destination::Unavailable(_) => {editor.kind=3;}
                         }
                     }
                 }
             }
         }
         self.editor = Some(editor);
+    }
+
+    fn prepare_device_launch(&mut self, id: &str, config: &LaunchConfig) -> anyhow::Result<Option<uu_core::device_book::Launch>> {
+        self.assistance_prompt = None;
+        let store = self.store.as_ref().ok_or_else(|| anyhow::anyhow!("{}", uu_i18n::text("设备配置不可用")))?;
+        let launch = store.launch_with_config(id, config)?;
+        if launch.route.destination.is_assistance() {
+            self.assistance_prompt = Some(assistance::Prompt::new(launch, config.clone())?);
+            return Ok(None);
+        }
+        Ok(Some(launch))
+    }
+
+    fn finish_assistance_editor(&mut self, editor: &DeviceEditor, connect: bool) -> anyhow::Result<Option<crate::sessions::StreamTarget>> {
+        let store = self.store.as_ref().ok_or_else(|| anyhow::anyhow!("{}", uu_i18n::text("设备配置不可用")))?;
+        let target = if connect {
+            let config = self.service_config.as_ref().ok_or_else(|| anyhow::anyhow!("{}", uu_i18n::text("无法读取连接配置目录")))?;
+            let book = store.read()?;
+            let service = book.service(&editor.service)?;
+            Some(assistance::prepare(config, service, editor.assist_id.trim(), &editor.assist_password, &editor.name, None)?)
+        } else { None };
+        if editor.remember_assist || !connect {
+            if let Err(error) = store.remember_assistance(&editor.name, &editor.service, &editor.assist_id) {
+                if let (Some(config), Some(crate::sessions::ConnectionTarget::NativeInternet(path))) =
+                    (self.service_config.as_ref(), target.as_ref().map(|target| &target.connection))
+                {
+                    uu_core::internet::account_client::discard_assist(config, path);
+                }
+                return Err(error);
+            }
+            self.refresh();
+        }
+        Ok(target)
     }
     fn save_device(&mut self, editor: DeviceEditor) -> anyhow::Result<String> {
         if editor.kind == 1 {anyhow::ensure!(self.providers.iter().any(|provider|provider.id==editor.provider), "{}", uu_i18n::text("请选择可用连接方式"));}
@@ -1680,6 +1784,16 @@ impl Workspace {
             let mut painter=ui.painter().clone();
             if offline{ui.painter().rect_filled(picture,6.,egui::Color32::from_gray(50));painter.multiply_opacity(0.35);}
             self.paint_device_picture(&painter,picture,profile);
+            if profile.is_assistance() {
+                let label = ui.painter().layout_no_wrap(uu_i18n::text("远程协助").into(),
+                    egui::FontId::proportional(11.), egui::Color32::WHITE);
+                let size = label.size() + egui::vec2(10.,4.);
+                if size.x + 8. <= picture.width() && size.y + 8. <= picture.height() {
+                    let badge = egui::Rect::from_min_size(picture.min + egui::vec2(4.,4.), size);
+                    ui.painter().rect_filled(badge, 3., egui::Color32::from_black_alpha(210));
+                    ui.painter().galley(badge.min + egui::vec2(5.,2.), label, egui::Color32::WHITE);
+                }
+            }
             let pos=egui::pos2(rect.center().x,picture.bottom()+12.);
             if self.dark_background {
                 ui.painter().galley_with_override_text_color(pos+egui::vec2(0.,1.),text.clone(),egui::Color32::from_black_alpha(210));
@@ -1715,6 +1829,9 @@ impl Workspace {
             Destination::Vps { service, .. } => self.book.services.iter().find(|item| &item.id == service)
                 .map(|item| crate::connection_service_ui::route_name(self.servers.labels().names(), &item.address, &item.name))
                 .unwrap_or_else(|| uu_i18n::text("服务器已移除").into()),
+            Destination::Assistance { service, .. } => self.book.service(service)
+                .map(|item| format!("{} · {}", route.destination.label(), self.servers.labels().display_name(&item.address)))
+                .unwrap_or_else(|_| route.destination.label().into()),
             Destination::Plugin { plugin, .. } => self.providers.iter().find(|provider| provider.id == plugin)
                 .map(|provider| provider.name.to_owned())
                 .unwrap_or_else(|| uu_i18n::text("请选择可用连接方式").into()),
@@ -2187,6 +2304,24 @@ impl Workspace {
     }
     pub fn dialogs(&mut self, ctx: &egui::Context, info: &Info) -> Vec<Action> {
         let mut actions = Vec::new();
+        if let Some(mut prompt) = self.assistance_prompt.take() {
+            match prompt.show(ctx) {
+                assistance::Response::Wait => self.assistance_prompt = Some(prompt),
+                assistance::Response::Cancel => (),
+                assistance::Response::Submit => {
+                    let result = self.store.as_ref().zip(self.service_config.as_ref())
+                        .ok_or_else(|| anyhow::anyhow!("{}", uu_i18n::text("设备配置不可用")))
+                        .and_then(|(store, config)| prompt.prepare(store, config, &self.client_defaults));
+                    match result {
+                        Ok(target) => actions.push(Action::OpenPrepared(target)),
+                        Err(error) => {
+                            prompt.failed(format!("{error:#}"));
+                            self.assistance_prompt = Some(prompt);
+                        }
+                    }
+                }
+            }
+        }
         #[cfg(windows)]
         {
             if let Some(target) = self.background_service.take_open() { actions.push(Action::OpenPrepared(target)); }
@@ -2296,6 +2431,7 @@ impl Workspace {
             let mut cancel = false;
             let mut open_services = false;
             let mut assist = false;
+            let mut save_assist = false;
             egui::Window::new(if editor.profile.is_none() {
                 uu_i18n::text("添加设备")
             } else if editor.route.is_some() {
@@ -2307,9 +2443,7 @@ impl Workspace {
             .default_width(460.).default_pos(ctx.screen_rect().center() - egui::vec2(240., 200.))
             .show(ctx, |ui| {
                 if !editor.error.is_empty() { ui.colored_label(theme::palette(ui.visuals()).danger, &editor.error); }
-                if !editor.assistance {
-                    field(ui, uu_i18n::text("设备名称（可选）"), &mut editor.name, uu_i18n::text("例如：工作电脑"));
-                }
+                field(ui, uu_i18n::text("设备名称（可选）"), &mut editor.name, uu_i18n::text("例如：工作电脑"));
                 let previous = (editor.kind, editor.provider.clone());
                 ui.horizontal_wrapped(|ui| {
                     crate::theme::tab_value(ui,&mut editor.kind, 0, uu_i18n::text("IP 直连"));
@@ -2366,7 +2500,9 @@ impl Workspace {
                         if editor.assistance {
                             field(ui,uu_i18n::text("对方的协助 ID"),&mut editor.assist_id,"");
                             ui.label(uu_i18n::text("临时密码"));
-                            ui.add(theme::Input::new(&mut *editor.assist_password).password(true).desired_width(f32::INFINITY));
+                            assistance::password_field(ui, &mut editor.assist_password);
+                            theme::switch(ui, &mut editor.remember_assist, uu_i18n::text("保存到设备列表"));
+                            if editor.remember_assist { ui.weak(uu_i18n::text("只记住服务器和对方的协助 ID，下次点设备时输入临时密码。")); }
                         } else {
                             editor.assist_password=Default::default();
                             ui.label(uu_i18n::text("目标设备"));
@@ -2386,9 +2522,13 @@ impl Workspace {
                 }
                 if editor.assistance {
                     ui.add_space(12.);
-                    ui.horizontal(|ui|{
-                        assist=ui.add_enabled(!editor.assist_id.trim().is_empty() && !editor.assist_password.trim().is_empty(),
+                    ui.horizontal_wrapped(|ui|{
+                        let has_target = !editor.assist_id.trim().is_empty();
+                        assist=ui.add_enabled(has_target && !editor.assist_password.trim().is_empty(),
                             theme::primary_button(uu_i18n::text("开始远程协助"))).clicked();
+                        if editor.remember_assist {
+                            save_assist = ui.add_enabled(has_target, theme::secondary_button(uu_i18n::text("仅保存"))).clicked();
+                        }
                         cancel=ui.button(uu_i18n::text("取消")).clicked();
                     });
                     return;
@@ -2407,18 +2547,10 @@ impl Workspace {
                 self.device_picker.reset();
                 self.suspended_editor = Some(editor);
                 actions.push(Action::OpenConnectionServices);
-            } else if assist {
-                let prepare=|| -> anyhow::Result<crate::sessions::StreamTarget> {
-                    let config=self.service_config.as_ref().ok_or_else(||anyhow::anyhow!("{}",uu_i18n::text("无法读取连接配置目录")))?;
-                    let current=self.store.as_ref().ok_or_else(||anyhow::anyhow!("{}",uu_i18n::text("设备配置不可用")))?.read()?;
-                    let service=current.services.iter().find(|s|s.id==editor.service)
-                        .ok_or_else(||anyhow::anyhow!("{}",uu_i18n::text("请选择服务器")))?;
-                    let path=uu_core::internet::account_client::prepare_assist(config,service,editor.assist_id.trim(),editor.assist_password.trim())?;
-                    Ok(crate::sessions::StreamTarget {connection:crate::sessions::ConnectionTarget::NativeInternet(path),
-                        alias:uu_i18n::text("远程协助").into(),view_only:false})
-                };
-                match prepare() {
-                    Ok(target)=>actions.push(Action::OpenPrepared(target)),
+            } else if assist || save_assist {
+                match self.finish_assistance_editor(&editor, assist) {
+                    Ok(Some(target))=>actions.push(Action::OpenPrepared(target)),
+                    Ok(None)=>self.feedback.success(self.device_scope(), uu_i18n::text("协助设备已保存。")),
                     Err(error)=>{editor.error=format!("{error:#}");self.editor=Some(editor);}
                 }
             } else if save {
@@ -2620,12 +2752,12 @@ impl super::App {
     }
     fn open_device_profile(&mut self, id: &str, config: &LaunchConfig) {
         let result = (|| -> anyhow::Result<()> {
+            let Some(launch) = self.workspace.prepare_device_launch(id, config)? else { return Ok(()) };
             let store = self
                 .workspace
                 .store
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("{}", uu_i18n::format!("设备配置不可用")))?;
-            let launch = store.launch_with_config(id, config)?;
             if let Destination::Plugin{plugin,..}=&launch.route.destination {anyhow::ensure!(self.plugins.enabled(plugin),"请先安装并启用此连接方式的插件");}
             let device = launch.profile.clone();
             let alias = launch.name.clone();

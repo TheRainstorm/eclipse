@@ -70,7 +70,7 @@ impl Workspace {
         });
         ui.add_space(6.);
         ui.horizontal_wrapped(|ui| {
-            ui.colored_label(if profile.peer.is_some(){theme::palette(ui.visuals()).success}else{theme::palette(ui.visuals()).muted},uu_i18n::text(if profile.peer.is_some(){"已完成设备配对"}else{"首次连接需要配对"}));
+            ui.colored_label(if profile.peer.is_some(){theme::palette(ui.visuals()).success}else{theme::palette(ui.visuals()).muted},uu_i18n::text(if profile.is_assistance(){"每次连接需要临时密码"}else if profile.peer.is_some(){"已完成设备配对"}else{"首次连接需要配对"}));
             muted(ui,super::last_connection(profile.last_connected));
         });
         if let Some(route)=profile.route().ok().filter(|route|self.route_visible(route)) {muted(ui,self.route_label(route));}
@@ -90,7 +90,7 @@ impl Workspace {
         ui.horizontal(|ui| {
             ui.strong(uu_i18n::text("连接方式"));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui| {
-                if ui.add(theme::secondary_button(uu_i18n::text("添加地址")).small()).clicked(){self.new_device(Some(profile.id.clone()),None);}
+                if !profile.is_assistance() && ui.add(theme::secondary_button(uu_i18n::text("添加地址")).small()).clicked(){self.new_device(Some(profile.id.clone()),None);}
             });
         });
         ui.add_space(8.);
@@ -112,7 +112,7 @@ impl Workspace {
                         if let Some(store)=&self.store {if let Err(error)=store.save_device(updated){self.feedback.error(self.device_scope(),uu_i18n::format!("无法保存连接方式：{e:#}",e=error));}}
                         self.refresh();
                     }
-                    uu_plugin_sdk::ui::icon_menu(ui,uu_plugin_sdk::ui::Icon::More,uu_i18n::text("更多"),|ui| {
+                    if !route.destination.is_assistance() { uu_plugin_sdk::ui::icon_menu(ui,uu_plugin_sdk::ui::Icon::More,uu_i18n::text("更多"),|ui| {
                         if theme::menu_action(ui,true,uu_i18n::text("编辑")).clicked(){self.new_device(Some(profile.id.clone()),Some(route.id.clone()));ui.close_menu();}
                         if theme::menu_action(ui,profile.routes.len()>1,uu_i18n::text("移除")).clicked() {
                             let mut updated=profile.clone();updated.routes.retain(|item|item.id!=route.id);
@@ -120,7 +120,7 @@ impl Workspace {
                             if let Some(store)=&self.store {match store.save_device(updated){Ok(())=>self.refresh(),Err(error)=>self.feedback.error(self.device_scope(),uu_i18n::format!("无法移除地址：{e}",e=error))}}
                             ui.close_menu();
                         }
-                    });
+                    }); }
                 });
             });
         }

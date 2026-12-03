@@ -488,10 +488,8 @@ impl App {
         };
         uu_i18n::set_language(preferences.language);
         let application_hotkeys=preferences.application_hotkeys().clone();
-        if let Some(sessions::ConnectionTarget::NativeProfile{snapshot,..}) = stream_target.as_ref().map(|t|t.connection.base()) {
-            if let Ok(launch) = uu_core::device_book::Launch::read(snapshot) {
-                if let Some(client) = launch.client { preferences.client = client; }
-            }
+        if let Some(client) = stream_target.as_ref().and_then(|t| t.connection.launch_client()) {
+            preferences.client = client;
         }
         if let (Some(target),Some(config))=(stream_target.as_ref(),config.as_ref()) {
             if let (sessions::ConnectionTarget::NativeProfile{id,..},Some(display))=(target.connection.base(),target.connection.display_client_key()) {
@@ -1798,10 +1796,8 @@ fn main() -> eframe::Result {
     // Vertical sync is on by default (tear-free). `UU_VSYNC=0` disables it
     // (e.g. for very low latency on a tearing-tolerant setup).
     let mut preferences=settings::Settings::path().and_then(|p|settings::Settings::load(&p).ok()).unwrap_or_default();
-    if let Some(sessions::ConnectionTarget::NativeProfile{snapshot,..})=stream_target.as_ref().map(|t|t.connection.base()) {
-        if let Ok(launch)=uu_core::device_book::Launch::read(snapshot) {
-            if let Some(client)=launch.client {preferences.client=client;}
-        }
+    if let Some(client) = stream_target.as_ref().and_then(|t| t.connection.launch_client()) {
+        preferences.client = client;
     }
     let vsync = std::env::var("UU_VSYNC").map(|v| v != "0").unwrap_or(preferences.vsync);
     let options = eframe::NativeOptions {

@@ -756,11 +756,22 @@ pub fn prepare_assist(
     device: &str,
     password: &str,
 ) -> Result<PathBuf> {
+    prepare_assist_with_client(config, service, device, password, None)
+}
+
+pub fn prepare_assist_with_client(
+    config: &Config,
+    service: &Service,
+    device: &str,
+    password: &str,
+    client: Option<crate::client_settings::ClientSettings>,
+) -> Result<PathBuf> {
     ensure!(
         valid_device(device) && device_id(&service.address).is_some(),
         "远程协助设备或服务器无效"
     );
     split_password(password)?;
+    if let Some(client) = &client { client.validate()?; }
     let id = Uuid::new_v4();
     let dir = config.at("turn-assist");
     if let Ok(entries) = std::fs::read_dir(&dir) {
@@ -783,6 +794,7 @@ pub fn prepare_assist(
         device: device.into(),
         device_auth: true,
         assist_ticket: Some(id),
+        assistance_client: client,
         ..Default::default()
     };
     let ticket = Ticket {

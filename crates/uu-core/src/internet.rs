@@ -59,6 +59,8 @@ pub struct Settings {
     pub server_ca: Option<std::path::PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub assist_ticket: Option<uuid::Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assistance_client: Option<crate::client_settings::ClientSettings>,
     #[serde(skip)]
     pub assistance: Option<account_client::AssistanceCredential>,
     pub development_relay: bool,

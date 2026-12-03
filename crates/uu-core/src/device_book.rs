@@ -203,6 +203,10 @@ pub enum Destination {
         service: String,
         device: String,
     },
+    Assistance {
+        service: String,
+        device: String,
+    },
     Community {
         contact: crate::internet::community::Contact,
     },
@@ -237,7 +241,7 @@ impl Destination {
                     service: b,
                     device: y,
                 },
-            ) => a == b && x == y,
+            ) | (Self::Assistance { service: a, device: x }, Self::Assistance { service: b, device: y }) => a == b && x == y,
             (Self::LegacyInternet { settings: a }, Self::LegacyInternet { settings: b }) => a == b,
             _ => false,
         }
@@ -248,6 +252,7 @@ impl Destination {
             Self::Plugin { plugin,.. } => crate::plugins::registry().get(plugin).map(|p|p.descriptor().name).unwrap_or(uu_i18n::text("插件连接服务")),
             Self::Unavailable(_)=>uu_i18n::text("未安装的连接插件"),
             Self::Vps { .. } => uu_i18n::text("TURN服务器"),
+            Self::Assistance { .. } => uu_i18n::text("远程协助"),
             Self::Community { .. } => uu_i18n::text("社区网络"),
             Self::LegacyInternet { .. } => uu_i18n::text("旧版连接服务"),
         }
@@ -255,12 +260,19 @@ impl Destination {
     pub fn target(&self) -> String {
         match self {
             Self::Ip { address, .. } => address.clone(),
-            Self::Plugin { device,.. } | Self::Vps { device, .. } => device.clone(),
+            Self::Plugin { device,.. } | Self::Vps { device, .. } | Self::Assistance { device, .. } => device.clone(),
             Self::Community { contact } => contact.device.name.clone(),
             Self::Unavailable(_)=>uu_i18n::text("已保留的插件配置").into(),
             Self::LegacyInternet { .. } => uu_i18n::text("已迁移的旧配置").into(),
         }
     }
+    fn account_service(&self) -> Option<&str> {
+        match self {
+            Self::Vps { service, .. } | Self::Assistance { service, .. } => Some(service),
+            _ => None,
+        }
+    }
+    pub fn is_assistance(&self) -> bool { matches!(self, Self::Assistance { .. }) }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -328,6 +340,9 @@ impl Profile {
             .find(|v| v.id == self.selected_route)
             .context(uu_i18n::text("请选择设备连接地址"))
     }
+    pub fn is_assistance(&self) -> bool {
+        self.route().is_ok_and(|route| route.destination.is_assistance())
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -391,7 +406,7 @@ impl Book {
     /// transaction. Admitted stream snapshots keep their credential files.
     pub fn remove_service(&mut self, id: &str) {
         self.services.retain(|service| service.id != id);
-        self.retain_routes(|route| !matches!(&route.destination, Destination::Vps { service, .. } if service == id));
+        self.retain_routes(|route| route.destination.account_service() != Some(id));
     }
 
     fn retain_routes(&mut self, mut retain: impl FnMut(&Route) -> bool) {
@@ -463,6 +478,10 @@ impl Book {
             ensure!(
                 !profile.routes.is_empty() && profile.routes.len() <= 16,
                 "{}", uu_i18n::format!("每台设备需要1至16个连接地址"));
+            if profile.routes.iter().any(|r| r.destination.is_assistance()) {
+                ensure!(profile.routes.len() == 1 && profile.peer.is_none(),
+                    "{}", uu_i18n::text("协助设备只保存单独的临时连接地址。"));
+            }
             profile.route()?;
             let mut routes = std::collections::HashSet::new();
             for route in &profile.routes {
@@ -485,8 +504,8 @@ impl Book {
                         !device.trim().is_empty()
                             && device.len() <= 512 && !device.chars().any(char::is_control),
                         "invalid plugin target");},
-                    Destination::Unavailable(value)=>ensure!(value["kind"].as_str().is_some_and(|s|!s.is_empty()&&s.len()<=64&&!matches!(s,"ip"|"plugin"|"vps"|"community"|"legacy_internet")),"invalid extension route"),
-                    Destination::Vps { service, device } => {
+                    Destination::Unavailable(value)=>ensure!(value["kind"].as_str().is_some_and(|s|!s.is_empty()&&s.len()<=64&&!matches!(s,"ip"|"plugin"|"vps"|"assistance"|"community"|"legacy_internet")),"invalid extension route"),
+                    Destination::Vps { service, device } | Destination::Assistance { service, device } => {
                         self.service(service)?;
                         service_device(device)?;
                     }
@@ -648,10 +667,7 @@ impl Store {
                 .ok_or_else(|| anyhow::anyhow!("{}", uu_i18n::text("请选择有效的客户端配置")))
         }).transpose()?;
         let route = profile.route()?.clone();
-        let service = match &route.destination {
-            Destination::Vps { service, .. } => Some(book.service(service)?.clone()),
-            _ => None,
-        };
+        let service = route.destination.account_service().map(|service| book.service(service).cloned()).transpose()?;
         Ok(Launch {
             version: 2,
             profile: profile.id.clone(),
@@ -900,6 +916,7 @@ impl Store {
         mut destination: Destination,
         verified_peer: Option<&str>,
     ) -> Result<String> {
+        ensure!(!destination.is_assistance(), "use remember_assistance for temporary device routes");
         let explicit_name = !name.trim().is_empty();
         let name = if explicit_name {name.trim()} else {uu_i18n::text("远端设备")};
         valid_name(name)?;
@@ -961,7 +978,8 @@ impl Store {
                 .devices
                 .iter()
                 .enumerate()
-                .filter(|(_, p)| explicit_name && p.redirect.is_none() && p.name.trim().eq_ignore_ascii_case(name))
+                .filter(|(_, p)| explicit_name && p.redirect.is_none() && p.name.trim().eq_ignore_ascii_case(name)
+                    && !p.routes.iter().any(|route| route.destination.is_assistance()))
                 .map(|(index, _)| index)
                 .collect();
             let name_match = (names.len() == 1).then(|| names[0]).filter(|&index| {
@@ -1033,6 +1051,33 @@ impl Store {
         for id in unused {
             let _ = std::fs::remove_file(self.directory.join("previews").join(format!("{id}.jpg")));
         }
+        Ok(saved)
+    }
+
+    /// A saved assistance entry is a locator only, with no trusted peer or
+    /// persistent credential. It cannot merge into a regular same-name device.
+    pub fn remember_assistance(&self, name: &str, service: &str, device: &str) -> Result<String> {
+        let device = device.trim();
+        service_device(device)?;
+        let name = name.trim();
+        if !name.is_empty() { valid_name(name)?; }
+        let destination = Destination::Assistance { service: service.into(), device: device.into() };
+        let mut saved = String::new();
+        self.edit(|book| {
+            book.service(service)?;
+            if let Some(profile) = book.devices.iter_mut().find(|p| p.redirect.is_none()
+                && p.routes.iter().any(|r| r.destination.same_target(&destination)))
+            {
+                if !name.is_empty() { profile.name = name.into(); }
+                saved = profile.id.clone();
+            } else {
+                let name = if name.is_empty() { uu_i18n::format!("远程协助 · {}", &device[..8]) } else { name.into() };
+                let profile = Profile::new(&name, destination);
+                saved = profile.id.clone();
+                book.devices.push(profile);
+            }
+            Ok(())
+        })?;
         Ok(saved)
     }
     /// Called only after the first decoded image, never when opening a window.
@@ -1257,6 +1302,42 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
     fn generated_ip(index:u8) -> Destination {Destination::Ip {address:format!("192.0.2.{index}:48998"),legacy_device:None}}
+    #[test]
+    fn assistance_bookmarks_are_distinct_and_follow_their_account_server() {
+        let (root, store) = upsert_fixture();
+        let endpoint = |label: &str| Service {
+            id: uuid::Uuid::new_v4().to_string(), name: label.into(),
+            address: format!("wss://{label}.example/v1/signal?account={}", "11".repeat(32)),
+            insecure_skip_verify: false, token_file: root.join("fixture-token"),
+            certificate: None, host_enabled: false, published_name: "11".repeat(32),
+        };
+        let first = endpoint("one");
+        let second = endpoint("two");
+        store.save_service(first.clone()).unwrap();
+        store.save_service(second.clone()).unwrap();
+        let device = "ab".repeat(32);
+        let a = store.remember_assistance("Same name", &first.id, &device).unwrap();
+        assert_eq!(store.remember_assistance("", &first.id, &device).unwrap(), a);
+        let b = store.remember_assistance("Same name", &second.id, &device).unwrap();
+        let ordinary = store.upsert_device("Same name", generated_ip(5), None).unwrap();
+        assert_ne!(a, b);
+        assert_ne!(a, ordinary);
+        let reopened = Store::open(&root).unwrap();
+        let launch = reopened.launch(&a).unwrap();
+        assert_eq!(launch.service.unwrap().id, first.id);
+        assert!(launch.expected_peer.is_none());
+        assert!(matches!(launch.route.destination, Destination::Assistance { device: id, .. } if id==device));
+        let raw = std::fs::read_to_string(root.join("connections.yaml")).unwrap();
+        assert!(!raw.contains("assist_ticket") && !raw.contains("password"));
+        let mut edited = reopened.read().unwrap().device(&a).unwrap().clone();
+        edited.routes.push(Route::new(generated_ip(6)));
+        assert!(reopened.save_device(edited).is_err());
+        assert!(reopened.remember_assistance("", &first.id, "not a device id").is_err());
+        reopened.remove_service(&first.id).unwrap();
+        assert!(reopened.launch(&a).is_err());
+        assert!(reopened.launch(&b).is_ok() && reopened.launch(&ordinary).is_ok());
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn retired_wss_community_routes_do_not_make_existing_books_unreadable() {
         let (root, store) = upsert_fixture();

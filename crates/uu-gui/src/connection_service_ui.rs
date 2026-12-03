@@ -87,7 +87,7 @@ fn runtime_certificate_choice(ui: &mut eframe::egui::Ui, skip: &mut bool, enable
 
 /// Account password edits must not keep an undo/redo copy in egui's
 /// longer-lived widget state after the dialog changes identity or closes.
-fn clear_password_history(response: &eframe::egui::Response) {
+pub(super) fn clear_password_history(response: &eframe::egui::Response) {
     use eframe::egui::TextEdit;
     if let Some(mut state) = TextEdit::load_state(&response.ctx, response.id) {
         state.clear_undoer();

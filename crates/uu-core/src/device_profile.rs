@@ -107,6 +107,7 @@ pub async fn view(
             return crate::device_internet::view_via(connection, &settings, &config, frames, stats,
                 stop, input, crate::device_internet::ViewerEntrance::Community).await;
         }
+        Destination::Assistance { .. } => anyhow::bail!("{}", uu_i18n::text("请从设备列表输入临时密码后发起远程协助。")),
         Destination::LegacyInternet { settings } => {
             ensure!(
                 expected.is_none(),

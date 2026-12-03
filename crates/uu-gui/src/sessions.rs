@@ -72,6 +72,18 @@ impl DisplayTarget {
     }
 }
 impl ConnectionTarget {
+    pub(super) fn launch_client(&self) -> Option<uu_core::client_settings::ClientSettings> {
+        match self.base() {
+            Self::NativeProfile { snapshot, .. } => uu_core::device_book::Launch::read(snapshot).ok()?.client,
+            Self::NativeInternet(path) => {
+                let settings = super::internet_ui::read_profile(path).ok()?;
+                settings.assist_ticket?;
+                settings.assistance_client
+            }
+            _ => None,
+        }
+    }
+
     pub fn base(&self)->&Self {
         match self {Self::NativeDisplay{connection,..}|Self::NativeVirtual{connection,..}=>connection.base(),other=>other}
     }
