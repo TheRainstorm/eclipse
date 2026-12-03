@@ -53,6 +53,11 @@ pub trait VideoDecoder: Send {
     fn backend_name(&self) -> &str {
         "video decoder"
     }
+    /// Device reported by the active hardware decoder, when available. This
+    /// is independent of the renderer and must not describe a failed backend.
+    fn hardware_device(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// A software stand-in so the rest of the stack can be exercised before the

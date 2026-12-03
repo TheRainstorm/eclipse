@@ -87,6 +87,10 @@ impl VideoDecoder for D3d11VaDecoder {
         self.worker.backend_name()
     }
 
+    fn hardware_device(&self) -> Option<&str> {
+        self.worker.hardware_device()
+    }
+
     fn prepare(&mut self, width: u32, height: u32) -> Result<(), CodecError> {
         self.worker.prepare(width, height)
     }
@@ -149,6 +153,7 @@ struct Decoder {
     codec: VideoCodec,
     bit_depth:u8,
     name: String,
+    adapter: Option<String>,
     context: ID3D11DeviceContext,
     device: ID3D11Device,
     manager: IMFDXGIDeviceManager,
@@ -176,7 +181,8 @@ impl Decoder {
         let runtime = Runtime::start()?;
         let (device, context) = create_device()?;
         let manager = device_manager(&device)?;
-        let name = match adapter_name(&device) {
+        let adapter = adapter_name(&device);
+        let name = match &adapter {
             Some(adapter) => format!("d3d11va (Media Foundation hw: {adapter})"),
             None => "d3d11va (Media Foundation hw)".to_string(),
         };
@@ -186,6 +192,7 @@ impl Decoder {
             codec,
             bit_depth:8,
             name,
+            adapter,
             context,
             device,
             manager,
@@ -229,6 +236,10 @@ impl Decoder {
 impl super::Backend for Decoder {
     fn backend_name(&self) -> &str {
         &self.name
+    }
+
+    fn hardware_device(&self) -> Option<&str> {
+        self.adapter.as_deref()
     }
 
     fn prepare(&mut self, width: u32, height: u32) -> Result<(), String> {

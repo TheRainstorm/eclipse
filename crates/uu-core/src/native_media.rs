@@ -1145,7 +1145,7 @@ mod tests {
         peer.receiver(frames, stats.clone())
             .await
             .unwrap();
-        assert!(!stats.backend.lock().unwrap().is_empty(),
+        assert!(!stats.backend().is_empty(),
             "decoder must be ready before producing the SDP offer");
         let offer = peer.description(true).await.unwrap();
         assert_eq!(

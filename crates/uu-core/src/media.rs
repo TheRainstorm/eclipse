@@ -28,6 +28,12 @@ pub struct UdpReceiveMemory {
     pub drops: u32,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DecoderReport {
+    pub backend: String,
+    pub hardware_device: Option<String>,
+}
+
 /// Live media statistics shared between the decode task and the UI (HUD).
 /// Fixed-point where noted so the hot path stays lock-free.
 #[derive(Default)]
@@ -160,7 +166,7 @@ pub struct MediaStats {
     pub injected_loss: AtomicU64,
     pub keyframe_requests: AtomicU64,
     pub waiting_for_keyframe: AtomicU32,
-    pub backend: std::sync::Mutex<String>,
+    decoder_report: std::sync::Mutex<DecoderReport>,
 }
 
 #[derive(Clone,Copy)]
@@ -185,21 +191,40 @@ impl MediaStats {
     }
     pub fn decoder_kind(&self)->DecoderKind {self.decoder_preference.get().copied().unwrap_or_else(DecoderKind::from_env)}
     pub fn select_video_track(&self,track:u32) {
-        if self.selected_video_track.swap(track,Ordering::AcqRel)!=track {
+        let changed = {
+            let mut report = self.decoder_report.lock().unwrap();
+            let changed = self.selected_video_track.swap(track, Ordering::AcqRel) != track;
+            if changed { *report = DecoderReport::default(); }
+            changed
+        };
+        if changed {
             for value in [&self.src_fps_x100,&self.dec_fps_x100,&self.decode_us,&self.bitrate_kbps,&self.width,&self.height,&self.loss_ppm] {value.store(0,Ordering::Relaxed);}
             *self.frame_cadence.lock().unwrap() = Default::default();
             *self.network_loss.lock().unwrap()=None;
-            self.set_backend("");
         }
     }
     pub fn set_backend(&self, backend: impl Into<String>) {
-        if let Ok(mut b) = self.backend.lock() {
-            *b = backend.into();
+        if let Ok(mut report) = self.decoder_report.lock() {
+            *report = DecoderReport { backend: backend.into(), hardware_device: None };
         }
     }
 
+    fn publish_track_decoder(&self, track: u32, backend: &str, hardware_device: Option<&str>) {
+        if let Ok(mut report) = self.decoder_report.lock() {
+            if self.selected_video_track.load(Ordering::Acquire) == track
+                && (report.backend != backend || report.hardware_device.as_deref() != hardware_device)
+            {
+                *report = DecoderReport { backend: backend.into(), hardware_device: hardware_device.map(str::to_owned) };
+            }
+        }
+    }
+
+    pub fn decoder_report(&self) -> DecoderReport {
+        self.decoder_report.lock().map(|report| report.clone()).unwrap_or_default()
+    }
+
     pub fn backend(&self) -> String {
-        self.backend.lock().map(|b| b.clone()).unwrap_or_default()
+        self.decoder_report.lock().map(|report| report.backend.clone()).unwrap_or_default()
     }
 
     pub fn src_fps(&self) -> f32 {
@@ -338,7 +363,7 @@ pub(crate) async fn receive_video(
         };
         let mut decoder_source = crate::display_frames::DecoderSource::new(source_ssrc);
         if let Some(s) = worker_stats.as_ref().filter(|s|s.selected_video_track.load(Ordering::Acquire)==track_idx) {
-            s.set_backend(decoder.backend_name());
+            s.publish_track_decoder(track_idx, decoder.backend_name(), decoder.hardware_device());
         }
         let mut dump = std::env::var(match codec {VideoCodec::H264=>"UU_DUMP_H264",VideoCodec::Hevc=>"UU_DUMP_HEVC",VideoCodec::Av1=>"UU_DUMP_AV1",VideoCodec::Pyrowave=>"UU_DUMP_PYROWAVE"})
             .ok()
@@ -360,7 +385,7 @@ pub(crate) async fn receive_video(
             if window.elapsed() >= Duration::from_millis(500) {
                 let queue_summary = queue_times.take();
                 if let Some(s) = worker_stats.as_ref().filter(|s|s.selected_video_track.load(Ordering::Acquire)==track_idx) {
-                    s.set_backend(decoder.backend_name());
+                    s.publish_track_decoder(track_idx, decoder.backend_name(), decoder.hardware_device());
                     *s.codec.lock().unwrap() = match codec { VideoCodec::Hevc => "video/H265", VideoCodec::Av1=>"video/AV1",VideoCodec::H264 => "video/H264",VideoCodec::Pyrowave=>"video/PYROWAVE" }.into();
                     s.frame_cadence.lock().unwrap().decode_queue_ms = queue_summary;
                     s.decode_us
@@ -837,4 +862,26 @@ pub(crate) async fn receive_video(
     let _ = feedback.await;
     drop(sample_tx);
     let _ = worker.await;
+}
+
+#[cfg(test)]
+mod decoder_report_tests {
+    use super::*;
+
+    #[test]
+    fn decoder_metadata_belongs_to_the_selected_track_and_clears_on_fallback() {
+        let stats = MediaStats::default();
+        stats.select_video_track(7);
+        stats.publish_track_decoder(7, "d3d11va", Some("Discrete GPU"));
+        assert_eq!(stats.decoder_report().hardware_device.as_deref(), Some("Discrete GPU"));
+        stats.publish_track_decoder(8, "d3d11va", Some("Integrated GPU"));
+        assert_eq!(stats.decoder_report().hardware_device.as_deref(), Some("Discrete GPU"));
+        stats.publish_track_decoder(7, "openh264", None);
+        assert_eq!(stats.decoder_report(), DecoderReport { backend: "openh264".into(), hardware_device: None });
+        stats.select_video_track(8);
+        stats.publish_track_decoder(7, "d3d11va", Some("Discrete GPU"));
+        assert_eq!(stats.decoder_report(), DecoderReport::default());
+        stats.publish_track_decoder(8, "d3d11va", Some("Integrated GPU"));
+        assert_eq!(stats.decoder_report().hardware_device.as_deref(), Some("Integrated GPU"));
+    }
 }

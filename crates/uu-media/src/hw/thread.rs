@@ -25,6 +25,7 @@ use crate::frame::{EncodedFrame, RawFrame};
 /// they are created, used and destroyed on one thread.
 pub trait Backend: 'static {
     fn backend_name(&self) -> &str;
+    fn hardware_device(&self) -> Option<&str> { None }
     fn prepare(&mut self, _width: u32, _height: u32) -> Result<(), String> {
         Ok(())
     }
@@ -45,7 +46,12 @@ enum Job {
 pub struct Worker {
     tx: Sender<Job>,
     join: Option<JoinHandle<()>>,
+    info: BackendInfo,
+}
+
+struct BackendInfo {
     name: String,
+    device: Option<String>,
 }
 
 impl Worker {
@@ -56,17 +62,17 @@ impl Worker {
         F: FnOnce() -> Result<B, String> + Send + 'static,
     {
         let (tx, rx) = channel::<Job>();
-        let (boot_tx, boot_rx) = channel::<Result<String, String>>();
+        let (boot_tx, boot_rx) = channel::<Result<BackendInfo, String>>();
         let join = std::thread::Builder::new()
             .name("uu-hwdec".to_string())
             .spawn(move || run(init, rx, boot_tx))
             .map_err(|e| CodecError::Backend(format!("hardware decoder thread: {e}")))?;
 
         match boot_rx.recv() {
-            Ok(Ok(name)) => Ok(Self {
+            Ok(Ok(info)) => Ok(Self {
                 tx,
                 join: Some(join),
-                name,
+                info,
             }),
             Ok(Err(e)) => {
                 let _ = join.join();
@@ -82,7 +88,11 @@ impl Worker {
     }
 
     pub fn backend_name(&self) -> &str {
-        &self.name
+        &self.info.name
+    }
+
+    pub fn hardware_device(&self) -> Option<&str> {
+        self.info.device.as_deref()
     }
 
     pub fn prepare(&mut self, width: u32, height: u32) -> Result<(), CodecError> {
@@ -128,7 +138,7 @@ impl Drop for Worker {
     }
 }
 
-fn run<B, F>(init: F, rx: Receiver<Job>, boot: Sender<Result<String, String>>)
+fn run<B, F>(init: F, rx: Receiver<Job>, boot: Sender<Result<BackendInfo, String>>)
 where
     B: Backend,
     F: FnOnce() -> Result<B, String>,
@@ -140,7 +150,11 @@ where
             return;
         }
     };
-    if boot.send(Ok(decoder.backend_name().to_string())).is_err() {
+    let info = BackendInfo {
+        name: decoder.backend_name().to_owned(),
+        device: decoder.hardware_device().map(str::to_owned),
+    };
+    if boot.send(Ok(info)).is_err() {
         return; // the caller gave up while we were initialising
     }
     while let Ok(job) = rx.recv() {

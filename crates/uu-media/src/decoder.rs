@@ -31,6 +31,7 @@ impl DisplaySizeDecoder {
 impl VideoDecoder for DisplaySizeDecoder {
     fn codec(&self)->VideoCodec {self.inner.codec()}
     fn backend_name(&self)->&str {self.inner.backend_name()}
+    fn hardware_device(&self) -> Option<&str> { self.inner.hardware_device() }
     fn prepare(&mut self,width:u32,height:u32)->Result<(),CodecError> {
         if width<2 || height<2 || width%2!=0 || height%2!=0 || width>8192 || height>8192 {
             return Err(CodecError::Backend("invalid negotiated display dimensions".into()));
@@ -72,6 +73,10 @@ impl VideoDecoder for NamedDecoder {
 
     fn backend_name(&self) -> &str {
         &self.name
+    }
+
+    fn hardware_device(&self) -> Option<&str> {
+        self.inner.hardware_device()
     }
 
     fn prepare(&mut self, width: u32, height: u32) -> Result<(), CodecError> {
@@ -214,6 +219,10 @@ impl VideoDecoder for FallbackDecoder {
 
     fn backend_name(&self) -> &str {
         &self.current
+    }
+
+    fn hardware_device(&self) -> Option<&str> {
+        self.primary.as_deref().unwrap_or(self.backup.as_ref()).hardware_device()
     }
 
     fn prepare(&mut self, width: u32, height: u32) -> Result<(), CodecError> {

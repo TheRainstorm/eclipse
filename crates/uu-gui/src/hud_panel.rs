@@ -18,6 +18,7 @@ pub struct Metrics {
     pub codec: String,
     pub mode: String,
     pub backend: String,
+    pub decoder_device: Option<String>,
     pub bitrate: Option<f32>,
     pub rtt: Option<[f32; 2]>,
     pub rtt_distribution: Option<[f64; 5]>,
@@ -406,14 +407,19 @@ fn detail_rows(m:&Metrics)->Vec<DetailRow> {
         continuity.push(field(uu_i18n::text("当前观测"),format!("{:.1} s",s.observed_seconds),continuity_help));
         if let Some(gap)=s.ongoing_gap_ms {continuity.push(field(uu_i18n::text("正在等待"),format!("{gap:.1} ms"),continuity_help));}
     }
+    let mut codecs = vec![
+        field(uu_i18n::text("延迟"),uu_i18n::format!("| 采+编 {} ms 解+呈 {} ms",number(sum(&m.process[..2])),number(sum(&m.process[2..]))),uu_i18n::text("采集与编码、解码与UI呈现提交的阶段和。呈现提交为CPU耗时，不含系统显示等待；独立阶段窗口不能代替端到端测量。")),
+        field(uu_i18n::text("编码器"),m.host_video.as_ref().map_or("—",|v|v.encoder.as_str()),uu_i18n::text("当前媒体代次中新鲜的主机遥测所报告的真实编码后端，不按显卡品牌猜测。")),
+        field(uu_i18n::text("编码模式"),if m.mode.is_empty(){"—"}else{&m.mode},uu_i18n::text("主机已确认的当前码率控制模式。")),
+        field(uu_i18n::text("解码器"),decoder_label(&m.backend),uu_i18n::text("客户端当前实际使用的解码后端。")),
+    ];
+    if let Some(device) = m.decoder_device.as_deref() {
+        codecs.push(field(uu_i18n::text("解码设备"),device,uu_i18n::text("控制端解码器报告的显卡或渲染节点。与被控端编码器和本机显示用的显卡无关。")));
+    }
     vec![
         row(uu_i18n::text("画面"),cyan,vec![field("",format!("{}×{}@{}",m.size[0],m.size[1],m.target_fps),uu_i18n::text("当前视频尺寸与目标帧率；不会改变远端桌面模式。")),field(uu_i18n::text("编码"),if m.codec.is_empty(){"—"}else{&m.codec},uu_i18n::text("实际协商的编码与色彩模式，区别于请求偏好。")),field(uu_i18n::text("码率"),format!("{} Mbps",number(m.bitrate)),uu_i18n::text("近期接收到的视频码率；不是目标码率或总链路带宽。"))]),
         row(uu_i18n::text("帧率"),cyan,fps),
-        row(uu_i18n::text("编解码"),green,vec![
-            field(uu_i18n::text("延迟"),uu_i18n::format!("| 采+编 {} ms 解+呈 {} ms",number(sum(&m.process[..2])),number(sum(&m.process[2..]))),uu_i18n::text("采集与编码、解码与UI呈现提交的阶段和。呈现提交为CPU耗时，不含系统显示等待；独立阶段窗口不能代替端到端测量。")),
-            field(uu_i18n::text("编码器"),m.host_video.as_ref().map_or("—",|v|v.encoder.as_str()),uu_i18n::text("当前媒体代次中新鲜的主机遥测所报告的真实编码后端，不按显卡品牌猜测。")),
-            field(uu_i18n::text("编码模式"),if m.mode.is_empty(){"—"}else{&m.mode},uu_i18n::text("主机已确认的当前码率控制模式。")),
-            field(uu_i18n::text("解码器"),decoder_label(&m.backend),uu_i18n::text("客户端当前实际使用的解码后端。"))]),
+        row(uu_i18n::text("编解码"),green,codecs),
         row(uu_i18n::text("网络"),if m.loss.is_some_and(|v|v>1.){orange}else{blue},network),
         row(uu_i18n::text("延迟"),green,latency),
         row(uu_i18n::text("端到端"),green,video),
@@ -1138,6 +1144,21 @@ mod tests {
             decoder_label("pyrowave-vulkan-cpu-readback"),
             "PyroWave / CPU readback"
         );
+    }
+    #[test]
+    fn diagnostics_distinguish_local_decode_device_from_remote_encode() {
+        let m = Metrics {
+            backend: "d3d11va (Media Foundation hw)".into(),
+            decoder_device: Some("Example Dedicated Graphics".into()),
+            ..Default::default()
+        };
+        let text = m.diagnostic_text(0);
+        assert!(text.contains("D3D11 HW") && text.contains("Example Dedicated Graphics"));
+        let m = Metrics {
+            backend: "openh264 [hardware d3d11va (Example Dedicated Graphics) abandoned]".into(),
+            ..Default::default()
+        };
+        assert!(!m.diagnostic_text(0).contains("Example Dedicated Graphics"));
     }
     #[test]
     fn stage_sum_never_substitutes_missing_same_frame_measurement() {

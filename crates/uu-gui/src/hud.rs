@@ -46,6 +46,7 @@ impl super::App {
             let decoded=s.decoded_total.load(Relaxed)>0;
             let ms=|v:u32|v as f32/1000.;
             let configured=s.configured_fps.load(Relaxed);
+            let decoder=s.decoder_report();
             let mut m=Metrics {
                 size:[w,h],
                 fps:[received.then(||s.src_fps()),decoded.then(||s.dec_fps()),self.fps.get(&self.selected_track).copied()],
@@ -53,7 +54,8 @@ impl super::App {
                 source_hz:s.remote_screens.lock().unwrap().for_track(self.selected_track).map(|v|v.refresh_hz).filter(|hz|*hz>1),
                 codec:{let codec=s.codec.lock().unwrap().rsplit('/').next().unwrap_or("").to_uppercase();if codec.is_empty(){String::new()}else{format!("{codec} {}",self.stream_color(ctx).label())}},
                 mode:s.native_quality_current.lock().unwrap().and_then(|v|v.rate_control).map_or_else(String::new,|r|r.label().into()),
-                backend:s.backend(),
+                backend:decoder.backend,
+                decoder_device:decoder.hardware_device,
                 bitrate:received.then(||s.bitrate_kbps.load(Relaxed) as f32/1000.),
                 rtt:fresh.then(||[s.rtt_us.load(Relaxed) as f32/1000.,s.rtt_deviation_us.load(Relaxed) as f32/1000.]),
                 rtt_distribution:if fresh{s.rtt_distribution_us.lock().unwrap().map(|v|v.map(|n|n as f64/1000.))}else{None},

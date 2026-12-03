@@ -78,6 +78,10 @@ impl VideoDecoder for VaapiDecoder {
         self.worker.backend_name()
     }
 
+    fn hardware_device(&self) -> Option<&str> {
+        self.worker.hardware_device()
+    }
+
     fn decode(&mut self, frame: &EncodedFrame) -> Result<Option<RawFrame>, CodecError> {
         self.worker.decode(frame)
     }
@@ -109,6 +113,7 @@ struct Decoder {
     display: std::rc::Rc<Display>,
     pool: Option<FramePool<GenericDmaVideoFrame>>,
     name: String,
+    render_node: String,
     /// Frames decoded before the caller picks them up; one `decode` call can
     /// release several pictures (reordering).
     pending: VecDeque<RawFrame>,
@@ -147,6 +152,7 @@ impl Decoder {
             display,
             pool: None,
             name: format!("vaapi (cros-codecs hw, {}{})", match codec {VideoCodec::H264=>"",VideoCodec::Hevc=>"HEVC, ",VideoCodec::Av1=>"AV1, ",VideoCodec::Pyrowave=>"PyroWave, "}, path.display()),
+            render_node: path.display().to_string(),
             pending: VecDeque::new(),
             pixels: super::pixels::Pool::default(),
             mappings: download::Mappings::default(),
@@ -162,6 +168,10 @@ impl Decoder {
 impl super::Backend for Decoder {
     fn backend_name(&self) -> &str {
         &self.name
+    }
+
+    fn hardware_device(&self) -> Option<&str> {
+        Some(&self.render_node)
     }
 
     fn decode(&mut self, frame: &EncodedFrame) -> Result<Option<RawFrame>, String> {

@@ -551,6 +551,8 @@
   "实际协商的编码与色彩模式，区别于请求偏好。": "Actual negotiated codec and color mode, which can differ from the requested preference.",
   "解码器": "Decoder",
   "客户端当前实际使用的解码后端。": "The decode backend currently used by the client.",
+  "解码设备": "Decode device",
+  "控制端解码器报告的显卡或渲染节点。与被控端编码器和本机显示用的显卡无关。": "GPU or render node reported by the client decoder. It is separate from the host encoder and the GPU driving the local display.",
   "码率": "Bitrate",
   "近期接收到的视频码率；不是目标码率或总链路带宽。": "Recently received video bitrate, rather than target bitrate or total link traffic.",
   "帧率": "Frame rate",
