@@ -137,12 +137,13 @@ def main():
         def begin_pairing():
             client = Process([binary, 'lan', 'pair', endpoint], client_env)
             processes.append(client)
-            code = client.line(r'Enter this code on the host to approve pairing: (\d{4} ?\d{4})$').group(1)
+            code = client.line(r'Enter this code on the host to approve pairing: (\d{4}(?: ?\d{4})?)$').group(1)
             host.line('Pairing requested by')
             return client, code.replace(' ', '')
         # Both ends are controlled fixtures. A production host never auto-approves.
         client, code = begin_pairing()
-        host.send('code ' + ('11111111' if code == '00000000' else '00000000'))
+        pin_digits = len(code)
+        host.send('code ' + ('1' if code == '0' * pin_digits else '0') * pin_digits)
         needs_new_handshake = client.pairing_rejected(host)
         assert not (root/'client/data/native-lan/paired-devices.json').exists()
         if needs_new_handshake:
@@ -187,6 +188,7 @@ def main():
             sock.settimeout(.5)
             assert sock.connect_ex(('127.0.0.1', int(endpoint.rsplit(':', 1)[1]))) != 0
         report = {'lan': 'passed', 'discovery': True, 'host_confirmation': True,
+                  'pair_pin_digits': pin_digits,
                   'wrong_code_rejected': True, 'default_pairing_admission': True,
                   'explicit_pairing_close': True, 'generated_video': True,
                   'saved_pairing_after_restart': True, 'revocation': True, 'clean_shutdown': True}

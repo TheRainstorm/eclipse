@@ -294,7 +294,7 @@ async def run(args):
                     await c.evaluate("document.querySelector('#lan-password').value="+json.dumps(host.password)+";true")
                 await c.evaluate("document.querySelector('#ip-form').requestSubmit();true")
                 if not args.lan_ws:
-                    pin_code=await c.wait("document.querySelector('#pair-pin').textContent.trim().match(/^\\d{8}$/)?.[0]",50)
+                    pin_code=await c.wait("document.querySelector('#pair-pin').textContent.trim().match(/^\\d{4}$/)?.[0]",50)
                     assert await c.evaluate("document.querySelector('#remote-video').videoWidth===0")
                     host.approve(pin_code)
                 await c.wait("document.querySelector('#remote-video').videoWidth>0 || !document.querySelector('#play').hidden",55)

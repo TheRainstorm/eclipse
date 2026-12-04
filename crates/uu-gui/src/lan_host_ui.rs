@@ -569,13 +569,8 @@ impl HostUi {
                             .hint_text(uu_i18n::text("配对码"))
                             .char_limit(12),
                     );
-                    let entered: String = pending
-                        .entered
-                        .chars()
-                        .filter(char::is_ascii_digit)
-                        .collect();
                     // The viewer's PIN is verified end-to-end by device_auth.
-                    let matches = entered.len()==8;
+                    let matches = uu_core::device_auth::PairApproval::code_ready(&pending.entered);
                     ui.horizontal(|ui| {
                         if ui
                             .add_enabled(matches, crate::theme::secondary_button(uu_i18n::text("允许配对")))

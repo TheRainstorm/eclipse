@@ -132,7 +132,7 @@ async def run(args):
                 await c.evaluate("document.querySelector('#turn-form').requestSubmit();true")
                 await c.wait("!document.querySelector('#directory').hidden&&document.querySelectorAll('#devices button').length===1",35)
                 await c.evaluate("document.querySelector('#devices button').click();true")
-                code=await c.wait("document.querySelector('#pair-pin').textContent.trim().match(/^\\d{8}$/)?.[0]",50)
+                code=await c.wait("document.querySelector('#pair-pin').textContent.trim().match(/^\\d{4}$/)?.[0]",50)
                 target=fixture/"pair-code"
                 tmp_code=fixture/"pair-code-writing";tmp_code.write_text(code+"\n");tmp_code.chmod(0o600);tmp_code.replace(target)
                 del code

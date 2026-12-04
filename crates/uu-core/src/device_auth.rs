@@ -220,14 +220,22 @@ pub struct PairApproval {
     pub permissions: Permissions,
 }
 impl PairApproval {
+    pub fn code_ready(code: &str) -> bool {
+        let mut digits = 0;
+        for digit in code.chars().filter(|c| !c.is_whitespace()) {
+            if !digit.is_ascii_digit() { return false; }
+            digits += 1;
+        }
+        matches!(digits, 4 | 8)
+    }
+
     pub fn new(code: &str, permissions: Permissions) -> Result<Self> {
-        let code: String = code.chars().filter(|c| !c.is_whitespace()).collect();
         ensure!(
-            matches!(code.len(), 4 | 8) && code.bytes().all(|b| b.is_ascii_digit()),
+            Self::code_ready(code),
             "{}", uu_i18n::text("请输入控制端显示的 4 位配对码（兼容旧版的 8 位码）"));
         permissions.validate()?;
         Ok(Self {
-            code: Zeroizing::new(code),
+            code: Zeroizing::new(code.chars().filter(|c| !c.is_whitespace()).collect()),
             permissions,
         })
     }
@@ -398,8 +406,10 @@ fn pairing_pin_widths_keep_leading_zeroes_and_accept_older_codes() {
     assert_eq!(pairing_pin(true).len(), 4);
     assert_eq!(pairing_pin(false).len(), 8);
     assert_eq!(PairApproval::new(" 0042 ", Permissions::VIEW).unwrap().code.as_str(), "0042");
+    assert!(PairApproval::code_ready(" 0042 "));
     assert!(PairApproval::new("00123456", Permissions::VIEW).is_ok());
     for invalid in ["042", "04200", "0000X000", "０２０４"] {
+        assert!(!PairApproval::code_ready(invalid));
         assert!(PairApproval::new(invalid, Permissions::VIEW).is_err());
     }
 }

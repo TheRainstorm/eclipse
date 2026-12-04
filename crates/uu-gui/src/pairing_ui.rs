@@ -121,8 +121,8 @@ impl ClientUi {
                     });
                     ui.add_space(8.);
                     match self.method {
-                        PairingMethod::Code=>{ui.label(uu_i18n::text("主机输入本机显示的八位短码并批准，保存长期授权。"));},
-                        PairingMethod::TemporaryCode=>{ui.label(uu_i18n::text("主机确认八位短码后转为本次授权；此前长期授权会撤销，断开后需重新配对。"));},
+                        PairingMethod::Code=>{ui.label(uu_i18n::text("主机输入本机显示的短码并批准，保存长期授权。"));},
+                        PairingMethod::TemporaryCode=>{ui.label(uu_i18n::text("主机确认短码后转为本次授权；此前长期授权会撤销，断开后需重新配对。"));},
                         PairingMethod::Password=>{
                             ui.label(uu_i18n::text("输入对方电脑预先设置的安全连接密码；验证成功后保存设备授权。"));
                             ui.add(crate::theme::Input::new(&mut *self.password).password(true).char_limit(256).hint_text(uu_i18n::text("安全连接密码")));
@@ -139,7 +139,8 @@ impl ClientUi {
                 }else if let Some(code)=code {
                     ui.label(uu_i18n::text("请在主机输入下面的配对码，并批准本设备："));
                     ui.add_space(14.);
-                    ui.label(egui::RichText::new(format!("{} {}",&code[..4],&code[4..])).size(34.).monospace().color(super::theme::palette(ui.visuals()).accent));
+                    let display_code = if code.len() == 8 { format!("{} {}", &code[..4], &code[4..]) } else { code.clone() };
+                    ui.label(egui::RichText::new(display_code).size(34.).monospace().color(super::theme::palette(ui.visuals()).accent));
                     if ui.add(crate::theme::secondary_button(uu_i18n::text("复制配对码"))).clicked(){ctx.copy_text(code);}
                     ui.weak(if display.selected_method()==PairingMethod::TemporaryCode {uu_i18n::text("临时授权只用于本次串流，断开后失效。")}else{uu_i18n::text("配对完成后，以后连接无需重复输入。")});
                     ui.spinner();ui.label(uu_i18n::text("等待主机确认…"));

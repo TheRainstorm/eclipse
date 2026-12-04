@@ -194,7 +194,7 @@ async fn host(config: lan::Config, udp_range: uu_core::stream_ports::UdpRange) -
     let permission=if config.allow_input{uu_core::device_trust::Permissions::CONTROL}else{uu_core::device_trust::Permissions::VIEW};
     let (server, handle) = lan::Server::bind_with_udp_range(config, rx, events, udp_range).await?;
     println!("LAN server listening on {}", server.address()?);
-    println!("Commands: pair | code <8 digits from client> | deny | close-pairing | revoke <client-id> | disconnect | stop");
+    println!("Commands: pair | code <digits shown by client> | deny | close-pairing | revoke <client-id> | disconnect | stop");
     let (lines, mut input) = mpsc::unbounded_channel();
     // A regular foreground stdin reader cannot keep the async runtime alive on
     // shutdown; it never reads anything outside this command's input stream.
@@ -217,7 +217,7 @@ async fn host(config: lan::Config, udp_range: uu_core::stream_ports::UdpRange) -
             result=&mut serving=>return result.context("LAN server task failed")?,
             event=incoming.recv()=>match event {
                 Some(lan::Event::Pairing(request))=>{
-                    println!("Pairing requested by {:?}; read the client code and enter: code <8 digits>",request.device.name);
+                    println!("Pairing requested by {:?}; read the client code and enter: code <digits>",request.device.name);
                     pending=Some(request);
                 }
                 Some(lan::Event::PairingEnded(id))=>{if pending.as_ref().is_some_and(|p|p.id==id){pending=None;println!("Pairing request ended");}}
@@ -238,10 +238,10 @@ async fn host(config: lan::Config, udp_range: uu_core::stream_ports::UdpRange) -
                     "pair"=>{handle.allow_pairing();println!("New pairing requests enabled");}
                     "close-pairing"=>handle.close_pairing(),
                     "code"=>{
-                        let code:String=value.chars().filter(|c|c.is_ascii_digit()).collect();
-                        if code.len()==8 {
-                            if let Some(p)=pending.take(){let approval=uu_core::device_auth::PairApproval::new(&code,permission)?;let _=p.respond.send(Some(approval));}
-                        } else {eprintln!("Enter the eight-digit code shown by the viewer");}
+                        match uu_core::device_auth::PairApproval::new(value, permission) {
+                            Ok(approval) => { if let Some(p) = pending.take() { let _ = p.respond.send(Some(approval)); } },
+                            Err(_) => eprintln!("Enter the four-digit code shown by the viewer (older viewers use eight digits)"),
+                        }
                     }
                     "deny"=>{if let Some(request)=pending.take(){let _=request.respond.send(None);}}
                     "disconnect"=>{handle.stop_session();println!("Disconnect requested; server remains available");}
