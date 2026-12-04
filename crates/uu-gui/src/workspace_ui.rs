@@ -664,6 +664,39 @@ mod tests {
     }
 
     #[test]
+    fn edge_device_menu_keeps_lower_actions_reachable_on_hover() {
+        let mut h = Harness::new();
+        for n in 1..=4 {
+            let profile = Profile::new(&format!("Edge device {n}"), Destination::Ip {
+                address: format!("192.0.2.{n}:48998"), legacy_device: None,
+            });
+            h.workspace.store.as_ref().unwrap().save_device(profile).unwrap();
+        }
+        h.workspace.refresh();
+        h.frame(vec![]);
+        let point = h.texts.iter().find(|(text, _)| text == "Edge device 4").unwrap().1;
+        let open = |h: &mut Harness| {
+            for pressed in [true, false] {
+                h.frame(vec![egui::Event::PointerMoved(point), egui::Event::PointerButton {
+                    pos: point, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default(),
+                }]);
+            }
+            h.frame(vec![]);
+        };
+        open(&mut h);
+        h.submenu("连接方式");
+        assert!(!h.texts.iter().any(|(s, _)| s.contains("192.0.2.4")));
+        h.submenu("串流配置");
+        assert!(!h.texts.iter().any(|(s, _)| s == "默认配置"));
+        h.click("串流配置");
+        h.frame(vec![]);
+        assert!(h.texts.iter().any(|(s, _)| s == "默认配置"));
+        h.click("‹ 返回");
+        h.click("设备详情…");
+        assert!(matches!(&h.workspace.route.device, DeviceView::Details(_)));
+    }
+
+    #[test]
     fn current_default_edits_global_settings_and_saved_profile_edits_only_that_device() {
         let mut h=Harness::new();
         let mut profile=Profile::new("Generated host",Destination::Ip{address:"192.0.2.10:48998".into(),legacy_device:None});
@@ -1960,6 +1993,7 @@ impl Workspace {
                     if !self.management.selected.remove(&profile.id) {self.management.selected.insert(profile.id.clone());}
                 }else{actions.push(Action::Open(profile.id.clone(), LaunchConfig::Selected));}
             }
+            if response.secondary_clicked() { self.menus.reset_navigation(); }
             response.context_menu(|ui| self.device_menu(ui, profile, actions));
             response
         }).inner

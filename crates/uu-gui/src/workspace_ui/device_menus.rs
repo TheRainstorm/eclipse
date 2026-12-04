@@ -1,5 +1,5 @@
 //! Device actions and library actions have separate menus and share saved state.
-use super::{compact_context_menu, muted, theme, Action, DeviceView, Info, Profile, Workspace};
+use super::{compact_context_menu, muted, theme, Action, DeviceView, Info, Profile, Route, Workspace, COMPACT_CONTEXT_MENU_WIDTH};
 use eframe::egui;
 use uu_core::device_book::{Destination, LaunchConfig};
 use uu_core::internet::PathPolicy;
@@ -9,6 +9,22 @@ pub(super) struct State {
     configs: Option<String>,
     remove: Option<String>,
     error: String,
+    page: Option<MenuPage>,
+}
+
+#[derive(Clone, Copy)]
+enum MenuPage { Routes, Configs }
+
+impl State {
+    pub(super) fn reset_navigation(&mut self) { self.page = None; }
+}
+
+fn flyouts_fit(ui: &egui::Ui) -> bool {
+    // egui 0.29 only opens submenus to the right, then shifts their windows
+    // back into the screen. Use the same pane when either row would overlap.
+    let margin = egui::Frame::menu(ui.style()).total_margin();
+    ui.max_rect().right() + margin.right + ui.spacing().menu_spacing
+        + COMPACT_CONTEXT_MENU_WIDTH + margin.sum().x <= ui.ctx().screen_rect().right()
 }
 
 impl Workspace {
@@ -65,88 +81,37 @@ impl Workspace {
         compact_context_menu(ui);
         let routes: Vec<_> = profile.routes.iter().filter(|route| self.route_visible(route)).collect();
         let connectable = routes.iter().any(|route| route.id == profile.selected_route);
+        if let Some(page) = self.menus.page {
+            if theme::menu_action(ui, true, format!("‹ {}", uu_i18n::text("返回"))).clicked() {
+                self.menus.page = None;
+            }
+            ui.separator();
+            egui::ScrollArea::vertical().max_height(ui.ctx().screen_rect().height() * 0.65)
+                .show(ui, |ui| match page {
+                    MenuPage::Routes => self.route_options(ui, profile, &routes),
+                    MenuPage::Configs => self.config_options(ui, profile, connectable, actions),
+                });
+            return;
+        }
         if theme::menu_action(ui, connectable, uu_i18n::text("连接此设备")).clicked() {
             actions.push(Action::Open(profile.id.clone(), LaunchConfig::Selected)); ui.close_menu();
         }
-        ui.add_enabled_ui(!routes.is_empty(), |ui| {
-            ui.menu_button(uu_i18n::text("连接方式"), |ui| {
-                for route in routes {
-                    if theme::selectable_label(ui, profile.selected_route == route.id, self.route_label(route)).clicked() {
-                        let mut updated = profile.clone(); updated.selected_route = route.id.clone();
-                        if let Some(store) = &self.store {
-                            if let Err(error) = store.save_device(updated) {
-                                self.feedback.error(self.device_scope(), uu_i18n::format!("无法保存连接方式：{e:#}", e=error));
-                            }
-                        }
-                        self.refresh(); ui.close_menu();
-                    }
-                }
-                if let Ok(route) = profile.route() {
-                    if matches!(&route.destination, Destination::Vps { .. }) {
-                        ui.separator();
-                        ui.weak(uu_i18n::text("媒体路径 · 下次连接生效"));
-                        for (path, label, help) in [
-                            (PathPolicy::Automatic, "自动（直连优先）", "优先尝试 P2P，直连不可用时走 TURN 中转。"),
-                            (PathPolicy::DirectOnly, "强制直连", "只使用 P2P，直连失败时结束本次连接。"),
-                            (PathPolicy::RelayOnly, "强制中转", "使用 TURN 中转，需要服务器提供中转配置。"),
-                        ] {
-                            if theme::selectable_label(ui, route.turn_path == path, uu_i18n::text(label))
-                                .on_hover_text(uu_i18n::text(help)).clicked()
-                            {
-                                if path != route.turn_path {
-                                    if let Some(store) = &self.store {
-                                        if let Err(error) = store.select_turn_path(&profile.id, &route.id, path) {
-                                            self.feedback.error(self.device_scope(), uu_i18n::format!("无法保存媒体路径：{error:#}"));
-                                        }
-                                    }
-                                    self.refresh();
-                                }
-                                ui.close_menu();
-                            }
-                        }
-                    }
-                }
+        let flyouts = flyouts_fit(ui);
+        let route_label = uu_i18n::text("连接方式");
+        if flyouts {
+            ui.add_enabled_ui(!routes.is_empty(), |ui| {
+                ui.menu_button(route_label, |ui| self.route_options(ui, profile, &routes));
             });
-        });
+        } else if theme::menu_action_hint(ui, !routes.is_empty(), route_label, "›").clicked() {
+            self.menus.page = Some(MenuPage::Routes);
+        }
         ui.separator();
-        ui.menu_button(uu_i18n::text("串流配置"), |ui| {
-            compact_context_menu(ui);
-            for (id, name) in std::iter::once((None, uu_i18n::text("默认配置")))
-                .chain(profile.client_configs.iter().map(|value| (Some(value.id.clone()), value.name.as_str()))) {
-                let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
-                let (select, start) = ui.push_id(&id, |ui| {
-                    ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let button = theme::secondary_button(uu_i18n::text("串流")).small();
-                        let start = ui.add_enabled(connectable, button).clicked();
-                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                        let select = theme::selectable_label(ui, profile.selected_client == id, name).on_hover_text(name).clicked();
-                        (select, start)
-                    }).inner
-                }).inner;
-                if start {
-                    let config = id.map_or(LaunchConfig::GlobalDefault, LaunchConfig::Named);
-                    actions.push(Action::Open(profile.id.clone(), config));
-                    ui.close_menu();
-                } else if select {
-                    if let Some(store) = &self.store {
-                        if let Err(error) = store.select_client_config(&profile.id, id) {
-                            self.feedback.error(self.device_scope(), uu_i18n::format!("无法选择配置：{e:#}", e=error));
-                        }
-                    }
-                    self.refresh(); ui.close_menu();
-                }
-            }
-            ui.separator();
-            if theme::menu_action(ui, true, uu_i18n::text("编辑当前配置…")).clicked() {
-                self.edit_selected_client_config(profile); ui.close_menu();
-            }
-            if theme::menu_action(ui, true, uu_i18n::text("新建配置…")).clicked() {
-                self.edit_client_config(profile, None, false); ui.close_menu();
-            }
-            if theme::menu_action(ui, true, uu_i18n::text("管理配置…")).clicked() {
-                self.menus.configs = Some(profile.id.clone()); ui.close_menu();
-            }
-        });
+        let config_label = uu_i18n::text("串流配置");
+        if flyouts {
+            ui.menu_button(config_label, |ui| self.config_options(ui, profile, connectable, actions));
+        } else if theme::menu_action_hint(ui, true, config_label, "›").clicked() {
+            self.menus.page = Some(MenuPage::Configs);
+        }
         ui.separator();
         if theme::menu_action(ui, true, uu_i18n::text("刷新在线状态")).clicked() {
             self.presence.refresh(); ui.close_menu();
@@ -159,6 +124,87 @@ impl Workspace {
             self.confirm_device_removal(profile); ui.close_menu();
         }
     }
+
+    fn route_options(&mut self, ui: &mut egui::Ui, profile: &Profile, routes: &[&Route]) {
+        compact_context_menu(ui);
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+        for route in routes {
+            let label = self.route_label(route);
+            if theme::selectable_label(ui, profile.selected_route == route.id, &label).on_hover_text(label).clicked() {
+                if let Some(store) = &self.store {
+                    if let Err(error) = store.select_route(&profile.id, &route.id) {
+                        self.feedback.error(self.device_scope(), uu_i18n::format!("无法保存连接方式：{e:#}", e=error));
+                    }
+                }
+                self.refresh(); ui.close_menu();
+            }
+        }
+        if let Ok(route) = profile.route() {
+            if matches!(&route.destination, Destination::Vps { .. }) {
+                ui.separator();
+                ui.weak(uu_i18n::text("媒体路径 · 下次连接生效"));
+                for (path, label, help) in [
+                    (PathPolicy::Automatic, "自动（直连优先）", "优先尝试 P2P，直连不可用时走 TURN 中转。"),
+                    (PathPolicy::DirectOnly, "强制直连", "只使用 P2P，直连失败时结束本次连接。"),
+                    (PathPolicy::RelayOnly, "强制中转", "使用 TURN 中转，需要服务器提供中转配置。"),
+                ] {
+                    if theme::selectable_label(ui, route.turn_path == path, uu_i18n::text(label))
+                        .on_hover_text(uu_i18n::text(help)).clicked()
+                    {
+                        if path != route.turn_path {
+                            if let Some(store) = &self.store {
+                                if let Err(error) = store.select_turn_path(&profile.id, &route.id, path) {
+                                    self.feedback.error(self.device_scope(), uu_i18n::format!("无法保存媒体路径：{error:#}"));
+                                }
+                            }
+                            self.refresh();
+                        }
+                        ui.close_menu();
+                    }
+                }
+            }
+        }
+    }
+
+    fn config_options(&mut self, ui: &mut egui::Ui, profile: &Profile, connectable: bool, actions: &mut Vec<Action>) {
+        compact_context_menu(ui);
+        for (id, name) in std::iter::once((None, uu_i18n::text("默认配置")))
+            .chain(profile.client_configs.iter().map(|value| (Some(value.id.clone()), value.name.as_str()))) {
+            let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+            let (select, start) = ui.push_id(&id, |ui| {
+                ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let button = theme::secondary_button(uu_i18n::text("串流")).small();
+                    let start = ui.add_enabled(connectable, button).clicked();
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                    let select = theme::selectable_label(ui, profile.selected_client == id, name).on_hover_text(name).clicked();
+                    (select, start)
+                }).inner
+            }).inner;
+            if start {
+                let config = id.map_or(LaunchConfig::GlobalDefault, LaunchConfig::Named);
+                actions.push(Action::Open(profile.id.clone(), config));
+                ui.close_menu();
+            } else if select {
+                if let Some(store) = &self.store {
+                    if let Err(error) = store.select_client_config(&profile.id, id) {
+                        self.feedback.error(self.device_scope(), uu_i18n::format!("无法选择配置：{e:#}", e=error));
+                    }
+                }
+                self.refresh(); ui.close_menu();
+            }
+        }
+        ui.separator();
+        if theme::menu_action(ui, true, uu_i18n::text("编辑当前配置…")).clicked() {
+            self.edit_selected_client_config(profile); ui.close_menu();
+        }
+        if theme::menu_action(ui, true, uu_i18n::text("新建配置…")).clicked() {
+            self.edit_client_config(profile, None, false); ui.close_menu();
+        }
+        if theme::menu_action(ui, true, uu_i18n::text("管理配置…")).clicked() {
+            self.menus.configs = Some(profile.id.clone()); ui.close_menu();
+        }
+    }
+
 
     pub(super) fn edit_selected_client_config(&mut self, profile: &Profile) {
         if let Some(value) = profile.client_configs.iter().find(|value| Some(&value.id) == profile.selected_client.as_ref()) {
