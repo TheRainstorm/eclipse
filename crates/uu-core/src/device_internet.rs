@@ -264,16 +264,16 @@ pub async fn listen(
     stream_status: watch::Sender<HostStatus>,
     clipboard: Option<crate::native_lan::ClipboardFactory>,
 ) {
-    listen_with_verification(settings, config, sharing, access, stop, status, stream_status, clipboard, None).await;
+    listen_with_updates(settings, config, sharing, access, stop, status, stream_status, clipboard, EntranceUpdates::default()).await;
 }
 
-pub(crate) async fn listen_with_verification(
+pub(crate) async fn listen_with_updates(
     settings: Settings, config: Config, sharing: SharingConfig, access: Arc<Access>,
     stop: watch::Receiver<bool>, status: watch::Sender<EndpointStatus>,
     stream_status: watch::Sender<HostStatus>, clipboard: Option<crate::native_lan::ClipboardFactory>,
-    verification: Option<watch::Receiver<bool>>,
+    updates: EntranceUpdates,
 ) {
-    listen_concurrent(Entrance::Internet(settings), config, sharing, access, stop, status, stream_status, clipboard, verification).await;
+    listen_concurrent(Entrance::Internet(settings), config, sharing, access, stop, status, stream_status, clipboard, updates).await;
 }
 
 pub(crate) async fn listen_community_mesh(
@@ -281,7 +281,7 @@ pub(crate) async fn listen_community_mesh(
     stop: watch::Receiver<bool>, status: watch::Sender<EndpointStatus>, stream_status: watch::Sender<HostStatus>,
     clipboard: Option<crate::native_lan::ClipboardFactory>,
 ) {
-    listen_concurrent(Entrance::CommunityMesh(seeds), config, sharing, access, stop, status, stream_status, clipboard, None).await;
+    listen_concurrent(Entrance::CommunityMesh(seeds), config, sharing, access, stop, status, stream_status, clipboard, EntranceUpdates::default()).await;
 }
 
 enum Entrance { Internet(Settings), CommunityMesh(Vec<internet::community::mesh::Point>) }
@@ -329,20 +329,78 @@ impl Listener {
     }
 }
 
-async fn verification_changed(verification: &mut Option<watch::Receiver<bool>>) {
-    if let Some(receiver) = verification {
+#[derive(Default)]
+pub(crate) struct EntranceUpdates {
+    pub verification: Option<watch::Receiver<bool>>,
+    pub reconnect: Option<watch::Receiver<u64>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EntranceGeneration {
+    verification: Option<bool>,
+    reconnect: Option<u64>,
+}
+
+async fn watch_changed<T>(receiver: Option<&mut watch::Receiver<T>>) {
+    if let Some(receiver) = receiver {
         if receiver.changed().await.is_ok() { return; }
     }
     std::future::pending::<()>().await;
 }
 
-fn verification_pending(verification: &Option<watch::Receiver<bool>>, active: Option<bool>) -> bool {
-    verification.as_ref().is_some_and(|receiver| Some(*receiver.borrow()) != active)
+impl EntranceUpdates {
+    fn begin(&mut self) -> EntranceGeneration {
+        EntranceGeneration {
+            verification: self.verification.as_mut().map(|rx| *rx.borrow_and_update()),
+            reconnect: self.reconnect.as_mut().map(|rx| *rx.borrow_and_update()),
+        }
+    }
+
+    fn pending(&self, active: EntranceGeneration) -> bool {
+        let current = EntranceGeneration {
+            verification: self.verification.as_ref().map(|rx| *rx.borrow()),
+            reconnect: self.reconnect.as_ref().map(|rx| *rx.borrow()),
+        };
+        current != active
+    }
+
+    async fn changed(&mut self) {
+        tokio::select! {
+            _ = watch_changed(self.verification.as_mut()) => {},
+            _ = watch_changed(self.reconnect.as_mut()) => {},
+        }
+    }
+}
+
+#[cfg(test)]
+mod entrance_generation_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn manual_account_reconnect_coalesces_and_does_not_change_tls() {
+        let (tls, verification) = watch::channel(false);
+        let (request, reconnect) = watch::channel(0);
+        let mut updates = EntranceUpdates { verification: Some(verification), reconnect: Some(reconnect) };
+        let before = updates.begin();
+        assert!(!updates.pending(before));
+        tls.send_replace(true);
+        assert!(updates.pending(before));
+        tls.send_replace(false);
+        assert!(!updates.pending(before), "undoing a TLS choice does not retire the entrance");
+        request.send_replace(1);
+        request.send_replace(2);
+        tokio::time::timeout(Duration::from_secs(1), updates.changed()).await.unwrap();
+        assert!(updates.pending(before), "a watched wake does not acknowledge a generation");
+        let after = updates.begin();
+        assert_eq!(after.verification, before.verification);
+        assert_eq!(after.reconnect, Some(2));
+        assert!(!updates.pending(after));
+    }
 }
 
 async fn listen_concurrent(entrance: Entrance, config: Config, sharing: SharingConfig, access: Arc<Access>, mut stop: watch::Receiver<bool>,
     status: watch::Sender<EndpointStatus>, stream_status: watch::Sender<HostStatus>, clipboard: Option<crate::native_lan::ClipboardFactory>,
-    mut verification: Option<watch::Receiver<bool>>) {
+    mut entrance_updates: EntranceUpdates) {
     let account_udp = if matches!(&entrance, Entrance::Internet(Settings { provider: Provider::SelfHosted, .. })) {
         let active = access.sessions.administration.lock().unwrap().as_ref()
             .map(|admin| admin.defaults().stream_udp_ports.account_range());
@@ -358,16 +416,16 @@ async fn listen_concurrent(entrance: Entrance, config: Config, sharing: SharingC
     };
     while !*stop.borrow() {
         status.send_replace(EndpointStatus::Starting);
-        let active_verification = verification.as_mut().map(|receiver| *receiver.borrow_and_update());
-        let opening=async { tokio::time::timeout(Duration::from_secs(20),Listener::online(&entrance,&config,&access,active_verification)).await.context(uu_i18n::text("连接服务上线超时"))? };
+        let active = entrance_updates.begin();
+        let opening=async { tokio::time::timeout(Duration::from_secs(20),Listener::online(&entrance,&config,&access,active.verification)).await.context(uu_i18n::text("连接服务上线超时"))? };
         let opened=tokio::select! {
             result=opening=>result,
             _=cancelled(&mut stop)=>break,
-            _=verification_changed(&mut verification)=>continue,
+            _=entrance_updates.changed()=>continue,
         };
         let mut listener=match opened {
             Ok(listener)=>listener,
-            Err(error)=>{status.send_replace(EndpointStatus::Error(format!("{error:#}")));tokio::select!{_=cancelled(&mut stop)=>break,_=tokio::time::sleep(Duration::from_secs(3))=>{},_=verification_changed(&mut verification)=>{}}continue;}
+            Err(error)=>{status.send_replace(EndpointStatus::Error(format!("{error:#}")));tokio::select!{_=cancelled(&mut stop)=>break,_=tokio::time::sleep(Duration::from_secs(3))=>{},_=entrance_updates.changed()=>{}}continue;}
         };
         let mut availability = listener.availability();
         status.send_replace(if availability.as_ref().is_none_or(|health| *health.borrow()) {
@@ -375,20 +433,20 @@ async fn listen_concurrent(entrance: Entrance, config: Config, sharing: SharingC
         } else { EndpointStatus::Starting });
         let mut sessions=tokio::task::JoinSet::new();
         let pending_authentication=Arc::new(Semaphore::new(MAX_PENDING_DEVICE_AUTH));
-        let mut draining_verification = false;
+        let mut draining = false;
         loop {
             // A host's long-lived WSS transport owns the already admitted
             // sessions. Retire this entrance only after they finish; never
-            // admit a new session through the superseded verification policy.
-            let changed = verification_pending(&verification, active_verification);
+            // admit a new session through a generation scheduled to retire.
+            let changed = entrance_updates.pending(active);
             if changed && sessions.is_empty() { break; }
-            if changed != draining_verification {
-                draining_verification = changed;
+            if changed != draining {
+                draining = changed;
                 status.send_replace(if changed { EndpointStatus::Starting } else { EndpointStatus::Ready });
             }
             tokio::select! {
                 _=cancelled(&mut stop)=>break,
-                _=verification_changed(&mut verification)=>{},
+                _=entrance_updates.changed()=>{},
                 ready=async {
                     let health = availability.as_mut().unwrap();
                     health.changed().await.ok().map(|_| *health.borrow_and_update())
@@ -403,7 +461,7 @@ async fn listen_concurrent(entrance: Entrance, config: Config, sharing: SharingC
                 },
                 connection=listener.accept()=>{
                     let connection=match connection {Ok(connection)=>connection,Err(error)=>{status.send_replace(EndpointStatus::Error(format!("{error:#}")));break;}};
-                    if verification_pending(&verification, active_verification) {
+                    if entrance_updates.pending(active) {
                         if let crate::plugins::Incoming::Native(mut connection)=connection {
                             connection.transport.close().await;
                         }

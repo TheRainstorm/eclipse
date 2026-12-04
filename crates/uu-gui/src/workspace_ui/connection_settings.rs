@@ -154,6 +154,18 @@ impl Workspace {
         });
         #[cfg(not(windows))]
         {
+            use crate::connection_service_ui::endpoint;
+            use uu_core::host_runtime::EndpointIdentity;
+            for snapshot in self.host.endpoint_snapshots().into_iter()
+                .filter(|entry| matches!(&entry.identity, EndpointIdentity::Server { .. })) {
+                if endpoint::account_row(ui, &snapshot, self.servers.labels().names(), !locked) {
+                    let scope = self.service_scope();
+                    match self.host.reconnect_account(&snapshot.identity) {
+                        Ok(()) => self.feedback.success(scope, endpoint::reconnect_queued()),
+                        Err(error) => self.feedback.error(scope, error.to_string()),
+                    }
+                }
+            }
             let servers: Vec<_> = self
                 .book
                 .services

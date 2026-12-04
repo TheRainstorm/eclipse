@@ -1,4 +1,9 @@
 {
+  "重新上线": "Reconnect",
+  "仅重连这个 TURN 入口。正在使用它的串流结束后生效。": "Reconnect only this TURN entrance after its current streams finish.",
+  "已安排此 TURN 入口重新上线。有串流时会等到它空闲。": "This TURN entrance will reconnect as soon as it is idle.",
+  "该 TURN 入口已停止或已更改，请刷新后重试。": "This TURN entrance has stopped or changed. Refresh and try again.",
+  "本机共享正在停止。": "Local sharing is stopping.",
   "当前无法更改此虚拟屏，请检查管理权限和操作状态。": "This virtual display cannot be changed now. Check management permissions and the operation status.",
   "请先保存或还原此虚拟屏的未保存修改。": "Save or revert the unsaved changes to this virtual display first.",
   "此虚拟屏的规格已匹配本地屏幕。": "This virtual display already matches the local monitor.",

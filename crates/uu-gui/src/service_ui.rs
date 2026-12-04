@@ -791,6 +791,9 @@ impl Manager {
                             self.community_contact = Some(code);
                             self.report_completion(Ok(uu_i18n::text("设备码已复制。请在另一台设备粘贴，配对窗口开放 5 分钟。").into()));
                         }
+                        Ok(Response::AccountReconnectQueued) => self.report_completion(Ok(
+                            crate::connection_service_ui::endpoint::reconnect_queued().into(),
+                        )),
                         Ok(Response::Admin {
                             response: host_admin::Response::Saved { .. },
                         }) => {
@@ -1021,9 +1024,13 @@ impl Manager {
                     return;
                 }
                 section_card(ui, uu_i18n::text("连接入口"), |ui| {
+                    let mut reconnect = None;
                     if let Some(endpoints) = &self.endpoint_status.values {
                         for endpoint in endpoints {
-                            crate::connection_service_ui::endpoint::show(ui,endpoint,self.service_connections.servers.labels().names());
+                            if crate::connection_service_ui::endpoint::account_row(ui, endpoint,
+                                self.service_connections.servers.labels().names(), enabled) {
+                                reconnect = Some(endpoint.identity.clone());
+                            }
                         }
                     } else if !self.endpoints.is_empty() {
                         for (name, _) in &self.endpoints { crate::connection_service_ui::endpoint::unknown(ui,name); }
@@ -1031,6 +1038,9 @@ impl Manager {
                         if !self.endpoint_status.error.is_empty() {
                             ui.collapsing(uu_i18n::text("诊断详情"),|ui|{ui.label(&self.endpoint_status.error);});
                         }
+                    }
+                    if let Some(identity) = reconnect {
+                        self.submit(Job::Rpc(Request::ReconnectAccount { identity }));
                     }
                     if self.endpoint_status.values.as_ref().map_or(self.endpoints.is_empty(),Vec::is_empty) {
                         ui.weak(uu_i18n::text("当前没有可用的连接入口。"));

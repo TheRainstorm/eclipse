@@ -309,12 +309,6 @@ impl Drop for Worker {
         }
     }
 }
-struct Endpoint {
-    name: String,
-    provider:Option<String>,
-    identity: uu_core::host_runtime::EndpointIdentity,
-    state: watch::Receiver<EndpointStatus>,
-}
 struct Pending {
     id: String,
     name: String,
@@ -345,7 +339,7 @@ pub(super) struct HostUi {
     requests: Option<async_mpsc::UnboundedReceiver<PairRequest>>,
     handle: Option<lan::Handle>,
     pub access: Option<Arc<Access>>,
-    endpoints: Vec<Endpoint>,
+    endpoints: Vec<uu_core::host_runtime::Endpoint>,
     pending: Vec<Pending>,
     pub notice: String,
     notice_changed_at: Option<std::time::Instant>,
@@ -406,9 +400,11 @@ impl HostUi {
             .collect()
     }
     pub fn endpoint_snapshots(&self) -> Vec<uu_core::host_runtime::EndpointSnapshot> {
-        self.endpoints.iter().map(|endpoint| uu_core::host_runtime::EndpointSnapshot {
-            identity:endpoint.identity.clone(),name:endpoint.name.clone(),status:endpoint.state.borrow().clone(),
-        }).collect()
+        self.endpoints.iter().map(uu_core::host_runtime::Endpoint::snapshot).collect()
+    }
+    pub fn reconnect_account(&self, identity: &uu_core::host_runtime::EndpointIdentity) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.stopping, "{}", uu_i18n::text("本机共享正在停止。"));
+        uu_core::host_runtime::reconnect_account(&self.endpoints, identity)
     }
     pub fn sessions(&self) -> Vec<SessionView> {
         let Some(access)=&self.access else{return Vec::new();};
@@ -562,7 +558,7 @@ impl HostUi {
         )?;
         let access = prepared.access;
         let pair_requests = prepared.requests;
-        let endpoints = prepared.endpoints.into_iter().map(|entry| Endpoint {name:entry.name,state:entry.state,provider:entry.provider,identity:entry.identity}).collect();
+        let endpoints = prepared.endpoints;
         self.restart_context = Some((config, access.store.clone()));
         let (stop, receiver) = watch::channel(false);
         let context = ctx.clone();

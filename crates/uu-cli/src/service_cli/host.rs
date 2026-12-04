@@ -233,6 +233,10 @@ async fn connection(
             Request::Endpoints => Ok((Response::Endpoints {
                 endpoints: endpoints.iter().map(|endpoint|endpoint.snapshot()).collect(),
             }, false)),
+            Request::ReconnectAccount { identity } => {
+                uu_core::host_runtime::reconnect_account(&endpoints, &identity)?;
+                Ok((Response::AccountReconnectQueued, false))
+            }
             Request::ConfigurationSwitch { token, release } => {
                 access.sessions.reserve_configuration_switch(&token, release)?;
                 Ok((Response::Applied, false))

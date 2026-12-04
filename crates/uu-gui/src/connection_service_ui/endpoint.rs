@@ -152,6 +152,25 @@ pub(crate) fn show(
         _ => response,
     }
 }
+
+pub(crate) fn account_row(ui: &mut egui::Ui, snapshot: &EndpointSnapshot, names: &Names, enabled: bool) -> bool {
+    let mut reconnect = false;
+    ui.horizontal_wrapped(|ui| {
+        show(ui, snapshot, names);
+        if matches!(&snapshot.identity, EndpointIdentity::Server { .. }) {
+            let available = !matches!(snapshot.status, EndpointStatus::Starting | EndpointStatus::Stopped);
+            reconnect = ui.add_enabled(enabled && available,
+                crate::theme::secondary_button(uu_i18n::text("重新上线")).small())
+                .on_hover_text(uu_i18n::text("仅重连这个 TURN 入口。正在使用它的串流结束后生效。"))
+                .clicked();
+        }
+    });
+    reconnect
+}
+
+pub(crate) fn reconnect_queued() -> &'static str {
+    uu_i18n::text("已安排此 TURN 入口重新上线。有串流时会等到它空闲。")
+}
 pub(crate) fn unknown(ui: &mut egui::Ui, name: &str) -> egui::Response {
     ui.colored_label(
         crate::theme::palette(ui.visuals()).muted,

@@ -27,6 +27,7 @@ pub enum Request {
     },
     Status,
     Endpoints,
+    ReconnectAccount { identity: crate::host_runtime::EndpointIdentity },
     CommunityMeshContact,
     CommunityBootstrap { points: Vec<crate::internet::community::mesh::Point> },
     ConnectionHistory { revision: Option<u64> },
@@ -167,6 +168,7 @@ pub struct Pairing {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Response {
+    AccountReconnectQueued,
     ProfileStatus {
         profile: crate::service_profile::Info,
         response: Box<Response>,

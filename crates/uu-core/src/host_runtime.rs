@@ -3,7 +3,7 @@
 use crate::{
     device_auth::{PairRequest, PairingControl},
     device_book::{Book, Store},
-    device_internet::EndpointStatus,
+    device_internet::{EndpointStatus, EntranceUpdates},
     device_trust::TrustStore,
     internet::{Provider, Settings},
     native::HostStatus,
@@ -26,6 +26,7 @@ pub struct Endpoint {
     pub provider:Option<String>,
     pub identity: EndpointIdentity,
     pub state: watch::Receiver<EndpointStatus>,
+    reconnect: Option<watch::Sender<u64>>,
 }
 /// Runtime identity is independent of labels and local aliases. No credential
 /// paths or settings are exposed in the read-only management snapshot.
@@ -49,6 +50,17 @@ impl Endpoint {
         EndpointSnapshot { identity:self.identity.clone(),name:self.name.clone(),status:self.state.borrow().clone() }
     }
 }
+
+/// Schedule retirement of exactly one running account entrance. An endpoint
+/// snapshot is only a locator; the host supplies the actual connection settings.
+pub fn reconnect_account(endpoints: &[Endpoint], identity: &EndpointIdentity) -> Result<()> {
+    let signal = endpoints.iter().find(|entry| &entry.identity == identity)
+        .and_then(|entry| entry.reconnect.as_ref())
+        .filter(|signal| !signal.is_closed())
+        .ok_or_else(|| anyhow::anyhow!("{}", uu_i18n::text("该 TURN 入口已停止或已更改，请刷新后重试。")))?;
+    signal.send_modify(|generation| *generation = generation.wrapping_add(1));
+    Ok(())
+}
 pub struct Prepared {
     pub access: Arc<Access>,
     pub requests: mpsc::UnboundedReceiver<PairRequest>,
@@ -61,7 +73,7 @@ pub struct Runner {
     access: Arc<Access>,
     factory: Option<lan::ClipboardFactory>,
     ip_status: watch::Sender<EndpointStatus>,
-    services: Vec<(Settings, watch::Sender<EndpointStatus>, Option<watch::Receiver<bool>>)>,
+    services: Vec<(Settings, watch::Sender<EndpointStatus>, EntranceUpdates)>,
     community_mesh: Option<watch::Sender<EndpointStatus>>,
     emit: Arc<dyn Fn(Event) + Send + Sync>,
     _owner: HostOwner,
@@ -153,16 +165,22 @@ fn prepare_inner(
             provider:None,
             identity: EndpointIdentity::Ip,
             state,
+            reconnect: None,
         });
     }
     let mut services = Vec::new();
     let mut add = |name: String, identity: EndpointIdentity, settings: Settings| {
         let (status, state) = watch::channel(EndpointStatus::Starting);
         let provider=match &settings.provider {Provider::Plugin(id)=>Some(id.clone()),Provider::SelfHosted=>None};
-        let verification = matches!(settings.provider, Provider::SelfHosted)
-            .then(|| store.subscribe_verification(&settings.server));
-        endpoints.push(Endpoint { name, state,provider,identity });
-        services.push((settings, status, verification));
+        let (reconnect, updates) = if matches!(&identity, EndpointIdentity::Server { .. }) {
+            let (reconnect, requests) = watch::channel(0);
+            (Some(reconnect), EntranceUpdates {
+                verification: Some(store.subscribe_verification(&settings.server)),
+                reconnect: Some(requests),
+            })
+        } else { (None, EntranceUpdates::default()) };
+        endpoints.push(Endpoint { name, state, provider, identity, reconnect });
+        services.push((settings, status, updates));
     };
     for (id,name) in providers {
         add(
@@ -197,7 +215,7 @@ fn prepare_inner(
         let (status, state) = watch::channel(EndpointStatus::Starting);
         endpoints.push(Endpoint {
             name: uu_i18n::text("社区网络").into(), state, provider: None,
-            identity: EndpointIdentity::CommunityMesh,
+            identity: EndpointIdentity::CommunityMesh, reconnect: None,
         });
         Some(status)
     };
@@ -325,7 +343,7 @@ impl Runner {
                 }
             }
         }
-        for (settings, status, verification) in services {
+        for (settings, status, updates) in services {
             let config = config.clone();
             let defaults = sharing.native();
             let access = access.clone();
@@ -333,9 +351,9 @@ impl Runner {
             let phase = stream.clone();
             let factory = factory.clone();
             tasks.spawn(async move {
-                crate::device_internet::listen_with_verification(
+                crate::device_internet::listen_with_updates(
                     settings, config, defaults, access, stop, status, phase, factory,
-                    verification,
+                    updates,
                 )
                 .await;
                 Ok(())
@@ -502,6 +520,29 @@ mod tests {
             std::fs::remove_dir_all(root).unwrap();
         }
     }
+    #[test]
+    fn reconnect_only_wakes_the_exact_active_account_entrance() {
+        let make_account = |name: &str, server| {
+            let (_, state) = watch::channel(EndpointStatus::Ready);
+            let (tx, rx) = watch::channel(0);
+            (Endpoint { name: name.into(), provider: None,
+                identity: EndpointIdentity::Server { id: name.into(), address: server },
+                state, reconnect: Some(tx) }, rx)
+        };
+        let (one, mut first) = make_account("One", "wss://one.example".into());
+        let (two, second) = make_account("Two", "wss://two.example".into());
+        let exact = one.identity.clone();
+        let entries = [one, two];
+        let stale = EndpointIdentity::Server { id: "One".into(), address: "wss://changed.example".into() };
+        assert!(reconnect_account(&entries, &stale).is_err());
+        assert!(reconnect_account(&entries, &EndpointIdentity::Ip).is_err());
+        reconnect_account(&entries, &exact).unwrap();
+        assert_eq!(*first.borrow_and_update(), 1);
+        assert_eq!(*second.borrow(), 0);
+        drop(first);
+        assert!(reconnect_account(&entries, &exact).is_err());
+    }
+
     #[test]
     fn unavailable_configured_plugin_does_not_hide_or_shadow_ip_entrance() {
         let root=std::env::temp_dir().join(format!("eclipse-phantom-plugin-{}",uuid::Uuid::new_v4()));

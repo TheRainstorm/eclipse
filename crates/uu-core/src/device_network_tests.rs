@@ -256,7 +256,8 @@ async fn unified_device_wss_listener_republishes_and_reconnects_with_the_same_gr
         clipboard: None,
     };
     let (verification, verification_rx) = watch::channel(true);
-    let hosting = tokio::spawn(crate::device_internet::listen_with_verification(
+    let (reconnect, reconnect_rx) = watch::channel(0);
+    let hosting = tokio::spawn(crate::device_internet::listen_with_updates(
         settings.clone(),
         cfg("host"),
         sharing,
@@ -265,7 +266,7 @@ async fn unified_device_wss_listener_republishes_and_reconnects_with_the_same_gr
         status,
         progress,
         None,
-        Some(verification_rx),
+        crate::device_internet::EntranceUpdates { verification: Some(verification_rx), reconnect: Some(reconnect_rx) },
     ));
     for attempt in 0..2 {
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -411,10 +412,12 @@ async fn unified_device_wss_listener_republishes_and_reconnects_with_the_same_gr
             // already authenticated media session. The next attempt waits
             // for the replacement WSS connection to be verified.
             verification.send_replace(false);
-            tokio::time::timeout(Duration::from_secs(3),
-                endpoint.wait_for(|state| matches!(state, EndpointStatus::Starting)))
-                .await.unwrap().unwrap();
+        } else {
+            reconnect.send_replace(1);
         }
+        tokio::time::timeout(Duration::from_secs(3),
+            endpoint.wait_for(|state| matches!(state, EndpointStatus::Starting)))
+            .await.unwrap().unwrap();
         let before=stats.decoded_total.load(Ordering::Acquire);
         tokio::time::timeout(Duration::from_secs(6),async {
             while stats.decoded_total.load(Ordering::Acquire)<before+12 {
@@ -473,9 +476,10 @@ async fn temporary_verification_retries_only_the_selected_host_entrance() {
     let (status, mut state) = watch::channel(EndpointStatus::Starting);
     let (progress, _) = watch::channel(native::HostStatus::Starting);
     let (choice, choice_rx) = watch::channel(false);
-    let task = tokio::spawn(crate::device_internet::listen_with_verification(
+    let task = tokio::spawn(crate::device_internet::listen_with_updates(
         settings, config, crate::device_book::Sharing::default().native(), access,
-        receive, status, progress, None, Some(choice_rx),
+        receive, status, progress, None,
+        crate::device_internet::EntranceUpdates { verification: Some(choice_rx), reconnect: None },
     ));
     tokio::time::timeout(Duration::from_secs(8),
         state.wait_for(|s| matches!(s, EndpointStatus::Error(_)))).await.unwrap().unwrap();
