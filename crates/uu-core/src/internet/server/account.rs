@@ -174,11 +174,11 @@ impl Binding {
     }
 }
 
-use super::super::account_client::AssistanceLifetime;
+use super::super::{account_client::AssistanceLifetime, assistance_code};
 
 pub(super) enum AssistanceRequest {
     Legacy { rotate: bool },
-    Status { issue: Option<AssistanceLifetime> },
+    Status { issue: Option<AssistanceLifetime>, compact: bool },
 }
 
 pub(super) struct Assist {
@@ -187,20 +187,23 @@ pub(super) struct Assist {
     lifetime: AssistanceLifetime,
     deadline: Option<Instant>,
     issued: bool,
+    supports_compact: bool,
 }
 
 impl Assist {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(supports_compact: bool) -> Self {
         Self {
-            password: Self::password(),
+            password: Self::password(false),
             session: None,
             lifetime: AssistanceLifetime::Once,
             deadline: None,
             issued: false,
+            supports_compact,
         }
     }
 
-    fn password() -> Zeroizing<String> {
+    fn password(compact: bool) -> Zeroizing<String> {
+        if compact { return assistance_code::routing_code().into(); }
         let code: String = OsRng
             .sample_iter(Alphanumeric)
             .take(12)
@@ -209,7 +212,7 @@ impl Assist {
         code.into()
     }
 
-    fn issue(&mut self, mode: AssistanceLifetime, now: Instant) -> Result<()> {
+    fn issue(&mut self, mode: AssistanceLifetime, now: Instant, compact: bool) -> Result<()> {
         ensure!(!self.busy(), "assistance_busy");
         self.deadline = match mode {
             AssistanceLifetime::Once => None,
@@ -219,28 +222,30 @@ impl Assist {
             }
         };
         self.lifetime = mode;
-        self.password = Self::password();
+        self.password = Self::password(compact && self.supports_compact);
         self.issued = true;
         Ok(())
     }
 
     fn status(&mut self, request: AssistanceRequest, device: &str, now: Instant) -> Result<super::Event> {
         let legacy = matches!(request, AssistanceRequest::Legacy { .. });
+        let compact = matches!(request, AssistanceRequest::Status { compact: true, .. });
         match request {
-            AssistanceRequest::Legacy { rotate: true } => self.issue(AssistanceLifetime::Once, now)?,
+            AssistanceRequest::Legacy { rotate: true } => self.issue(AssistanceLifetime::Once, now, false)?,
             AssistanceRequest::Legacy { rotate: false } => self.issued = true,
-            AssistanceRequest::Status { issue: Some(mode) } => self.issue(mode, now)?,
-            AssistanceRequest::Status { issue: None } if !self.issued && !self.busy() => {
-                self.issue(AssistanceLifetime::DEFAULT, now)?;
+            AssistanceRequest::Status { issue: Some(mode), .. } => self.issue(mode, now, compact)?,
+            AssistanceRequest::Status { issue: None, .. } if !self.issued && !self.busy() => {
+                self.issue(AssistanceLifetime::DEFAULT, now, compact)?;
             }
-            AssistanceRequest::Status { issue: None } => (),
+            AssistanceRequest::Status { issue: None, .. } => (),
         }
         let remaining_seconds = self.deadline.map(|deadline| {
             let left = deadline.saturating_duration_since(now);
             left.as_secs() as u32 + u32::from(left.subsec_nanos() != 0)
         });
         let busy = self.busy();
-        let password = (!busy && remaining_seconds != Some(0)).then(|| self.password.to_string());
+        let readable = compact || !assistance_code::is_compact_code(&self.password);
+        let password = (readable && !busy && remaining_seconds != Some(0)).then(|| self.password.to_string());
         let device = device.to_owned();
         Ok(if legacy {
             super::Event::Assistance { device, password, busy }
@@ -271,7 +276,7 @@ impl Assist {
         if self.session.as_deref() == Some(session) {
             self.session = None;
             if self.lifetime == AssistanceLifetime::Once {
-                self.password = Self::password();
+                self.password = Self::password(assistance_code::is_compact_code(&self.password));
             }
         }
     }
@@ -282,13 +287,13 @@ mod assistance_tests {
     use super::*;
 
     fn status(issue: Option<AssistanceLifetime>) -> AssistanceRequest {
-        AssistanceRequest::Status { issue }
+        AssistanceRequest::Status { issue, compact: false }
     }
 
     #[test]
     fn timed_assistance_reuses_password_until_original_deadline_without_rolling_it() {
         let start = Instant::now();
-        let mut assist = Assist::new();
+        let mut assist = Assist::new(false);
         let event = assist.status(status(None), "test-device", start).unwrap();
         let super::super::Event::AssistanceStatus { password: Some(password), lifetime, remaining_seconds, .. } = event else { panic!("no default timed password") };
         assert_eq!(lifetime, AssistanceLifetime::Timed { seconds: 900 });
@@ -321,7 +326,7 @@ mod assistance_tests {
     #[test]
     fn one_time_assistance_retires_only_on_its_own_end_and_legacy_stays_one_time() {
         let now = Instant::now();
-        let mut assist = Assist::new();
+        let mut assist = Assist::new(false);
         let event = assist.status(AssistanceRequest::Legacy { rotate: false }, "test-device", now).unwrap();
         let super::super::Event::Assistance { password: Some(password), .. } = event else { panic!("no legacy password") };
         assert!(matches!(assist.status(status(None), "test-device", now).unwrap(),

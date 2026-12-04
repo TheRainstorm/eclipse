@@ -1,6 +1,6 @@
 //! One-session device proofs for an assistance password exchanged out of band.
-//! The relay knows the routing code, but never sees this independent 128-bit
-//! key. Both proofs bind the native device cards to this DTLS bootstrap.
+//! The relay knows only the routing code. The independent proof key binds
+//! the native device cards to this DTLS bootstrap.
 use super::*;
 
 fn tag(key: &[u8], ctx: &[u8], host: bool) -> Result<Hmac<Sha256>> {
@@ -14,13 +14,14 @@ pub(crate) async fn authenticate(
     binding: &[u8],
     key: &[u8],
     host_pairing: Option<&PairingControl>,
+    expected_peer: Option<&str>,
 ) -> Result<AuthenticatedPeer> {
     let permissions = Permissions::CONTROL.with_details(crate::device_trust::PermissionDetails {
         keyboard: true,
         mouse: true,
         ..Default::default()
     });
-    authenticate_scoped(io,store,name,binding,key,host_pairing,permissions,None,false).await
+    authenticate_scoped(io,store,name,binding,key,host_pairing,permissions,expected_peer,false).await
 }
 pub(crate) async fn browser_link(io:&mut dyn AuthIo,store:&TrustStore,name:&str,binding:&[u8],
     key:&[u8],expected_viewer:&str,pairing:&PairingControl,
@@ -30,7 +31,7 @@ pub(crate) async fn browser_link(io:&mut dyn AuthIo,store:&TrustStore,name:&str,
     authenticate_scoped(io,store,name,binding,key,Some(pairing),permissions,Some(expected_viewer),profile.is_some()).await
 }
 async fn authenticate_scoped(io:&mut dyn AuthIo,store:&TrustStore,name:&str,binding:&[u8],
-    key:&[u8],host_pairing:Option<&PairingControl>,permissions:Permissions,expected_viewer:Option<&str>,
+    key:&[u8],host_pairing:Option<&PairingControl>,permissions:Permissions,expected_peer:Option<&str>,
     describe_permissions: bool,
 )->Result<AuthenticatedPeer>{
     let host = host_pairing.is_some();
@@ -51,7 +52,8 @@ async fn authenticate_scoped(io:&mut dyn AuthIo,store:&TrustStore,name:&str,bind
         send(io, our_hello).await?;
         hello(receive(io).await?, true)?
     };
-    ensure!(expected_viewer.is_none_or(|id|id==remote.id()),"claimed browser identity mismatch");
+    ensure!(expected_peer.is_none_or(|id|id==remote.id()), "{}",
+        uu_i18n::text("目标设备身份发生变化，请核实后重新配对"));
     ensure!(card.id() != remote.id(), "不能远程协助本机");
     ensure!(
         !store.peer(&remote.id())?.is_some_and(|p| p.revoked),

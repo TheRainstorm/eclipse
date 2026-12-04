@@ -51,6 +51,7 @@ pub(crate) enum Request {
     Assistance { rotate:bool },
     Probe { version: u32, devices: Vec<String> },
     AssistanceStatus { issue: Option<super::account_client::AssistanceLifetime> },
+    AssistanceStatusV3 { issue: Option<super::account_client::AssistanceLifetime> },
     Directory { version: u32 },
     Host { version: u32, device: String, instance:uuid::Uuid, media_host:String },
     Join { version: u32, device: String },
@@ -191,7 +192,8 @@ impl State {
         account.authorize_registration(&request, password.is_some())?;
         match request {
             Request::Host { version, device,instance,media_host } => {
-                validate_identity(version, &device, 3)?;
+                let assists_compact = version == 4;
+                validate_identity(version, &device, if assists_compact { 4 } else { 3 })?;
                 ensure!(!rooms.hosts.contains_key(&device), "device_already_online");
                 ensure!(rooms.hosts.len() < 128, "server_full");
                 let id = uuid::Uuid::new_v4();
@@ -204,15 +206,21 @@ impl State {
                         viewers: HashMap::new(),
                         name: device.clone(),
                         account: account.clone(),
-                        assist: account::Assist::new(),
+                        assist: account::Assist::new(assists_compact),
                         links:account.link_host(login,instance,media_host)?,
                     },
                 );
                 Ok(Membership::Host { device, id })
             }
-            Request::Join { version, device } => {
-                validate_identity(version, &device, 2)?;
+            Request::Join { version, mut device } => {
                 let unavailable = if password.is_some() {"assistance_denied"} else {"device_offline"};
+                if password.is_some() && super::assistance_code::is_short_id(&device) {
+                    let target = super::assistance_code::resolve_short(&device, rooms.hosts.keys().map(String::as_str))
+                        .context(unavailable)?;
+                    ensure!(target != account.device, "{unavailable}");
+                    device = target.to_owned();
+                }
+                validate_identity(version, &device, 2)?;
                 let host = rooms.hosts.get_mut(&device).context(unavailable)?;
                 host.account.verify().map_err(|_| anyhow::anyhow!(unavailable))?;
                 if let Some(pass) = &password {
@@ -469,7 +477,8 @@ async fn handle<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     }
     let assistance = match &request {
         Request::Assistance { rotate } => Some(account::AssistanceRequest::Legacy { rotate: *rotate }),
-        Request::AssistanceStatus { issue } => Some(account::AssistanceRequest::Status { issue: *issue }),
+        Request::AssistanceStatus { issue } => Some(account::AssistanceRequest::Status { issue: *issue, compact: false }),
+        Request::AssistanceStatusV3 { issue } => Some(account::AssistanceRequest::Status { issue: *issue, compact: true }),
         _ => None,
     };
     if let Some(request) = assistance {

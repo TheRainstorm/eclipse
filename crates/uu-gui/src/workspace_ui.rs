@@ -85,16 +85,23 @@ struct DeviceEditor {
     profile: Option<String>,
     route: Option<String>,
     name: String,
-    kind: u8,
+    kind: RouteKind,
     provider:String,
     address: String,
     port: u16,
     device: String,
     service: String,
-    assistance: bool,
     assist_id: String,
     assist_password: zeroize::Zeroizing<String>,
+    assist_address: Option<String>,
     remember_assist: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RouteKind { Ip, Plugin, Account, Community, Assistance, Unavailable }
+
+impl RouteKind {
+    fn needs_account(self) -> bool { matches!(self, Self::Account | Self::Assistance) }
 }
 impl DeviceEditor {
     fn set_address(&mut self, address: String) {
@@ -871,7 +878,7 @@ mod tests {
         for _ in 0..2 {
             h.workspace.new_device(Some(id.clone()), None);
             let editor = h.workspace.editor.as_mut().unwrap();
-            editor.kind = 1;
+            editor.kind = RouteKind::Plugin;
             editor.device = "generated-uu-device".into();
             h.click("仅保存");
         }
@@ -896,7 +903,7 @@ mod tests {
         h.workspace.new_device(Some(id.clone()), None);
         let service = h.workspace.book.services.iter().find(|item| item.id == service.id).unwrap().clone();
         let editor = h.workspace.editor.as_mut().unwrap();
-        editor.kind = 2;
+        editor.kind = RouteKind::Account;
         editor.service = service.id.clone();
         editor.device = "22".repeat(32);
         h.workspace.device_picker.seed(&service, vec![uu_core::internet::self_hosted::Device { device: "22".repeat(32), name: "Other host".into() }], &mut editor.device);
@@ -919,7 +926,7 @@ mod tests {
         h.workspace.store.as_ref().unwrap().save_service(service).unwrap();
         h.workspace.refresh();
         h.workspace.new_device(None,None);
-        h.workspace.editor.as_mut().unwrap().kind=2;
+        h.workspace.editor.as_mut().unwrap().kind=RouteKind::Account;
         h.click("远程协助");
         let password=format!("example-code.{}", "A".repeat(22));
         {
@@ -942,6 +949,37 @@ mod tests {
     }
 
     #[test]
+    fn device_details_adds_assistance_as_a_route_and_shows_its_locator() {
+        let mut h = Harness::new();
+        let profile = Profile::new("Device with two routes", Destination::Ip {
+            address: "192.0.2.50:48998".into(), legacy_device: None,
+        });
+        let local = "a".repeat(64);
+        let service = Service { id: uuid::Uuid::new_v4().to_string(), name: "Demo account".into(),
+            address: format!("wss://signal.example.invalid:9443/v1/signal?account={local}"),
+            token_file: "generated.token".into(), certificate: None, insecure_skip_verify: false,
+            host_enabled: false, published_name: local };
+        let store = h.workspace.store.clone().unwrap();
+        store.save_device(profile.clone()).unwrap();
+        store.save_service(service.clone()).unwrap();
+        h.workspace.refresh();
+        h.workspace.route.device = DeviceView::Details(profile.id.clone());
+        h.click("添加地址");
+        h.click("远程协助");
+        h.workspace.editor.as_mut().unwrap().assist_id = "8T6EDV5G10".into();
+        assert!(h.click("仅保存").is_empty());
+        let book = store.read().unwrap();
+        let current = book.device(&profile.id).unwrap();
+        assert_eq!(current.routes.len(), 2);
+        assert!(current.is_assistance());
+        h.frame(vec![]);
+        assert!(h.texts.iter().any(|(s, _)| s == "对方协助 ID"));
+        assert!(h.texts.iter().any(|(s, _)| s == "8T6EDV5G10"));
+        assert!(h.workspace.prepare_device_launch(&profile.id, &LaunchConfig::Selected).unwrap().is_none());
+        assert!(h.workspace.assistance_prompt.is_some());
+    }
+
+    #[test]
     fn saved_assistance_reopens_from_the_device_list_with_only_a_new_password() {
         let mut h = Harness::new();
         let cfg = h.workspace.service_config.clone().unwrap();
@@ -953,7 +991,7 @@ mod tests {
         h.workspace.store.as_ref().unwrap().save_service(service.clone()).unwrap();
         h.workspace.refresh();
         h.workspace.new_device(None, None);
-        h.workspace.editor.as_mut().unwrap().kind = 2;
+        h.workspace.editor.as_mut().unwrap().kind = RouteKind::Account;
         h.click("远程协助");
         let editor = h.workspace.editor.as_mut().unwrap();
         editor.assist_id = remote.clone();
@@ -1009,7 +1047,7 @@ mod tests {
         let sharing = h.workspace.book.sharing.clone();
         h.workspace.new_device(None, None);
         let editor = h.workspace.editor.as_mut().unwrap();
-        editor.kind = 2;
+        editor.kind = RouteKind::Account;
         editor.name = "Unsaved device name".into();
         let actions = h.click("添加服务器");
         assert!(matches!(&actions[..], [Action::OpenConnectionServices]));
@@ -1609,9 +1647,6 @@ impl Workspace {
         saved
     }
     fn new_device(&mut self, profile: Option<String>, route: Option<String>) {
-        if profile.as_deref().and_then(|id| self.book.device(id).ok()).is_some_and(Profile::is_assistance) {
-            return;
-        }
         self.suspended_editor = None;
         self.device_picker.reset();
         let mut editor = DeviceEditor {
@@ -1619,10 +1654,10 @@ impl Workspace {
             profile,
             route,
             name: String::new(),
-            kind: 0,
-            assistance: false,
+            kind: RouteKind::Ip,
             assist_id: String::new(),
             assist_password: Default::default(),
+            assist_address: None,
             remember_assist: true,
             provider:self.providers.first().map(|p|p.id.to_owned()).unwrap_or_default(),
             address: String::new(),
@@ -1643,19 +1678,24 @@ impl Workspace {
                         match &route.destination {
                             Destination::Ip { address, .. } => editor.set_address(address.clone()),
                             Destination::Plugin { plugin,device } => {
-                                editor.kind = 1;editor.provider=plugin.clone();
+                                editor.kind = RouteKind::Plugin;editor.provider=plugin.clone();
                                 editor.device = device.clone();
                             }
                             Destination::Vps { service, device } => {
-                                editor.kind = 2;
+                                editor.kind = RouteKind::Account;
                                 editor.service = service.clone();
                                 editor.device = device.clone();
                             }
                             Destination::Community { contact } => {
-                                editor.kind = 4;
+                                editor.kind = RouteKind::Community;
                                 editor.device = contact.encode().unwrap_or_default();
                             }
-                            Destination::Assistance { .. } | Destination::LegacyInternet { .. } | Destination::Unavailable(_) => {editor.kind=3;}
+                            Destination::Assistance { service, device } => {
+                                editor.kind = RouteKind::Assistance;
+                                editor.service = service.clone();
+                                editor.assist_id = device.clone();
+                            }
+                            Destination::LegacyInternet { .. } | Destination::Unavailable(_) => {editor.kind=RouteKind::Unavailable;}
                         }
                     }
                 }
@@ -1681,10 +1721,20 @@ impl Workspace {
             let config = self.service_config.as_ref().ok_or_else(|| anyhow::anyhow!("{}", uu_i18n::text("无法读取连接配置目录")))?;
             let book = store.read()?;
             let service = book.service(&editor.service)?;
-            Some(assistance::prepare(config, service, editor.assist_id.trim(), &editor.assist_password, &editor.name, None)?)
+            anyhow::ensure!(editor.assist_address.as_deref() == Some(service.address.as_str()), "{}",
+                uu_i18n::text("协助服务器已更改，请重新输入临时密码。"));
+            let launch = editor.profile.as_deref().map(|id| store.launch_with_config(id, &LaunchConfig::Selected)).transpose()?;
+            let client = launch.as_ref().and_then(|launch| launch.client.clone());
+            let peer = launch.and_then(|launch| launch.expected_peer);
+            Some(assistance::prepare(config, service, &editor.assist_id, &editor.assist_password,
+                &editor.name, client.or_else(|| Some(self.client_defaults.clone())), peer)?)
         } else { None };
-        if editor.remember_assist || !connect {
-            if let Err(error) = store.remember_assistance(&editor.name, &editor.service, &editor.assist_id) {
+        if editor.profile.is_some() || editor.remember_assist || !connect {
+            let saved = match editor.profile.as_deref() {
+                Some(id) => store.edit_assistance_route(id, editor.route.as_deref(), &editor.service, &editor.assist_id),
+                None => store.remember_assistance(&editor.name, &editor.service, &editor.assist_id).map(|_| ()),
+            };
+            if let Err(error) = saved {
                 if let (Some(config), Some(crate::sessions::ConnectionTarget::NativeInternet(path))) =
                     (self.service_config.as_ref(), target.as_ref().map(|target| &target.connection))
                 {
@@ -1697,25 +1747,25 @@ impl Workspace {
         Ok(target)
     }
     fn save_device(&mut self, editor: DeviceEditor) -> anyhow::Result<String> {
-        if editor.kind == 1 {anyhow::ensure!(self.providers.iter().any(|provider|provider.id==editor.provider), "{}", uu_i18n::text("请选择可用连接方式"));}
-        if editor.kind == 2 {
+        if editor.kind == RouteKind::Plugin {anyhow::ensure!(self.providers.iter().any(|provider|provider.id==editor.provider), "{}", uu_i18n::text("请选择可用连接方式"));}
+        if editor.kind == RouteKind::Account {
             let service = self.book.services.iter().find(|service| service.id == editor.service);
             anyhow::ensure!(self.device_picker.valid(service, &editor.device), "{}", uu_i18n::text("请选择在线设备"));
         }
         let destination = match editor.kind {
-            0 => Destination::Ip {
+            RouteKind::Ip => Destination::Ip {
                 address: editor.ip_endpoint()?,
                 legacy_device: None,
             },
-            1 => Destination::Plugin {
+            RouteKind::Plugin => Destination::Plugin {
                 plugin:editor.provider,
                 device: editor.device.trim().into(),
             },
-            2 => Destination::Vps {
+            RouteKind::Account => Destination::Vps {
                 service: editor.service,
                 device: editor.device.trim().into(),
             },
-            4 => Destination::Community {
+            RouteKind::Community => Destination::Community {
                 contact: uu_core::internet::community::Contact::parse(&editor.device)?,
             },
             _=>anyhow::bail!("此连接方式需要安装所属插件后编辑"),
@@ -1736,19 +1786,8 @@ impl Workspace {
             self.refresh();
             return Ok(id);
         }
-        let mut profile = if let Some(id) = editor.profile {
-            store.read()?.device(&id)?.clone()
-        } else {
-            let name = if editor.name.trim().is_empty() {
-                uu_i18n::text("远端设备")
-            } else {
-                editor.name.trim()
-            };
-            Profile::new(name, destination.clone())
-        };
-        if !editor.name.trim().is_empty() {
-            profile.name = editor.name.trim().into();
-        }
+        let id = editor.profile.expect("new devices are saved as an upsert");
+        let mut profile = store.read()?.device(&id)?.clone();
         if let Destination::Community { contact } = &destination {
             let peer = contact.device.id();
             anyhow::ensure!(profile.peer.as_ref().is_none_or(|id| id == &peer), "社区设备码与已配对的设备身份不一致");
@@ -1780,6 +1819,7 @@ impl Workspace {
                 *new = old.clone();
             }
             route.destination = updated;
+            if !matches!(route.destination, Destination::Vps { .. }) { route.turn_path = Default::default(); }
         } else if let Some(route) = profile
             .routes
             .iter_mut()
@@ -2032,7 +2072,7 @@ impl Workspace {
             self.new_device(None, None);
             let service = self.book.services[0].clone();
             let editor = self.editor.as_mut().unwrap();
-            editor.kind = 2;
+            editor.kind = RouteKind::Account;
             editor.service = service.id.clone();
             self.device_picker.seed(&service, vec![uu_core::internet::self_hosted::Device {
                 device: "generated-laptop".into(), name: "笔记本电脑".into(),
@@ -2525,10 +2565,9 @@ impl Workspace {
         let connection_dialog_open = self.background_service.servers_dialog_open();
         #[cfg(not(windows))]
         let connection_dialog_open = self.servers.is_open();
-        if self.route.page == Page::Devices && matches!(self.route.device, DeviceView::List)
-            && self.editor.is_none() && !connection_dialog_open {
+        if self.route.page == Page::Devices && self.editor.is_none() && !connection_dialog_open {
             self.editor = self.suspended_editor.take();
-            if let Some(editor) = self.editor.as_mut().filter(|editor| editor.profile.is_none() && editor.kind == 2 && editor.service.is_empty()) {
+            if let Some(editor) = self.editor.as_mut().filter(|editor| editor.kind.needs_account() && editor.service.is_empty()) {
                 if self.book.services.len() == 1 { editor.service = self.book.services[0].id.clone(); }
             }
         }
@@ -2554,24 +2593,28 @@ impl Workspace {
                 // Honor a dragged height without clipping actions on a taller tab.
                 ui.set_min_height(ui.available_height());
                 if !editor.error.is_empty() { ui.colored_label(theme::palette(ui.visuals()).danger, &editor.error); }
-                field(ui, uu_i18n::text("设备名称（可选）"), &mut editor.name, uu_i18n::text("例如：工作电脑"));
+                if editor.profile.is_none() {
+                    field(ui, uu_i18n::text("设备名称（可选）"), &mut editor.name, uu_i18n::text("例如：工作电脑"));
+                }
+                ui.label(uu_i18n::text("连接方式"));
                 let previous = (editor.kind, editor.provider.clone());
                 ui.horizontal_wrapped(|ui| {
-                    crate::theme::tab_value(ui,&mut editor.kind, 0, uu_i18n::text("IP 直连"));
-                    crate::theme::tab_value(ui,&mut editor.kind, 4, uu_i18n::text("社区网络"));
-                    for provider in &info.providers {if crate::theme::selectable_tab(ui,editor.kind==1&&editor.provider==provider.id,provider.name).clicked(){editor.kind=1;editor.provider=provider.id.into();}}
-                    crate::theme::tab_value(ui,&mut editor.kind, 2, uu_i18n::text("TURN服务器"));
+                    crate::theme::tab_value(ui,&mut editor.kind, RouteKind::Ip, uu_i18n::text("IP 直连"));
+                    crate::theme::tab_value(ui,&mut editor.kind, RouteKind::Community, uu_i18n::text("社区网络"));
+                    for provider in &info.providers {if crate::theme::selectable_tab(ui,editor.kind==RouteKind::Plugin&&editor.provider==provider.id,provider.name).clicked(){editor.kind=RouteKind::Plugin;editor.provider=provider.id.into();}}
+                    crate::theme::tab_value(ui,&mut editor.kind, RouteKind::Account, uu_i18n::text("TURN服务器"));
+                    crate::theme::tab_value(ui,&mut editor.kind, RouteKind::Assistance, uu_i18n::text("远程协助"));
                 });
                 if previous != (editor.kind, editor.provider.clone()) {
                     editor.device.clear();
-                    editor.assistance=false;
                     editor.assist_id.clear();
                     editor.assist_password=Default::default();
+                    editor.assist_address = None;
                     self.device_picker.reset();
                 }
                 ui.add_space(12.);
                 match editor.kind {
-                    0 => {
+                    RouteKind::Ip => {
                         ui.label(uu_i18n::text("对方电脑 IP 地址"));
                         let address = theme::text_input(ui, &mut editor.address,
                             uu_i18n::text("IPv4 或 IPv6，例如 192.168.1.100、2001:db8::10"), f32::INFINITY);
@@ -2583,11 +2626,11 @@ impl Workspace {
                         });
                         muted(ui, uu_i18n::text("支持 IPv4、IPv6 和主机名。也可粘贴完整地址，例如 [2001:db8::10]:48998。"));
                     },
-                    1 => {
+                    RouteKind::Plugin => {
                         if self.providers.iter().any(|provider|provider.id==editor.provider) {field(ui,uu_i18n::text("目标设备编号"),&mut editor.device,uu_i18n::text("由连接插件提供的设备标识"));}
                         else {ui.weak(uu_i18n::text("请选择可用连接方式"));}
                     },
-                    2 => {
+                    RouteKind::Account | RouteKind::Assistance => {
                         let before_service=editor.service.clone();
                         ui.label(uu_i18n::text("连接服务器"));
                         ui.horizontal(|ui| {
@@ -2604,24 +2647,31 @@ impl Workspace {
                             if ui.add(crate::theme::secondary_button(uu_i18n::text("添加服务器"))).clicked() { open_services = true; }
                         });
                         let selected = self.book.services.iter().find(|service| service.id == editor.service).cloned();
-                        if before_service!=editor.service {
-                            editor.assistance=false;
+                        if before_service != editor.service {
+                            editor.device.clear();
                             editor.assist_id.clear();
-                            editor.assist_password=Default::default();
+                            editor.assist_password = Default::default();
+                            self.device_picker.reset();
                         }
                         ui.add_space(8.);
-                        if selected.is_some() && editor.profile.is_none() {
-                            ui.horizontal(|ui| {
-                                theme::tab_value(ui,&mut editor.assistance,false,uu_i18n::text("网络设备"));
-                                theme::tab_value(ui,&mut editor.assistance,true,uu_i18n::text("远程协助"));
-                            });
-                        } else { editor.assistance=false; }
-                        if editor.assistance {
-                            field(ui,uu_i18n::text("对方的协助 ID"),&mut editor.assist_id,"");
+                        if editor.kind == RouteKind::Assistance {
+                            let active = selected.as_ref().map(|service| service.address.clone());
+                            if editor.assist_address.is_some() && editor.assist_address != active {
+                                editor.assist_password = Default::default();
+                            }
+                            editor.assist_address = active;
+                            let before_id = editor.assist_id.clone();
+                            field(ui, uu_i18n::text("对方的协助 ID"), &mut editor.assist_id,
+                                uu_i18n::text("10 位短 ID 或完整 ID"));
+                            if before_id != editor.assist_id { editor.assist_password = Default::default(); }
                             ui.label(uu_i18n::text("临时密码"));
                             assistance::password_field(ui, &mut editor.assist_password);
-                            theme::switch(ui, &mut editor.remember_assist, uu_i18n::text("保存到设备列表"));
-                            if editor.remember_assist { ui.weak(uu_i18n::text("只记住服务器和对方的协助 ID，下次点设备时输入临时密码。")); }
+                            if editor.profile.is_none() {
+                                theme::switch(ui, &mut editor.remember_assist, uu_i18n::text("保存到设备列表"));
+                            }
+                            if editor.profile.is_some() || editor.remember_assist {
+                                ui.weak(uu_i18n::text("只记住服务器和对方的协助 ID，下次点设备时输入临时密码。"));
+                            }
                         } else {
                             editor.assist_password=Default::default();
                             ui.label(uu_i18n::text("目标设备"));
@@ -2630,7 +2680,7 @@ impl Workspace {
                             }
                         }
                     },
-                    4 => {
+                    RouteKind::Community => {
                         ui.label(uu_i18n::text("对方的社区设备码"));
                         ui.add(egui::TextEdit::multiline(&mut editor.device).desired_rows(3)
                             .desired_width(f32::INFINITY).char_limit(16 * 1024)
@@ -2639,23 +2689,30 @@ impl Workspace {
                     },
                     _ => { ui.weak(uu_i18n::text("此连接方式需要安装所属插件后编辑")); },
                 }
-                if editor.assistance {
+                if editor.kind == RouteKind::Assistance {
                     ui.add_space(12.);
-                    ui.horizontal_wrapped(|ui|{
-                        let has_target = !editor.assist_id.trim().is_empty();
-                        assist=ui.add_enabled(has_target && !editor.assist_password.trim().is_empty(),
+                    ui.horizontal_wrapped(|ui| {
+                        let has_target = self.book.service(&editor.service).is_ok()
+                            && uu_core::internet::assistance_code::target(&editor.assist_id).is_some();
+                        assist = ui.add_enabled(has_target && !editor.assist_password.trim().is_empty(),
                             theme::primary_button(uu_i18n::text("开始远程协助"))).clicked();
-                        if editor.remember_assist {
+                        if editor.profile.is_some() || editor.remember_assist {
                             save_assist = ui.add_enabled(has_target, theme::secondary_button(uu_i18n::text("仅保存"))).clicked();
                         }
-                        cancel=ui.button(uu_i18n::text("取消")).clicked();
+                        cancel = ui.button(uu_i18n::text("取消")).clicked();
                     });
                     return;
                 }
                 muted(ui,uu_i18n::text("首次连接时确认设备身份，以后不再重复配对。"));
                 ui.add_space(12.);
-                let ready = editor.kind == 0 || (editor.kind == 4 && !editor.device.trim().is_empty()) || (editor.kind == 1 && self.providers.iter().any(|provider|provider.id==editor.provider)) || (editor.kind == 2 && self.device_picker.valid(
-                    self.book.services.iter().find(|service| service.id == editor.service), &editor.device));
+                let ready = match editor.kind {
+                    RouteKind::Ip => true,
+                    RouteKind::Community => !editor.device.trim().is_empty(),
+                    RouteKind::Plugin => self.providers.iter().any(|provider|provider.id==editor.provider),
+                    RouteKind::Account => self.device_picker.valid(
+                        self.book.services.iter().find(|service| service.id == editor.service), &editor.device),
+                    RouteKind::Assistance | RouteKind::Unavailable => false,
+                };
                 ui.horizontal_wrapped(|ui| {
                     if ui.add_enabled(ready, theme::primary_button(uu_i18n::text("保存并连接"))).clicked() { save = true; connect = true; }
                     if ui.add_enabled(ready, crate::theme::secondary_button(uu_i18n::text("仅保存"))).clicked() { save = true; }

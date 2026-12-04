@@ -391,10 +391,19 @@ async fn account_assistance_crosses_networks_decodes_then_retires_with_revocatio
         .unwrap()
         .is_empty());
     assert!(self_hosted::join(&guest_endpoint, host_id).await.is_err());
-    let issued = assist(&host_gui, false).await.unwrap().password.unwrap();
-    let path = prepare_assist(&helper, &viewer_service, host_id, &issued).unwrap();
+    let issued = assist_status_compact(&host_gui, Some(AssistanceLifetime::Once)).await.unwrap();
+    assert_eq!(issued.device, *host_id);
+    let short = issued.short_device.unwrap();
+    assert_eq!(short.len(), 10);
+    let password = issued.password.unwrap();
+    assert_eq!(password.len(), 24);
+    assert!(password.bytes().all(|b| b.is_ascii_alphanumeric()));
+    assert!(assist_status(&host_gui, None).await.unwrap().password.is_none(), "a legacy request cannot expose a compact routing secret");
+    let path = prepare_assist(&helper, &viewer_service, &short.to_ascii_lowercase(), &password.to_ascii_lowercase()).unwrap();
     let mut session: internet::Settings =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(session.device, short);
+    session.expected_peer = Some(access.store.card("Host").id());
     session.path_policy = internet::PathPolicy::RelayOnly;
     let stats = Arc::new(crate::media::MediaStats::default());
     stats.connection.request();
@@ -468,9 +477,9 @@ async fn account_assistance_crosses_networks_decodes_then_retires_with_revocatio
     })
     .await
     .unwrap();
-    let next = assist(&host_gui, false).await.unwrap();
+    let next = assist_status_compact(&host_gui, None).await.unwrap();
     assert!(!next.busy);
-    assert_ne!(next.password.unwrap(), issued);
+    assert!(next.password.as_deref().is_some_and(|next| next != password));
     assert!(self_hosted::directory(&guest_endpoint).await.is_err());
     assert!(access
         .peer_permissions(&viewer_service.published_name)

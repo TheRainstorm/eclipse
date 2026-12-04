@@ -435,17 +435,34 @@ impl AssistanceLifetime {
 
 pub struct Assistance {
     pub device: String,
+    pub short_device: Option<String>,
     pub password: Option<String>,
     pub busy: bool,
     pub lifetime: Option<AssistanceLifetime>,
     pub remaining_seconds: Option<u32>,
 }
 
-pub(super) fn derive_assistance(root: &[u8], code: &str) -> Result<Zeroizing<Vec<u8>>> {
+fn assistance_material(root: &[u8], code: &str) -> Result<Zeroizing<Vec<u8>>> {
     ensure!(valid_code(code), "远程协助口令格式无效");
-    let mut key = mac(root, b"eclipse-account-assistance-v1\0", code.as_bytes())?;
+    mac(root, b"eclipse-account-assistance-v1\0", code.as_bytes())
+}
+
+pub(super) fn derive_assistance(root: &[u8], code: &str) -> Result<Zeroizing<Vec<u8>>> {
+    let mut key = assistance_material(root, code)?;
+    if super::assistance_code::is_compact_code(code) {
+        return Ok(super::assistance_code::key(&key[..super::assistance_code::SEED_BYTES]));
+    }
     key.truncate(16);
     Ok(key)
+}
+
+fn format_assistance(root: &[u8], code: &str) -> Result<String> {
+    if super::assistance_code::is_compact_code(code) {
+        let material = assistance_material(root, code)?;
+        return Ok(super::assistance_code::format(code, &material[..super::assistance_code::SEED_BYTES]));
+    }
+    let key = derive_assistance(root, code)?;
+    Ok(format!("{code}.{}", URL_SAFE_NO_PAD.encode(key.as_slice())))
 }
 pub(super) fn browser_link_key(root: &[u8], id: uuid::Uuid) -> Result<Zeroizing<Vec<u8>>> {
     let mut key = mac(root, b"eclipse-browser-readonly-link-v1\0", id.as_bytes())?;
@@ -639,18 +656,18 @@ fn valid_code(code: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
-pub(super) fn split_password(password: &str) -> Result<(&str, Zeroizing<Vec<u8>>)> {
-    let (code, extra) = password
-        .trim()
-        .split_once('.')
-        .context("请输入完整的本次远程协助密码")?;
+pub(super) fn split_password(password: &str) -> Result<(Zeroizing<String>, Zeroizing<Vec<u8>>)> {
+    let password = password.trim();
+    let Some((code, extra)) = password.split_once('.') else {
+        return super::assistance_code::parse(password);
+    };
     ensure!(
         valid_code(code) && extra.len() == 22,
         "远程协助密码格式无效"
     );
     let key = Zeroizing::new(URL_SAFE_NO_PAD.decode(extra)?);
     ensure!(key.len() == 16, "远程协助密码格式无效");
-    Ok((code, key))
+    Ok((Zeroizing::new(code.to_owned()), key))
 }
 
 pub async fn assist(service: &Service, rotate: bool) -> Result<Assistance> {
@@ -661,8 +678,13 @@ pub async fn assist_status(service: &Service, issue: Option<AssistanceLifetime>)
     assistance_request(service, super::server::Request::AssistanceStatus { issue }).await
 }
 
+pub async fn assist_status_compact(service: &Service, issue: Option<AssistanceLifetime>) -> Result<Assistance> {
+    assistance_request(service, super::server::Request::AssistanceStatusV3 { issue }).await
+}
+
 async fn assistance_request(service: &Service, request: super::server::Request) -> Result<Assistance> {
     use super::server::Event;
+    let compact = matches!(&request, super::server::Request::AssistanceStatusV3 { .. });
     let endpoint = service_endpoint(service);
     let root = local_root(&endpoint)?;
     let mut socket = self_hosted::authenticated(&endpoint).await?;
@@ -679,14 +701,11 @@ async fn assistance_request(service: &Service, request: super::server::Request) 
         Some(&device) == device_id(&endpoint.url).as_ref(),
         "远程协助设备身份错误"
     );
-    let password = password
-        .map(|code| {
-            let key = derive_assistance(&root, &code)?;
-            Ok::<_, anyhow::Error>(format!("{code}.{}", URL_SAFE_NO_PAD.encode(key.as_slice())))
-        })
-        .transpose()?;
+    let password = password.map(|code| format_assistance(&root, &code)).transpose()?;
+    let short_device = compact.then(|| super::assistance_code::short_id(&device)).flatten();
     Ok(Assistance {
         device,
+        short_device,
         password,
         busy,
         lifetime,
@@ -766,10 +785,22 @@ pub fn prepare_assist_with_client(
     password: &str,
     client: Option<crate::client_settings::ClientSettings>,
 ) -> Result<PathBuf> {
-    ensure!(
-        valid_device(device) && device_id(&service.address).is_some(),
-        "远程协助设备或服务器无效"
-    );
+    prepare_assist_target(config, service, device, password, client, None)
+}
+
+/// A saved ordinary device may also have a temporary locator. Its existing
+/// authenticated media key still constrains the target of that route.
+pub fn prepare_assist_target(
+    config: &Config,
+    service: &Service,
+    device: &str,
+    password: &str,
+    client: Option<crate::client_settings::ClientSettings>,
+    expected_peer: Option<String>,
+) -> Result<PathBuf> {
+    let device = super::assistance_code::target(device).context("远程协助设备或服务器无效")?;
+    ensure!(device_id(&service.address).is_some(), "远程协助设备或服务器无效");
+    ensure!(expected_peer.as_deref().is_none_or(valid_device), "invalid expected assistance peer");
     split_password(password)?;
     if let Some(client) = &client { client.validate()?; }
     let id = Uuid::new_v4();
@@ -791,15 +822,16 @@ pub fn prepare_assist_with_client(
         insecure_skip_verify: service.insecure_skip_verify,
         server_token: service.token_file.clone(),
         server_ca: service.certificate.clone(),
-        device: device.into(),
+        device: device.clone(),
         device_auth: true,
         assist_ticket: Some(id),
         assistance_client: client,
+        expected_peer,
         ..Default::default()
     };
     let ticket = Ticket {
         address: service.address.clone(),
-        device: device.into(),
+        device,
         password: Zeroizing::new(password.trim().into()),
     };
     let profile = dir.join(format!("{id}.json"));

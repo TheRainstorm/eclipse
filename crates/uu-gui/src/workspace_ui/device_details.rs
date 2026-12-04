@@ -62,7 +62,9 @@ impl Workspace {
                         muted(ui,uu_i18n::text("设备公钥指纹"));
                         ui.add(egui::Label::new(RichText::new(peer).monospace()).wrap());
                         if ui.add(theme::secondary_button(uu_i18n::text("复制指纹")).small()).clicked(){ui.ctx().copy_text(peer.clone());}
-                    }else{ui.weak(uu_i18n::text("首次连接时，被控端输入控制端显示的短码即可保存授权。"));}
+                    } else if profile.is_assistance() {
+                        ui.weak(uu_i18n::text("远程协助使用临时密码，不会建立永久配对。"));
+                    } else { ui.weak(uu_i18n::text("首次连接时，被控端输入控制端显示的短码即可保存授权。")); }
                 });
                 ui.add_space(12.);
                 ui.horizontal(|ui| {ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui| {
@@ -136,7 +138,7 @@ impl Workspace {
         ui.horizontal(|ui| {
             ui.strong(uu_i18n::text("连接方式"));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui| {
-                if !profile.is_assistance() && ui.add(theme::secondary_button(uu_i18n::text("添加地址")).small()).clicked(){self.new_device(Some(profile.id.clone()),None);}
+                if ui.add(theme::secondary_button(uu_i18n::text("添加地址")).small()).clicked(){self.new_device(Some(profile.id.clone()),None);}
             });
         });
         ui.add_space(8.);
@@ -154,11 +156,10 @@ impl Workspace {
                         radio.clicked()||text.clicked()
                     }).inner;
                     if choose {
-                        let mut updated=profile.clone();updated.selected_route=route.id.clone();
-                        if let Some(store)=&self.store {if let Err(error)=store.save_device(updated){self.feedback.error(self.device_scope(),uu_i18n::format!("无法保存连接方式：{e:#}",e=error));}}
+                        if let Some(store)=&self.store {if let Err(error)=store.select_route(&profile.id, &route.id){self.feedback.error(self.device_scope(),uu_i18n::format!("无法保存连接方式：{e:#}",e=error));}}
                         self.refresh();
                     }
-                    if !route.destination.is_assistance() { uu_plugin_sdk::ui::icon_menu(ui,uu_plugin_sdk::ui::Icon::More,uu_i18n::text("更多"),|ui| {
+                    uu_plugin_sdk::ui::icon_menu(ui,uu_plugin_sdk::ui::Icon::More,uu_i18n::text("更多"),|ui| {
                         if theme::menu_action(ui,true,uu_i18n::text("编辑")).clicked(){self.new_device(Some(profile.id.clone()),Some(route.id.clone()));ui.close_menu();}
                         if theme::menu_action(ui,profile.routes.len()>1,uu_i18n::text("移除")).clicked() {
                             let mut updated=profile.clone();updated.routes.retain(|item|item.id!=route.id);
@@ -166,8 +167,17 @@ impl Workspace {
                             if let Some(store)=&self.store {match store.save_device(updated){Ok(())=>self.refresh(),Err(error)=>self.feedback.error(self.device_scope(),uu_i18n::format!("无法移除地址：{e}",e=error))}}
                             ui.close_menu();
                         }
-                    }); }
+                    });
                 });
+                if let uu_core::device_book::Destination::Assistance { device, .. } = &route.destination {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.weak(uu_i18n::text("对方协助 ID"));
+                        ui.add(egui::Label::new(RichText::new(device).monospace()).wrap());
+                        if ui.add(theme::secondary_button(uu_i18n::text("复制 ID")).small()).clicked() {
+                            ui.ctx().copy_text(device.clone());
+                        }
+                    });
+                }
             });
         }
     }

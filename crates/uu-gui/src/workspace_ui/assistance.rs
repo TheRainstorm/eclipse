@@ -118,6 +118,7 @@ impl Prompt {
             &self.password,
             &launch.name,
             client,
+            launch.expected_peer,
         )
     }
 
@@ -133,9 +134,10 @@ pub(super) fn prepare(
     password: &str,
     name: &str,
     client: Option<ClientSettings>,
+    expected_peer: Option<String>,
 ) -> Result<StreamTarget> {
     let path =
-        account_client::prepare_assist_with_client(config, service, device, password, client)?;
+        account_client::prepare_assist_target(config, service, device, password, client, expected_peer)?;
     let alias = if name.trim().is_empty() {
         text("远程协助")
     } else {

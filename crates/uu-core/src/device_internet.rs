@@ -85,6 +85,7 @@ pub(crate) async fn view_via(
         connection.ice = connection.ice.with_udp_range(sharing.stream_udp_ports.account_range());
     }
     let assistance = connection.transport.assistance_key().map(|key| zeroize::Zeroizing::new(key.to_vec()));
+    let is_assistance = assistance.is_some();
     let ice = connection.ice.clone();
     stats.connection.set_service(match entrance {
         ViewerEntrance::Internet(label) => label,
@@ -101,13 +102,14 @@ pub(crate) async fn view_via(
     let result = async {
         let authentication = async {
             match assistance {
-                Some(key) => device_auth::assistance::authenticate(&mut bootstrap.io, &store, &name, &bootstrap.binding, &key, None).await,
+                Some(key) => device_auth::assistance::authenticate(&mut bootstrap.io, &store, &name, &bootstrap.binding, &key,
+                    None, settings.expected_peer.as_deref()).await,
                 None => device_auth::client(&mut bootstrap.io, &store, &name, &bootstrap.binding,
                     settings.expected_peer.as_deref(), false, &stats.pairing).await,
             }
         };
         let remote=tokio::select! {result=authentication=>result?,_=cancelled(&mut stop)=>return Ok(())};
-        if let Some(profile) = &settings.profile {
+        if let Some(profile) = settings.profile.as_ref().filter(|_| !is_assistance) {
             book.bind(profile, &remote.device.id())?;
         }
         tokio::select! {result=bootstrap.ready(false)=>result?,_=cancelled(&mut stop)=>return Ok(())};
@@ -180,7 +182,7 @@ async fn serve_authenticated_connection(
             }
             match assistance {
                 Some(key) => device_auth::assistance::authenticate(&mut bootstrap.io, &access.store, &access.name,
-                    &bootstrap.binding, &key, Some(&access.pairing)).await,
+                    &bootstrap.binding, &key, Some(&access.pairing), None).await,
                 None => device_auth::host_with_policy(&mut bootstrap.io, &access.store, &access.name, &bootstrap.binding,
                     &access.pairing, None, ice.ip_route.is_some_and(|r| r.cleartext)).await,
             }

@@ -878,8 +878,8 @@ mod tests {
         let pairing = PairingControl::new(events);
         let (mut x, mut y) = wires();
         let (left, right) = tokio::join!(
-            async { let r=assistance::authenticate(&mut x,&viewer,"Viewer",&[1;32],&[2;16],None).await; drop(x); r },
-            async { let r=assistance::authenticate(&mut y,&host,"Host",&[1;32],&[3;16],Some(&pairing)).await; drop(y); r }
+            async { let r=assistance::authenticate(&mut x,&viewer,"Viewer",&[1;32],&[2;16],None,None).await; drop(x); r },
+            async { let r=assistance::authenticate(&mut y,&host,"Host",&[1;32],&[3;16],Some(&pairing),None).await; drop(y); r }
         );
         assert!(left.is_err() && right.is_err());
         assert!(pairing.temporary_peer(&viewer.card("Viewer").id()).is_none());

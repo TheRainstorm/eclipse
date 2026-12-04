@@ -199,17 +199,21 @@ pub async fn directory(config:&Config)->Result<Vec<Device>> {
 }
 async fn register(config:&Config,device:&str,name:&str,instance:uuid::Uuid,media_host:&str)->Result<Socket> {
     ensure!(super::account_client::device_id(&config.url).as_deref() == Some(device), "host identity does not match account credential");
-    let mut socket = open(config, Request::Host { version: 3, device: device.into(),instance,media_host:media_host.into() }).await?;
-    match receive(&mut socket).await? {
-        Event::Ready => {
-            let label: String = name.trim().chars().filter(|c| !c.is_control()).take(64).collect();
-            let label = if label.is_empty() { device.to_owned() } else { label };
-            socket.send(Message::Text(serde_json::to_string(&Request::Publish { name: label })?.into())).await?;
-            Ok(socket)
+    for version in [4, 3] {
+        let mut socket = open(config, Request::Host { version, device: device.into(),instance,media_host:media_host.into() }).await?;
+        match receive(&mut socket).await? {
+            Event::Ready => {
+                let label: String = name.trim().chars().filter(|c| !c.is_control()).take(64).collect();
+                let label = if label.is_empty() { device.to_owned() } else { label };
+                socket.send(Message::Text(serde_json::to_string(&Request::Publish { name: label })?.into())).await?;
+                return Ok(socket);
+            }
+            Event::Error { code } if version == 4 && code == "unsupported_version" => continue,
+            Event::Error { code } => bail!("signaling registration rejected: {code}"),
+            _ => bail!("unexpected signaling registration response"),
         }
-        Event::Error { code } => bail!("signaling registration rejected: {code}"),
-        _ => bail!("unexpected signaling registration response"),
     }
+    unreachable!("legacy host registration returns a result")
 }
 fn session(event:Event)->Result<(String,crate::direct_ice::InternetIce)> {
     match event {
@@ -401,9 +405,9 @@ pub async fn join(config: &Config, device: &str) -> Result<Connection> {
 pub(super) async fn join_assist(config: &Config, device: &str, password: &str) -> Result<Connection> {
     let (code, key) = super::account_client::split_password(password)?;
     for attempt in 0..5 {
-        let mut socket = open(config, Request::JoinAssist { version: 2, device: device.into(), password: code.into() }).await?;
+        let mut socket = open(config, Request::JoinAssist { version: 2, device: device.into(), password: code.to_string() }).await?;
         match receive(&mut socket).await? {
-            Event::AssistSession { session, stun, turn, password } if password == code => {
+            Event::AssistSession { session, stun, turn, password } if password == code.as_str() => {
                 let ice = crate::direct_ice::InternetIce::automatic(stun, turn)?;
                 let transport = Box::new(SelfTransport {
                     assistance: Some(key), browser:None, socket, session: session.clone(), seen: Instant::now(),

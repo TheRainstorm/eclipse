@@ -12,6 +12,7 @@ use zeroize::Zeroizing;
 
 struct Status {
     device: String,
+    short_device: Option<String>,
     password: Option<Zeroizing<String>>,
     busy: bool,
     lifetime: Option<AssistanceLifetime>,
@@ -40,6 +41,7 @@ impl Assistance {
         let ctx = ctx.clone();
         let (send, result) = mpsc::channel();
         let legacy = self.status.as_ref().is_some_and(|s| s.lifetime.is_none());
+        let compact = self.status.as_ref().is_some_and(|s| s.short_device.is_some());
         let probe = self.status.is_none() && !rotate;
         let issue = rotate.then(|| self.lifetime.unwrap_or(AssistanceLifetime::DEFAULT));
         std::thread::spawn(move || {
@@ -54,6 +56,16 @@ impl Assistance {
                     if legacy {
                         return account_client::assist(&service, rotate).await;
                     }
+                    if compact {
+                        return account_client::assist_status_compact(&service, issue).await;
+                    }
+                    if probe {
+                        // Older servers close on an unknown status request. Probe
+                        // only, and never replay a password rotation on error.
+                        if let Ok(result) = account_client::assist_status_compact(&service, None).await {
+                            return Ok(result);
+                        }
+                    }
                     match account_client::assist_status(&service, issue).await {
                         Err(error) if probe => account_client::assist(&service, false).await.or(Err(error)),
                         result => result,
@@ -61,6 +73,7 @@ impl Assistance {
                 })?;
                 Ok(Status {
                     device: current.device,
+                    short_device: current.short_device,
                     password: current.password.map(Zeroizing::new),
                     busy: current.busy,
                     lifetime: current.lifetime,
@@ -113,13 +126,20 @@ impl Assistance {
         }
         let mut rotate = false;
         if let Some(status) = &self.status {
+            let id = status.short_device.as_deref().unwrap_or(&status.device);
             ui.horizontal_wrapped(|ui| {
                 ui.label(text("本机协助 ID"));
-                ui.monospace(&status.device);
+                ui.monospace(id);
                 if ui.button(text("复制 ID")).clicked() {
-                    ui.ctx().copy_text(status.device.clone());
+                    ui.ctx().copy_text(id.to_owned());
                 }
             });
+            if status.short_device.is_some() {
+                ui.collapsing(text("完整设备 ID"), |ui| {
+                    ui.add(egui::Label::new(egui::RichText::new(&status.device).monospace()).wrap());
+                    if ui.button(text("复制完整 ID")).clicked() { ui.ctx().copy_text(status.device.clone()); }
+                });
+            }
             if status.busy {
                 ui.label(text(if matches!(status.lifetime, Some(AssistanceLifetime::Timed { .. })) {
                     "正在远程协助，密码仍按原期限有效。"

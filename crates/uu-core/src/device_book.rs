@@ -343,6 +343,9 @@ impl Profile {
     pub fn is_assistance(&self) -> bool {
         self.route().is_ok_and(|route| route.destination.is_assistance())
     }
+    fn assistance_only(&self) -> bool {
+        self.routes.iter().all(|route| route.destination.is_assistance())
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -478,10 +481,6 @@ impl Book {
             ensure!(
                 !profile.routes.is_empty() && profile.routes.len() <= 16,
                 "{}", uu_i18n::format!("每台设备需要1至16个连接地址"));
-            if profile.routes.iter().any(|r| r.destination.is_assistance()) {
-                ensure!(profile.routes.len() == 1 && profile.peer.is_none(),
-                    "{}", uu_i18n::text("协助设备只保存单独的临时连接地址。"));
-            }
             profile.route()?;
             let mut routes = std::collections::HashSet::new();
             for route in &profile.routes {
@@ -505,9 +504,14 @@ impl Book {
                             && device.len() <= 512 && !device.chars().any(char::is_control),
                         "invalid plugin target");},
                     Destination::Unavailable(value)=>ensure!(value["kind"].as_str().is_some_and(|s|!s.is_empty()&&s.len()<=64&&!matches!(s,"ip"|"plugin"|"vps"|"assistance"|"community"|"legacy_internet")),"invalid extension route"),
-                    Destination::Vps { service, device } | Destination::Assistance { service, device } => {
+                    Destination::Vps { service, device } => {
                         self.service(service)?;
                         service_device(device)?;
+                    }
+                    Destination::Assistance { service, device } => {
+                        self.service(service)?;
+                        ensure!(crate::internet::assistance_code::target(device).is_some(),
+                            "{}", uu_i18n::text("请输入有效的协助 ID。"));
                     }
                     Destination::Community { contact } => {
                         contact.validate_fields()?;
@@ -991,7 +995,7 @@ impl Store {
                 .iter()
                 .enumerate()
                 .filter(|(_, p)| explicit_name && p.redirect.is_none() && p.name.trim().eq_ignore_ascii_case(name)
-                    && !p.routes.iter().any(|route| route.destination.is_assistance()))
+                    && !p.assistance_only())
                 .map(|(index, _)| index)
                 .collect();
             let name_match = (names.len() == 1).then(|| names[0]).filter(|&index| {
@@ -1069,18 +1073,19 @@ impl Store {
     /// A saved assistance entry is a locator only, with no trusted peer or
     /// persistent credential. It cannot merge into a regular same-name device.
     pub fn remember_assistance(&self, name: &str, service: &str, device: &str) -> Result<String> {
-        let device = device.trim();
-        service_device(device)?;
+        let device = crate::internet::assistance_code::target(device)
+            .context(uu_i18n::text("请输入有效的协助 ID。"))?;
         let name = name.trim();
         if !name.is_empty() { valid_name(name)?; }
-        let destination = Destination::Assistance { service: service.into(), device: device.into() };
+        let destination = Destination::Assistance { service: service.into(), device: device.clone() };
         let mut saved = String::new();
         self.edit(|book| {
             book.service(service)?;
-            if let Some(profile) = book.devices.iter_mut().find(|p| p.redirect.is_none()
+            if let Some(profile) = book.devices.iter_mut().find(|p| p.redirect.is_none() && p.assistance_only()
                 && p.routes.iter().any(|r| r.destination.same_target(&destination)))
             {
                 if !name.is_empty() { profile.name = name.into(); }
+                profile.selected_route = profile.routes.iter().find(|r| r.destination.same_target(&destination)).unwrap().id.clone();
                 saved = profile.id.clone();
             } else {
                 let name = if name.is_empty() { uu_i18n::format!("远程协助 · {}", &device[..8]) } else { name.into() };
@@ -1091,6 +1096,45 @@ impl Store {
             Ok(())
         })?;
         Ok(saved)
+    }
+
+    /// Explicit attachment never grants trust or changes the authenticated peer.
+    pub fn edit_assistance_route(&self, profile: &str, route: Option<&str>, service: &str, device: &str) -> Result<()> {
+        let destination = Destination::Assistance { service: service.into(),
+            device: crate::internet::assistance_code::target(device)
+                .context(uu_i18n::text("请输入有效的协助 ID。"))? };
+        self.edit(|book| {
+            book.service(service)?;
+            let id = book.device(profile)?.id.clone();
+            let profile = book.devices.iter_mut().find(|p| p.id == id).unwrap();
+            let same = profile.routes.iter().find(|r| r.destination.same_target(&destination)).map(|r| r.id.clone());
+            let selected = if let Some(id) = route {
+                ensure!(same.as_ref().is_none_or(|existing| existing == id), "{}", uu_i18n::text("此设备已经有这个协助地址。"));
+                let entry = profile.routes.iter_mut().find(|r| r.id == id).context(uu_i18n::text("连接地址已移除"))?;
+                entry.destination = destination;
+                entry.turn_path = Default::default();
+                entry.id.clone()
+            } else if let Some(id) = same {
+                id
+            } else {
+                let entry = Route::new(destination);
+                let id = entry.id.clone();
+                profile.routes.push(entry);
+                id
+            };
+            profile.selected_route = selected;
+            Ok(())
+        })
+    }
+
+    pub fn select_route(&self, profile: &str, route: &str) -> Result<()> {
+        self.edit(|book| {
+            let id = book.device(profile)?.id.clone();
+            let profile = book.devices.iter_mut().find(|p| p.id == id).unwrap();
+            ensure!(profile.routes.iter().any(|item| item.id == route), "{}", uu_i18n::text("连接地址已移除"));
+            profile.selected_route = route.into();
+            Ok(())
+        })
     }
     /// Called only after the first decoded image, never when opening a window.
     pub fn record_connected(&self,device:&str,at:u64)->Result<()> {
@@ -1341,13 +1385,19 @@ mod tests {
         assert!(matches!(launch.route.destination, Destination::Assistance { device: id, .. } if id==device));
         let raw = std::fs::read_to_string(root.join("connections.yaml")).unwrap();
         assert!(!raw.contains("assist_ticket") && !raw.contains("password"));
-        let mut edited = reopened.read().unwrap().device(&a).unwrap().clone();
-        edited.routes.push(Route::new(generated_ip(6)));
-        assert!(reopened.save_device(edited).is_err());
+        let pinned = "cd".repeat(32);
+        reopened.bind(&ordinary, &pinned).unwrap();
+        let short = crate::internet::assistance_code::short_id(&device).unwrap();
+        reopened.edit_assistance_route(&ordinary, None, &first.id, &short.to_ascii_lowercase()).unwrap();
+        let mixed = reopened.launch(&ordinary).unwrap();
+        assert_eq!(mixed.expected_peer.as_deref(), Some(pinned.as_str()));
+        assert!(matches!(mixed.route.destination, Destination::Assistance { device, .. } if device == short));
+        assert_eq!(reopened.read().unwrap().device(&ordinary).unwrap().routes.len(), 2);
         assert!(reopened.remember_assistance("", &first.id, "not a device id").is_err());
         reopened.remove_service(&first.id).unwrap();
         assert!(reopened.launch(&a).is_err());
-        assert!(reopened.launch(&b).is_ok() && reopened.launch(&ordinary).is_ok());
+        assert!(reopened.launch(&b).is_ok());
+        assert!(matches!(reopened.launch(&ordinary).unwrap().route.destination, Destination::Ip { .. }));
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]

@@ -1,4 +1,12 @@
 {
+  "10 位短 ID 或完整 ID": "10-character short ID or full ID",
+  "完整设备 ID": "Full device ID",
+  "复制完整 ID": "Copy full ID",
+  "对方协助 ID": "Remote assistance ID",
+  "请输入有效的协助 ID。": "Enter a valid assistance ID.",
+  "此设备已经有这个协助地址。": "This device already has that assistance address.",
+  "协助服务器已更改，请重新输入临时密码。": "The assistance server changed. Enter the temporary password again.",
+  "远程协助使用临时密码，不会建立永久配对。": "Remote assistance uses a temporary password and does not pair the device permanently.",
   "改名": "Rename",
   "保存名称": "Save name",
   "设备名称已在其他窗口修改，请刷新后重试。": "The device was renamed in another window. Refresh and try again.",

@@ -18,6 +18,7 @@ pub mod relay;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub mod account_client;
+pub mod assistance_code;
 pub mod self_hosted;
 pub mod community;
 pub mod server;
