@@ -3,6 +3,15 @@
 use super::{card, muted, primary, theme, Action, DeviceView, Profile, Workspace};
 use eframe::egui::{self,RichText};
 
+#[derive(Clone)]
+pub(super) struct NameEdit {
+    profile: String,
+    expected: String,
+    value: String,
+    focus: bool,
+    error: String,
+}
+
 impl Workspace {
     pub(super) fn device_details(&mut self,ui:&mut egui::Ui,id:&str,actions:&mut Vec<Action>) {
         let profile=match self.book.device(id).cloned() {
@@ -64,10 +73,47 @@ impl Workspace {
     }
 
     fn device_summary(&mut self,ui:&mut egui::Ui,profile:&Profile,actions:&mut Vec<Action>) {
+        if self.device_name_edit.as_ref().is_some_and(|edit| edit.profile != profile.id) {
+            self.device_name_edit = None;
+        }
         ui.horizontal_wrapped(|ui| {
             ui.heading(&profile.name);
+            if self.device_name_edit.is_none() && ui.add_enabled(self.store.is_some(),
+                theme::secondary_button(uu_i18n::text("改名")).small()).clicked() {
+                self.device_name_edit = Some(NameEdit { profile: profile.id.clone(), expected: profile.name.clone(),
+                    value: profile.name.clone(), focus: true, error: String::new() });
+            }
             if primary(ui,uu_i18n::text("连接此设备")).clicked(){actions.push(Action::Open(profile.id.clone(), super::LaunchConfig::Selected));}
         });
+        if let Some(mut edit) = self.device_name_edit.take() {
+            let mut save = false;
+            let mut cancel = false;
+            ui.push_id(("rename-device", &profile.id), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let width = ui.available_width().min(280.);
+                    let input = theme::text_input(ui, &mut edit.value, uu_i18n::text("设备名称"), width);
+                    if std::mem::take(&mut edit.focus) { input.request_focus(); }
+                    let ready = !edit.value.trim().is_empty();
+                    save = ui.add_enabled(ready, theme::primary_button(uu_i18n::text("保存名称")).small()).clicked()
+                        || (ready && (input.has_focus() || input.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                    cancel = ui.button(uu_i18n::text("取消")).clicked()
+                        || ui.input(|i| i.key_pressed(egui::Key::Escape));
+                });
+                if !edit.error.is_empty() {
+                    ui.colored_label(theme::palette(ui.visuals()).danger, &edit.error);
+                }
+            });
+            if !cancel {
+                if save {
+                    let result = self.store.as_ref().ok_or_else(|| anyhow::anyhow!("{}", uu_i18n::text("设备配置不可用")))
+                        .and_then(|store| store.rename_device(&edit.profile, &edit.expected, &edit.value));
+                    match result {
+                        Ok(()) => self.refresh(),
+                        Err(error) => { edit.error = error.to_string(); self.device_name_edit = Some(edit); }
+                    }
+                } else { self.device_name_edit = Some(edit); }
+            }
+        }
         ui.add_space(6.);
         ui.horizontal_wrapped(|ui| {
             ui.colored_label(if profile.peer.is_some(){theme::palette(ui.visuals()).success}else{theme::palette(ui.visuals()).muted},uu_i18n::text(if profile.is_assistance(){"每次连接需要临时密码"}else if profile.peer.is_some(){"已完成设备配对"}else{"首次连接需要配对"}));

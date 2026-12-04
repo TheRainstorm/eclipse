@@ -1,4 +1,7 @@
 {
+  "改名": "Rename",
+  "保存名称": "Save name",
+  "设备名称已在其他窗口修改，请刷新后重试。": "The device was renamed in another window. Refresh and try again.",
   "重新上线": "Reconnect",
   "仅重连这个 TURN 入口。正在使用它的串流结束后生效。": "Reconnect only this TURN entrance after its current streams finish.",
   "已安排此 TURN 入口重新上线。有串流时会等到它空闲。": "This TURN entrance will reconnect as soon as it is idle.",

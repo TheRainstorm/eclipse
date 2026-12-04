@@ -209,6 +209,7 @@ pub(super) struct Workspace {
     device_text_size:f32,
     management:device_management::State,
     menus:device_menus::State,
+    device_name_edit: Option<device_details::NameEdit>,
     connection_draft:Option<connection_settings::Draft>,
     last_read: Instant,
     book_reader: Option<BookReader>,
@@ -530,6 +531,29 @@ mod tests {
                 "the device list must not gain a second onboarding card"
             );
         }
+    }
+
+    #[test]
+    fn details_renames_only_the_saved_device_identity() {
+        let mut h = Harness::new();
+        let profile = Profile::new("Before rename", Destination::Ip {
+            address: "192.0.2.41:48998".into(), legacy_device: None,
+        });
+        let store = h.workspace.store.clone().unwrap();
+        store.save_device(profile.clone()).unwrap();
+        h.workspace.refresh();
+        h.workspace.route.device = DeviceView::Details(profile.id.clone());
+        h.click("改名");
+        h.frame(vec![]);
+        h.frame(vec![egui::Event::Key { key: egui::Key::A, physical_key: Some(egui::Key::A),
+            pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND },
+            egui::Event::Paste("  After rename  ".into())]);
+        h.click("保存名称");
+        let book = store.read().unwrap();
+        let saved = book.device(&profile.id).unwrap();
+        assert_eq!(saved.name, "After rename");
+        assert_eq!(saved.selected_route, profile.selected_route);
+        assert!(saved.route().unwrap().destination.same_target(&profile.route().unwrap().destination));
     }
 
     #[test]
@@ -1405,6 +1429,7 @@ impl Workspace {
             device_text_size:17.0,
             management:Default::default(),
             menus:Default::default(),
+            device_name_edit: None,
             connection_draft:None,
             last_read: Instant::now(),
             book_reader: None,
@@ -1791,6 +1816,7 @@ impl Workspace {
             self.device_details(ui, &id, actions);
             return;
         }
+        self.device_name_edit = None;
         if ui.ctx().input(|input|input.focused) && !ui.ctx().wants_keyboard_input(){
             if ui.ctx().input_mut(|i|i.consume_key(egui::Modifiers::NONE,egui::Key::F5)){actions.push(Action::NextWallpaper);}
             if ui.ctx().input_mut(|i|i.consume_key(egui::Modifiers::NONE,egui::Key::F6)){actions.push(Action::PreviousWallpaper);}

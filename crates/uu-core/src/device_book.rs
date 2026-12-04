@@ -893,6 +893,18 @@ impl Store {
             Ok(())
         })
     }
+    pub fn rename_device(&self, id: &str, expected: &str, name: &str) -> Result<()> {
+        let name = name.trim();
+        valid_name(name)?;
+        self.edit(|book| {
+            let active = book.device(id)?.id.clone();
+            let profile = book.devices.iter_mut().find(|p| p.id == active).unwrap();
+            ensure!(profile.name == expected || profile.name == name,
+                "{}", uu_i18n::text("设备名称已在其他窗口修改，请刷新后重试。"));
+            profile.name = name.to_owned();
+            Ok(())
+        })
+    }
     pub fn select_turn_path(
         &self, device: &str, route: &str, path: crate::internet::PathPolicy,
     ) -> Result<()> {
