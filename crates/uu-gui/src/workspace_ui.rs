@@ -1858,21 +1858,23 @@ impl Workspace {
             label.halign=egui::Align::Center;
             let text=ui.painter().layout_job(label);
             let (rect,response)=ui.allocate_exact_size(egui::vec2(width,width*9./16.+20.+text.size().y),if self.management.active {egui::Sense::click_and_drag()}else{egui::Sense::click()});
-            response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,ui.is_enabled(),if self.management.active {uu_i18n::format!("选择设备 {}",profile.name)} else {uu_i18n::format!("连接 {}",profile.name)}));
+            let assistance = profile.is_assistance();
+            response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,ui.is_enabled(),if self.management.active {
+                uu_i18n::format!("选择设备 {}",profile.name)
+            } else if assistance {
+                format!("{} · {}", uu_i18n::text("远程协助"), profile.name)
+            } else {uu_i18n::format!("连接 {}",profile.name)}));
             if response.hovered()||response.has_focus()||response.is_pointer_button_down_on(){let p=theme::palette(ui.visuals());ui.painter().rect_filled(rect.expand(7.),theme::RADIUS,if response.is_pointer_button_down_on(){p.primary.gamma_multiply(0.35)}else{p.accent.gamma_multiply(0.18)});}
             let picture=egui::Rect::from_min_size(rect.min,egui::vec2(width,width*9./16.));
             let mut painter=ui.painter().clone();
             if offline{ui.painter().rect_filled(picture,6.,egui::Color32::from_gray(50));painter.multiply_opacity(0.35);}
             self.paint_device_picture(&painter,picture,profile);
-            if profile.is_assistance() {
-                let label = ui.painter().layout_no_wrap(uu_i18n::text("远程协助").into(),
-                    egui::FontId::proportional(11.), egui::Color32::WHITE);
-                let size = label.size() + egui::vec2(10.,4.);
-                if size.x + 8. <= picture.width() && size.y + 8. <= picture.height() {
-                    let badge = egui::Rect::from_min_size(picture.min + egui::vec2(4.,4.), size);
-                    ui.painter().rect_filled(badge, 3., egui::Color32::from_black_alpha(210));
-                    ui.painter().galley(badge.min + egui::vec2(5.,2.), label, egui::Color32::WHITE);
-                }
+            if assistance && picture.size().min_elem() >= 26. {
+                let center = picture.min + egui::vec2(14.,14.);
+                ui.painter().circle_filled(center, 9., egui::Color32::from_black_alpha(195));
+                uu_plugin_sdk::ui::icon(ui.painter(),
+                    egui::Rect::from_center_size(center, egui::Vec2::splat(12.)),
+                    uu_plugin_sdk::ui::Icon::Star, egui::Color32::from_rgb(255, 218, 128));
             }
             let pos=egui::pos2(rect.center().x,picture.bottom()+12.);
             if self.dark_background {
