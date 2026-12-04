@@ -521,7 +521,7 @@ async function deviceAuth(
     } else {
       const pin = pairPin(pinDigits);
       options.onPairing?.({ kind: "pin", pin, deviceName: remote.name });
-      status(options, "pairing", "请在被控端输入8位配对码并批准");
+      status(options, "pairing", `请在被控端输入 ${pin.length} 位配对码并批准`);
       password = encoder.encode(pin);
     }
     let pake;

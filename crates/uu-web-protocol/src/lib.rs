@@ -167,13 +167,28 @@ pub struct ViewerPake {
     state: Option<Spake2<Ed25519Group>>,
     share: Vec<u8>,
 }
+
+fn valid_pairing_secret(password: &[u8]) -> bool {
+    (password.len() == 4 && password.iter().all(u8::is_ascii_digit))
+        || (8..=256).contains(&password.len())
+}
+
+#[test]
+fn wasm_pairing_accepts_short_numeric_pins_and_legacy_secrets() {
+    assert!(valid_pairing_secret(b"0042"));
+    assert!(valid_pairing_secret(b"00001234"));
+    assert!(valid_pairing_secret(&[255; 32]));
+    for bad in [b"042".as_slice(), b"0a42", b"0123456"] {
+        assert!(!valid_pairing_secret(bad));
+    }
+}
 #[wasm_bindgen]
 impl ViewerPake {
     #[wasm_bindgen(constructor)]
     pub fn new(password: &[u8], viewer: &str, host: &str) -> std::result::Result<Self, JsValue> {
         (|| -> Result<Self> {
             ensure!(
-                (8..=256).contains(&password.len()) && viewer != host,
+                valid_pairing_secret(password) && viewer != host,
                 "invalid pairing parameters"
             );
             let _ = bytes(viewer, 32)?;

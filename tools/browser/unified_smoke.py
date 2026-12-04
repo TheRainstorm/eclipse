@@ -294,9 +294,11 @@ async def run(args):
                     await c.evaluate("document.querySelector('#lan-password').value="+json.dumps(host.password)+";true")
                 await c.evaluate("document.querySelector('#ip-form').requestSubmit();true")
                 if not args.lan_ws:
-                    pin_code=await c.wait("document.querySelector('#pair-pin').textContent.trim().match(/^\\d{4}$/)?.[0]",50)
+                    displayed = rf"document.querySelector('#pair-pin').textContent.trim().match(/^\d{{{args.pin_digits}}}$/)?.[0]"
+                    pin_code=await c.wait(displayed,50)
                     assert await c.evaluate("document.querySelector('#remote-video').videoWidth===0")
                     host.approve(pin_code)
+                    del pin_code
                 await c.wait("document.querySelector('#remote-video').videoWidth>0 || !document.querySelector('#play').hidden",55)
                 if await c.evaluate("!document.querySelector('#play').hidden"):
                     await c.evaluate("document.querySelector('#play').click();true")
@@ -362,6 +364,7 @@ async def run(args):
                     await c.wait("document.querySelector('#notice').textContent.includes('主机身份已变更')",15)
                     assert await c.evaluate("!document.querySelector('#remote-video').srcObject")
                 record={"video":"passed","peer_approval":True,"foreign_origin_rejected":True,
+                        "pair_pin_digits":None if args.lan_ws else args.pin_digits,
                         "password_pairing_and_pinned_reconnect":args.lan_ws,
                         "wrong_password_and_changed_pin_rejected":args.lan_ws,
                         "public_origin_local_network_permission":bool(args.public_origin_lan_address),
@@ -390,6 +393,7 @@ if __name__=="__main__":
     p.add_argument("--desktop",action="store_true")
     p.add_argument("--switch-display",action="store_true")
     p.add_argument("--lan-ws",action="store_true")
+    p.add_argument("--pin-digits",choices=(4,8),type=int,default=4,help="expect eight digits only when testing a legacy host")
     p.add_argument("--public-origin-lan-address",help="test browser local-network permission using a private IPv4 of this test machine")
     p.add_argument("--withhold-frame-callback",action="store_true")
     p.add_argument("--autoplay-first-frame-timeout",action="store_true")
