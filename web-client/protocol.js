@@ -379,12 +379,14 @@ function validatePermissions(permission) {
   }
   return permission;
 }
-function pairPin() {
+function pairPin(digits) {
+  const range = 10 ** digits;
+  const ceiling = Math.floor(0x100000000 / range) * range;
   const buf = new Uint32Array(1);
   do {
     crypto.getRandomValues(buf);
-  } while (buf[0] >= 4200000000);
-  return String(buf[0] % 100000000).padStart(8, "0");
+  } while (buf[0] >= ceiling);
+  return String(buf[0] % range).padStart(digits, "0");
 }
 async function pairingPassword(password, salt) {
   const bytes = encoder.encode(password);
@@ -416,6 +418,7 @@ async function deviceAuth(
   expectedMedia,
   options,
   guestKey,
+  pinDigits,
 ) {
   const signal = options.signal,
     a = hex(secretBytes(32));
@@ -516,7 +519,7 @@ async function deviceAuth(
       );
       password = await pairingPassword(options.pairingPassword, salt);
     } else {
-      const pin = pairPin();
+      const pin = pairPin(pinDigits);
       options.onPairing?.({ kind: "pin", pin, deviceName: remote.name });
       status(options, "pairing", "请在被控端输入8位配对码并批准");
       password = encoder.encode(pin);
@@ -1131,6 +1134,7 @@ async function establish(
       expectedMedia,
       options,
       guestKey,
+      answer.payload.pairing_pin_digits === 4 ? 4 : 8,
     );
     rememberPeer?.(cardId(result.peer));
     const ready = await authWire.receive(15000, signal);

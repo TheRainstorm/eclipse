@@ -566,7 +566,7 @@ impl HostUi {
                     ui.label(uu_i18n::text("请在发起连接的设备查看配对码，并在这里输入："));
                     ui.add(
                         crate::theme::Input::new(&mut pending.entered)
-                            .hint_text(uu_i18n::text("8 位配对码"))
+                            .hint_text(uu_i18n::text("配对码"))
                             .char_limit(12),
                     );
                     let entered: String = pending

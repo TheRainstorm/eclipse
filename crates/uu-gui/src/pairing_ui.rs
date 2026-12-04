@@ -15,9 +15,9 @@ pub(super) fn host_code_settings(ui:&mut egui::Ui,method:u8)->bool {
     if !matches!(method,2|3) {return false;}
     ui.strong(uu_i18n::text(if method==2 {"PIN 码配对"}else{"临时 PIN 码"}));
     ui.label(uu_i18n::text(if method==2 {
-        "控制端首次连接时选择“配对码”，会显示 8 位 PIN。请在本机收到的配对请求中输入该 PIN，选择权限并批准；以后连接无需再次输入。"
+        "控制端首次连接时选择“配对码”，会显示配对码（新版为 4 位）。请在本机收到的配对请求中输入该 PIN，选择权限并批准；以后连接无需再次输入。"
     }else {
-        "控制端连接时选择“临时配对码”，会显示 8 位 PIN。请在本机收到的配对请求中输入该 PIN 并批准；授权仅本次有效，断开后需要重新配对。"
+        "控制端连接时选择“临时配对码”，会显示配对码（新版为 4 位）。请在本机收到的配对请求中输入该 PIN 并批准；授权仅本次有效，断开后需要重新配对。"
     }));
     ui.weak(uu_i18n::text("PIN 由控制端在连接时生成，无需在这里预先设置。请保持服务运行，收到请求时会弹出配对窗口。"));
     if method==3 {ui.weak(uu_i18n::text("选择临时配对会撤销该控制端此前的长期授权。"));}

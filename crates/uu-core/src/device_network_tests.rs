@@ -312,10 +312,12 @@ async fn unified_device_wss_listener_republishes_and_reconnects_with_the_same_gr
                 .await
                 .unwrap()
                 .unwrap();
+            let pin = stats.pairing.code().unwrap();
+            assert_eq!(pin.len(), 4, "a current controller sees the advertised four-digit capability");
             request
                 .respond
                 .send(Some(
-                    PairApproval::new(&stats.pairing.code().unwrap(), Permissions::VIEW).unwrap(),
+                    PairApproval::new(&pin, Permissions::VIEW).unwrap(),
                 ))
                 .ok();
         }

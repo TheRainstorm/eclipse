@@ -1214,7 +1214,7 @@ impl Manager {
                     return;
                 }
                 ui.collapsing(uu_i18n::text("公钥"), |ui| { ui.monospace(pending.device.id()); });
-                ui.label(uu_i18n::text("输入控制端显示的 8 位配对码："));
+                ui.label(uu_i18n::text("输入控制端显示的配对码："));
                 ui.add_enabled_ui(can_reply, |ui| {
                     draft.code.show(ui);
                     ui.horizontal_wrapped(|ui| {

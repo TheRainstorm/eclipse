@@ -29,12 +29,14 @@ use webrtc::{
 
 const LABEL: &str = "eclipse-device-auth-v2";
 const MAX_SIGNAL: usize = 256 * 1024;
+const SHORT_PIN_DIGITS: u64 = 4;
 
 pub struct DataIo {
     dc: Arc<RTCDataChannel>,
     messages: mpsc::Receiver<Value>,
     state: watch::Receiver<bool>,
     authenticated: Arc<AtomicBool>,
+    short_pairing_pin: bool,
 }
 impl DataIo {
     fn attach(dc: Arc<RTCDataChannel>) -> Self {
@@ -76,6 +78,7 @@ impl DataIo {
             messages,
             state,
             authenticated,
+            short_pairing_pin: false,
         }
     }
     async fn opened(&self) -> Result<()> {
@@ -96,6 +99,7 @@ impl DataIo {
 }
 #[async_trait::async_trait]
 impl AuthIo for DataIo {
+    fn short_pairing_pin(&self) -> bool { self.short_pairing_pin }
     async fn send(&mut self, value: Value) -> Result<()> {
         let bytes = serde_json::to_vec(&value)?;
         let max = if self.authenticated.load(Ordering::Acquire) {
@@ -221,7 +225,7 @@ impl Bootstrap {
     pub async fn viewer(mut connection: Connection) -> Result<Self> {
         let mut peer = Peer(NativePeer::new_direct(&connection.ice, None, false).await?);
         let dc = peer.pc.create_data_channel(LABEL, None).await?;
-        let io = DataIo::attach(dc);
+        let mut io = DataIo::attach(dc);
         let mut offer = envelope(peer.description(true).await?);
         if connection.ice.path() == PathPolicy::DirectOnly {
             offer["payload"]["direct_only"] = json!(true);
@@ -230,6 +234,7 @@ impl Bootstrap {
         let answer = tokio::time::timeout(Duration::from_secs(30), connection.transport.receive())
             .await
             .context(uu_i18n::text("等待主机配对应答超时"))??;
+        io.short_pairing_pin = answer["payload"]["pairing_pin_digits"].as_u64() == Some(SHORT_PIN_DIGITS);
         peer.remote_direct(description(&answer)?).await?;
         peer.connected().await?;
         peer.direct_path().await?;
@@ -261,7 +266,10 @@ impl Bootstrap {
             })
         }));
         peer.remote_direct(description(&offer)?).await?;
-        let answer = envelope(peer.description(false).await?);
+        let mut answer = envelope(peer.description(false).await?);
+        // The complete envelope is included in the device-auth transcript.
+        // Older controllers ignore this and still generate eight digits.
+        answer["payload"]["pairing_pin_digits"] = json!(SHORT_PIN_DIGITS);
         connection.transport.send(answer.clone()).await?;
         peer.connected().await?;
         peer.direct_path().await?;

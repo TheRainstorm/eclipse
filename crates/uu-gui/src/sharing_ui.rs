@@ -480,7 +480,7 @@ impl HostUi {
             handle.allow_pairing();
         }
         self.notice =
-            uu_i18n::text("已允许新设备配对。请在控制端发起连接，再输入控制端显示的 8 位配对码。").into();
+            uu_i18n::text("已允许新设备配对。请在控制端发起连接，再输入控制端显示的配对码。").into();
     }
     pub fn close_pairing(&mut self) {
         if let Some(access) = &self.access {
@@ -703,7 +703,7 @@ impl HostUi {
                     ui.label(uu_i18n::text("正在核验并保存设备身份…"));
                     return;
                 }
-                ui.label(uu_i18n::text("输入控制端显示的 8 位配对码："));
+                ui.label(uu_i18n::text("输入控制端显示的配对码："));
                 pending.code.show(ui);
                 ui.add_enabled_ui(self.allow_control, |ui| {
                     crate::theme::switch(ui, &mut pending.control, uu_i18n::text("允许键盘、鼠标和手柄控制"));

@@ -20,6 +20,7 @@ const WAIT: Duration = Duration::from_secs(180);
 
 #[async_trait::async_trait]
 pub trait AuthIo: Send {
+    fn short_pairing_pin(&self) -> bool { false }
     async fn send(&mut self, value: serde_json::Value) -> Result<()>;
     async fn receive(&mut self) -> Result<serde_json::Value>;
 }
@@ -222,8 +223,8 @@ impl PairApproval {
     pub fn new(code: &str, permissions: Permissions) -> Result<Self> {
         let code: String = code.chars().filter(|c| !c.is_whitespace()).collect();
         ensure!(
-            code.len() == 8 && code.bytes().all(|b| b.is_ascii_digit()),
-            "{}", uu_i18n::format!("请输入 8 位配对码"));
+            matches!(code.len(), 4 | 8) && code.bytes().all(|b| b.is_ascii_digit()),
+            "{}", uu_i18n::text("请输入控制端显示的 4 位配对码（兼容旧版的 8 位码）"));
         permissions.validate()?;
         Ok(Self {
             code: Zeroizing::new(code),
@@ -385,6 +386,24 @@ pub struct AuthenticatedPeer {
     pub(crate) temporary:Option<TemporaryGrant>,
 }
 
+fn pairing_pin(short: bool) -> Zeroizing<String> {
+    use rand::Rng;
+    let digits = if short { 4 } else { 8 };
+    let value = rand::rngs::OsRng.gen_range(0..10u32.pow(digits));
+    Zeroizing::new(format!("{value:0width$}", width = digits as usize))
+}
+
+#[test]
+fn pairing_pin_widths_keep_leading_zeroes_and_accept_older_codes() {
+    assert_eq!(pairing_pin(true).len(), 4);
+    assert_eq!(pairing_pin(false).len(), 8);
+    assert_eq!(PairApproval::new(" 0042 ", Permissions::VIEW).unwrap().code.as_str(), "0042");
+    assert!(PairApproval::new("00123456", Permissions::VIEW).is_ok());
+    for invalid in ["042", "04200", "0000X000", "０２０４"] {
+        assert!(PairApproval::new(invalid, Permissions::VIEW).is_err());
+    }
+}
+
 /// `prior_pair` is allowed only after proving an old credential over its
 /// pinned TLS channel, never from a provider's claimed account or device ID.
 pub async fn client(
@@ -443,8 +462,7 @@ pub async fn client(
             let password=choice.password;
             tokio::task::spawn_blocking(move||crate::pairing_password::derive(&password,&salt)).await??
         }else{
-            use rand::Rng;
-            let pin=Zeroizing::new(format!("{:08}",rand::rngs::OsRng.gen_range(0..100_000_000u32)));
+            let pin = pairing_pin(io.short_pairing_pin());
             display.show(&pin);
             Zeroizing::new(pin.as_bytes().to_vec())
         };
