@@ -144,7 +144,7 @@ class Host:
             if pattern in line:return line
         raise RuntimeError("host timed out: "+pattern)
     def approve(self,pin):
-        assert pin.isdigit() and len(pin)==8
+        assert pin.isascii() and pin.isdigit() and len(pin) in (4, 8)
         self.wait_line("Pairing requested",25)
         self.p.stdin.write("code "+pin+"\n");self.p.stdin.flush()
     def close(self):
