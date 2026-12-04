@@ -471,5 +471,5 @@ tls.rs[IS8M]: F:实现 IP WSS 原生证书观察与钉扎握手，并在同一�
 wire.rs[IN7S]: F:定义IP WSS会合和会话消息，将WebSocket封装为带心跳的直连信令 | R:code:crates/uu-core/src/native_lan.rs,code:crates/uu-core/src/native_lan/client.rs,code:crates/uu-core/src/internet.rs,code:crates/uu-core/src/direct_ice.rs | A:First,Welcome,connection,send,receive | S:本机UDP池只交本地ICE，不写线上消息。JSON文本帧及消息最高384KiB，首帧另限。signal、leave及ended核当前会话。等待驱动Ping/Pong，宿主关发ended，查看端发leave
 
 ===/home/yfy/Repo/uu_remote/crates/uu-web-protocol/src/===
-lib.rs[IS8M]: F:向浏览器WASM提供共享认证序列、观看端SPAKE2及来宾临时Ed25519签验兼容 | R:code:crates/uu-proto/src/auth.rs,code:web-client/protocol.js,code:crates/uu-core/src/device_auth.rs,code:crates/uu-core/src/device_channel.rs | A:ViewerPake,EphemeralSigningKey,bootstrap_binding,device_context,device_proof,verify_device_signature | S:设备ID由32字节公钥散列。ViewerPake固定角色及两个不同设备ID，finish只消费一次，双向标签绑定引导与交换份额并常时比较。临时签名由浏览器提供安全随机种子，WASM归零输入及持有种子，签验限32KiB；持久设备密钥、网络和媒体留给浏览器
+lib.rs[IS8M]: F:向浏览器WASM提供共享认证序列、观看端SPAKE2及临时Ed25519签验 | R:code:crates/uu-proto/src/auth.rs,code:web-client/protocol.js,code:crates/uu-core/src/device_auth.rs,code:crates/uu-core/src/device_channel.rs | A:ViewerPake,EphemeralSigningKey,bootstrap_binding,device_context,device_proof,verify_device_signature | S:设备ID取32字节公钥散列；ViewerPake认四位ASCII数字或原8至256字节凭据，双方ID必须不同，finish仅一次。双向标签绑定引导与交换份额并常时比较。随机种子由浏览器提供且WASM归零，签验限32KiB；网络和持久密钥留浏览器
 
