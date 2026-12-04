@@ -430,7 +430,7 @@ pub enum AssistanceLifetime {
 }
 
 impl AssistanceLifetime {
-    pub const DEFAULT: Self = Self::Timed { seconds: 3600 };
+    pub const DEFAULT: Self = Self::Timed { seconds: 15 * 60 };
 }
 
 pub struct Assistance {

@@ -291,8 +291,8 @@ mod assistance_tests {
         let mut assist = Assist::new();
         let event = assist.status(status(None), "test-device", start).unwrap();
         let super::super::Event::AssistanceStatus { password: Some(password), lifetime, remaining_seconds, .. } = event else { panic!("no default timed password") };
-        assert_eq!(lifetime, AssistanceLifetime::DEFAULT);
-        assert_eq!(remaining_seconds, Some(3600));
+        assert_eq!(lifetime, AssistanceLifetime::Timed { seconds: 900 });
+        assert_eq!(remaining_seconds, Some(900));
 
         let earlier = start + Duration::from_secs(60);
         assist.verify(&password, earlier).unwrap();
@@ -305,13 +305,17 @@ mod assistance_tests {
         assert!(!assist.busy());
         assist.verify(&password, earlier).unwrap();
         assert!(matches!(assist.status(status(None), "test-device", earlier).unwrap(),
-            super::super::Event::AssistanceStatus { remaining_seconds: Some(3540), .. }));
-        let expiry = start + Duration::from_secs(3600);
+            super::super::Event::AssistanceStatus { remaining_seconds: Some(840), .. }));
+        let expiry = start + Duration::from_secs(900);
         assert!(assist.verify(&password, expiry).is_err());
         assert!(matches!(assist.status(status(None), "test-device", expiry).unwrap(),
             super::super::Event::AssistanceStatus { remaining_seconds: Some(0), password: None, .. }));
         assert!(assist.status(status(Some(AssistanceLifetime::Timed { seconds: 3601 })), "test-device", expiry).is_err());
         assert!(assist.verify(&password, expiry).is_err());
+        assert!(matches!(
+            assist.status(status(Some(AssistanceLifetime::Timed { seconds: 3600 })), "test-device", expiry).unwrap(),
+            super::super::Event::AssistanceStatus { remaining_seconds: Some(3600), password: Some(_), .. }
+        ));
     }
 
     #[test]
