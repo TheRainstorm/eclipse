@@ -198,6 +198,22 @@ pub async fn discover(targets: &[SocketAddr], wait: Duration) -> Result<Vec<Devi
 /// Parse a manual endpoint without accepting URL credentials, paths or flags.
 /// Hostname lookup happens later with its own bounded connection timeout.
 pub fn endpoint(input: &str) -> Result<String> {
+    let (host, port) = endpoint_parts(input)?;
+    Ok(format!("{host}:{}", port.unwrap_or(SERVICE_PORT)))
+}
+
+/// Parse an editable host and an explicitly supplied port, if any.
+/// The canonical host includes brackets around IPv6.
+pub fn endpoint_parts(input: &str) -> Result<(String, Option<u16>)> {
+    fn host(address: SocketAddr) -> String {
+        match address {
+            SocketAddr::V4(address) => address.ip().to_string(),
+            SocketAddr::V6(address) if address.scope_id() != 0 => {
+                format!("[{}%{}]", address.ip(), address.scope_id())
+            }
+            SocketAddr::V6(address) => format!("[{}]", address.ip()),
+        }
+    }
     let input = input.trim();
     ensure!(
         !input.is_empty()
@@ -206,32 +222,32 @@ pub fn endpoint(input: &str) -> Result<String> {
             && !input.contains(['/', '@', '\\']),
         "enter an IP address or hostname, optionally with a port"
     );
-    let ip = input.parse::<IpAddr>().ok().or_else(|| {
-        input.strip_prefix('[')?.strip_suffix(']')?.parse::<std::net::Ipv6Addr>().ok().map(IpAddr::V6)
-    });
-    if let Some(ip) = ip {
+    if let Ok(ip) = input.parse::<IpAddr>() {
         ensure!(
             !ip.is_unspecified() && !ip.is_multicast(),
             "use a unicast host address"
         );
-        return Ok(SocketAddr::new(ip, SERVICE_PORT).to_string());
+        return Ok((host(SocketAddr::new(ip, 0)), None));
     }
-    if let Ok(address) = input.parse::<SocketAddr>() {
+    let bracketed_host = (input.starts_with('[') && input.ends_with(']'))
+        .then(|| format!("{input}:0"));
+    if let Ok(address) = bracketed_host.as_deref().unwrap_or(input).parse::<SocketAddr>() {
+        let port = bracketed_host.is_none().then_some(address.port());
         ensure!(
-            !address.ip().is_unspecified() && !address.ip().is_multicast() && address.port() != 0,
+            !address.ip().is_unspecified() && !address.ip().is_multicast() && port != Some(0),
             "invalid host endpoint"
         );
-        return Ok(address.to_string());
+        return Ok((host(address), port));
     }
     let (name, port) = if let Some((name, port)) = input.rsplit_once(':') {
-        (name, port.parse::<u16>().context("invalid port")?)
+        (name, Some(port.parse::<u16>().context("invalid port")?))
     } else {
-        (input, SERVICE_PORT)
+        (input, None)
     };
     ensure!(
         !name.is_empty()
             && name.len() <= 253
-            && port != 0
+            && port != Some(0)
             && name.split('.').all(|label| !label.is_empty()
                 && label.len() <= 63
                 && label
@@ -241,7 +257,7 @@ pub fn endpoint(input: &str) -> Result<String> {
                 && !label.ends_with('-')),
         "invalid hostname"
     );
-    Ok(format!("{name}:{port}"))
+    Ok((name.into(), port))
 }
 
 #[cfg(test)]
@@ -319,6 +335,7 @@ mod tests {
             ("2001:db8::10", "[2001:db8::10]:48998"),
             ("[2001:db8::10]", "[2001:db8::10]:48998"),
             ("[fd00::10]:43210", "[fd00::10]:43210"),
+            ("[fe80::1%3]:43210", "[fe80::1%3]:43210"),
             ("generated-host.local", "generated-host.local:48998"),
         ] {
             assert_eq!(endpoint(input).unwrap(), expected);
@@ -345,5 +362,21 @@ mod tests {
         bad = info();
         bad.fingerprint = "token".into();
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn editor_keeps_explicit_ports_distinct_from_bare_addresses() {
+        for (input, host, port) in [
+            ("192.0.2.10", "192.0.2.10", None),
+            ("192.0.2.10:48998", "192.0.2.10", Some(48998)),
+            ("device.example:55555", "device.example", Some(55555)),
+            ("2001:db8::443", "[2001:db8::443]", None),
+            ("[2001:db8::443]:443", "[2001:db8::443]", Some(443)),
+            ("[fe80::1%3]", "[fe80::1%3]", None),
+            ("[fe80::1%3]:443", "[fe80::1%3]", Some(443)),
+        ] {
+            assert_eq!(endpoint_parts(input).unwrap(), (host.into(), port));
+        }
+        assert!(endpoint_parts("device.example:65536").is_err());
     }
 }

@@ -88,12 +88,34 @@ struct DeviceEditor {
     kind: u8,
     provider:String,
     address: String,
+    port: u16,
     device: String,
     service: String,
     assistance: bool,
     assist_id: String,
     assist_password: zeroize::Zeroizing<String>,
     remember_assist: bool,
+}
+impl DeviceEditor {
+    fn set_address(&mut self, address: String) {
+        self.address = address;
+        self.separate_port();
+    }
+
+    fn separate_port(&mut self) {
+        // Don't rewrite a partially typed endpoint while the address has focus.
+        if let Ok((host, Some(port))) = uu_core::native_discovery::endpoint_parts(&self.address) {
+            self.address = host;
+            self.port = port;
+        }
+    }
+
+    fn ip_endpoint(&self) -> anyhow::Result<String> {
+        use uu_core::native_discovery::endpoint_parts;
+        let (host, port) = endpoint_parts(&self.address)?;
+        // A complete endpoint also works when committed without leaving the field.
+        Ok(format!("{host}:{}", port.unwrap_or(self.port)))
+    }
 }
 #[derive(Clone)]
 struct ClientEditor {
@@ -744,6 +766,63 @@ mod tests {
         assert!(matches!(launch.route.destination,Destination::Community{contact} if contact.encode().unwrap()==code));
         assert!(!store.read().unwrap().sharing.mesh_enabled());
     }
+    #[test]
+    fn device_editor_resizes_and_keeps_its_draft() {
+        let mut h = Harness::new();
+        h.workspace.new_device(None, None);
+        h.workspace.editor.as_mut().unwrap().address = "device.example".into();
+        for _ in 0..3 {
+            h.frame(Vec::new());
+        }
+        let bounds = |ctx: &egui::Context| ctx.memory(|m| m.area_rect("device-editor").unwrap());
+        let before = bounds(&h.ctx);
+        let corner = before.right_bottom() - egui::vec2(2., 2.);
+        let target = corner + egui::vec2(80., 55.);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        h.frame(vec![egui::Event::PointerMoved(corner)]);
+        h.frame(vec![button(corner, true)]);
+        h.frame(vec![egui::Event::PointerMoved(target)]);
+        h.frame(vec![button(target, false)]);
+        let after = bounds(&h.ctx);
+        assert!(after.width() > before.width() + 50., "{before:?} -> {after:?}");
+        assert!(after.height() > before.height() + 30., "{before:?} -> {after:?}");
+        assert_eq!(h.workspace.editor.as_ref().unwrap().address, "device.example");
+        assert!(h.click("仅保存").is_empty());
+        assert!(h.workspace.editor.is_none());
+    }
+
+    #[test]
+    fn direct_device_port_can_be_retyped_after_pasting_an_ipv6_endpoint() {
+        let mut h = Harness::new();
+        h.workspace.new_device(None, None);
+        assert_eq!(h.workspace.editor.as_ref().unwrap().port, uu_core::native_discovery::SERVICE_PORT);
+        let hint = "IPv4 或 IPv6，例如 192.168.1.100、2001:db8::10";
+        h.click(hint);
+        h.frame(vec![egui::Event::Paste("[2001:db8::10]:43123".into())]);
+        h.click("服务端口 · TCP");
+        let editor = h.workspace.editor.as_ref().unwrap();
+        assert_eq!(editor.address, "[2001:db8::10]");
+        assert_eq!(editor.port, 43123);
+
+        h.click("43123");
+        h.frame(vec![egui::Event::Text("61234".into())]);
+        h.click("仅保存");
+        assert!(h.workspace.editor.is_none());
+        let profile = &h.workspace.book.devices[0];
+        let route = &profile.routes[0];
+        assert!(matches!(&route.destination, Destination::Ip { address, .. } if address == "[2001:db8::10]:61234"));
+
+        h.workspace.new_device(Some(profile.id.clone()), Some(route.id.clone()));
+        let editor = h.workspace.editor.as_ref().unwrap();
+        assert_eq!(editor.address, "[2001:db8::10]");
+        assert_eq!(editor.port, 61234);
+    }
+
     #[test]
     fn device_editor_retains_failed_input_and_saves_multiple_routes_without_duplicates_or_key_files(
     ) {
@@ -1522,6 +1601,7 @@ impl Workspace {
             remember_assist: true,
             provider:self.providers.first().map(|p|p.id.to_owned()).unwrap_or_default(),
             address: String::new(),
+            port: uu_core::native_discovery::SERVICE_PORT,
             device: String::new(),
             service: self
                 .book
@@ -1536,7 +1616,7 @@ impl Workspace {
                 if let Some(id) = &editor.route {
                     if let Some(route) = profile.routes.iter().find(|r| &r.id == id) {
                         match &route.destination {
-                            Destination::Ip { address, .. } => editor.address = address.clone(),
+                            Destination::Ip { address, .. } => editor.set_address(address.clone()),
                             Destination::Plugin { plugin,device } => {
                                 editor.kind = 1;editor.provider=plugin.clone();
                                 editor.device = device.clone();
@@ -1599,7 +1679,7 @@ impl Workspace {
         }
         let destination = match editor.kind {
             0 => Destination::Ip {
-                address: uu_core::native_discovery::endpoint(&editor.address)?,
+                address: editor.ip_endpoint()?,
                 legacy_device: None,
             },
             1 => Destination::Plugin {
@@ -1740,7 +1820,7 @@ impl Workspace {
                                     self.new_device(None, None);
                                     if let Some(editor) = &mut self.editor {
                                         editor.name = name.clone();
-                                        editor.address = address.clone();
+                                        editor.set_address(address.clone());
                                     }
                                     ui.close_menu();
                                 }
@@ -2439,9 +2519,12 @@ impl Workspace {
             } else {
                 uu_i18n::text("添加连接地址")
             })
-            .id("device-editor".into()).open(&mut open).collapsible(false).resizable(false)
-            .default_width(460.).default_pos(ctx.screen_rect().center() - egui::vec2(240., 200.))
+            .id("device-editor".into()).open(&mut open).collapsible(false)
+            .resizable(true).min_width(320.)
+            .default_size([460., 0.]).default_pos(ctx.screen_rect().center() - egui::vec2(240., 200.))
             .show(ctx, |ui| {
+                // Honor a dragged height without clipping actions on a taller tab.
+                ui.set_min_height(ui.available_height());
                 if !editor.error.is_empty() { ui.colored_label(theme::palette(ui.visuals()).danger, &editor.error); }
                 field(ui, uu_i18n::text("设备名称（可选）"), &mut editor.name, uu_i18n::text("例如：工作电脑"));
                 let previous = (editor.kind, editor.provider.clone());
@@ -2461,8 +2544,16 @@ impl Workspace {
                 ui.add_space(12.);
                 match editor.kind {
                     0 => {
-                        field(ui, uu_i18n::text("对方电脑 IP 地址"), &mut editor.address, uu_i18n::text("IPv4 或 IPv6，例如 192.168.1.100、2001:db8::10"));
-                        muted(ui, uu_i18n::text("支持 IPv4、IPv6 和主机名。自定义端口使用 IP:端口，IPv6 使用 [地址]:端口，例如 [2001:db8::10]:48998。"));
+                        ui.label(uu_i18n::text("对方电脑 IP 地址"));
+                        let address = theme::text_input(ui, &mut editor.address,
+                            uu_i18n::text("IPv4 或 IPv6，例如 192.168.1.100、2001:db8::10"), f32::INFINITY);
+                        if address.lost_focus() { editor.separate_port(); }
+                        ui.add_space(6.);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(uu_i18n::text("服务端口 · TCP"));
+                            theme::number_input(ui, egui::DragValue::new(&mut editor.port).range(1..=65535));
+                        });
+                        muted(ui, uu_i18n::text("支持 IPv4、IPv6 和主机名。也可粘贴完整地址，例如 [2001:db8::10]:48998。"));
                     },
                     1 => {
                         if self.providers.iter().any(|provider|provider.id==editor.provider) {field(ui,uu_i18n::text("目标设备编号"),&mut editor.device,uu_i18n::text("由连接插件提供的设备标识"));}
@@ -2537,7 +2628,7 @@ impl Workspace {
                 ui.add_space(12.);
                 let ready = editor.kind == 0 || (editor.kind == 4 && !editor.device.trim().is_empty()) || (editor.kind == 1 && self.providers.iter().any(|provider|provider.id==editor.provider)) || (editor.kind == 2 && self.device_picker.valid(
                     self.book.services.iter().find(|service| service.id == editor.service), &editor.device));
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui.add_enabled(ready, theme::primary_button(uu_i18n::text("保存并连接"))).clicked() { save = true; connect = true; }
                     if ui.add_enabled(ready, crate::theme::secondary_button(uu_i18n::text("仅保存"))).clicked() { save = true; }
                     if ui.add(crate::theme::secondary_button(uu_i18n::text("取消"))).clicked() { cancel = true; }

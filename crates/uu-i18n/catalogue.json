@@ -2495,7 +2495,7 @@
   "重试删除": "Retry deletion",
   "无法监听 IPv6 共享端口 TCP {port}；请检查系统 IPv6 支持及端口占用": "Cannot listen on IPv6 sharing TCP port {port}; check system IPv6 support and port usage",
   "IPv4 或 IPv6，例如 192.168.1.100、2001:db8::10": "IPv4 or IPv6, e.g. 192.168.1.100 or 2001:db8::10",
-  "支持 IPv4、IPv6 和主机名。自定义端口使用 IP:端口，IPv6 使用 [地址]:端口，例如 [2001:db8::10]:48998。": "IPv4, IPv6 and hostnames are supported. For a custom port use IP:port, or [address]:port for IPv6, e.g. [2001:db8::10]:48998.",
+  "支持 IPv4、IPv6 和主机名。也可粘贴完整地址，例如 [2001:db8::10]:48998。": "Supports IPv4, IPv6, and hostnames. You can also paste a full address like [2001:db8::10]:48998.",
   "完整覆盖": "fully covered",
   "未完整覆盖": "incomplete coverage",
   "{status}，专用/域网络规则 IPv4 {ipv4}，IPv6 {ipv6}。检查了服务与发现端口、IP 串流 UDP {first}–{last} 以及诊断 TCP 49000–49009。远端实际可达性需另外验证。": "{status}. Private and Domain rule coverage: IPv4 {ipv4}, IPv6 {ipv6}. Checked the service and discovery ports, direct IP streaming on UDP {first}–{last}, and diagnostics on TCP 49000–49009. Check reachability from a second device.",
