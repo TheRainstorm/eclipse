@@ -8,6 +8,8 @@ pub enum Action {
     VirtualDisplays,
     Sessions,
     Display(DisplayAction),
+    #[cfg(windows)]
+    Restart,
     Exit,
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -66,6 +68,7 @@ mod windows {
     const KEEP_DISPLAYS:usize=6;
     const RESET_DISPLAYS:usize=7;
     const SESSIONS:usize=8;
+    const RESTART:usize=9;
     // winuser.h's keyboard activation notification (not exposed by windows-sys).
     const KEY_SELECT: u32 = NIN_SELECT | 1;
     fn wide(s: &str) -> Vec<u16> {
@@ -79,6 +82,7 @@ mod windows {
         action: Cell<Option<Action>>,
         keep_displays:Cell<bool>,
         display_busy:Cell<bool>,
+        restart_enabled: Cell<bool>,
         taskbar_created: u32,
     }
     impl State {
@@ -112,8 +116,8 @@ mod windows {
             false
         }
         fn publish(&self, action: Action) {
-            // An explicit quit cannot be replaced by a later activation.
-            if self.action.get() == Some(Action::Exit) {
+            // Shell activation must not discard a pending lifecycle command.
+            if matches!(self.action.get(), Some(Action::Exit | Action::Restart)) {
                 return;
             }
             self.action.set(Some(action));
@@ -157,6 +161,8 @@ mod windows {
                 if AppendMenuW(menu,MF_POPUP,displays as usize,wide(uu_i18n::text("显示")).as_ptr())==0 {DestroyMenu(displays);}
             }
             AppendMenuW(menu,MF_SEPARATOR,0,ptr::null());
+            let restart = MF_STRING | if self.restart_enabled.get() { 0 } else { MF_GRAYED };
+            AppendMenuW(menu, restart, RESTART, wide(uu_i18n::text("重启软件")).as_ptr());
             AppendMenuW(
                 menu,
                 MF_STRING,
@@ -222,6 +228,7 @@ mod windows {
                         CLOSE_DISPLAYS=>state.publish(Action::Display(DisplayAction::Close)),
                         KEEP_DISPLAYS=>state.publish(Action::Display(DisplayAction::ToggleKeep)),
                         RESET_DISPLAYS=>state.publish(Action::Display(DisplayAction::Reset)),
+                        RESTART if state.restart_enabled.get() => state.publish(Action::Restart),
                         EXIT => state.publish(Action::Exit),
                         _ => {}
                     }
@@ -282,6 +289,7 @@ mod windows {
                     action: Cell::new(None),
                     keep_displays:Cell::new(false),
                     display_busy:Cell::new(false),
+                    restart_enabled: Cell::new(true),
                     taskbar_created: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
                 });
                 if state.taskbar_created == 0 {
@@ -335,6 +343,7 @@ mod windows {
             self.state.action.take()
         }
         pub fn set_display_options(&self,keep:bool,busy:bool){self.state.keep_displays.set(keep);self.state.display_busy.set(busy);}
+        pub fn set_restart_enabled(&self, enabled: bool) { self.state.restart_enabled.set(enabled); }
     }
     impl Drop for Tray {
         fn drop(&mut self) {
@@ -517,6 +526,15 @@ mod windows {
                     tray.ensure(),
                     "the owned icon is recreated after its taskbar broadcast"
                 );
+                ShowWindow(target, SW_HIDE);
+                tray.set_restart_enabled(false);
+                SendMessageW(notification, WM_COMMAND, RESTART, 0);
+                assert_eq!(tray.take_action(), None);
+                tray.set_restart_enabled(true);
+                SendMessageW(notification, WM_COMMAND, RESTART, 0);
+                SendMessageW(notification, WM_COMMAND, OPEN, 0);
+                assert_eq!(tray.take_action(), Some(Action::Restart));
+                assert_eq!(IsWindowVisible(target), 0);
                 SendMessageW(notification, WM_COMMAND, EXIT, 0);
                 SendMessageW(notification, WM_COMMAND, OPEN, 0);
                 assert_eq!(tray.take_action(), Some(Action::Exit));

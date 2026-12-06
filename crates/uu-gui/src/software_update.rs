@@ -593,6 +593,9 @@ impl Updates {
         }));
     }
 
+    #[cfg(windows)]
+    pub(super) fn installing(&self) -> bool { matches!(self.state, State::Installing) }
+
     pub fn tick(&mut self, ctx: &egui::Context) {
         if let Some(job) = &self.job {
             let result = match job.try_recv() {
@@ -695,8 +698,14 @@ impl Updates {
                 });
             }
             State::Installed(tag) => {
+                #[cfg(not(windows))]
                 ui.label(uu_i18n::format!(
                     "{} 已安装。请退出并重新打开 Eclipse。",
+                    tag
+                ));
+                #[cfg(windows)]
+                ui.label(uu_i18n::format!(
+                    "{} 已安装。可在系统托盘选择「重启软件」以完成更新。",
                     tag
                 ));
                 #[cfg(windows)]

@@ -26,6 +26,8 @@ mod input_capture;
 mod settings;
 mod app_startup;
 mod tray;
+#[cfg(windows)]
+mod launcher_restart;
 mod tray_displays;
 mod settings_page;
 mod video_settings;
@@ -314,6 +316,8 @@ struct App {
     stream_menu: stream_menu::StreamMenu,
     window_sizing: std::rc::Rc<std::cell::RefCell<window::WindowSizing>>,
     tray: Option<tray::Tray>,
+    #[cfg(windows)]
+    launcher_restart: launcher_restart::Restart,
     host_sessions: host_sessions::Floating,
     virtual_display:virtual_display_ui::State,
     tray_retry:Option<std::time::Instant>,
@@ -610,6 +614,8 @@ impl App {
             stream_menu: stream_menu::StreamMenu::with_visibility(preferences.floating_menu),
             window_sizing: Default::default(),
             tray: None,
+            #[cfg(windows)]
+            launcher_restart: Default::default(),
             host_sessions: Default::default(),
             virtual_display:Default::default(),
             tray_retry:None,
@@ -1386,6 +1392,20 @@ impl App {
                     let background=self.tray_background.poll(ctx);
                     self.tray_displays.start(ctx,action,self.preferences.virtual_display_presets.default_spec(),background);
                 },
+                #[cfg(windows)]
+                tray::Action::Restart if !self.storage.busy() && !self.software_updates.installing() && !self.exit_requested => {
+                    match self.launcher_restart.request() {
+                        Ok(()) => { self.exit_requested = true; self.disconnect(); }
+                        Err(error) => {
+                            self.launcher_hidden = false;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                            self.select_workspace_page(workspace_ui::Page::Settings);
+                            self.set_settings_notice(uu_i18n::format!("无法重启 Eclipse：{error}"));
+                        }
+                    }
+                },
+                #[cfg(windows)]
+                tray::Action::Restart => {},
                 tray::Action::Exit=>{self.exit_requested=true;self.disconnect();},
             }
         }
@@ -1399,8 +1419,6 @@ impl App {
                 Err(error)=>{self.status=uu_i18n::format!("虚拟显示器操作失败：{error}");self.virtual_display.open_local_selector();},
             }
         }
-        #[cfg(windows)]
-        if let Some(tray)=&self.tray{let keep=self.workspace.background_service.keep_displays();tray.set_display_options(keep.unwrap_or(false),self.tray_displays.busy()||keep.is_none());}
         let tray_needed=tray::supported()||foreground_host||background_host||self.virtual_display.owns_foreground_displays();
         if !tray_needed || self.exit_requested {
             if self.launcher_hidden && !self.exit_requested {
@@ -1414,6 +1432,12 @@ impl App {
             // Creation owns registration, which may complete asynchronously.
             // Keep its guard; ensure() is the separate gate before hiding.
             if let Ok(tray)=tray::Tray::new(self.platform.window_id(),ctx) {self.tray=Some(tray);}
+        }
+        #[cfg(windows)]
+        if let Some(tray) = &self.tray {
+            let keep = self.workspace.background_service.keep_displays();
+            tray.set_display_options(keep.unwrap_or(false), self.tray_displays.busy() || keep.is_none());
+            tray.set_restart_enabled(!self.storage.busy() && !self.software_updates.installing());
         }
         let hide_requested=!self.exit_requested && self.preferences.close_to_tray && tray::supported()
             && ctx.input(|input|input.viewport().close_requested());
@@ -1828,16 +1852,29 @@ fn main() -> eframe::Result {
         centered: !cfg!(windows),
         ..Default::default()
     };
+    #[cfg(windows)]
+    let restart = launcher_restart::Restart::default();
+    #[cfg(windows)]
+    let ui_restart = restart.clone();
     let result=eframe::run_native(
         brand::NAME,
         options,
         Box::new(move |cc| {
             if let Some((launch,owner))=stream_workspace {Ok(Box::new(stream_workspace::Workspace::new(cc,launch,owner,vsync,origin)))}
-            else {Ok(Box::new(App::new(cc,stream_target,origin,vsync,plugin_payload)))}
+            else {
+                let app = App::new(cc,stream_target,origin,vsync,plugin_payload);
+                #[cfg(windows)]
+                let app = { let mut app = app; app.launcher_restart = ui_restart; app };
+                Ok(Box::new(app))
+            }
         }),
     );
     #[cfg(windows)]
-    video_texture::present_trace::shutdown();
+    {
+        video_texture::present_trace::shutdown();
+        drop(_launcher);
+        if result.is_ok() { restart.reopen_after_shutdown(); }
+    }
     result
 }
 
