@@ -640,6 +640,15 @@ mod tests {
 
     #[tokio::test]
     async fn six_wss_routes_survive_a_full_pending_delivery_queue() {
+        six_wss_routes(4).await;
+    }
+
+    #[tokio::test]
+    async fn six_wss_routes_survive_legacy_registration() {
+        six_wss_routes(3).await;
+    }
+
+    async fn six_wss_routes(supported_version: u32) {
         crate::install_crypto_provider();
         let root=std::env::temp_dir().join(format!("eclipse-wss-routes-{}",uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
@@ -661,15 +670,24 @@ mod tests {
         let (commands,mut events)=tokio::sync::mpsc::channel::<Event>(16);
         let (observed,mut requests)=tokio::sync::mpsc::channel::<Request>(16);
         let server=tokio::spawn(async move {
-            let (tcp,_)=tcp.accept().await.unwrap();
-            let mut socket=tokio_tungstenite::accept_async(acceptor.accept(tcp).await.unwrap()).await.unwrap();
-            socket.send(Message::Text(serde_json::to_string(&Event::BrowserChallenge{nonce:"ba".repeat(32),service:format!("wss://{address}")}).unwrap())).await.unwrap();
-            let proof=socket.next().await.unwrap().unwrap();
-            let Request::Authenticate{card,..}=serde_json::from_str(proof.to_text().unwrap()).unwrap() else{panic!("missing device proof")};
-            socket.send(Message::Text(serde_json::to_string(&Event::Authenticated{device:card.id()}).unwrap())).await.unwrap();
-            let registration=socket.next().await.unwrap().unwrap();
-            assert!(matches!(serde_json::from_str::<Request>(registration.to_text().unwrap()).unwrap(),Request::Host{version:3,..}));
-            socket.send(Message::Text(serde_json::to_string(&Event::Ready).unwrap().into())).await.unwrap();
+            let mut expected = 4;
+            let mut socket = loop {
+                let (stream,_) = tcp.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(acceptor.accept(stream).await.unwrap()).await.unwrap();
+                socket.send(Message::Text(serde_json::to_string(&Event::BrowserChallenge{nonce:"ba".repeat(32),service:format!("wss://{address}")}).unwrap())).await.unwrap();
+                let proof=socket.next().await.unwrap().unwrap();
+                let Request::Authenticate{card,..}=serde_json::from_str(proof.to_text().unwrap()).unwrap() else{panic!("missing device proof")};
+                socket.send(Message::Text(serde_json::to_string(&Event::Authenticated{device:card.id()}).unwrap())).await.unwrap();
+                let registration=socket.next().await.unwrap().unwrap();
+                let Request::Host { version, .. } = serde_json::from_str(registration.to_text().unwrap()).unwrap() else { panic!("missing host registration") };
+                assert_eq!(version, expected);
+                if version == supported_version {
+                    socket.send(Message::Text(serde_json::to_string(&Event::Ready).unwrap())).await.unwrap();
+                    break socket;
+                }
+                socket.send(Message::Text(serde_json::to_string(&Event::Error{code:"unsupported_version".into()}).unwrap())).await.unwrap();
+                expected = 3;
+            };
             loop {tokio::select! {
                 event=events.recv()=>{
                     let Some(event)=event else{break;};
