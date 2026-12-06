@@ -1,15 +1,22 @@
 //! Device actions and library actions have separate menus and share saved state.
-use super::{compact_context_menu, muted, theme, Action, DeviceView, Info, Profile, Route, Workspace, COMPACT_CONTEXT_MENU_WIDTH};
+use super::{compact_context_menu, muted, theme, Action, ClientEditorScope, DeviceView, Info, NamedClientSettings, Profile, Route, Workspace, COMPACT_CONTEXT_MENU_WIDTH};
 use eframe::egui;
-use uu_core::device_book::{Destination, LaunchConfig};
+use uu_core::device_book::{ClientPresetChoice, Destination, LaunchConfig};
 use uu_core::internet::PathPolicy;
 
 #[derive(Default)]
 pub(super) struct State {
-    configs: Option<String>,
+    configs: Option<ConfigManager>,
     remove: Option<String>,
     error: String,
     context: Option<ContextMenu>,
+}
+
+#[derive(Clone)]
+enum ConfigManager { Device(String), Global }
+
+impl State {
+    pub(super) fn open_global_configs(&mut self) { self.configs = Some(ConfigManager::Global); }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -267,30 +274,36 @@ impl Workspace {
 
     fn config_options(&mut self, ui: &mut egui::Ui, profile: &Profile, connectable: bool, actions: &mut Vec<Action>, close: &mut bool) {
         compact_context_menu(ui);
-        for (id, name) in std::iter::once((None, uu_i18n::text("默认配置")))
-            .chain(profile.client_configs.iter().map(|value| (Some(value.id.clone()), value.name.as_str()))) {
-            let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
-            let (select, start) = ui.push_id(&id, |ui| {
-                ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let button = theme::secondary_button(uu_i18n::text("串流")).small();
-                    let start = ui.add_enabled(connectable, button).clicked();
-                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                    let select = theme::selectable_label(ui, profile.selected_client == id, name).on_hover_text(name).clicked();
-                    (select, start)
-                }).inner
-            }).inner;
-            if start {
-                let config = id.map_or(LaunchConfig::GlobalDefault, LaunchConfig::Named);
-                actions.push(Action::Open(profile.id.clone(), config));
-                *close = true;
-            } else if select {
-                if let Some(store) = &self.store {
-                    if let Err(error) = store.select_client_config(&profile.id, id) {
-                        self.feedback.error(self.device_scope(), uu_i18n::format!("无法选择配置：{e:#}", e=error));
-                    }
+        let current = self.client_preset_choice(profile);
+        let globals = self.global_client_presets().to_vec();
+        let mut render_rows = |this: &mut Self, ui: &mut egui::Ui, rows: Vec<(ClientPresetChoice, &str)>| {
+            for (choice, name) in rows {
+                let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+                let (select, start) = ui.push_id(&choice, |ui| {
+                    ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let button = theme::secondary_button(uu_i18n::text("串流")).small();
+                        let start = ui.add_enabled(connectable, button).clicked();
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                        let select = theme::selectable_label(ui, current == choice, name).on_hover_text(name).clicked();
+                        (select, start)
+                    }).inner
+                }).inner;
+                if start {
+                    actions.push(Action::Open(profile.id.clone(), choice.into()));
+                    *close = true;
+                } else if select {
+                    this.select_client_preset(&profile.id, choice);
+                    *close = true;
                 }
-                self.refresh(); *close = true;
             }
+        };
+        ui.weak(uu_i18n::text("全局配置"));
+        render_rows(self, ui, std::iter::once((ClientPresetChoice::Default, uu_i18n::text("默认配置")))
+            .chain(globals.iter().map(|value| (ClientPresetChoice::Global(value.id.clone()), value.name.as_str()))).collect());
+        if !profile.client_configs.is_empty() {
+            ui.separator();
+            ui.weak(uu_i18n::text("设备专用配置"));
+            render_rows(self, ui, profile.client_configs.iter().map(|value| (ClientPresetChoice::Device(value.id.clone()), value.name.as_str())).collect());
         }
         ui.separator();
         if theme::menu_action(ui, true, uu_i18n::text("编辑当前配置…")).clicked() {
@@ -299,33 +312,69 @@ impl Workspace {
         if theme::menu_action(ui, true, uu_i18n::text("新建配置…")).clicked() {
             self.edit_client_config(profile, None, false); *close = true;
         }
+        if theme::menu_action(ui, self.shared_presets.is_ok(), uu_i18n::text("新建全局配置…")).clicked() {
+            self.edit_named_client_config(ClientEditorScope::Global, None, false); *close = true;
+        }
         if theme::menu_action(ui, true, uu_i18n::text("管理配置…")).clicked() {
-            self.menus.configs = Some(profile.id.clone()); *close = true;
+            self.menus.configs = Some(ConfigManager::Device(profile.id.clone())); *close = true;
         }
     }
 
 
     pub(super) fn edit_selected_client_config(&mut self, profile: &Profile) {
-        if let Some(value) = profile.client_configs.iter().find(|value| Some(&value.id) == profile.selected_client.as_ref()) {
-            self.edit_client_config(profile, Some(value.clone()), false);
-        } else {
-            self.edit_global_client_config();
+        match self.client_preset_choice(profile) {
+            ClientPresetChoice::Default => self.edit_global_client_config(),
+            ClientPresetChoice::Global(id) => {
+                if let Some(value) = self.global_client_presets().iter().find(|v| v.id == id).cloned() {
+                    self.edit_named_client_config(ClientEditorScope::Global, Some(value), false);
+                }
+            }
+            ClientPresetChoice::Device(id) => {
+                if let Some(value) = profile.client_configs.iter().find(|v| v.id == id).cloned() {
+                    self.edit_client_config(profile, Some(value), false);
+                }
+            }
         }
     }
 
     pub(super) fn client_config_list(&mut self, ui: &mut egui::Ui, profile: &Profile) {
-        ui.horizontal(|ui| {
-            ui.strong(uu_i18n::text("串流配置"));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui| {
-                if ui.add(theme::secondary_button(uu_i18n::text("新建配置…")).small()).clicked() { self.edit_client_config(profile, None, false); }
-            });
-        });
+        ui.strong(uu_i18n::text("串流配置"));
         ui.add_space(8.);
         self.client_config_picker(ui, profile);
         muted(ui, uu_i18n::text("修改配置只影响下次连接。"));
-        if !profile.client_configs.is_empty() {ui.add_space(6.);ui.separator();}
-        for value in &profile.client_configs {
-            ui.push_id(&value.id, |ui| {
+        ui.add_space(6.);
+        ui.separator();
+        let device_scope = ClientEditorScope::Device(profile.id.clone());
+        self.global_config_list(ui, Some(&device_scope));
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(uu_i18n::text("设备专用配置"));
+            if ui.add(theme::secondary_button(uu_i18n::text("新建配置…")).small()).clicked() { self.edit_client_config(profile, None, false); }
+        });
+        if profile.client_configs.is_empty() { muted(ui, uu_i18n::text("这台设备还没有专用配置。")); }
+        self.client_preset_rows(ui, &device_scope, &profile.client_configs, self.shared_presets.is_ok().then_some(&ClientEditorScope::Global));
+    }
+
+    fn global_config_list(&mut self, ui: &mut egui::Ui, copy_to: Option<&ClientEditorScope>) {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(uu_i18n::text("全局配置"));
+            if ui.add_enabled(self.shared_presets.is_ok(), theme::secondary_button(uu_i18n::text("新建全局配置…")).small()).clicked() {
+                self.edit_named_client_config(ClientEditorScope::Global, None, false);
+            }
+        });
+        if let Err(error) = &self.shared_presets {
+            ui.colored_label(theme::palette(ui.visuals()).danger, error.to_string());
+            return;
+        }
+        let configs = self.global_client_presets().to_vec();
+        if configs.is_empty() { muted(ui, uu_i18n::text("还没有共享预设。新建后，每台设备都可以选择。")); }
+        self.client_preset_rows(ui, &ClientEditorScope::Global, &configs, copy_to);
+    }
+
+    fn client_preset_rows(&mut self, ui: &mut egui::Ui, scope: &ClientEditorScope,
+        configs: &[NamedClientSettings], copy_to: Option<&ClientEditorScope>) {
+        for value in configs {
+            ui.push_id((scope, &value.id), |ui| {
                 ui.horizontal(|ui| {
                     let text_width=(ui.available_width()-28.-ui.spacing().item_spacing.x).max(60.);
                     ui.allocate_ui_with_layout(egui::vec2(text_width,40.),egui::Layout::top_down(egui::Align::Min),|ui| {
@@ -334,18 +383,34 @@ impl Workspace {
                         muted(ui, format!("{} FPS · {}", value.settings.fps, value.settings.codec.label()));
                     });
                     let more=uu_plugin_sdk::ui::icon_menu(ui,uu_plugin_sdk::ui::Icon::More,uu_i18n::text("更多"),|ui| {
-                        if theme::menu_action(ui,true,uu_i18n::text("编辑配置")).clicked(){self.edit_client_config(profile,Some(value.clone()),false);ui.close_menu();}
-                        if theme::menu_action(ui,true,uu_i18n::text("复制")).clicked(){self.edit_client_config(profile,Some(value.clone()),true);ui.close_menu();}
+                        if theme::menu_action(ui,true,uu_i18n::text("编辑配置")).clicked(){self.edit_named_client_config(scope.clone(),Some(value.clone()),false);ui.close_menu();}
+                        if theme::menu_action(ui,true,uu_i18n::text("复制")).clicked(){self.edit_named_client_config(scope.clone(),Some(value.clone()),true);ui.close_menu();}
+                        if let Some(target) = copy_to {
+                            let label = if *target == ClientEditorScope::Global { "复制为全局配置" } else { "复制到此设备" };
+                            if theme::menu_action(ui, true, uu_i18n::text(label)).clicked() {
+                                self.edit_named_client_config(target.clone(), Some(value.clone()), true);
+                                ui.close_menu();
+                            }
+                        }
                         if theme::menu_action(ui,true,uu_i18n::text("删除")).clicked(){
-                            if let Some(store)=&self.store {match store.remove_client_config(&profile.id,&value.id){
-                                Ok(())=>self.refresh(),
-                                Err(error)=>self.feedback.error(self.device_scope(),uu_i18n::format!("无法删除配置：{e:#}",e=error)),
-                            }}
+                            if let Some(store)=&self.store {
+                                let result = match scope {
+                                    ClientEditorScope::Global => store.remove_global_client_preset(&value.id),
+                                    ClientEditorScope::Device(id) => store.remove_client_config(id, &value.id),
+                                    ClientEditorScope::Default => unreachable!(),
+                                };
+                                match result {
+                                    Ok(()) => self.refresh(),
+                                    Err(error) => self.feedback.error(self.device_scope(), uu_i18n::format!("无法删除配置：{e:#}",e=error)),
+                                }
+                            }
                             ui.close_menu();
                         }
                     });
                     #[cfg(test)]
-                    ui.ctx().data_mut(|data|data.insert_temp(egui::Id::new(("config-more",&value.id)),more.response.rect));
+                    if matches!(scope, ClientEditorScope::Device(_)) {
+                        ui.ctx().data_mut(|data|data.insert_temp(egui::Id::new(("config-more",&value.id)),more.response.rect));
+                    }
                     #[cfg(not(test))]
                     let _=more;
                 });
@@ -358,15 +423,30 @@ impl Workspace {
     }
 
     pub(super) fn device_menu_dialogs(&mut self, ctx: &egui::Context) {
-        if let Some(id) = self.menus.configs.clone() {
+        if let Some(manager) = self.menus.configs.clone() {
             let mut open = true;
-            if let Ok(profile) = self.book.device(&id).cloned() {
-                egui::Window::new(uu_i18n::text("管理串流配置")).id("device-config-manager".into()).open(&mut open)
+            let profile = match &manager {
+                ConfigManager::Device(id) => self.book.device(id).ok().cloned(),
+                ConfigManager::Global => None,
+            };
+            if profile.is_some() || matches!(manager, ConfigManager::Global) {
+                let title = if profile.is_some() { "管理串流配置" } else { "管理全局串流配置" };
+                egui::Window::new(uu_i18n::text(title)).id("device-config-manager".into()).open(&mut open)
                     .collapsible(false).default_width(620.).anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                     .show(ctx, |ui| {
-                        ui.strong(&profile.name);
                         ui.add_enabled_ui(self.client_editor.is_none(), |ui| {
-                            egui::ScrollArea::vertical().max_height((ctx.screen_rect().height()-180.).max(160.)).show(ui, |ui| { self.client_config_list(ui, &profile); });
+                            egui::ScrollArea::vertical().max_height((ctx.screen_rect().height()-180.).max(160.)).show(ui, |ui| {
+                                if let Some(profile) = profile.as_ref() {
+                                    ui.strong(&profile.name);
+                                    self.client_config_list(ui, profile);
+                                } else {
+                                    muted(ui, uu_i18n::text("在设备的串流配置中选择共享预设，各设备可以选不同的配置。"));
+                                    if ui.add(theme::secondary_button(uu_i18n::text("编辑全局默认")).small()).clicked() {
+                                        self.edit_global_client_config();
+                                    }
+                                    self.global_config_list(ui, None);
+                                }
+                            });
                         });
                     });
             } else { open = false; }
@@ -391,8 +471,10 @@ impl Workspace {
                 match result {
                     Ok(()) => {
                         if matches!(&self.route.device, DeviceView::Details(current) if current == &id) { self.route.device = DeviceView::List; }
-                        if self.menus.configs.as_ref() == Some(&id) { self.menus.configs = None; }
-                        if self.client_editor.as_ref().is_some_and(|editor| editor.device == id) { self.client_editor = None; }
+                        if matches!(&self.menus.configs, Some(ConfigManager::Device(owner)) if owner == &id) { self.menus.configs = None; }
+                        if self.client_editor.as_ref().is_some_and(|editor| matches!(&editor.scope, ClientEditorScope::Device(owner) if owner == &id)) {
+                            self.client_editor = None;
+                        }
                         self.refresh(); open = false;
                     }
                     Err(error) => self.menus.error = error.to_string(),

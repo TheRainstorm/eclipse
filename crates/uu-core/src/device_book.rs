@@ -8,6 +8,8 @@ use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{path::{Path, PathBuf}, sync::Arc};
 mod tls_choices;
+mod client_presets;
+pub use client_presets::{ClientPresetChoice, SharedClientPresets};
 pub use uu_media::encoder::{AmdQuality,LowPower,Tuning as EncoderTuning};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -533,7 +535,18 @@ impl Book {
 pub enum LaunchConfig {
     Selected,
     GlobalDefault,
+    GlobalPreset(String),
     Named(String),
+}
+
+impl From<ClientPresetChoice> for LaunchConfig {
+    fn from(choice: ClientPresetChoice) -> Self {
+        match choice {
+            ClientPresetChoice::Default => Self::GlobalDefault,
+            ClientPresetChoice::Global(id) => Self::GlobalPreset(id),
+            ClientPresetChoice::Device(id) => Self::Named(id),
+        }
+    }
 }
 
 /// Immutable target snapshot for one stream window. Profile edits cannot
@@ -659,17 +672,23 @@ impl Store {
         self.launch_with_config(id, &LaunchConfig::Selected)
     }
     pub fn launch_with_config(&self, id: &str, config: &LaunchConfig) -> Result<Launch> {
-        let book = self.read()?;
+        let (book, presets) = if matches!(config, LaunchConfig::Selected | LaunchConfig::GlobalPreset(_)) {
+            let (book, presets) = self.read_client_catalogue()?;
+            (book, presets?)
+        } else { (self.read()?, SharedClientPresets::default()) };
         let profile = book.device(id)?;
-        let config_id = match config {
-            LaunchConfig::Selected => profile.selected_client.as_deref(),
-            LaunchConfig::GlobalDefault => None,
-            LaunchConfig::Named(id) => Some(id.as_str()),
+        let choice = match config {
+            LaunchConfig::Selected => presets.choice(profile),
+            LaunchConfig::GlobalDefault => ClientPresetChoice::Default,
+            LaunchConfig::GlobalPreset(id) => ClientPresetChoice::Global(id.clone()),
+            LaunchConfig::Named(id) => ClientPresetChoice::Device(id.clone()),
         };
-        let client = config_id.map(|id| {
-            profile.client_configs.iter().find(|c| c.id == id).map(|c| c.settings.clone())
-                .ok_or_else(|| anyhow::anyhow!("{}", uu_i18n::text("请选择有效的客户端配置")))
-        }).transpose()?;
+        let missing = || uu_i18n::text("请选择有效的客户端配置");
+        let client = match choice {
+            ClientPresetChoice::Default => None,
+            ClientPresetChoice::Global(id) => Some(presets.get(&id).with_context(missing)?.settings.clone()),
+            ClientPresetChoice::Device(id) => Some(profile.client_configs.iter().find(|c| c.id == id).with_context(missing)?.settings.clone()),
+        };
         let route = profile.route()?.clone();
         let service = route.destination.account_service().map(|service| book.service(service).cloned()).transpose()?;
         Ok(Launch {
@@ -796,7 +815,9 @@ impl Store {
     }
     pub fn edit(&self, f: impl FnOnce(&mut Book) -> Result<()>) -> Result<()> {
         let _lock = TrustStore::lock_at(&self.directory)?;
-        let mut value = self.read()?;
+        self.edit_locked(self.read()?, f)
+    }
+    fn edit_locked(&self, mut value: Book, f: impl FnOnce(&mut Book) -> Result<()>) -> Result<()> {
         let previous_addresses: Vec<_> = value.services.iter().map(|service| service.address.clone()).collect();
         f(&mut value)?;
         value.validate()?;
@@ -1204,47 +1225,28 @@ impl Store {
     /// Resolve that intent under the store lock so a stale editor cannot
     /// overwrite a same-named preset or resurrect a deleted one.
     pub fn save_named_client_config(&self,device:&str,editing:Option<&str>,name:&str,settings:crate::client_settings::ClientSettings)->Result<String> {
-        let mut value=crate::client_settings::NamedClientSettings::new(name.trim(),settings);
-        if let Some(id)=editing {value.id=id.into();}
-        value.validate()?;
-        let saved_id=value.id.clone();
-        self.edit(|book| {
-            let canonical=book.device(device)?.id.clone();
-            let profile=book.devices.iter_mut().find(|p|p.id==canonical).unwrap();
-            if let Some(id)=editing {
-                let existing=profile.client_configs.iter_mut().find(|c|c.id==id)
-                    .context(uu_i18n::text("配置已更改或删除，请重新选择后编辑。"))?;
-                ensure!(existing.name.trim()==value.name,"{}",uu_i18n::text("配置已更改或删除，请重新选择后编辑。"));
-                // Preserve legacy spelling/whitespace and duplicate names;
-                // only the explicitly selected stable ID is updated.
-                value.name=existing.name.clone();
-                *existing=value;
-            } else {
-                ensure!(!profile.client_configs.iter().any(|c|c.name.trim()==value.name),"{}",uu_i18n::text("已存在同名配置，请从列表选择后编辑。"));
-                profile.client_configs.push(value);
-            }
-            profile.selected_client=Some(saved_id.clone());
-            Ok(())
-        })?;
-        Ok(saved_id)
+        self.edit_local_client_selection(device, |profile, _| {
+            let saved = client_presets::save_named(&mut profile.client_configs, editing, name, settings)?;
+            profile.selected_client = Some(saved.clone());
+            Ok(saved)
+        })
     }
     fn save_config(&self,device:&str,config:crate::client_settings::NamedClientSettings,select:bool)->Result<()> {
         config.validate()?;
-        self.edit(|book| {
-            let id=book.device(device)?.id.clone();
-            let profile=book.devices.iter_mut().find(|p|p.id==id).unwrap();
+        let save = |profile: &mut Profile| {
             if select {profile.selected_client=Some(config.id.clone());}
             if let Some(existing)=profile.client_configs.iter_mut().find(|c|c.id==config.id) {*existing=config;}
             else {profile.client_configs.push(config);}
             Ok(())
-        })
+        };
+        if select { self.edit_local_client_selection(device, |profile, _| save(profile)) }
+        else { self.edit(|book| {
+            let id = book.device(device)?.id.clone();
+            save(book.devices.iter_mut().find(|p|p.id==id).unwrap())
+        }) }
     }
     pub fn select_client_config(&self, device:&str, selected:Option<String>) -> Result<()> {
-        self.edit(|book| {
-            let id=book.device(device)?.id.clone();
-            book.devices.iter_mut().find(|p|p.id==id).unwrap().selected_client=selected;
-            Ok(())
-        })
+        self.select_client_preset(device, selected.map_or(ClientPresetChoice::Default, ClientPresetChoice::Device))
     }
     pub fn remove_client_config(&self, device:&str, id:&str) -> Result<()> {
         self.edit(|book| {

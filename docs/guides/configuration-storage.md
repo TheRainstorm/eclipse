@@ -24,7 +24,8 @@ Eclipse/
     │   ├── gui-settings.yaml
     │   ├── community.yaml        # 社区引导节点列表
     │   ├── device-trust/
-    │   │   └── connections.yaml  # 共享选项、设备和串流配置
+    │   │   ├── connections.yaml     # 共享选项、设备和设备专用串流配置
+    │   │   └── client-presets.yaml  # 控制端全局预设及设备对它们的选择
     │   ├── plugins/
     │   └── server/          # 此配置的主机资料副本
     └── state/

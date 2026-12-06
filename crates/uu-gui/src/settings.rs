@@ -36,21 +36,10 @@ fn save_profile_client_settings(store:&uu_core::device_book::Store,connection:&s
         super::sessions::ConnectionTarget::NativeProfile{id,..}=>id,
         _=>anyhow::bail!("{}",uu_i18n::format!("当前串流没有可编辑的设备配置")),
     };
-    let book=store.read()?;
-    let profile=book.device(id)?;
     if let Some(target)=connection.display_client_key() {
-        return store.save_display_client_settings(&profile.id,&target,settings);
+        return store.save_display_client_settings(id,&target,settings);
     }
-    // The base profile owns presets even when this view has a temporary
-    // virtual-display intent. Use the preset API: save_device preserves the
-    // stored presets to protect them from stale device-editor snapshots.
-    if let Some(mut config)=profile.selected_client.as_ref()
-        .and_then(|selected|profile.client_configs.iter().find(|config|&config.id==selected)).cloned() {
-        config.settings=settings;
-        store.save_client_config(&profile.id,config)
-    } else {
-        store.save_and_select_client_config(&profile.id,uu_core::client_settings::NamedClientSettings::new(uu_i18n::text("串流设置"),settings))
-    }
+    store.save_stream_client_settings(id,settings)
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -587,6 +576,7 @@ impl super::App {
                                 );
                                 if section == super::settings_page::SoftwareSection::General
                                     && self.stream_target.is_none() && self.workspace_tabs.is_none() {
+                                    self.workspace.global_client_config_entry(ui);
                                     self.storage.show(ui);
                                 }
                                 if section == super::settings_page::SoftwareSection::Appearance {

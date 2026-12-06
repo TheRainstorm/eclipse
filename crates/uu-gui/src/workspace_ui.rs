@@ -13,7 +13,8 @@ use std::{
     time::{Duration, Instant},
 };
 use uu_core::{
-    device_book::{Book, Destination, Encoding, LaunchConfig, Profile, Route, Service, Sharing, Store},
+    client_settings::NamedClientSettings,
+    device_book::{Book, ClientPresetChoice, Destination, Encoding, LaunchConfig, Profile, Route, Service, SharedClientPresets, Sharing, Store},
     device_trust::TrustStore,
     native::{CaptureMonitor, HostStatus},
 };
@@ -126,13 +127,14 @@ impl DeviceEditor {
 }
 #[derive(Clone)]
 struct ClientEditor {
-    device:String,
-    value:uu_core::client_settings::NamedClientSettings,
+    scope: ClientEditorScope,
+    value: NamedClientSettings,
     loaded:Option<(String,String)>,
     section:super::settings_page::Section,
-    global:bool,
     error:String,
 }
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum ClientEditorScope { Default, Global, Device(String) }
 impl ClientEditor {
     fn editing_id(&self)->Option<&str> {
         self.loaded.as_ref().filter(|(_,name)|name.trim()==self.value.name.trim()).map(|(id,_)|id.as_str())
@@ -149,17 +151,18 @@ struct PreviewJob {device:String,revision:String,rx:std::sync::mpsc::Receiver<Re
 /// One reader per active launcher. A reply belongs only to the request that
 /// created it, so a local edit can retire an older disk read without waiting.
 struct BookReader {
-    requests: mpsc::SyncSender<mpsc::Sender<anyhow::Result<Book>>>,
-    pending: Option<mpsc::Receiver<anyhow::Result<Book>>>,
+    requests: mpsc::SyncSender<mpsc::Sender<anyhow::Result<ClientCatalogue>>>,
+    pending: Option<mpsc::Receiver<anyhow::Result<ClientCatalogue>>>,
 }
+type ClientCatalogue = (Book, anyhow::Result<SharedClientPresets>);
 impl BookReader {
     fn start(store: Store) -> Self {
-        let (requests, work) = mpsc::sync_channel::<mpsc::Sender<anyhow::Result<Book>>>(1);
+        let (requests, work) = mpsc::sync_channel::<mpsc::Sender<anyhow::Result<ClientCatalogue>>>(1);
         std::thread::spawn(move || {
             while let Ok(reply) = work.recv() {
                 // The launcher already wakes on input and its periodic poll. An
                 // unchanged book must not schedule an extra frame every read.
-                let _ = reply.send(store.read());
+                let _ = reply.send(store.read_client_catalogue());
             }
         });
         Self { requests, pending: None }
@@ -173,7 +176,7 @@ impl BookReader {
         }
     }
 
-    fn take(&mut self) -> Option<anyhow::Result<Book>> {
+    fn take(&mut self) -> Option<anyhow::Result<ClientCatalogue>> {
         match self.pending.as_ref()?.try_recv() {
             Ok(book) => { self.pending = None; Some(book) }
             Err(mpsc::TryRecvError::Empty) => None,
@@ -188,6 +191,7 @@ pub(super) struct Workspace {
     pub(super) background_service:super::service_ui::Entry,
     pub route: HomeRoute,
     pub book: Book,
+    shared_presets: anyhow::Result<SharedClientPresets>,
     pub host: super::sharing_ui::HostUi,
     pub(super) host_sessions_requested: bool,
     connection_history: super::connection_history_ui::State,
@@ -252,14 +256,14 @@ mod tests {
             Ok(())
         }).unwrap();
         h.workspace.refresh();
-        assert!(delayed.send(Ok(previous)).is_err());
+        assert!(delayed.send(Ok((previous, Ok(Default::default())))).is_err());
         h.workspace.poll_book();
         assert_eq!(h.workspace.book.sharing.name, "saved locally");
 
         schedule(&mut h.workspace);
         let mut external = h.workspace.book.clone();
         external.sharing.name = "updated by another process".into();
-        work.try_recv().unwrap().send(Ok(external)).unwrap();
+        work.try_recv().unwrap().send(Ok((external, Ok(Default::default())))).unwrap();
         h.workspace.poll_book();
         assert_eq!(h.workspace.book.sharing.name, "updated by another process");
     }
@@ -706,12 +710,59 @@ mod tests {
         let mut h=Harness::new();
         let mut profile=Profile::new("Generated host",Destination::Ip{address:"192.0.2.10:48998".into(),legacy_device:None});
         h.workspace.edit_selected_client_config(&profile);
-        assert!(h.workspace.client_editor.as_ref().unwrap().global);
+        assert_eq!(h.workspace.client_editor.as_ref().unwrap().scope, ClientEditorScope::Default);
         let preset=uu_core::client_settings::NamedClientSettings::new("Office",Default::default());
         profile.selected_client=Some(preset.id.clone());profile.client_configs.push(preset.clone());
         h.workspace.edit_selected_client_config(&profile);
         let editor=h.workspace.client_editor.as_ref().unwrap();
-        assert!(!editor.global);assert_eq!(editor.device,profile.id);assert_eq!(editor.editing_id(),Some(preset.id.as_str()));
+        assert_eq!(editor.scope, ClientEditorScope::Device(profile.id.clone()));
+        assert_eq!(editor.editing_id(), Some(preset.id.as_str()));
+    }
+
+    #[test]
+    fn global_preset_appears_for_both_devices_without_exposing_device_presets() {
+        let mut h = Harness::new();
+        let store = h.workspace.store.as_ref().unwrap().clone();
+        let host = |name: &str, port| Profile::new(name, Destination::Ip {
+            address: format!("192.0.2.10:{port}"), legacy_device: None,
+        });
+        let a = host("Alpha example", 48998);
+        let b = host("Beta example", 48999);
+        for profile in [&a, &b] { store.save_device(profile.clone()).unwrap(); }
+        store.save_named_client_config(&a.id, None, "Alpha-only preset", Default::default()).unwrap();
+        h.workspace.refresh();
+        h.workspace.edit_named_client_config(ClientEditorScope::Global, None, false);
+        let editor = h.workspace.client_editor.as_mut().unwrap();
+        editor.value.name = "Travel preset".into();
+        editor.value.settings.fps = 30;
+        h.click("保存配置");
+        let shared = h.workspace.global_client_presets()[0].id.clone();
+        assert!(store.launch(&b.id).unwrap().client.is_none());
+
+        let open_presets = |h: &mut Harness, name| {
+            h.frame(vec![]);
+            let point = h.texts.iter().find(|(text, _)| text == name).unwrap().1;
+            for pressed in [true, false] {
+                h.frame(vec![egui::Event::PointerMoved(point), egui::Event::PointerButton {
+                    pos: point, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default(),
+                }]);
+            }
+            h.submenu("串流配置");
+        };
+        open_presets(&mut h, &a.name);
+        for label in ["全局配置", "设备专用配置", "Travel preset", "Alpha-only preset"] {
+            assert!(h.texts.iter().any(|(text, _)| text == label), "missing {label}");
+        }
+        h.click("Travel preset");
+        assert_eq!(store.launch(&a.id).unwrap().client.unwrap().fps, 30);
+
+        open_presets(&mut h, &b.name);
+        assert!(!h.texts.iter().any(|(text, _)| text == "Alpha-only preset"));
+        let position = h.texts.iter().find(|(text, _)| text == "Travel preset").unwrap().1;
+        let button = h.texts.iter().find(|(text, p)| text == "串流" && p.x > position.x && (p.y-position.y).abs() < 5.).unwrap().1;
+        let actions = h.click_at(button);
+        assert!(matches!(&actions[..], [Action::Open(id, LaunchConfig::GlobalPreset(preset))] if id == &b.id && preset == &shared));
+        assert!(store.launch(&b.id).unwrap().client.is_none(), "one-time launch must not change the device's selection");
     }
 
     #[test]
@@ -1447,15 +1498,16 @@ impl Workspace {
                     Ok(())
                 })?;
             }
-            let book = store.read()?;
-            Ok((store, trust, book))
+            let (book, presets) = store.read_client_catalogue()?;
+            Ok((store, trust, book, presets))
         })();
-        let (store, trust, book, notice) = match loaded {
-            Ok((s, t, b)) => (Some(s), Some(t), b, String::new()),
+        let (store, trust, book, shared_presets, notice) = match loaded {
+            Ok((s, t, b, p)) => (Some(s), Some(t), b, p, String::new()),
             Err(e) => (
                 None,
                 None,
                 Book::default(),
+                Ok(SharedClientPresets::default()),
                 uu_i18n::format!("无法读取设备配置：{e:#}。原文件已保留。"),
             ),
         };
@@ -1475,6 +1527,7 @@ impl Workspace {
                 ..Default::default()
             },
             book,
+            shared_presets,
             host: Default::default(),
             host_sessions_requested: false,
             connection_history: Default::default(),
@@ -1614,13 +1667,13 @@ impl Workspace {
         }
         self.last_read = Instant::now();
         if let Some(store) = &self.store {
-            self.apply_book(store.read());
+            self.apply_book(store.read_client_catalogue());
         }
     }
 
-    fn apply_book(&mut self, result: anyhow::Result<Book>) {
+    fn apply_book(&mut self, result: anyhow::Result<ClientCatalogue>) {
         match result {
-            Ok(book) => {
+            Ok((book, presets)) => {
                 self.draft.host_input = self.book.sharing.host_input;
                 // Compare only persistent fields, preserving legacy display-only defaults.
                 if serde_json::to_vec(&self.draft).ok() == serde_json::to_vec(&self.book.sharing).ok() {
@@ -1631,6 +1684,7 @@ impl Workspace {
                     self.connection_draft = None;
                 }
                 self.book = book;
+                self.shared_presets = presets;
             }
             Err(e) => self.feedback.error(
                 super::ui_feedback::Scope::Devices,
@@ -2117,45 +2171,80 @@ impl Workspace {
             }], &mut editor.device);
         }
     }
-    fn edit_client_config(&mut self,profile:&Profile, value:Option<uu_core::client_settings::NamedClientSettings>, duplicate:bool) {
+    fn edit_client_config(&mut self,profile:&Profile, value:Option<NamedClientSettings>, duplicate:bool) {
+        self.edit_named_client_config(ClientEditorScope::Device(profile.id.clone()), value, duplicate);
+    }
+
+    fn edit_named_client_config(&mut self, scope: ClientEditorScope, value: Option<NamedClientSettings>, duplicate: bool) {
         let loaded=value.as_ref().filter(|_|!duplicate).map(|v|(v.id.clone(),v.name.clone()));
-        let mut value=value.unwrap_or_else(||uu_core::client_settings::NamedClientSettings::new(uu_i18n::text("新配置"),self.client_defaults.clone()));
-        if duplicate { value.id=uuid::Uuid::new_v4().to_string(); value.name=uu_i18n::format!("{} 副本",value.name); }
-        self.client_editor=Some(ClientEditor {device:profile.id.clone(),value,loaded,section:super::settings_page::Section::Video,global:false,error:String::new()});
+        let mut value=value.unwrap_or_else(|| NamedClientSettings::new(uu_i18n::text("新配置"),self.client_defaults.clone()));
+        if duplicate { value = NamedClientSettings::new(uu_i18n::format!("{} 副本",value.name), value.settings); }
+        self.client_editor=Some(ClientEditor {scope,value,loaded,section:super::settings_page::Section::Video,error:String::new()});
     }
     fn edit_global_client_config(&mut self) {
-        self.client_editor=Some(ClientEditor {
-            device:String::new(),
-            value:uu_core::client_settings::NamedClientSettings::new(uu_i18n::text("全局默认"),self.client_defaults.clone()),
+        self.client_editor=Some(self.default_client_editor());
+    }
+    fn default_client_editor(&self) -> ClientEditor {
+        ClientEditor {
+            scope: ClientEditorScope::Default,
+            value:NamedClientSettings::new(uu_i18n::text("全局默认"),self.client_defaults.clone()),
             loaded:None,
             section:super::settings_page::Section::Video,
-            global:true,
             error:String::new(),
-        });
+        }
+    }
+    fn global_client_presets(&self) -> &[NamedClientSettings] {
+        self.shared_presets.as_ref().map_or(&[], SharedClientPresets::configs)
+    }
+    fn client_preset_choice(&self, profile: &Profile) -> ClientPresetChoice {
+        self.shared_presets.as_ref().map_or_else(|_| SharedClientPresets::default().choice(profile), |p| p.choice(profile))
+    }
+    fn select_client_preset(&mut self, device: &str, choice: ClientPresetChoice) {
+        if let Some(store) = &self.store {
+            if let Err(e) = store.select_client_preset(device, choice) {
+                self.feedback.error(self.device_scope(), uu_i18n::format!("无法选择配置：{e:#}"));
+            }
+            self.refresh();
+        }
     }
     fn client_config_picker(&mut self,ui:&mut egui::Ui,profile:&Profile) {
         ui.horizontal_wrapped(|ui| {
-            let mut selected=profile.selected_client.clone();
-            let title=profile.client_configs.iter().find(|v|Some(&v.id)==selected.as_ref()).map(|v|v.name.as_str()).unwrap_or(uu_i18n::text("默认配置"));
+            let current = self.client_preset_choice(profile);
+            let mut selected = current.clone();
+            let title = match &current {
+                ClientPresetChoice::Global(id) => self.global_client_presets().iter().find(|v| &v.id == id)
+                    .map(|v| uu_i18n::format!("全局 · {}", v.name)),
+                ClientPresetChoice::Device(id) => profile.client_configs.iter().find(|v| &v.id == id)
+                    .map(|v| uu_i18n::format!("设备 · {}", v.name)),
+                ClientPresetChoice::Default => None,
+            }.unwrap_or_else(|| uu_i18n::text("默认配置").into());
             crate::theme::Select::from_id_salt(("client-config",&profile.id)).selected_text(title).width((ui.available_width()-110.).clamp(140.,240.)).show_ui(ui,|ui| {
-                crate::theme::selectable_value(ui,&mut selected,None,uu_i18n::text("默认配置"));
-                for value in &profile.client_configs {crate::theme::selectable_value(ui,&mut selected,Some(value.id.clone()),&value.name);}
-            }).response.on_hover_text(uu_i18n::text("默认配置跟随应用设置；已保存的配置仅用于当前设备。"));
-            if selected!=profile.selected_client {
-                if let Some(store)=&self.store {
-                    match store.select_client_config(&profile.id,selected){
-                        Ok(())=>self.refresh(),
-                        Err(e)=>{
-                            let scope=self.device_scope();
-                            self.feedback.error(scope,uu_i18n::format!("无法选择配置：{e:#}"));
-                        }
+                ui.weak(uu_i18n::text("全局配置"));
+                crate::theme::selectable_value(ui,&mut selected,ClientPresetChoice::Default,uu_i18n::text("默认配置"));
+                for value in self.global_client_presets() {
+                    crate::theme::selectable_value(ui, &mut selected, ClientPresetChoice::Global(value.id.clone()), &value.name);
+                }
+                if !profile.client_configs.is_empty() {
+                    ui.separator();
+                    ui.weak(uu_i18n::text("设备专用配置"));
+                    for value in &profile.client_configs {
+                        crate::theme::selectable_value(ui, &mut selected, ClientPresetChoice::Device(value.id.clone()), &value.name);
                     }
                 }
+            }).response.on_hover_text(uu_i18n::text("全局配置可供所有设备选择；设备专用配置仅在这台设备上可用。"));
+            if selected != current {
+                self.select_client_preset(&profile.id, selected);
             }
             if ui.add(crate::theme::secondary_button(uu_i18n::text("编辑配置")).small()).clicked() {
                 self.edit_selected_client_config(profile);
             }
         });
+    }
+
+    pub(super) fn global_client_config_entry(&mut self, ui: &mut egui::Ui) {
+        if ui.add_enabled(self.store.is_some(), theme::secondary_button(uu_i18n::text("管理全局串流配置…"))).clicked() {
+            self.menus.open_global_configs();
+        }
     }
     fn refresh_monitors(&mut self) {
         if uu_core::native::uses_desktop_portal() {
@@ -2523,29 +2612,32 @@ impl Workspace {
         self.device_menu_dialogs(ctx);
         if let Some(mut editor)=self.client_editor.take() {
             let mut open=true; let mut save=false; let mut cancel=false; let mut remove=false;
-            egui::Window::new(if editor.global {uu_i18n::text("全局默认客户端配置")} else {uu_i18n::text("设备客户端配置")}).id("device-client-editor".into()).open(&mut open)
+            let title = match editor.scope {
+                ClientEditorScope::Default => "全局默认客户端配置",
+                ClientEditorScope::Global => "全局串流配置",
+                ClientEditorScope::Device(_) => "设备客户端配置",
+            };
+            egui::Window::new(uu_i18n::text(title)).id("device-client-editor".into()).open(&mut open)
                 .default_width(720.).default_height(600.).max_height((ctx.screen_rect().height()-70.).max(200.)).max_width((ctx.screen_rect().width()-40.).max(280.))
                 .collapsible(false).show(ctx,|ui| {
                     if !editor.error.is_empty(){ui.colored_label(theme::palette(ui.visuals()).danger,&editor.error);}
-                    if !editor.global && ui.add(crate::theme::secondary_button(uu_i18n::text("编辑全局默认")).small()).clicked() {
-                        editor.global = true;
-                        editor.device.clear();
-                        editor.loaded=None;
-                        editor.value = uu_core::client_settings::NamedClientSettings::new(
-                            uu_i18n::text("全局默认"),
-                            self.client_defaults.clone(),
-                        );
+                    if editor.scope != ClientEditorScope::Default && ui.add(crate::theme::secondary_button(uu_i18n::text("编辑全局默认")).small()).clicked() {
+                        editor = self.default_client_editor();
                     }
-                    if editor.global {
-                        muted(ui,uu_i18n::text("全局默认会用于未指定独立配置的设备；修改只影响下一次连接。"));
+                    if editor.scope == ClientEditorScope::Default {
+                        muted(ui,uu_i18n::text("未指定任何预设的设备使用全局默认；修改只影响下一次连接。"));
                     } else {
                         ui.label(uu_i18n::text("配置名称"));
                         ui.horizontal(|ui| {
                             theme::text_input(ui,&mut editor.value.name,uu_i18n::text("例如：桌面 4K / 游戏 120 FPS"),300.);
-                            let configs=self.book.device(&editor.device).map(|p|p.client_configs.clone()).unwrap_or_default();
+                            let configs = match &editor.scope {
+                                ClientEditorScope::Global => self.global_client_presets(),
+                                ClientEditorScope::Device(id) => self.book.device(id).map_or(&[][..], |profile| profile.client_configs.as_slice()),
+                                ClientEditorScope::Default => unreachable!(),
+                            };
                             ui.add_enabled_ui(!configs.is_empty(),|ui| {
-                                let response=crate::theme::Select::from_id_salt(("client-config-name",&editor.device)).selected_text("").width(28.).show_ui(ui,|ui| {
-                                    for value in &configs {
+                                let response=crate::theme::Select::from_id_salt(("client-config-name",&editor.scope)).selected_text("").width(28.).show_ui(ui,|ui| {
+                                    for value in configs {
                                         let duplicate=configs.iter().any(|c|c.id!=value.id&&c.name.trim()==value.name.trim());
                                         let short=value.id.get(..8).unwrap_or(&value.id);
                                         let suffix=if configs.iter().any(|c|c.id!=value.id&&c.id.starts_with(short)){value.id.as_str()}else{short};
@@ -2560,7 +2652,9 @@ impl Workspace {
                             });
                         });
                         muted(ui,uu_i18n::text("选择已有配置会加载其参数；输入新名称会用当前参数另存配置。"));
-                        muted(ui,uu_i18n::text("仅用于这台设备，不改变本机共享设置和其它设备。"));
+                        muted(ui,uu_i18n::text(if editor.scope == ClientEditorScope::Global {
+                            "全局配置可供所有设备选择。修改只影响使用该配置的设备的下次连接。"
+                        } else { "仅用于这台设备，不改变本机共享设置和其它设备。" }));
                     }
                     ui.separator();
                     egui::ScrollArea::vertical().id_salt("device-client-fields").max_height((ui.available_height()-70.).max(80.).min((ctx.screen_rect().height()-260.).max(80.))).show(ui,|ui| {
@@ -2569,21 +2663,28 @@ impl Workspace {
                     ui.separator();
                     ui.horizontal(|ui| {
                         save=primary(ui,uu_i18n::text("保存配置")).clicked();
-                        if !editor.global {remove=ui.add_enabled(editor.editing_id().is_some(),crate::theme::secondary_button(uu_i18n::text("删除"))).clicked();}
+                        if editor.scope != ClientEditorScope::Default {remove=ui.add_enabled(editor.editing_id().is_some(),crate::theme::secondary_button(uu_i18n::text("删除"))).clicked();}
                         cancel=ui.add(crate::theme::secondary_button(uu_i18n::text("取消"))).clicked();
                     });
                 });
             if save {
-                if editor.global {
+                if editor.scope == ClientEditorScope::Default {
                     actions.push(Action::SaveClientDefaults(editor.value.settings.clone()));
                 } else {
                     let result=self.store.as_ref().ok_or_else(||anyhow::anyhow!("{}", uu_i18n::format!("设备配置不可用"))).and_then(|store| {
-                        store.save_named_client_config(&editor.device,editor.editing_id(),&editor.value.name,editor.value.settings.clone()).map(|_|())
+                        let settings=editor.value.settings.clone();
+                        match &editor.scope {
+                            ClientEditorScope::Global => store.save_global_client_preset(editor.editing_id(), &editor.value.name, settings),
+                            ClientEditorScope::Device(device) => store.save_named_client_config(device, editor.editing_id(), &editor.value.name, settings),
+                            ClientEditorScope::Default => unreachable!(),
+                        }
                     });
                     match result {
-                        Ok(())=>{
+                        Ok(_)=>{
                             let scope=self.device_scope();
-                            self.feedback.success(scope,uu_i18n::text("设备配置已保存；下次连接生效"));
+                            self.feedback.success(scope,uu_i18n::text(if editor.scope == ClientEditorScope::Global {
+                                "全局串流配置已保存；所有设备都可选择。"
+                            } else { "设备配置已保存；下次连接生效" }));
                             self.refresh();
                         }
                         Err(e)=>{editor.error=uu_i18n::format!("无法保存：{e:#}");self.client_editor=Some(editor);}
@@ -2591,7 +2692,12 @@ impl Workspace {
                 }
             }else if remove {
                 let result=self.store.as_ref().ok_or_else(||anyhow::anyhow!("{}",uu_i18n::text("设备配置不可用"))).and_then(|store| {
-                    store.remove_client_config(&editor.device,editor.editing_id().expect("delete requires a selected preset"))
+                    let id = editor.editing_id().expect("delete requires a selected preset");
+                    match &editor.scope {
+                        ClientEditorScope::Global => store.remove_global_client_preset(id),
+                        ClientEditorScope::Device(device) => store.remove_client_config(device, id),
+                        ClientEditorScope::Default => unreachable!(),
+                    }
                 });
                 match result {
                     Ok(())=>{self.feedback.success(self.device_scope(),uu_i18n::text("配置已删除；当前连接不受影响。"));self.refresh();}
