@@ -9,22 +9,51 @@ pub(super) struct State {
     configs: Option<String>,
     remove: Option<String>,
     error: String,
+    context: Option<ContextMenu>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MenuPage { Routes, Configs }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Side { Right, Left }
+
+struct ContextMenu {
+    owner: egui::Id,
+    anchor: egui::Pos2,
+    root: Option<egui::Rect>,
+    flyout: Option<(MenuPage, egui::Rect)>,
     page: Option<MenuPage>,
 }
 
-#[derive(Clone, Copy)]
-enum MenuPage { Routes, Configs }
-
-impl State {
-    pub(super) fn reset_navigation(&mut self) { self.page = None; }
+fn side(root: egui::Rect, screen: egui::Rect, extent: f32) -> Option<Side> {
+    if screen.right() - root.right() >= extent { Some(Side::Right) }
+    else if root.left() - screen.left() >= extent { Some(Side::Left) }
+    else { None }
 }
 
-fn flyouts_fit(ui: &egui::Ui) -> bool {
-    // egui 0.29 only opens submenus to the right, then shifts their windows
-    // back into the screen. Use the same pane when either row would overlap.
-    let margin = egui::Frame::menu(ui.style()).total_margin();
-    ui.max_rect().right() + margin.right + ui.spacing().menu_spacing
-        + COMPACT_CONTEXT_MENU_WIDTH + margin.sum().x <= ui.ctx().screen_rect().right()
+#[test]
+fn submenu_prefers_right_then_left_and_only_falls_back_when_neither_fits() {
+    let root = egui::Rect::from_min_size(egui::pos2(275., 40.), egui::vec2(200., 140.));
+    let screen = |left, right| egui::Rect::from_min_max(egui::pos2(left, 0.), egui::pos2(right, 480.));
+    assert_eq!(side(root, screen(0., 800.), 205.), Some(Side::Right));
+    assert_eq!(side(root, screen(0., 600.), 205.), Some(Side::Left));
+    assert_eq!(side(root, screen(100., 600.), 205.), None);
+}
+
+// Own both panels as one context menu. egui 0.29's built-in submenu only
+// anchors on the right and lets screen clamping move it over the main menu.
+fn panel<R>(ctx: &egui::Context, id: egui::Id, anchor: egui::Pos2, pivot: egui::Align2,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<R> {
+    let frame = egui::Frame::menu(&ctx.style());
+    egui::Area::new(id).kind(egui::UiKind::Menu).order(egui::Order::Foreground)
+        .fixed_pos(anchor).pivot(pivot)
+        .default_width(COMPACT_CONTEXT_MENU_WIDTH + frame.total_margin().sum().x)
+        .sense(egui::Sense::hover()).show(ctx, |ui| {
+            frame.show(ui, |ui| {
+                ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), add_contents).inner
+            }).inner
+        })
 }
 
 impl Workspace {
@@ -77,55 +106,125 @@ impl Workspace {
         }
     }
 
-    pub(super) fn device_menu(&mut self, ui: &mut egui::Ui, profile: &Profile, actions: &mut Vec<Action>) {
-        compact_context_menu(ui);
+    pub(super) fn device_context_menu(&mut self, response: &egui::Response, profile: &Profile, actions: &mut Vec<Action>) {
+        let ctx = &response.ctx;
+        let owner = response.id;
+        if response.secondary_clicked() {
+            let anchor = response.interact_pointer_pos().unwrap_or_else(|| response.rect.center());
+            self.menus.context = Some(ContextMenu { owner, anchor, root: None, flyout: None, page: None });
+            ctx.request_repaint();
+        }
+        if !self.menus.context.as_ref().is_some_and(|menu| menu.owner == owner) { return; }
+        let mut menu = self.menus.context.take().unwrap();
+        let (pointer, dismiss) = ctx.input(|input| {
+            let pointer = &input.pointer;
+            let outside = pointer.any_pressed() && pointer.interact_pos().is_some_and(|point| {
+                menu.root.is_some_and(|rect| !rect.contains(point)) &&
+                    !menu.flyout.is_some_and(|(_, rect)| rect.contains(point))
+            });
+            (pointer.clone(), outside || input.key_pressed(egui::Key::Escape) ||
+                input.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false))))
+        });
+        if dismiss { ctx.request_repaint(); return; }
+
         let routes: Vec<_> = profile.routes.iter().filter(|route| self.route_visible(route)).collect();
         let connectable = routes.iter().any(|route| route.id == profile.selected_route);
-        if let Some(page) = self.menus.page {
-            if theme::menu_action(ui, true, format!("‹ {}", uu_i18n::text("返回"))).clicked() {
-                self.menus.page = None;
+        let screen = ctx.screen_rect();
+        let gap = ctx.style().spacing.menu_spacing.max(0.);
+        let width = COMPACT_CONTEXT_MENU_WIDTH + egui::Frame::menu(&ctx.style()).total_margin().sum().x;
+        let mut close = false;
+        let root = panel(ctx, owner.with("device-context"), menu.anchor, egui::Align2::LEFT_TOP, |ui| {
+            let placement = menu.root.and_then(|rect| side(rect, screen, width + gap));
+            if let Some(page) = menu.page {
+                compact_context_menu(ui);
+                if theme::menu_action(ui, true, format!("‹ {}", uu_i18n::text("返回"))).clicked() {
+                    menu.page = None;
+                    ctx.request_repaint();
+                }
+                ui.separator();
+                self.device_menu_options(ui, profile, page, &routes, connectable, actions, &mut close);
+                None
+            } else {
+                Some(self.device_menu_rows(ui, profile, !routes.is_empty(), connectable, placement, actions, &mut close))
             }
-            ui.separator();
-            egui::ScrollArea::vertical().max_height(ui.ctx().screen_rect().height() * 0.65)
-                .show(ui, |ui| match page {
-                    MenuPage::Routes => self.route_options(ui, profile, &routes),
-                    MenuPage::Configs => self.config_options(ui, profile, connectable, actions),
+        });
+        let root_rect = root.response.rect;
+        let placement = side(root_rect, screen, width + gap);
+        if menu.root.and_then(|rect| side(rect, screen, width + gap)) != placement { ctx.request_repaint(); }
+        menu.root = Some(root_rect);
+        if let Some(rows) = root.inner.filter(|_| !close) {
+            if let Some(placement) = placement {
+                // Keep the open pane while moving diagonally through the short gap.
+                // Clicking a different row still switches immediately.
+                let heading_to_child = menu.flyout.is_some_and(|(_, rect)| {
+                    !pointer.is_still() && pointer.hover_pos().is_some_and(|pos|
+                        rect.intersects_ray(pos, pointer.direction().normalized()))
                 });
-            return;
-        }
+                let hovered = rows.iter().find(|(_, row)| row.enabled() && (row.clicked() || (row.hovered() && !heading_to_child)));
+                let selected = hovered.map(|(page, _)| *page).or_else(|| {
+                    menu.flyout.filter(|(_, rect)| heading_to_child || pointer.hover_pos().is_none_or(|pos|
+                        rect.contains(pos) || !root_rect.contains(pos))).map(|(page, _)| page)
+                });
+                menu.flyout = selected.map(|page| {
+                    let row = &rows.iter().find(|(item, _)| *item == page).unwrap().1;
+                    let y = row.rect.top() - egui::Frame::menu(&ctx.style()).total_margin().top;
+                    let (x, pivot) = match placement {
+                        Side::Right => (root_rect.right() + gap, egui::Align2::LEFT_TOP),
+                        Side::Left => (root_rect.left() - gap, egui::Align2::RIGHT_TOP),
+                    };
+                    let child = panel(ctx, owner.with("device-options"), egui::pos2(x, y), pivot, |ui|
+                        self.device_menu_options(ui, profile, page, &routes, connectable, actions, &mut close));
+                    ctx.set_sublayer(root.response.layer_id, child.response.layer_id);
+                    (page, child.response.rect)
+                });
+            } else {
+                menu.flyout = None;
+                if let Some((page, _)) = rows.iter().find(|(_, row)| row.clicked()) {
+                    menu.page = Some(*page);
+                    ctx.request_repaint();
+                }
+            }
+        } else { menu.flyout = None; }
+        if close { ctx.request_repaint(); }
+        else { self.menus.context = Some(menu); }
+    }
+
+    fn device_menu_rows(&mut self, ui: &mut egui::Ui, profile: &Profile, has_routes: bool,
+        connectable: bool, placement: Option<Side>, actions: &mut Vec<Action>, close: &mut bool)
+        -> [(MenuPage, egui::Response); 2] {
+        compact_context_menu(ui);
         if theme::menu_action(ui, connectable, uu_i18n::text("连接此设备")).clicked() {
-            actions.push(Action::Open(profile.id.clone(), LaunchConfig::Selected)); ui.close_menu();
+            actions.push(Action::Open(profile.id.clone(), LaunchConfig::Selected)); *close = true;
         }
-        let flyouts = flyouts_fit(ui);
-        let route_label = uu_i18n::text("连接方式");
-        if flyouts {
-            ui.add_enabled_ui(!routes.is_empty(), |ui| {
-                ui.menu_button(route_label, |ui| self.route_options(ui, profile, &routes));
-            });
-        } else if theme::menu_action_hint(ui, !routes.is_empty(), route_label, "›").clicked() {
-            self.menus.page = Some(MenuPage::Routes);
-        }
+        let arrow = if placement == Some(Side::Left) { "‹" } else { "›" };
+        let routes = theme::menu_action_hint(ui, has_routes, uu_i18n::text("连接方式"), arrow);
         ui.separator();
-        let config_label = uu_i18n::text("串流配置");
-        if flyouts {
-            ui.menu_button(config_label, |ui| self.config_options(ui, profile, connectable, actions));
-        } else if theme::menu_action_hint(ui, true, config_label, "›").clicked() {
-            self.menus.page = Some(MenuPage::Configs);
-        }
+        let configs = theme::menu_action_hint(ui, true, uu_i18n::text("串流配置"), arrow);
         ui.separator();
         if theme::menu_action(ui, true, uu_i18n::text("刷新在线状态")).clicked() {
-            self.presence.refresh(); ui.close_menu();
+            self.presence.refresh(); *close = true;
         }
         if theme::menu_action(ui, true, uu_i18n::text("设备详情…")).clicked() {
-            self.route.device = DeviceView::Details(profile.id.clone()); ui.close_menu();
+            self.route.device = DeviceView::Details(profile.id.clone()); *close = true;
         }
         ui.separator();
         if theme::menu_action(ui, self.store.is_some(), uu_i18n::text("移除此设备…")).clicked() {
-            self.confirm_device_removal(profile); ui.close_menu();
+            self.confirm_device_removal(profile); *close = true;
         }
+        [(MenuPage::Routes, routes), (MenuPage::Configs, configs)]
     }
 
-    fn route_options(&mut self, ui: &mut egui::Ui, profile: &Profile, routes: &[&Route]) {
+    fn device_menu_options(&mut self, ui: &mut egui::Ui, profile: &Profile, page: MenuPage,
+        routes: &[&Route], connectable: bool, actions: &mut Vec<Action>, close: &mut bool) {
+        compact_context_menu(ui);
+        egui::ScrollArea::vertical().max_height(ui.ctx().screen_rect().height() * 0.65)
+            .show(ui, |ui| match page {
+                MenuPage::Routes => self.route_options(ui, profile, routes, close),
+                MenuPage::Configs => self.config_options(ui, profile, connectable, actions, close),
+            });
+    }
+
+    fn route_options(&mut self, ui: &mut egui::Ui, profile: &Profile, routes: &[&Route], close: &mut bool) {
         compact_context_menu(ui);
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
         for route in routes {
@@ -136,7 +235,7 @@ impl Workspace {
                         self.feedback.error(self.device_scope(), uu_i18n::format!("无法保存连接方式：{e:#}", e=error));
                     }
                 }
-                self.refresh(); ui.close_menu();
+                self.refresh(); *close = true;
             }
         }
         if let Ok(route) = profile.route() {
@@ -159,14 +258,14 @@ impl Workspace {
                             }
                             self.refresh();
                         }
-                        ui.close_menu();
+                        *close = true;
                     }
                 }
             }
         }
     }
 
-    fn config_options(&mut self, ui: &mut egui::Ui, profile: &Profile, connectable: bool, actions: &mut Vec<Action>) {
+    fn config_options(&mut self, ui: &mut egui::Ui, profile: &Profile, connectable: bool, actions: &mut Vec<Action>, close: &mut bool) {
         compact_context_menu(ui);
         for (id, name) in std::iter::once((None, uu_i18n::text("默认配置")))
             .chain(profile.client_configs.iter().map(|value| (Some(value.id.clone()), value.name.as_str()))) {
@@ -183,25 +282,25 @@ impl Workspace {
             if start {
                 let config = id.map_or(LaunchConfig::GlobalDefault, LaunchConfig::Named);
                 actions.push(Action::Open(profile.id.clone(), config));
-                ui.close_menu();
+                *close = true;
             } else if select {
                 if let Some(store) = &self.store {
                     if let Err(error) = store.select_client_config(&profile.id, id) {
                         self.feedback.error(self.device_scope(), uu_i18n::format!("无法选择配置：{e:#}", e=error));
                     }
                 }
-                self.refresh(); ui.close_menu();
+                self.refresh(); *close = true;
             }
         }
         ui.separator();
         if theme::menu_action(ui, true, uu_i18n::text("编辑当前配置…")).clicked() {
-            self.edit_selected_client_config(profile); ui.close_menu();
+            self.edit_selected_client_config(profile); *close = true;
         }
         if theme::menu_action(ui, true, uu_i18n::text("新建配置…")).clicked() {
-            self.edit_client_config(profile, None, false); ui.close_menu();
+            self.edit_client_config(profile, None, false); *close = true;
         }
         if theme::menu_action(ui, true, uu_i18n::text("管理配置…")).clicked() {
-            self.menus.configs = Some(profile.id.clone()); ui.close_menu();
+            self.menus.configs = Some(profile.id.clone()); *close = true;
         }
     }
 

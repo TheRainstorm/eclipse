@@ -664,7 +664,7 @@ mod tests {
     }
 
     #[test]
-    fn edge_device_menu_keeps_lower_actions_reachable_on_hover() {
+    fn edge_device_menu_opens_left_and_keeps_lower_actions_reachable() {
         let mut h = Harness::new();
         for n in 1..=4 {
             let profile = Profile::new(&format!("Edge device {n}"), Destination::Ip {
@@ -676,22 +676,27 @@ mod tests {
         h.frame(vec![]);
         let point = h.texts.iter().find(|(text, _)| text == "Edge device 4").unwrap().1;
         let open = |h: &mut Harness| {
+            // The prior menu's areas retire at the end of the repaint after a selection.
+            h.frame(vec![]);
             for pressed in [true, false] {
                 h.frame(vec![egui::Event::PointerMoved(point), egui::Event::PointerButton {
                     pos: point, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default(),
                 }]);
             }
             h.frame(vec![]);
+            assert!(h.texts.iter().any(|(s, _)| s == "串流配置"), "the root menu must reopen at the same card");
         };
         open(&mut h);
         h.submenu("连接方式");
-        assert!(!h.texts.iter().any(|(s, _)| s.contains("192.0.2.4")));
+        let x = |h: &Harness, label: &str| h.texts.iter().find(|(s, _)| s.contains(label)).unwrap().1.x;
+        assert!(x(&h,"192.0.2.4") < x(&h,"连接方式"));
         h.submenu("串流配置");
-        assert!(!h.texts.iter().any(|(s, _)| s == "默认配置"));
-        h.click("串流配置");
-        h.frame(vec![]);
-        assert!(h.texts.iter().any(|(s, _)| s == "默认配置"));
-        h.click("‹ 返回");
+        assert!(x(&h,"默认配置") < x(&h,"串流配置"));
+        let config = h.texts.iter().find(|(s, _)| s == "默认配置").unwrap().1;
+        let start = h.texts.iter().find(|(s, pos)| s == "串流" && pos.x > config.x && (pos.y-config.y).abs() < 5.).unwrap().1;
+        assert!(matches!(&h.click_at(start)[..], [Action::Open(_, LaunchConfig::GlobalDefault)]));
+        open(&mut h);
+        h.submenu("串流配置");
         h.click("设备详情…");
         assert!(matches!(&h.workspace.route.device, DeviceView::Details(_)));
     }
@@ -1993,8 +1998,7 @@ impl Workspace {
                     if !self.management.selected.remove(&profile.id) {self.management.selected.insert(profile.id.clone());}
                 }else{actions.push(Action::Open(profile.id.clone(), LaunchConfig::Selected));}
             }
-            if response.secondary_clicked() { self.menus.reset_navigation(); }
-            response.context_menu(|ui| self.device_menu(ui, profile, actions));
+            self.device_context_menu(&response, profile, actions);
             response
         }).inner
     }
