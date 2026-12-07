@@ -125,17 +125,16 @@ impl RemoteKeys {
         held
     }
     pub fn forwarded_repeats(&self) -> u64 {self.forwarded_repeats}
+    #[cfg(any(windows, test))]
+    pub fn release_order(&self) -> Vec<Key> {
+        let mut keys: Vec<_> = self.down.iter().flatten().copied().collect();
+        // Finish ordinary chord keys before lifting their modifiers.
+        keys.sort_by_key(|key| is_modifier(key.vk));
+        keys
+    }
     #[cfg(test)]
     pub fn held(&self) -> Vec<u32> {
-        let mut keys: Vec<_> = self
-            .down
-            .iter()
-            .flatten()
-            .map(|key| key.vk)
-            .collect();
-        // Raise ordinary keys first, then their modifiers, as a chord unwinds.
-        keys.sort_by_key(|vk| matches!(*vk,0x10..=0x12|0x5b|0x5c|0xa0..=0xa5));
-        keys
+        self.release_order().into_iter().map(|key| key.vk).collect()
     }
     pub fn is_empty(&self) -> bool {
         self.down.iter().all(Option::is_none)

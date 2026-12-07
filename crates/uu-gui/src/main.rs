@@ -162,6 +162,28 @@ mod tests {use super::*;
                 assert_eq!(next,uu_core::native_input::InputCommand::Key{usage:4,pressed});
             }
         }
+        // A native source gap must unwind the departed keyboard owner before
+        // forwarding replacement input. It must not release a held pointer.
+        use keyboard_capture::{Decision, Key};
+        use uu_core::native_input::{InputCommand, ProtocolCommand};
+        let held_button = InputCommand::Button { button: uu_input::MouseButton::Left, pressed: true };
+        app.send_native(held_button.clone());
+        let key_event = |vk, scan, pressed| Decision::Remote { key: Key { vk, scan }, pressed };
+        let _=ctx.run(egui::RawInput{focused:true,..Default::default()},|ctx| {
+            for event in [key_event(0x5b,0xe05b,true), key_event(0x56,0x002f,true), Decision::KeyboardSourceReset,
+                key_event(0x41,0x001e,true), key_event(0x41,0x001e,false), key_event(0x5b,0xe05b,false)] {
+                app.forward_native_keyboard_event(ctx,event);
+            }
+        });
+        let key_command = |usage, pressed| InputCommand::Key { usage, pressed };
+        for command in [held_button, key_command(0xe3,true), key_command(0x19,true), key_command(0x19,false),
+            key_command(0xe3,false), key_command(0x04,true), key_command(0x04,false)] {
+            let next=runtime.block_on(async {tokio::time::timeout(std::time::Duration::from_millis(100),receiver.next_protocol()).await.unwrap().unwrap()});
+            let ProtocolCommand::Input(actual) = next else { panic!("keyboard-only recovery must not reset transport or mouse"); };
+            assert_eq!(actual,command);
+        }
+        assert!(app.pressed_vks.is_empty());
+        assert!(runtime.block_on(async {tokio::time::timeout(std::time::Duration::from_millis(5),receiver.next_protocol()).await}).is_err());
         // Native routes own physical modifiers after the window is restored.
         // egui can still hold the Ctrl/Alt snapshot from the restoring hotkey:
         // its matching ups were consumed before reaching the GUI event queue.
@@ -955,13 +977,7 @@ impl App {
     /// capture method was configured when the frame began.
     fn forward_keyboard_events(&mut self,ctx:&egui::Context,events:&[egui::Event]) {
         for event in self.platform.captured_keys() {
-            match event {
-                keyboard_capture::Decision::Remote{key,pressed}=> {
-                    if !pressed || self.remote_input_active(ctx) {self.send_key(key,pressed);}
-                },
-                keyboard_capture::Decision::Shortcut(action)=>self.local_shortcut(action,ctx),
-                _=>{},
-            }
+            self.forward_native_keyboard_event(ctx, event);
         }
         self.send_modifier_repeats();
         for event in events {
@@ -1005,6 +1021,30 @@ impl App {
         }
         if !self.native_keyboard_capture && !self.native_window_keyboard && self.remote_input_active(ctx) {
             self.sync_modifiers(ctx.input(|i| i.modifiers));
+        }
+    }
+
+    fn forward_native_keyboard_event(&mut self, ctx: &egui::Context, event: keyboard_capture::Decision) {
+        use keyboard_capture::Decision;
+        match event {
+            Decision::Remote { key, pressed } => {
+                if !pressed || self.remote_input_active(ctx) { self.send_key(key, pressed); }
+            }
+            Decision::Shortcut(action) => self.local_shortcut(action, ctx),
+            #[cfg(any(windows, test))]
+            Decision::KeyboardSourceReset => {
+                let pressed = self.pressed_vks.release_order();
+                if let Some(handle) = self.controller.as_ref() {
+                    handle.stats.diagnostics.record(serde_json::json!({
+                        "event":"keyboard_source_reset", "released_keys":pressed.len()
+                    }));
+                }
+                // The mouse, grant and transport remain valid. Release only
+                // keys actually sent by this session before accepting new input.
+                for key in pressed { self.send_key(key, false); }
+                self.mod_state = [false; 4];
+            }
+            Decision::Forward | Decision::Consume => {}
         }
     }
 

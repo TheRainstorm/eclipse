@@ -362,7 +362,7 @@ mod windows {
             SWP_NOZORDER | SWP_NOACTIVATE,
         );
     }
-    use std::sync::atomic::{AtomicBool,AtomicI32,AtomicU64, Ordering::Relaxed};
+    use std::sync::atomic::{AtomicBool,AtomicI32,AtomicU32,AtomicU64, Ordering::Relaxed};
     use windows_sys::Win32::{
         System::LibraryLoader::GetModuleHandleW, UI::Input::KeyboardAndMouse::*,
     };
@@ -413,6 +413,10 @@ mod windows {
     static HOOK_INACTIVE: AtomicU64=AtomicU64::new(0);
     static HOOK_PREHELD: AtomicU64=AtomicU64::new(0);
     static HOOK_RECOVERED_MODIFIER_RELEASES: AtomicU64 = AtomicU64::new(0);
+    static HOOK_CONFIRMED_GAPS: AtomicU64 = AtomicU64::new(0);
+    static HOOK_CONTINUITY: crate::keyboard_capture::HookContinuity = crate::keyboard_capture::HookContinuity::new();
+    static HOOK_INPUT_THREAD: AtomicU32 = AtomicU32::new(0);
+    static WINDOW_RELEASE_PENDING: AtomicBool = AtomicBool::new(false);
     // Pack the uptime and pressed bit together. Same-tick transitions can
     // be ambiguous, so a press wins over a release at the same timestamp.
     static WINDOW_MODIFIER_TRANSITIONS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
@@ -437,6 +441,7 @@ mod windows {
     static HOOK_PUMP_LATENCY: AtomicU64=AtomicU64::new(0);
     const PUMP_PROBE:u32=WM_APP+0x71;
     const PUMP_HOTKEY_REFRESH:u32=WM_APP+0x72;
+    const PUMP_KEY_RECONCILE:u32=WM_APP+0x73;
     const HOTKEY_BASE:i32=0xE100;
     pub(super) static GLOBAL_TOGGLE:AtomicBool=AtomicBool::new(false);
     pub(super) static GLOBAL_TOGGLE_REGISTERED:AtomicBool=AtomicBool::new(false);
@@ -553,6 +558,21 @@ mod windows {
         }else{route.overflow.store(true,Relaxed);}
         unsafe{PostMessageW(window,WM_NULL,0,0);}
     }
+
+    /// Publish the source boundary before the window routes the fallback
+    /// input. Hold the event queue across publication so a resumed hook
+    /// cannot enqueue a new press ahead of the reset.
+    fn report_keyboard_gap(window: HWND, route: &Route, session: u64, at: u64) {
+        if !HOOK_CONTINUITY.may_be_gap(at) { return; }
+        let mut queue = route.queue.lock().unwrap();
+        if route.session.load(std::sync::atomic::Ordering::Acquire) != session
+            || !HOOK_CONTINUITY.observe_missing_hook(at) { return; }
+        if queue.len() < 512 { queue.push_back(crate::keyboard_capture::Decision::KeyboardSourceReset); }
+        else { route.overflow.store(true, Relaxed); }
+        drop(queue);
+        HOOK_CONFIRMED_GAPS.fetch_add(1, Relaxed);
+        unsafe { PostMessageW(window, WM_NULL, 0, 0); }
+    }
     unsafe extern "system" fn window_keyboard(window:HWND,message:u32,wparam:usize,lparam:isize)->isize {
         let Some(state)=route(window) else{return DefWindowProcW(window,message,wparam,lparam)};
         if message==WM_NULL { state.context.request_repaint_of(state.viewport); }
@@ -562,6 +582,9 @@ mod windows {
         if down||up {
             let key = crate::keyboard_capture::Key::from_window(wparam as u32, lparam as usize);
             let vk = key.vk;
+            let policy = state.policy.load(std::sync::atomic::Ordering::Acquire);
+            let session = state.session.load(std::sync::atomic::Ordering::Acquire);
+            let foreground = GetForegroundWindow() == window;
             if matches!(vk,0x5b|0x5c){WINDOW_WIN_SEEN.fetch_add(1,Relaxed);}
             if matches!(vk,0x12|0xa4|0xa5){WINDOW_ALT_SEEN.fetch_add(1,Relaxed);}
             if vk==0x09 {WINDOW_TAB_SEEN.fetch_add(1,Relaxed);}
@@ -576,9 +599,19 @@ mod windows {
             // A key-up can fill a gap in the hook stream. Record downs too so
             // a newer press supersedes that release before the hook sees it.
             if source.deviceType == IMDT_KEYBOARD && matches!(origin, IMO_HARDWARE | IMO_INJECTED) {
-                if let Some(index) = crate::keyboard_capture::modifier_index(vk) {
-                    if let Some(at) = keyboard_event_time(keyboard_uptime(), GetMessageTime() as u32) {
-                        WINDOW_MODIFIER_TRANSITIONS[index].fetch_max((at << 1) | u64::from(down), Relaxed);
+                if let Some(at) = keyboard_event_time(keyboard_uptime(), GetMessageTime() as u32) {
+                    if foreground && origin == IMO_HARDWARE && policy & INPUT != 0
+                        && HOOK_INPUT_THREAD.load(std::sync::atomic::Ordering::Acquire) != 0 {
+                        report_keyboard_gap(window, &state, session, at);
+                    }
+                    if let Some(index) = crate::keyboard_capture::modifier_index(vk) {
+                        let transition = (at << 1) | u64::from(down);
+                        let prior = WINDOW_MODIFIER_TRANSITIONS[index].fetch_max(transition, std::sync::atomic::Ordering::Release);
+                        let thread = HOOK_INPUT_THREAD.load(std::sync::atomic::Ordering::Acquire);
+                        if up && transition > prior && thread != 0 {
+                            WINDOW_RELEASE_PENDING.store(true, std::sync::atomic::Ordering::Release);
+                            PostThreadMessageW(thread, PUMP_KEY_RECONCILE, 0, 0);
+                        }
                     }
                 }
             }
@@ -586,10 +619,9 @@ mod windows {
             // GetKeyState describes this message, not the latest physical input.
             let modifiers=crate::keyboard_capture::Modifiers::from_key_state(|vk|GetKeyState(vk as i32)<0);
             if let Ok(mut keys)=state.keys.try_lock() {
-                let policy=state.policy.load(std::sync::atomic::Ordering::Acquire);
                 let route=crate::keyboard_capture::WindowRoute {
                     input:policy&INPUT!=0,
-                    foreground:GetForegroundWindow()==window,
+                    foreground,
                     system_capture:policy&CAPTURE!=0,
                     shortcuts:policy&SHORTCUTS!=0,
                     nested_passthrough:policy&NESTED!=0,
@@ -598,7 +630,7 @@ mod windows {
                 match keys.event_key(key,down,crate::keyboard_capture::WindowRoute{input:remote,..route},&modifiers,lparam as usize&(1<<30)!=0) {
                     crate::keyboard_capture::Decision::Forward=>{},
                     crate::keyboard_capture::Decision::Consume=>return 0,
-                    event=>{WINDOW_CAPTURED.fetch_add(1,Relaxed);enqueue(event,window,&state,state.session.load(Relaxed));return 0;},
+                    event=>{WINDOW_CAPTURED.fetch_add(1,Relaxed);enqueue(event,window,&state,session);return 0;},
                 }
             }
         }
@@ -612,10 +644,60 @@ mod windows {
         // physical key that belonged to the desktop before capture.
         flags&(LLKHF_INJECTED|LLKHF_LOWER_IL_INJECTED)==0 && async_down
     }
+    struct HookState {
+        modifiers: crate::keyboard_capture::HookModifiers,
+        keys: crate::keyboard_capture::RecipientKeys,
+        retired_gap: u64,
+    }
+    impl HookState {
+        const fn new() -> Self {
+            Self { modifiers: crate::keyboard_capture::HookModifiers::new(), keys: crate::keyboard_capture::RecipientKeys::new(), retired_gap: 0 }
+        }
+
+        /// Also runs on a window up when the hook has no new key to process.
+        fn reconcile(&mut self, at: u64, foreground: HWND, route: Option<&Route>, session: u64) {
+            self.keys.select((route.map_or(0, |_| foreground as isize), session), &self.modifiers.state);
+            if self.modifiers.state.any() {
+                let keys = &mut self.keys;
+                self.modifiers.recover_releases(at, |index| {
+                    let transition = WINDOW_MODIFIER_TRANSITIONS[index].load(std::sync::atomic::Ordering::Acquire);
+                    (transition >> 1, transition & 1 != 0)
+                }, |released| {
+                    HOOK_RECOVERED_MODIFIER_RELEASES.fetch_add(1, Relaxed);
+                    let decision = keys.observed_release(released);
+                    if let (Some(route), event @ crate::keyboard_capture::Decision::Remote { .. }) = (route, decision) {
+                        enqueue(event, foreground, route, session);
+                    }
+                });
+                keys.ready(&self.modifiers.state);
+            }
+            let gap = HOOK_CONTINUITY.gap();
+            if self.retired_gap < gap && gap <= at {
+                // An OS snapshot is only for local pre-held keys after
+                // proven loss. It does not prove a captured key was released.
+                let system = crate::keyboard_capture::Modifiers::from_key_state(|vk| unsafe { GetAsyncKeyState(vk as i32) < 0 });
+                self.keys.restart_source(&system);
+                self.modifiers.seed(system, gap);
+                self.retired_gap = gap;
+            }
+        }
+    }
+
     std::thread_local! {
-        static HOOK_STATE: std::cell::RefCell<(crate::keyboard_capture::HookModifiers,crate::keyboard_capture::RecipientKeys)> =
-            const { std::cell::RefCell::new((crate::keyboard_capture::HookModifiers::new(),crate::keyboard_capture::RecipientKeys::new())) };
+        static HOOK_STATE: std::cell::RefCell<HookState> = const { std::cell::RefCell::new(HookState::new()) };
         static SHARED_HOOK:std::cell::RefCell<std::rc::Weak<KeyboardHook>>=const {std::cell::RefCell::new(std::rc::Weak::new())};
+    }
+
+    fn reconcile_pending_window_release() {
+        if !WINDOW_RELEASE_PENDING.load(std::sync::atomic::Ordering::Acquire) { return; }
+        let foreground = unsafe { GetForegroundWindow() };
+        let route = match routes().try_read() {
+            Ok(routes) => routes.get(&(foreground as isize)).cloned(),
+            Err(_) => return, // a later pump probe will retry
+        };
+        let session=route.as_ref().map_or(0,|r|r.session.load(std::sync::atomic::Ordering::Acquire));
+        WINDOW_RELEASE_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel);
+        HOOK_STATE.with(|state| state.borrow_mut().reconcile(keyboard_uptime(), foreground, route.as_deref(), session));
     }
     pub unsafe fn shared_keyboard_hook(window:HWND)->Option<std::rc::Rc<KeyboardHook>> {
         SHARED_HOOK.with(|slot| {
@@ -673,6 +755,7 @@ mod windows {
             "max_callback_us":HOOK_MAX_CALLBACK_US.load(Relaxed),
             "hook_injected":HOOK_INJECTED.load(Relaxed),
             "recovered_modifier_releases":HOOK_RECOVERED_MODIFIER_RELEASES.load(Relaxed),
+            "confirmed_input_gaps":HOOK_CONFIRMED_GAPS.load(Relaxed),
             "tab_seen":HOOK_TAB_SEEN.load(Relaxed),"tab_captured":HOOK_TAB_CAPTURED.load(Relaxed),
             "window_tab_seen":WINDOW_TAB_SEEN.load(Relaxed),
             "window_origins":{"hardware":WINDOW_HARDWARE.load(Relaxed),"injected":WINDOW_INJECTED.load(Relaxed),
@@ -745,7 +828,8 @@ mod windows {
             PeekMessageW(&mut message,std::ptr::null_mut(),0,0,PM_NOREMOVE);
             HOOK_STATE.with(|state| {
                 let mut state=state.borrow_mut();
-                state.0.seed(
+                state.retired_gap = HOOK_CONTINUITY.gap();
+                state.modifiers.seed(
                     crate::keyboard_capture::Modifiers::from_key_state(|vk|GetAsyncKeyState(vk as i32)<0),
                     keyboard_uptime(),
                 );
@@ -756,15 +840,20 @@ mod windows {
                 let _=ready_tx.send(None);return;
             }
             let installed_ms=clock_ms();
+            let thread_id=windows_sys::Win32::System::Threading::GetCurrentThreadId();
+            HOOK_CONTINUITY.observe_hook(keyboard_uptime());
+            HOOK_INPUT_THREAD.store(thread_id, std::sync::atomic::Ordering::Release);
             refresh_global_hotkeys();
             let boss_retry=SetTimer(std::ptr::null_mut(),0,500,None);
-            if ready_tx.send(Some((windows_sys::Win32::System::Threading::GetCurrentThreadId(),installed_ms))).is_ok(){
+            if ready_tx.send(Some((thread_id,installed_ms))).is_ok(){
                 while GetMessageW(&mut message,std::ptr::null_mut(),0,0)>0 {
                     if message.message==PUMP_PROBE {
                         HOOK_PUMP_LATENCY.store(clock_ms().saturating_sub(message.wParam as u64),Relaxed);
                         HOOK_PUMP_ACK.store(message.wParam as u64,std::sync::atomic::Ordering::Release);
+                        reconcile_pending_window_release();
                         continue;
                     }
+                    if message.message==PUMP_KEY_RECONCILE {reconcile_pending_window_release();continue;}
                     if message.message==PUMP_HOTKEY_REFRESH {refresh_global_hotkeys();continue;}
                     if message.message==WM_TIMER && boss_retry!=0 && message.wParam==boss_retry {
                         if crate::boss_key::windows::recording_active() {unregister_global_hotkeys();continue;}
@@ -787,6 +876,7 @@ mod windows {
                     TranslateMessage(&message);DispatchMessageW(&message);
                 }
             }
+            let _=HOOK_INPUT_THREAD.compare_exchange(thread_id,0,std::sync::atomic::Ordering::AcqRel,Relaxed);
             KillTimer(std::ptr::null_mut(),boss_retry);
             unregister_global_hotkeys();
             UnhookWindowsHookEx(hook);
@@ -805,7 +895,13 @@ mod windows {
             let up = message == WM_KEYUP as usize || message == WM_SYSKEYUP as usize;
             let foreground=GetForegroundWindow();
             // Never block a low-level hook on the UI thread's registry lock.
-            let selected=routes().try_read().ok().and_then(|routes|routes.get(&(foreground as isize)).cloned());
+            let selected=match routes().try_read() {
+                Ok(routes)=>routes.get(&(foreground as isize)).cloned(),
+                // Registry contention is not evidence of a focus change.
+                // Let this event reach Windows without publishing it as
+                // successfully handled by the hook.
+                Err(_)=>return CallNextHookEx(std::ptr::null_mut(), code, message, data),
+            };
             let policy=selected.as_ref().map_or(0,|r|r.policy.load(std::sync::atomic::Ordering::Acquire));
             let session=selected.as_ref().map_or(0,|r|r.session.load(std::sync::atomic::Ordering::Acquire));
             let physical = crate::keyboard_capture::Key::from_window(key.vkCode,
@@ -839,38 +935,21 @@ mod windows {
                 let shortcuts=policy&SHORTCUTS!=0;
                 let nested=policy&NESTED!=0;
                 let already_down=preheld_for_capture(key.flags,GetAsyncKeyState(key.vkCode as i32)<0);
+                let uptime = keyboard_uptime();
+                let at = keyboard_event_time(uptime, key.time);
+                HOOK_CONTINUITY.observe_hook(at.unwrap_or(uptime));
                 let decision=HOOK_STATE.with(|state| {
                     let mut state=state.borrow_mut();
-                    let (modifiers,keys)=&mut *state;
-                    keys.select((if owned{foreground as isize}else{0},session),&modifiers.state);
-                    let uptime = keyboard_uptime();
-                    if let Some(at) = keyboard_event_time(uptime, key.time) {
-                        if modifiers.state.any() {
-                            modifiers.recover_releases(
-                                at,
-                                |index| {
-                                    let transition = WINDOW_MODIFIER_TRANSITIONS[index].load(Relaxed);
-                                    (transition >> 1, transition & 1 != 0)
-                                },
-                                |released| {
-                                    HOOK_RECOVERED_MODIFIER_RELEASES.fetch_add(1, Relaxed);
-                                    if let (Some(route), event @ crate::keyboard_capture::Decision::Remote { .. })
-                                        = (&selected, keys.observed_release(released))
-                                    {
-                                        enqueue(event, foreground, route, session);
-                                    }
-                                },
-                            );
-                            // Let this event start a fresh chord if every old
-                            // modifier has unwound.
-                            keys.ready(&modifiers.state);
-                        }
-                        modifiers.observe(vk, down, at);
+                    if let Some(at) = at {
+                        state.reconcile(at, foreground, selected.as_deref(), session);
+                        state.modifiers.observe(vk, down, at);
                     } else {
-                        // An unusual input timestamp cannot order a recovery.
-                        // Its actual hook transition still owns the key.
+                        let HookState {keys,modifiers,..}=&mut *state;
+                        keys.select((if owned{foreground as isize}else{0},session),&modifiers.state);
+                        // Unusual timestamps cannot order a recovery.
                         modifiers.observe(vk, down, uptime);
                     }
+                    let HookState {keys,modifiers,..}=&mut *state;
                     keys.event_key(physical,down,crate::keyboard_capture::WindowRoute {
                         input:active,shortcuts,foreground:owned,system_capture:active,nested_passthrough:nested,
                     },&modifiers.state,already_down)
@@ -949,6 +1028,35 @@ mod windows {
         a.1.select(12);
         enqueue(crate::keyboard_capture::Decision::Shortcut(crate::shortcuts::Action::Exit),a.0,&a.1,11);
         assert!(a.1.queue.lock().unwrap().is_empty());
+
+        use crate::keyboard_capture::{Decision, Key, WindowRoute};
+        let mut state = HookState::new();
+        state.keys.select((a.0 as isize,12), &state.modifiers.state);
+        let modifier = Key::virtual_key(0x5b);
+        let policy = WindowRoute { input:true, foreground:true, system_capture:true,
+            shortcuts:true, nested_passthrough:false };
+        state.modifiers.observe(modifier.vk,true,20);
+        assert_eq!(state.keys.event_key(modifier,true,policy,&state.modifiers.state,false),
+            Decision::Remote { key:modifier, pressed:true });
+        let index=crate::keyboard_capture::modifier_index(modifier.vk).unwrap();
+        WINDOW_MODIFIER_TRANSITIONS[index].store(22 << 1,Relaxed);
+        // The hook-pump reconciliation uses the window witness with no
+        // subsequent hook key. It cannot deliver the release twice.
+        state.reconcile(22,a.0,Some(&a.1),12);
+        state.reconcile(23,a.0,Some(&a.1),12);
+        {
+            let mut queue=a.1.queue.lock().unwrap();
+            assert_eq!(queue.pop_front(),Some(Decision::virtual_remote(modifier.vk,false)));
+            assert!(queue.is_empty());
+        }
+        HOOK_CONTINUITY.observe_hook(23);
+        report_keyboard_gap(a.0,&a.1,11,24);
+        assert!(a.1.queue.lock().unwrap().is_empty(),"retired session cannot publish a reset");
+        report_keyboard_gap(a.0,&a.1,12,24);
+        report_keyboard_gap(a.0,&a.1,12,25);
+        enqueue(Decision::virtual_remote(0x41,true),a.0,&a.1,12);
+        assert_eq!(a.1.queue.lock().unwrap().drain(..).collect::<Vec<_>>(),
+            [Decision::KeyboardSourceReset,Decision::virtual_remote(0x41,true)]);
         let first=unsafe{shared_keyboard_hook(a.0)}.unwrap();
         let second=unsafe{shared_keyboard_hook(b.0)}.unwrap();
         assert!(std::rc::Rc::ptr_eq(&first,&second));

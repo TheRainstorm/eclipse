@@ -44,6 +44,9 @@ pub enum Decision {
     Consume,
     Remote { key: Key, pressed: bool },
     Shortcut(Action),
+    /// Ordered before any events accepted by the window after a native gap.
+    #[cfg(any(windows, test))]
+    KeyboardSourceReset,
 }
 
 #[cfg(test)]
@@ -144,6 +147,44 @@ impl HookModifiers {
                 on_release(vk);
             }
         }
+    }
+}
+
+/// The Win32 hook sees an input before the corresponding window message is
+/// posted. A newer *hardware* window message proves missed delivery, not just
+/// an idle keyboard. Retire one capture epoch per gap. Neither old messages
+/// nor a timestamp tied with the hook can establish a discontinuity.
+#[cfg(any(windows, test))]
+pub struct HookContinuity {
+    seen: std::sync::atomic::AtomicU64,
+    gap: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(any(windows, test))]
+impl HookContinuity {
+    pub const fn new() -> Self {
+        Self { seen: std::sync::atomic::AtomicU64::new(0), gap: std::sync::atomic::AtomicU64::new(0) }
+    }
+
+    pub fn observe_hook(&self, at: u64) {
+        self.seen.fetch_max(at, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn may_be_gap(&self, at: u64) -> bool {
+        let seen = self.seen.load(std::sync::atomic::Ordering::Acquire);
+        self.gap() < seen && seen < at
+    }
+
+    pub fn observe_missing_hook(&self, at: u64) -> bool {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        self.gap.fetch_update(AcqRel, Acquire, |gap| {
+            let seen = self.seen.load(Acquire);
+            (gap < seen && seen < at).then_some(at)
+        }).is_ok()
+    }
+
+    pub fn gap(&self) -> u64 {
+        self.gap.load(std::sync::atomic::Ordering::Acquire)
     }
 }
 
@@ -310,6 +351,17 @@ impl RecipientKeys {
         !self.blocked_chord
     }
 
+    /// The old remote keyboard state has been released. Keep ownership of
+    /// old repeats/ups, but don't let unobserved old modifiers gate fresh keys.
+    /// OS-visible modifiers are still local pre-held input at this boundary.
+    #[cfg(any(windows, test))]
+    pub fn restart_source(&mut self, system: &Modifiers) {
+        self.keys.suspend();
+        self.blocked_chord = system.any();
+        self.consume_chord = false;
+        self.bindings_blocked = false;
+    }
+
     #[cfg(any(windows, test))]
     pub fn observed_release(&mut self, vk: u32) -> Decision {
         self.keys.release(Key::virtual_key(vk))
@@ -351,6 +403,63 @@ pub fn sided_vk(vk:u32,lparam:usize)->u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hardware_fallback_proves_one_gap_until_a_new_hook_callback() {
+        let source = HookContinuity::new();
+        assert!(!source.observe_missing_hook(10), "no active hook evidence");
+        source.observe_hook(12);
+        for at in [10, 11, 12] { assert!(!source.observe_missing_hook(at)); }
+        assert!(source.observe_missing_hook(13));
+        assert!(!source.observe_missing_hook(30));
+        assert_eq!(source.gap(), 13);
+        source.observe_hook(13);
+        assert!(!source.observe_missing_hook(31), "a tie cannot reopen an epoch");
+        source.observe_hook(14);
+        assert!(source.observe_missing_hook(33));
+        assert_eq!(source.gap(), 33);
+    }
+
+    #[test]
+    fn retiring_a_lost_source_unblocks_fresh_keys_without_replaying_old_holds() {
+        let route = WindowRoute { input: true, foreground: true, system_capture: true,
+            shortcuts: true, nested_passthrough: false };
+        for modifier in MODIFIER_KEYS {
+            let mut mods = Modifiers::new();
+            let mut keys = RecipientKeys::new();
+            keys.select((1, 7), &mods);
+            mods.observe(modifier, true);
+            assert_eq!(keys.event(modifier, true, route, &mods, false), Decision::virtual_remote(modifier, true));
+            keys.select((1, 8), &mods);
+            assert_eq!(keys.event(0x41, true, route, &mods, false), Decision::Consume);
+            assert_eq!(keys.event(0x41, false, route, &mods, false), Decision::Consume);
+
+            // Missing up with no evidence is not a timeout. A confirmed
+            // source outage, however, releases that scope, including keys
+            // captured rather than visible to the OS's local state snapshot.
+            let os = Modifiers::new();
+            keys.restart_source(&os);
+            assert_eq!(keys.event(0x41, true, route, &os, false), Decision::virtual_remote(0x41, true));
+            assert_eq!(keys.event(0x41, false, route, &os, false), Decision::virtual_remote(0x41, false));
+            assert_eq!(keys.observed_release(modifier), Decision::Consume, "late up stays with the retired capture");
+            mods.observe(modifier, false);
+            assert_eq!(keys.event(modifier, true, route, &mods, false), Decision::virtual_remote(modifier, true));
+        }
+    }
+
+    #[test]
+    fn retiring_a_lost_source_preserves_a_system_owned_held_chord() {
+        let mut keys = RecipientKeys::new();
+        let mut mods = Modifiers::from_key_state(|vk| vk == MODIFIER_KEYS[0]);
+        keys.select((1, 7), &mods);
+        keys.restart_source(&mods);
+        let route = WindowRoute { input: true, foreground: true, system_capture: true,
+            shortcuts: true, nested_passthrough: false };
+        assert_eq!(keys.event(0x41, true, route, &mods, false), Decision::Forward);
+        mods.observe(MODIFIER_KEYS[0], false);
+        assert_eq!(keys.event(MODIFIER_KEYS[0], false, route, &mods, false), Decision::Forward);
+        assert_eq!(keys.event(0x41, true, route, &mods, false), Decision::virtual_remote(0x41, true));
+    }
 
     #[test]
     fn extended_arrows_and_keypad_keep_independent_owners_with_the_same_vk() {
