@@ -4,6 +4,8 @@
   "{} 至 {} 连续 {} 个采样中，{}达到目标帧预算 {} ms，最高 {} ms。": "From {} to {}, across {} consecutive samples, {} reached the target frame budget of {} ms and peaked at {} ms.",
   "{}的观测范围为 {} 至 {} {}，共 {} 个有效采样。": "{} ranged from {} to {} {} across {} valid samples.",
   "丢包": "Packet loss",
+  "采集帧率、发送帧率和发送码率按各自的有效观测时长加权平均。": "Capture rate, send frame rate and send bitrate are weighted by their observed intervals.",
+  "末次目标帧率": "Last target frame rate",
   "串流性能报告": "Stream performance report",
   "串流时长": "Stream duration",
   "发送排队": "Send queue",

@@ -159,7 +159,10 @@ fn findings(report: &Report) -> Vec<String> {
     use Metric::*;
     let mut list = Vec::new();
     let host = report.role == Role::Host;
-    if let Some(target) = report.target_fps.filter(|f| *f > 0) {
+    if let Some(target) = report
+        .target_fps
+        .filter(|f| *f > 0 && !report.multiple_target_fps)
+    {
         let budget = 1000. / target as f32;
         let stages: &[Metric] = if host {
             &[SendQueueMs, EncodeMs, CaptureMs]
@@ -265,7 +268,14 @@ fn metadata(out: &mut String, report: &Report) {
         values.push((text("画面分辨率"), format!("{w} × {h}")));
     }
     if let Some(fps) = report.target_fps {
-        values.push((text("目标帧率"), format!("{fps} FPS")));
+        values.push((
+            text(if report.multiple_target_fps {
+                "末次目标帧率"
+            } else {
+                "目标帧率"
+            }),
+            format!("{fps} FPS"),
+        ));
     }
     if let Some(codec) = &report.codec {
         values.push((text("视频编码"), escape(codec)));
@@ -380,9 +390,17 @@ pub fn html(report: &Report) -> String {
         text("随串流时间变化的观测指标"),text("这个时段没有此指标的有效采样。"),text("选择曲线采样时间"),text("启用 JavaScript 可查看时间曲线，也可以展开指标统计。"));
     let _ = write!(
         out,
-        "<p class='timeline-note muted'>{}</p>",
+        "<p class='timeline-note muted'>{}",
         text("曲线空白表示缺测。均值和极值使用全部有效采样。")
     );
+    if report.role == Role::Host {
+        let _ = write!(
+            out,
+            " {}",
+            text("采集帧率、发送帧率和发送码率按各自的有效观测时长加权平均。")
+        );
+    }
+    out.push_str("</p>");
     statistics(&mut out, report, &groups);
     let metrics: Vec<_> = Metric::ALL.into_iter().map(label).collect();
     let groups: Vec<Vec<usize>> = groups
@@ -392,7 +410,7 @@ pub fn html(report: &Report) -> String {
     let samples: Vec<_> = report
         .samples
         .iter()
-        .map(|s| (s.elapsed_ms, s.segment, &s.values))
+        .map(|s| (s.elapsed_ms, s.segment, &s.values, s.break_before))
         .collect();
     let data =
         json!({"duration":report.duration_ms,"groups":groups,"metrics":metrics,"samples":samples})
@@ -525,12 +543,66 @@ mod tests {
         });
     }
 
+    fn compacted_fixture() -> Report {
+        use Metric::*;
+        let mut recording = Recording::new("Generated".into(), 0);
+        for t in 0..=2048 {
+            recording.track_target_fps(if t < 2000 { 30 } else { 60 });
+            let mut values = [None; METRIC_COUNT];
+            values[RttMs.index()] = (t != 1001).then_some(14.);
+            values[JitterMs.index()] = Some(1.);
+            values[DecodeMs.index()] = Some(if t < 2000 { 25. } else { 5. });
+            recording.record(t * 1000, [1; 3], values);
+        }
+        recording.finish(2_048_000, 2_048_000)
+    }
+
+    #[test]
+    fn one_missing_metric_survives_decimation_and_changed_targets_do_not_relabel_old_frames() {
+        let report = compacted_fixture();
+        let document = uu_i18n::with_language(uu_i18n::Language::English, || html(&report));
+        assert!(document.contains("Last target frame rate"));
+        assert!(!document.contains("target frame budget"));
+        let data = document
+            .split("<script type=application/json id=observations>")
+            .nth(1)
+            .unwrap()
+            .split("</script>")
+            .next()
+            .unwrap();
+        let data: serde_json::Value = serde_json::from_str(data).unwrap();
+        let samples = data["samples"].as_array().unwrap();
+        assert!(!samples.iter().any(|point| point[0] == 1001_000u64));
+        let after = samples
+            .iter()
+            .find(|point| point[0] == 1002_000u64)
+            .unwrap();
+        let mask = after[3].as_u64().unwrap();
+        assert_ne!(mask & (1 << Metric::RttMs.index()), 0);
+        assert_eq!(mask & (1 << Metric::DecodeMs.index()), 0);
+
+        let mut uncompressed = fixture(Role::Viewer, "Generated");
+        uncompressed.multiple_target_fps = true;
+        uu_i18n::with_language(uu_i18n::Language::English, || {
+            assert!(findings(&uncompressed)
+                .iter()
+                .all(|line| !line.contains("target frame budget")));
+        });
+    }
+
     #[test]
     #[ignore = "write generated reports for an explicit offline browser preview"]
     fn generated_report_preview() {
         let dir = std::path::PathBuf::from(
             std::env::var_os("ECLIPSE_REPORT_PREVIEW_DIR").expect("explicit preview directory"),
         );
+        let html_sparse =
+            uu_i18n::with_language(uu_i18n::Language::English, || html(&compacted_fixture()));
+        std::io::Write::write_all(
+            &mut std::fs::File::create_new(dir.join("compacted.html")).unwrap(),
+            html_sparse.as_bytes(),
+        )
+        .unwrap();
         for (lang, file, name, role) in [
             (
                 uu_i18n::Language::Chinese,

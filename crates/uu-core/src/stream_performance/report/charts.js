@@ -128,7 +128,8 @@
     for (const [color, i] of group.entries()) {
       let previous = null,
         path = "";
-      for (const [ms, segment, values] of samples) {
+      for (const [ms, segment, values, breakBefore] of samples) {
+        if ((breakBefore & (1 << i)) !== 0) previous = null;
         const value = values[i];
         if (!usable(value)) {
           previous = null;
