@@ -304,7 +304,7 @@ pub(super) fn check_missing_target(scope: &str, id: LeaseId, key: &TargetKey) ->
     Ok(())
 }
 /// Adopt a completed device by its protected logical identity, never its name.
-fn adopt_ready(scope:&str,id:LeaseId)->Result<Option<(Target,Box<dyn Claim>)>> {
+pub(super) fn adopt_ready(scope:&str,id:LeaseId)->Result<Option<(Target,Box<dyn Claim>)>> {
     let mut state=load()?;
     let Some(record)=state.records.iter().find(|r|r.scope==scope&&r.lease==id.0&&r.ready).cloned() else{return Ok(None);};
     let Some(target) = ready_target(&record)? else { return Ok(None); };
@@ -318,16 +318,14 @@ fn adopt_ready(scope:&str,id:LeaseId)->Result<Option<(Target,Box<dyn Claim>)>> {
     Ok(Some((target,claim)))
 }
 pub(super) fn create_configured(scope:&str,id:LeaseId,saved:&BTreeSet<TargetKey>,name:&str,spec:Spec,position:Option<Position>,existing:&[(TargetKey,Spec)])->Result<(Target,Box<dyn Claim>)> {
-    let before=snapshot()?;
-    if let Some((target,claim))=adopt_ready(scope,id)? {
-        if target.active && target.actual==Some(spec) {return Ok((target,claim));}
-        let mut desired=owned_placements(&before.scene.active,existing)?;
-        desired.push((target.key.clone(),spec,position));
-        // This is an existing persistent device, not a newly created one. A
-        // reconnect failure must retain it and its ledger for explicit retry.
-        configure_owned_set(&desired,Some(&before),None)?;
-        return Ok((inventory(Some(scope))?.targets.into_iter().find(|t|t.key==target.key&&t.active).ok_or(Error::UnknownSlot)?,claim));
+    if let Some(record) = load()?.records.into_iter().find(|r| r.scope == scope && r.lease == id.0 && r.ready) {
+        if ready_target(&record)?.is_some() {
+            // Another process can publish between reclamation and creation.
+            // Never touch an installed device's desktop path on this branch.
+            return Err(Error::TargetPending);
+        }
     }
+    let before=snapshot()?;
     let mut desired=owned_placements(&before.scene.active,existing)?;
     let (target,claim)=create_named(scope,id,saved,name,spec)?;
     desired.push((target.key.clone(),spec,position));
@@ -589,9 +587,6 @@ pub(super) fn inventory(scope: Option<&str>) -> Result<Inventory> {
         targets,
     })
 }
-pub(super) fn scope_for(key:&TargetKey)->Result<String> {
-    load()?.records.into_iter().find(|r|r.target.as_ref()==Some(key)).map(|r|r.scope).ok_or(Error::UnknownSlot)
-}
 pub(super) fn owned_keys(key: &TargetKey, retiring: Option<&TargetKey>) -> Result<BTreeSet<TargetKey>> {
     let state = load()?;
     let scope = &state
@@ -741,7 +736,16 @@ mod live_tests {
                 if inventory(Some(&scope))?.targets.iter().filter(|t|t.active).count()!=3 {return Err(fail("third display left an enabled sibling disconnected"));}
                 remove(&third.key)?;drop(third_claim);
                 remove(&sibling.key)?;drop(sibling_claim);
-                remove(&restored.key)?;drop(restored_claim);
+                // Detaching from the desktop leaves the owned PnP device
+                // enabled. Reclaiming it must not undo that Windows choice.
+                deactivate(&restored.key,&owned_keys(&restored.key,None)?)?;
+                drop(restored_claim);
+                let detached_layout=active_signature()?;
+                let (detached,claim)=adopt_ready(&scope,first_id)?.ok_or(Error::UnknownSlot)?;
+                if detached.key!=restored.key || detached.active || detached.actual.is_some() || active_signature()?!=detached_layout {
+                    return Err(fail("reclaim changed a device detached by Windows"));
+                }
+                remove(&detached.key)?;drop(claim);
                 let (right,right_claim)=create_configured(&scope,first_id,&BTreeSet::new(),"Athena Luna",spec,None,&[])?;
                 if position_of(&query(QDC_ONLY_ACTIVE_PATHS)?,&right.key)?.is_none_or(|p|p.y!=0||p.x<=0) {return Err(fail("restore off did not extend to primary right"));}
                 remove(&right.key)?;drop(right_claim);

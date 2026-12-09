@@ -73,14 +73,17 @@ impl Backend for Arc<Fake> {
         self.driver_reinstalls.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
-    fn allocate(&self,id:LeaseId)->Result<Option<(Target,Box<dyn Claim>)>> {
-        if !self.on_demand() {return Ok(None);}
+    fn adopt_existing(&self, id: LeaseId) -> Result<Option<(Target, Box<dyn Claim>)>> {
         let previous=self.identities.lock().unwrap().get(&id).cloned();
         if let Some(key)=previous {
             if self.adopt_pending.load(Ordering::Relaxed){return Err(Error::TargetPending);}
             let target=self.targets.lock().unwrap().iter().find(|t|t.key==key).cloned();
             if let Some(target)=target {let claim=self.claim(&key)?;return Ok(Some((target,claim)));}
         }
+        Ok(None)
+    }
+    fn allocate(&self,id:LeaseId)->Result<Option<(Target,Box<dyn Claim>)>> {
+        if !self.on_demand() {return Ok(None);}
         let index=self.provision_calls.fetch_add(1,Ordering::SeqCst) as u32+1;
         let target=capacity_target(index);
         self.targets.lock().unwrap().push(target.clone());
@@ -966,7 +969,7 @@ fn new_display_names_cover_both_lifetimes_and_reserve_disconnected_saved_names()
     let temporary=manager.create_manual(Spec::default(),false).unwrap();
     assert_eq!(persistent.name,"Athena Luna");assert_eq!(temporary.name,"Apollo Sirius");
     assert_eq!(manager.saved_records().unwrap().iter().find(|record|record.id==persistent.id.0).unwrap().name,"Athena Luna");
-    let restored=manager.create_restored(&saved).unwrap();assert_eq!(restored.name,"APOLLO","restoration keeps the saved name");
+    let restored=manager.create_restored(LeaseId(saved.id)).unwrap().unwrap();assert_eq!(restored.name,"APOLLO","restoration keeps the saved name");
     assert_eq!(backend.targets.lock().unwrap()[3].name,"prepared virtual screen","friendly names must not change driver identity");
     for display in [persistent,temporary,restored] {manager.remove(display.id).unwrap();}
     std::fs::remove_dir_all(path).unwrap();
@@ -1267,6 +1270,118 @@ fn on_demand_shutdown_keeps_persistent_device_and_restarts_without_recreation() 
     next.remove(persistent.id).unwrap();
     assert!(backend.targets.lock().unwrap().is_empty());
     assert!(next.saved_records().unwrap().is_empty());
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+fn detach_in_windows(backend: &Fake, key: &TargetKey) {
+    let mut targets = backend.targets.lock().unwrap();
+    let target = targets.iter_mut().find(|target| target.key == *key).unwrap();
+    target.active = false;
+    target.actual = None;
+    target.available = true;
+}
+
+#[test]
+fn windows_detached_device_stays_enabled_and_is_not_reconnected_on_startup() {
+    let (_, backend) = fixture();
+    backend.on_demand.store(true, Ordering::Relaxed);
+    let first = another_manager(&backend);
+    let path = saved_policy(&first);
+    let original = first.create_manual(Spec::default(), true).unwrap();
+    let key = first.lock().unwrap()[&original.id].target.clone();
+    let position = Position { x: -1920, y: 0 };
+    first.remember_position(original.id, Some(position)).unwrap();
+    detach_in_windows(&backend, &key);
+
+    let display = first.inspect().unwrap().displays.remove(0);
+    assert!(display.enabled && display.device_present() && display.detached);
+    assert!(!display.active && display.actual.is_none());
+    assert_eq!(first.set_enabled(original.id, true).unwrap(), display);
+    assert!(display.last_error.is_none());
+
+    let new_spec = Spec { width: 2560, height: 1440, ..original.spec };
+    let edited = first.configure_display(original.id, "Desk".into(), new_spec).unwrap();
+    assert!(edited.enabled && edited.detached);
+    assert_eq!(edited.spec, new_spec);
+    assert!(backend.reconfigured.lock().unwrap().is_empty());
+    first.shutdown_manual().unwrap();
+    assert!(!backend.is_claimed(&key).unwrap());
+
+    let next = another_manager(&backend);
+    next.configure_saved_displays(&path).unwrap();
+    assert!(next.inspect().unwrap().displays[0].detached);
+    assert!(!backend.is_claimed(&key).unwrap(), "inspection never acquires a claim");
+    next.restore_saved_displays().unwrap();
+    let restored = next.list().unwrap().remove(0);
+    assert_eq!(restored, edited);
+    assert!(backend.is_claimed(&key).unwrap());
+    assert_eq!(backend.provision_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(*backend.activated.lock().unwrap(), vec![key.clone()]);
+    assert!(backend.reconfigured.lock().unwrap().is_empty());
+    assert_eq!(next.saved_records().unwrap()[0].position, Some(position));
+
+    let disabled = next.set_enabled(original.id, false).unwrap();
+    assert!(!disabled.enabled && !disabled.device_present() && !disabled.detached);
+    assert!(!backend.targets.lock().unwrap().iter().any(|target| target.key == key));
+    assert_eq!(*backend.removed.lock().unwrap(), vec![key]);
+    let third = another_manager(&backend);
+    third.configure_saved_displays(&path).unwrap();
+    third.restore_saved_displays().unwrap();
+    assert_eq!(third.list().unwrap(), vec![disabled]);
+    assert_eq!(backend.provision_calls.load(Ordering::Relaxed), 1);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn startup_preserves_windows_mode_and_rebinds_the_exact_retained_device() {
+    let (_, backend) = fixture();
+    backend.on_demand.store(true, Ordering::Relaxed);
+    let first = another_manager(&backend);
+    let path = saved_policy(&first);
+    let display = first.create_manual(Spec::default(), true).unwrap();
+    first.shutdown_manual().unwrap();
+    let old_key = backend.identities.lock().unwrap()[&display.id].clone();
+    let mode = Spec { width: 1920, height: 1200, refresh_millihz: 59_940, ..display.spec };
+    let new_key = {
+        let mut targets = backend.targets.lock().unwrap();
+        let target = targets.iter_mut().find(|target| target.key == old_key).unwrap();
+        target.key.adapter.0 += 1; // A reboot can change the adapter's LUID.
+        target.actual = Some(mode);
+        target.key.clone()
+    };
+    backend.identities.lock().unwrap().insert(display.id, new_key.clone());
+    let next = another_manager(&backend);
+    next.configure_saved_displays(&path).unwrap();
+    next.restore_saved_displays().unwrap();
+    let restored = next.list().unwrap().remove(0);
+    assert!(restored.active && restored.enabled && !restored.detached);
+    assert_eq!(restored.spec, display.spec);
+    assert_eq!(restored.actual, Some(mode));
+    assert_eq!(next.saved_records().unwrap()[0].target, new_key);
+    assert!(backend.is_claimed(&new_key).unwrap());
+    assert!(backend.reconfigured.lock().unwrap().is_empty());
+    assert_eq!(backend.provision_calls.load(Ordering::Relaxed), 1);
+    next.remove(display.id).unwrap();
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn disable_before_startup_reclaims_and_removes_the_detached_device() {
+    let (_, backend) = fixture();
+    backend.on_demand.store(true, Ordering::Relaxed);
+    let first = another_manager(&backend);
+    let path = saved_policy(&first);
+    let display = first.create_manual(Spec::default(), true).unwrap();
+    let key = first.lock().unwrap()[&display.id].target.clone();
+    detach_in_windows(&backend, &key);
+    first.shutdown_manual().unwrap();
+    let next = another_manager(&backend);
+    next.configure_saved_displays(&path).unwrap();
+    let disabled = next.set_enabled(display.id, false).unwrap();
+    assert!(!disabled.enabled && !disabled.device_present());
+    next.restore_saved_displays().unwrap();
+    assert_eq!(*backend.removed.lock().unwrap(), vec![key]);
+    assert_eq!(backend.provision_calls.load(Ordering::Relaxed), 1);
     std::fs::remove_dir_all(path).unwrap();
 }
 

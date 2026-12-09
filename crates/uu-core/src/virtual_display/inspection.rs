@@ -28,7 +28,7 @@ impl Manager {
             .count();
         Ok(Inspection {
             status: self.status_from_inventory(&entries, &records, &inventory, available)?,
-            displays: display_list(&entries, &records),
+            displays: display_list(&entries, &records, &inventory, self.backend.on_demand()),
             slots,
         })
     }
@@ -53,7 +53,7 @@ impl Manager {
         let mut entries = self.lock()?;
         let inventory = self.backend.inventory()?;
         refresh_entries(&mut entries, &inventory);
-        Ok(display_list(&entries, &self.saved_records()?))
+        Ok(display_list(&entries, &self.saved_records()?, &inventory, self.backend.on_demand()))
     }
 
     pub fn slots(&self) -> Result<Vec<Slot>> {
@@ -92,7 +92,7 @@ impl Manager {
         available_slots: usize,
     ) -> Result<Status> {
         let explanation = if self.backend.on_demand() {
-            uu_i18n::text("加号只添加配置；启用时连接到 Windows，禁用时移除设备并保留配置。临时屏在最后一个串流断开后自动禁用，最多保存 16 条配置。")
+            uu_i18n::text("加号只添加配置。启用将设备添加到 Windows，禁用将它移除。是否接入桌面由 Windows 决定。临时屏在最后一个串流断开后自动禁用，最多保存 16 条配置。")
         } else if !inventory.supported {
             "Virtual displays are only supported on Windows."
         } else if !inventory.driver_present {
@@ -142,22 +142,34 @@ fn refresh_entries(entries: &mut BTreeMap<LeaseId, Entry>, inventory: &Inventory
             .targets
             .iter()
             .find(|target| target.key == entry.target);
-        entry.display.active = target.is_some_and(|target| target.active);
-        entry.display.actual = target.and_then(|target| target.actual);
-        if let Some(target) = target {
-            entry.display.source.clone_from(&target.source);
-        }
+        entry.display.observe(target);
     }
 }
 
-fn display_list(entries: &BTreeMap<LeaseId, Entry>, records: &[SavedDisplay]) -> Vec<Display> {
+fn display_list(
+    entries: &BTreeMap<LeaseId, Entry>,
+    records: &[SavedDisplay],
+    inventory: &Inventory,
+    on_demand: bool,
+) -> Vec<Display> {
     let mut displays: Vec<_> = records
         .iter()
         .map(|saved| {
             entries
                 .get(&LeaseId(saved.id))
                 .map(|entry| entry.display.clone())
-                .unwrap_or_else(|| saved.disconnected())
+                .unwrap_or_else(|| {
+                    let mut display = saved.unobserved();
+                    // An inspection can precede startup reclamation. Only
+                    // the exact saved target in this scope counts.
+                    if on_demand && saved.enabled {
+                        if let Some(target) = inventory.targets.iter().find(|target| target.key == saved.target) {
+                            display.observe(Some(target));
+                            display.last_error = None;
+                        }
+                    }
+                    display
+                })
         })
         .collect();
     displays.extend(

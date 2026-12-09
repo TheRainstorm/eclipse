@@ -243,12 +243,16 @@ pub struct Display {
     pub spec: Spec,
     pub actual: Option<Spec>,
     pub name: String,
-    /// The actual GDI source name, matching `native::monitors().name`.
+    /// The GDI source name, usable for capture only when the path is active.
     pub source: String,
+    /// Windows is using the device as part of its desktop.
     pub active: bool,
+    /// An enumerated device that Windows has left outside the desktop.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub detached: bool,
     #[serde(default,skip_serializing_if="is_false")]
     pub persistent: bool,
-    /// Desired connection state. A disabled definition owns no Windows device.
+    /// Desired device state. Disabling unplugs it from Windows.
     #[serde(default="default_true",skip_serializing_if="is_true")]
     pub enabled: bool,
     #[serde(default="default_true",skip_serializing_if="is_true")]
@@ -256,6 +260,21 @@ pub struct Display {
     /// A failed removal retains ownership; callers can retry the same ID.
     pub cleanup_pending: bool,
     pub last_error: Option<String>,
+}
+
+impl Display {
+    fn observe(&mut self, target: Option<&Target>) {
+        self.active = target.is_some_and(|target| target.active);
+        self.detached = target.is_some_and(|target| !target.active);
+        self.actual = target.and_then(|target| target.actual);
+        if let Some(target) = target.filter(|target| !target.source.is_empty()) {
+            self.source.clone_from(&target.source);
+        }
+    }
+
+    pub fn device_present(&self) -> bool {
+        self.active || self.detached
+    }
 }
 
 /// Host-local preparation inventory. These IDs are not remote control
@@ -373,6 +392,9 @@ trait Backend: Send + Sync {
     fn prepare_on_demand(&self, _package:Option<&[(String,Vec<u8>)]>) -> Result<()> { Err(Error::Unsupported) }
     fn check_driver_reinstall(&self, _captures: &[(String, Option<String>)]) -> Result<()> { Err(Error::Unsupported) }
     fn reinstall_driver(&self, _package: &[(String, Vec<u8>)]) -> Result<()> { Err(Error::Unsupported) }
+    /// Claim an existing device by logical identity without changing its
+    /// Windows desktop membership, mode, or position.
+    fn adopt_existing(&self, _id: LeaseId) -> Result<Option<(Target, Box<dyn Claim>)>> { Ok(None) }
     fn allocate(&self, _id:LeaseId) -> Result<Option<(Target,Box<dyn Claim>)>> { Ok(None) }
     fn allocate_configured(&self,id:LeaseId,_name:&str,_spec:Spec,_position:Option<Position>,_existing:&[(TargetKey,Spec)]) -> Result<Option<(Target,Box<dyn Claim>)>> {self.allocate(id)}
     /// May allocate one device only after observing a truly empty desktop.
@@ -391,7 +413,6 @@ trait Backend: Send + Sync {
     fn check_missing_target(&self, _id: LeaseId, _key: &TargetKey) -> Result<()> {
         Err(Error::UnknownSlot)
     }
-    fn reconnect(&self,key:&TargetKey,spec:Spec,_position:Option<Position>,_existing:&[(TargetKey,Spec)])->Result<Target> {self.reconfigure(key,spec).map_err(|e|Error::Platform(e.message))}
     fn position(&self,_key:&TargetKey)->Result<Option<Position>> {Ok(None)}
     fn rename(&self,_key:&TargetKey,_name:&str)->Result<()> {Ok(())}
     /// Finish this process's earlier partial mutation before admitting another.
@@ -763,8 +784,18 @@ impl Manager {
     ) -> Result<Display> {
         self.create_target(owner,spec,initial_session,None,None)
     }
-    fn create_restored(&self,saved:&policy::SavedDisplay)->Result<Display> {
-        self.create_target(Owner::Manual,saved.spec,None,Some(saved),None)
+    fn create_restored(&self, id: LeaseId) -> Result<Option<Display>> {
+        self.ensure_catalog()?;
+        let mut entries = self.lock()?;
+        if entries.contains_key(&id) {
+            return Ok(None);
+        }
+        let Some(saved) = self.saved_records()?.into_iter()
+            .find(|saved| saved.id == id.0 && saved.enabled && saved.persistent)
+        else {
+            return Ok(None);
+        };
+        self.create_target_locked(&mut entries, Owner::Manual, saved.spec, None, Some(&saved), None).map(Some)
     }
     fn create_target(&self,owner:Owner,spec:Spec,initial_session:Option<&str>,saved:Option<&policy::SavedDisplay>,retention:Option<bool>)->Result<Display> {
         spec.validate()?;
@@ -798,6 +829,11 @@ impl Manager {
         if saved.is_none() && self.saved_records()?.len()>=usize::from(MAX_DISPLAY_LIMIT) {return Err(Error::LimitReached{limit:MAX_DISPLAY_LIMIT});}
         if saved.is_none_or(|s|!s.enabled) && self.allocated_count(entries)? >=usize::from(limit) {return Err(Error::LimitReached{limit});}
         let id = LeaseId(saved.map_or_else(Uuid::new_v4,|s|s.id));
+        if let Some(saved) = saved.filter(|saved| saved.enabled) {
+            if let Some(display) = self.adopt_saved_locked(entries, saved)? {
+                return Ok(display);
+            }
+        }
         // Validate metadata before publishing any Windows device.
         let display_name = match saved.filter(|s|!s.name.is_empty()) {Some(saved)=>saved.name.clone(),None=>self.next_display_name(entries)?};
         let preparation_before = self.backend.preparation_observation()?;
@@ -877,6 +913,7 @@ impl Manager {
             name: display_name,
             source: target.source.clone(),
             active: false,
+            detached: false,
             persistent:saved.is_some_and(|s|s.persistent)||retention==Some(true),
             enabled:true,restore_layout:saved.is_none_or(|s|s.restore_layout),
             cleanup_pending: false,
@@ -885,12 +922,14 @@ impl Manager {
         let activation=if self.backend.allocation_configures_mode() {Ok(target.clone())}else if self.backend.on_demand()&&saved.is_some()&&target.active&&target.actual==Some(spec) {Ok(target.clone())}else if self.backend.on_demand()&&saved.is_some()&&target.active {self.backend.reconfigure(&target.key,spec)}else if self.backend.on_demand() {self.backend.activate(&target.key,spec)}else if saved.is_some()&&target.active {Ok(target.clone())}else{self.backend.activate(&target.key,spec)};
         match activation {
             Ok(observed) => {
-                display.active = observed.active;
-                display.actual = observed.actual;
-                display.source = observed.source;
+                display.observe(Some(&observed));
                 let catalog_bound=self.policy.lock().map_err(|_|Error::Platform("saved display policy is poisoned".into()))?.directory().is_some();
                 if catalog_bound || display.persistent {
-                    let record=policy::SavedDisplay{id:id.0,spec,target:target.key.clone(),name:display.name.clone(),enabled:true,persistent:display.persistent,restore_layout:display.restore_layout,position:self.backend.position(&target.key).unwrap_or_else(|error|{tracing::warn!(%error,"display position was not recorded");None})};
+                    let position = self.backend.position(&target.key).unwrap_or_else(|error| {
+                        tracing::warn!(%error, "display position was not recorded");
+                        None
+                    }).or_else(|| saved.and_then(|saved| saved.position));
+                    let record=policy::SavedDisplay{id:id.0,spec,target:target.key.clone(),name:display.name.clone(),enabled:true,persistent:display.persistent,restore_layout:display.restore_layout,position};
                     if let Err(error)=self.saved_file().and_then(|file|file.save(record)) {
                         if let Err(cleanup)=self.backend.deactivate(&target.key) {
                             display.cleanup_pending=true;
@@ -992,6 +1031,13 @@ impl Manager {
         owner: Option<Owner>,
         delete: bool,
     ) -> Result<()> {
+        if owner.is_none() && !entries.contains_key(&id) {
+            if let Some(saved) = self.saved_records()?.into_iter().find(|saved| saved.id == id.0 && saved.enabled) {
+                // A disable arriving before startup recovery still unplugs
+                // an installed device instead of only changing the file.
+                self.adopt_saved_locked(entries, &saved)?;
+            }
+        }
         let Some(entry) = entries.get_mut(&id) else {
             if owner.is_none() && self.saved_records()?.iter().any(|saved|saved.id==id.0) {if delete {self.forget_saved(id)?;}else{self.mark_disabled(id,None)?;}}
             return Ok(());
@@ -1056,6 +1102,7 @@ impl Manager {
             name: name.into(),
             source: source.clone(),
             active: target.active,
+            detached: !target.active,
             persistent: false,
             enabled: true,
             restore_layout: false,

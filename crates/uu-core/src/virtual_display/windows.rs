@@ -202,6 +202,10 @@ impl Backend for Windows {
         let (scope, _) = self.demand_scope()?;
         scoped_worker(|| demand::check_missing_target(&scope, id, key))?
     }
+    fn adopt_existing(&self, id: LeaseId) -> Result<Option<(Target, Box<dyn Claim>)>> {
+        let (scope, _) = self.demand_scope()?;
+        scoped_worker(|| demand::adopt_ready(&scope, id))?
+    }
     fn allocate_configured(&self,id:LeaseId,name:&str,spec:Spec,position:Option<Position>,existing:&[(TargetKey,Spec)])->Result<Option<(Target,Box<dyn Claim>)>> {
         if !scoped_worker(demand::prepared)?? {self.prepare_on_demand(None)?;}
         let (scope,saved) = self.demand_scope()?;
@@ -230,16 +234,6 @@ impl Backend for Windows {
             }
             let (scope, saved) = self.demand_scope()?;
             demand::create_configured(&scope, id, &saved, name, spec, None, &[]).map(Some)
-        })?
-    }
-    fn reconnect(&self,key:&TargetKey,spec:Spec,position:Option<Position>,existing:&[(TargetKey,Spec)])->Result<Target> {
-        scoped_worker(|| {
-            let before=snapshot()?;
-            let mut desired=owned_placements(&before.scene.active,existing)?;
-            desired.retain(|(k,_,_)|k!=key);desired.push((key.clone(),spec,position));
-            configure_owned_set(&desired,Some(&before),None)?;
-            let scope=demand::scope_for(key)?;
-            demand::inventory(Some(&scope))?.targets.into_iter().find(|t|t.key==*key&&t.active).ok_or(Error::UnknownSlot)
         })?
     }
     fn position(&self,key:&TargetKey)->Result<Option<Position>> {

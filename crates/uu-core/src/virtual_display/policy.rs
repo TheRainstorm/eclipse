@@ -1,5 +1,6 @@
 //! Host-local desired displays. Durable intent is separate from live leases;
-//! only a recorded virtual target may be reclaimed active after a restart.
+//! only a recorded virtual target may be reclaimed after a restart, without
+//! changing the desktop layout that Windows chose for the device.
 use super::*;
 use std::path::{Path, PathBuf};
 
@@ -21,8 +22,8 @@ pub(super) struct SavedDisplay {
     pub position:Option<Position>,
 }
 impl SavedDisplay {
-    pub(super) fn disconnected(&self)->Display {
-        Display{id:LeaseId(self.id),owner:Owner::Manual,spec:self.spec,actual:None,name:self.name.clone(),source:String::new(),active:false,persistent:self.persistent,enabled:self.enabled,restore_layout:self.restore_layout,cleanup_pending:false,last_error:self.enabled.then(||uu_i18n::text("已请求启用，但尚未连接到 Windows；请重试启用或查看诊断详情。").into())}
+    pub(super) fn unobserved(&self)->Display {
+        Display{id:LeaseId(self.id),owner:Owner::Manual,spec:self.spec,actual:None,name:self.name.clone(),source:String::new(),active:false,detached:false,persistent:self.persistent,enabled:self.enabled,restore_layout:self.restore_layout,cleanup_pending:false,last_error:self.enabled.then(||uu_i18n::text("已请求启用，但尚未检测到 Windows 显示设备，可以刷新或重试启用。").into())}
     }
 }
 #[derive(Serialize, Deserialize)]
@@ -133,7 +134,33 @@ impl Manager {
         if self.saved_records()?.len()>=usize::from(MAX_DISPLAY_LIMIT) {return Err(Error::LimitReached{limit:MAX_DISPLAY_LIMIT});}
         let record=SavedDisplay{id:Uuid::new_v4(),spec:Spec::default(),name:self.next_display_name(&entries)?,target:TargetKey{adapter:(0,0),target:0,monitor_path:String::new()},enabled:false,persistent:true,restore_layout:true,position:None};
         self.saved_file()?.save(record.clone())?;
-        Ok(record.disconnected())
+        Ok(record.unobserved())
+    }
+    pub(super) fn adopt_saved_locked(
+        &self,
+        entries: &mut BTreeMap<LeaseId, Entry>,
+        saved: &SavedDisplay,
+    ) -> Result<Option<Display>> {
+        let id = LeaseId(saved.id);
+        let Some((target, claim)) = self.backend.adopt_existing(id)? else { return Ok(None); };
+        if saved.target != target.key {
+            let mut record = saved.clone();
+            record.target = target.key.clone();
+            // Attaching ownership is not creation. A save failure must not
+            // remove or reconnect the installed device.
+            self.saved_file()?.save(record)?;
+        }
+        let mut display = saved.unobserved();
+        display.observe(Some(&target));
+        display.last_error = None;
+        entries.insert(id, Entry {
+            _claim: claim,
+            target: target.key,
+            display: display.clone(),
+            explicit_temporary: !saved.persistent,
+            automatic: false,
+        });
+        Ok(Some(display))
     }
     pub fn set_enabled(&self,id:LeaseId,enabled:bool)->Result<Display> {
         if !enabled {
@@ -148,17 +175,9 @@ impl Manager {
                 return Err(Error::CleanupPending { id, message: entry.display.last_error.clone().unwrap_or_default() });
             }
             if let Some(current) = self.backend.inventory()?.targets.into_iter().find(|t| t.key == entry.target) {
-                let target = if current.active {
-                    current
-                } else {
-                    let existing: Vec<_> = entries.values().map(|e| (e.target.clone(), e.display.spec)).collect();
-                    let position = record.as_ref().filter(|r| r.restore_layout).and_then(|r| r.position);
-                    self.backend.reconnect(&entry.target, entry.display.spec, position, &existing)?
-                };
+                // Both attached and detached devices are already enabled.
                 let display = &mut entries.get_mut(&id).unwrap().display;
-                display.active = target.active;
-                display.actual = target.actual;
-                display.source = target.source;
+                display.observe(Some(&current));
                 return Ok(display.clone());
             }
             if record.is_none() { return Err(Error::UnknownSlot); }
@@ -340,7 +359,7 @@ impl Manager {
             saved.name=name;saved.spec=spec;
             self.saved_file()?.save(saved.clone())?;
             if saved.enabled {self.policy.lock().map_err(|_|platform("saved display policy is poisoned"))?.restore_pending=true;}
-            return Ok(saved.disconnected());
+            return Ok(saved.unobserved());
         };
         if entry.display.cleanup_pending {return Err(Error::CleanupPending{id,message:entry.display.last_error.clone().unwrap_or_default()});}
         let saved_record=self.saved_records()?.into_iter().find(|r|r.id==id.0);
@@ -348,7 +367,9 @@ impl Manager {
         // Renaming preserves the current OS mode. Saving a mode already active
         // on this target only updates intent; reapplying it can reset other screens.
         let mode_requested = entry.display.spec != spec || restore_mode;
-        let mode_changed = mode_requested && !(current.active && current.actual == Some(spec));
+        // Detached devices have no live mode. Store the requested spec
+        // without changing what Windows has chosen to use as the desktop.
+        let mode_changed = current.active && mode_requested && current.actual != Some(spec);
         let _edit=if mode_changed {
             // Apply the mode in place, keeping the device and its leases.
             // Native sessions on this output renew their capture when its
@@ -383,11 +404,7 @@ impl Manager {
         entry.display.name=name;
         entry.display.spec=spec;
         entry.display.last_error=None;
-        if let Some(target)=observed {
-            entry.display.actual=target.actual;entry.display.active=target.active;entry.display.source=target.source;
-        } else {
-            entry.display.actual=current.actual;entry.display.active=current.active;entry.display.source=current.source;
-        }
+        entry.display.observe(Some(observed.as_ref().unwrap_or(&current)));
         Ok(entry.display.clone())
     }
     pub fn create_manual(&self, spec: Spec, persistent: bool) -> Result<Display> {
@@ -417,13 +434,14 @@ impl Manager {
             for (id, entry) in entries.iter().filter(|(_, e)| {
                 e.display.owner == Owner::Session(session) && !e.display.cleanup_pending && !e.explicit_temporary
             }) {
+                let previous = policy.displays.iter().find(|d| d.id == id.0).and_then(|d| d.position);
                 policy.displays.retain(|d| d.id != id.0);
                 policy.displays.push(SavedDisplay {
                     id: id.0,
                     spec: entry.display.spec,
                     target: entry.target.clone(),
                     name: entry.display.name.clone(),
-                    enabled:true,persistent:true,restore_layout:entry.display.restore_layout,position:self.backend.position(&entry.target)?,
+                    enabled:true,persistent:true,restore_layout:entry.display.restore_layout,position:self.backend.position(&entry.target)?.or(previous),
                 });
             }
             Ok(())
@@ -437,18 +455,15 @@ impl Manager {
     /// Startup restores installed targets only. Removing a driver is not
     /// silently undone by an unattended download/reinstallation.
     pub fn restore_saved_displays(&self) -> Result<()> {
-        let file = self.saved_file()?;
-        let policy = file.read()?;
+        let policy = self.saved_file()?.read()?;
         self.policy
             .lock()
             .map_err(|_| platform("saved display policy is poisoned"))?
             .restore_pending = false;
         for saved in policy.displays.into_iter().filter(|d|d.enabled&&d.persistent) {
-            if self.lock()?.contains_key(&LeaseId(saved.id)) {
-                continue;
-            }
-            let display = match self.create_restored(&saved) {
-                Ok(display) => display,
+            let display = match self.create_restored(LeaseId(saved.id)) {
+                Ok(Some(display)) => display,
+                Ok(None) => continue,
                 Err(error) => {
                     if self.has_queued_preparation() || matches!(error, Error::Claimed|Error::TargetPending) {
                         let mut state = self
@@ -461,26 +476,11 @@ impl Manager {
                     return Err(error);
                 }
             };
-            if display.actual!=Some(saved.spec) {
-                // Startup explicitly reconciles the exact saved target's mode;
-                // ordinary metadata edits never imply that recovery action.
-                self.configure_display_inner(display.id,display.name.clone(),saved.spec,true)?;
+            if !self.backend.on_demand() && display.active && display.actual != Some(display.spec) {
+                // A legacy prepared slot does not retain a per-device mode.
+                // Windows on-demand devices leave the OS's layout alone.
+                self.configure_display_inner(display.id, display.name.clone(), display.spec, true)?;
             }
-            let target = self
-                .lock()?
-                .get(&display.id)
-                .ok_or(Error::UnknownSlot)?
-                .target
-                .clone();
-            file.edit(|policy| {
-                let record = policy
-                    .displays
-                    .iter_mut()
-                    .find(|r| r.id == saved.id)
-                    .ok_or(Error::UnknownSlot)?;
-                record.target = target;
-                Ok(())
-            })?;
         }
         Ok(())
     }

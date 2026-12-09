@@ -227,7 +227,7 @@ impl State {
         let displays=[("Athena Luna",true,Spec::default()),("Apollo Sirius",false,Spec{width:2560,height:1440,refresh_millihz:120_000,hdr:true})]
             .into_iter().enumerate().map(|(index,(name,persistent,spec))|Display {
                 id:uu_core::virtual_display::LeaseId(uuid::Uuid::from_u128(index as u128+1)),owner:Owner::Manual,
-                spec,actual:(index!=0).then_some(spec),name:name.into(),source:format!("generated-source-{index}"),active:index!=0,persistent,enabled:index!=0,restore_layout:true,cleanup_pending:false,last_error:None,
+                spec,actual:(index!=0).then_some(spec),name:name.into(),source:format!("generated-source-{index}"),active:index!=0,detached:false,persistent,enabled:index!=0,restore_layout:true,cleanup_pending:false,last_error:None,
             }).collect();
         let mut state=Self{local_owner:Some(LocalOwner::Background),..Default::default()};
         state.receive(Response::Snapshot {
@@ -934,7 +934,7 @@ impl State {
             ui.strong(uu_i18n::text("虚拟显示器"));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let supports_catalog=self.status.as_ref().is_some_and(|s|s.supports_catalog);
-                if ui.add_enabled(can_edit&&!mutations_blocked&&supports_catalog&&self.displays.len()<16,crate::theme::primary_button("＋")).on_hover_text(uu_i18n::text("添加显示器配置；启用后才连接到 Windows")).clicked() {
+                if ui.add_enabled(can_edit&&!mutations_blocked&&supports_catalog&&self.displays.len()<16,crate::theme::primary_button("＋")).on_hover_text(uu_i18n::text("添加显示器配置；启用后才会出现在 Windows 显示设置中")).clicked() {
                     command=Some(Request::Add);
                 }
                 if ui.add_enabled(!busy&&remote_ready, crate::theme::secondary_button(uu_i18n::text("刷新"))).clicked() {
@@ -1014,7 +1014,7 @@ impl State {
                                 save_edit=Some(draft.clone());
                             }
                             if dirty && ui.add_enabled(!busy,crate::theme::secondary_button(uu_i18n::text("还原修改"))).clicked() {cancel=true;}
-                            if ui.add_enabled(can_edit&&!mutations_blocked&&supports_catalog&&!dirty&&(!display.enabled||!display.active)&&!display.cleanup_pending,crate::theme::primary_button(uu_i18n::text("启用"))).on_hover_text(uu_i18n::text("连接到 Windows；编辑后的属性请先保存。")).clicked() {command=Some(Request::SetEnabled{id:display.id,enabled:true});}
+                            if ui.add_enabled(can_edit&&!mutations_blocked&&supports_catalog&&!dirty&&!display.device_present()&&!display.cleanup_pending,crate::theme::primary_button(uu_i18n::text("启用"))).on_hover_text(uu_i18n::text("将设备添加到 Windows；编辑后的属性请先保存。")).clicked() {command=Some(Request::SetEnabled{id:display.id,enabled:true});}
                             if ui.add_enabled(can_edit&&!mutations_blocked&&supports_catalog&&display.enabled&&!fixed_current,crate::theme::secondary_button(uu_i18n::text("禁用"))).on_hover_text(uu_i18n::text("从 Windows 移除设备，保留此配置和上次位置。")).clicked() {command=Some(Request::SetEnabled{id:display.id,enabled:false});}
                             if ui.add_enabled(can_edit&&!mutations_blocked&&!fixed_current,crate::theme::secondary_button(if display.cleanup_pending {uu_i18n::text("重试删除")}else{uu_i18n::text("删除")}))
                                 .on_disabled_hover_text(uu_i18n::text("关闭此串流标签即可断开并移除它的临时虚拟屏")).clicked() {
@@ -1027,11 +1027,25 @@ impl State {
                                 command=Some(Request::SetPersistent{id:display.id,persistent:!temporary});
                             }
                             let mut restore=display.restore_layout;
-                            if ui.add_enabled_ui(can_edit&&!mutations_blocked&&supports_catalog,|ui|crate::theme::compact_switch(ui,&mut restore,uu_i18n::text("恢复上次布局"))).inner.on_hover_text(uu_i18n::text("启用时恢复此屏上次位置；首次启用或位置冲突时向主屏右侧扩展。关闭后始终向右扩展，已有显示器保持启用。")).changed() {
+                            if ui.add_enabled_ui(can_edit&&!mutations_blocked&&supports_catalog,|ui|crate::theme::compact_switch(ui,&mut restore,uu_i18n::text("恢复上次布局"))).inner.on_hover_text(uu_i18n::text("创建设备时优先恢复此屏上次位置，否则向主屏右侧扩展。不改变已有设备在 Windows 中的连接状态。")).changed() {
                                 command=Some(Request::SetRestoreLayout{id:display.id,restore});
                             }
-                            let status=ui.weak(if display.active {uu_i18n::text("已启用")}else if display.enabled {uu_i18n::text("未连接，重试启用")}else{uu_i18n::text("已禁用")});
-                            if let Some(actual)=display.actual {status.on_hover_text(format!("{} × {} · {} Hz",actual.width,actual.height,actual.refresh_millihz as f64/1000.));}
+                            let status = ui.weak(uu_i18n::text(if display.cleanup_pending {
+                                "等待清理"
+                            } else if display.detached {
+                                "已启用 · Windows 已断开"
+                            } else if display.active {
+                                "已启用"
+                            } else if display.enabled {
+                                "未检测到设备，可重试启用"
+                            } else {
+                                "已禁用"
+                            }));
+                            if display.detached {
+                                status.on_hover_text(uu_i18n::text("设备仍在 Windows 显示设置中。选择扩展桌面即可重新连接。"));
+                            } else if let Some(actual)=display.actual {
+                                status.on_hover_text(format!("{} × {} · {} Hz",actual.width,actual.height,actual.refresh_millihz as f64/1000.));
+                            }
                         });
                         if !supports_configuration {
                             ui.weak(uu_i18n::text("当前后台尚不支持属性编辑，请更新并重启后台服务。"));
@@ -1511,6 +1525,7 @@ mod tests {
             name: "Generated virtual display".into(),
             source: "generated-source".into(),
             active: true,
+            detached: false,
             persistent:false,enabled:true,restore_layout:true,
             cleanup_pending: false,
             last_error: None,

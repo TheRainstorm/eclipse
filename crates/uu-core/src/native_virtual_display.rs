@@ -818,7 +818,7 @@ mod tests {
     fn initial_lease_is_connection_scoped_idempotent_and_never_repeats_an_accepted_mutation() {
         use std::sync::atomic::AtomicUsize;
         let calls=AtomicUsize::new(0);let spec=Spec::default();let owner=uuid::Uuid::new_v4();
-        let display=Display{id:LeaseId(uuid::Uuid::new_v4()),owner:Owner::Session(owner),spec,actual:Some(spec),name:"generated".into(),source:"display-b".into(),active:true,persistent:false,enabled:true,restore_layout:true,cleanup_pending:false,last_error:None};
+        let display=Display{id:LeaseId(uuid::Uuid::new_v4()),owner:Owner::Session(owner),spec,actual:Some(spec),name:"generated".into(),source:"display-b".into(),active:true,detached:false,persistent:false,enabled:true,restore_layout:true,cleanup_pending:false,last_error:None};
         let lease=InitialLease::default();
         assert_eq!(lease.prepare(spec,||{calls.fetch_add(1,Ordering::SeqCst);Ok(display.clone())}).unwrap(),display);
         assert_eq!(lease.prepare(spec,||panic!("same connection must reuse its lease")).unwrap(),display);
