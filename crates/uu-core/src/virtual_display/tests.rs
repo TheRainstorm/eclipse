@@ -11,6 +11,7 @@ struct Fake {
     on_demand: AtomicBool,
     identities: Mutex<BTreeMap<LeaseId,TargetKey>>,
     adopt_pending: AtomicBool,
+    conflicting_receipt: Mutex<Option<LeaseId>>,
     targets: Mutex<Vec<Target>>,
     fail_recover: AtomicBool,
     recover_calls: AtomicUsize,
@@ -74,6 +75,9 @@ impl Backend for Arc<Fake> {
         Ok(())
     }
     fn adopt_existing(&self, id: LeaseId) -> Result<Option<(Target, Box<dyn Claim>)>> {
+        if *self.conflicting_receipt.lock().unwrap() == Some(id) {
+            return Err(Error::DeviceOwnershipChanged);
+        }
         let previous=self.identities.lock().unwrap().get(&id).cloned();
         if let Some(key)=previous {
             if self.adopt_pending.load(Ordering::Relaxed){return Err(Error::TargetPending);}
@@ -1280,6 +1284,34 @@ fn on_demand_shutdown_keeps_persistent_device_and_restarts_without_recreation() 
     next.remove(persistent.id).unwrap();
     assert!(backend.targets.lock().unwrap().is_empty());
     assert!(next.saved_records().unwrap().is_empty());
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn a_conflicting_saved_receipt_leaves_its_device_untouched_and_restores_the_next_display() {
+    let (_, backend) = fixture();
+    backend.targets.lock().unwrap().clear();
+    backend.on_demand.store(true, Ordering::Relaxed);
+    let first = another_manager(&backend);
+    let path = saved_policy(&first);
+    for _ in 0..2 {
+        let display = first.create(Owner::Manual, Spec::default()).unwrap();
+        first.set_persistent(display.id, true).unwrap();
+    }
+    first.shutdown_manual().unwrap();
+    let next = another_manager(&backend);
+    next.configure_saved_displays(&path).unwrap();
+    let saved = next.saved_records().unwrap();
+    let stale = LeaseId(saved[0].id);
+    let valid = LeaseId(saved[1].id);
+    *backend.conflicting_receipt.lock().unwrap() = Some(stale);
+    assert!(matches!(next.restore_saved_displays(), Err(Error::DeviceOwnershipChanged)));
+    assert!(!next.saved_restore_pending());
+    assert_eq!(next.lock().unwrap().keys().copied().collect::<Vec<_>>(), vec![valid]);
+    assert_eq!(backend.provision_calls.load(Ordering::Relaxed), 2);
+    assert!(backend.removed.lock().unwrap().is_empty());
+    assert_eq!(backend.targets.lock().unwrap().len(), 2);
+    next.shutdown_manual().unwrap();
     std::fs::remove_dir_all(path).unwrap();
 }
 

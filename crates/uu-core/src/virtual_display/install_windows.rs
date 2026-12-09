@@ -3,6 +3,7 @@
 //! forced upgrade or removal of an unproven existing device is permitted here.
 
 use super::*;
+use super::demand_ownership::Node;
 use std::{
     ffi::OsString,
     io::Write,
@@ -20,7 +21,7 @@ use windows_sys::{
     Win32::{
         Devices::DeviceAndDriverInstallation::*,
         Foundation::{
-            GetLastError, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, GENERIC_WRITE,
+            GetLastError, ERROR_KEY_DOES_NOT_EXIST, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, GENERIC_WRITE,
             INVALID_HANDLE_VALUE, ERROR_NO_SUCH_DEVINST, ERROR_PATH_NOT_FOUND, ERROR_NOT_FOUND,
             ERROR_AUTHENTICODE_PUBLISHER_NOT_TRUSTED, ERROR_AUTHENTICODE_TRUST_NOT_ESTABLISHED,
         },
@@ -713,7 +714,7 @@ impl DeviceNode {
             win_ok(unsafe { SetupDiSetSelectedDriverW(self.devices.0, &mut self.info, &mut driver) }, "select exact signed driver")?;
             win_ok(unsafe { SetupDiCallClassInstaller(DIF_INSTALLDEVICE, self.devices.0, &self.info) }, "install deferred exact device")?;
             self.set_value("WUDF", "DeviceGroupId", group)?;
-            if self.value("WUDF", "DeviceGroupId")? != group { return Err(Error::Platform("UMDF isolation group was not retained".into())); }
+            if self.value("WUDF", "DeviceGroupId")?.as_deref() != Some(group) { return Err(Error::Platform("UMDF isolation group was not retained".into())); }
             win_ok(unsafe { SetupDiGetDeviceInstallParamsW(self.devices.0, &self.info, &mut parameters) }, "read deferred install flags")?;
             if parameters.Flags & DI_NEEDREBOOT != 0 { return Err(Error::Platform("Windows requires a restart to install this device".into())); }
             parameters.Flags &= !DI_DONOTCALLCONFIGMG;
@@ -769,15 +770,25 @@ impl DeviceNode {
         if code != 0 { return Err(os_error("write exact device setting", code)); }
         Ok(())
     }
-    fn value(&self, subkey:&str, name:&str) -> Result<String> {
+    fn value(&self, subkey:&str, name:&str) -> Result<Option<String>> {
         let raw=unsafe { SetupDiOpenDevRegKey(self.devices.0,&self.info,DICS_FLAG_GLOBAL,0,DIREG_DEV,KEY_QUERY_VALUE) };
-        if raw==INVALID_HANDLE_VALUE { return Err(os_error("read exact hardware key",unsafe{GetLastError()})); }
+        if raw == INVALID_HANDLE_VALUE {
+            let code = unsafe { GetLastError() };
+            return match code {
+                ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND | ERROR_KEY_DOES_NOT_EXIST => Ok(None),
+                _ => Err(os_error(uu_i18n::text("读取虚拟显示器设备登记"), code)),
+            };
+        }
         let root=RegistryKey(raw);
         let mut value = [0u16;1024]; let mut length = std::mem::size_of_val(&value) as u32;
         let code = unsafe { RegGetValueW(root.0, wide(subkey).as_ptr(), wide(name).as_ptr(), RRF_RT_REG_SZ, null_mut(), value.as_mut_ptr().cast(), &mut length) };
-        if code != 0 { return Err(os_error("read exact device setting", code)); }
-        let end = value.iter().position(|v| *v == 0).ok_or_else(|| Error::Platform("unterminated device setting".into()))?;
-        String::from_utf16(&value[..end]).map_err(|_| Error::Platform("invalid device setting".into()))
+        if matches!(code, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) { return Ok(None); }
+        if code != 0 { return Err(os_error(uu_i18n::text("读取虚拟显示器归属标记"), code)); }
+        let invalid = || Error::Platform(uu_i18n::text("虚拟显示器归属标记包含无效字符").into());
+        let units = value.get(..length as usize / 2).ok_or_else(invalid)?;
+        let text = units.strip_suffix(&[0]).ok_or_else(invalid)?;
+        if length % 2 != 0 || text.contains(&0) { return Err(invalid()); }
+        String::from_utf16(text).map(Some).map_err(|_| invalid())
     }
     fn rollback(&mut self) -> Result<()> {
         if !self.registered {
@@ -943,7 +954,7 @@ fn property(devices:HDEVINFO,info:&SP_DEVINFO_DATA,kind:u32) -> Result<String> {
     win_ok(unsafe{SetupDiGetDeviceRegistryPropertyW(devices,info,kind,null_mut(),value.as_mut_ptr().cast(),std::mem::size_of_val(&value) as u32,null_mut())},"read exact device property")?;
     Ok(String::from_utf16_lossy(&value).trim_end_matches('\0').to_owned())
 }
-fn open_demand_device(instance:&str) -> Result<Option<DeviceNode>> {
+fn open_exact_device(instance:&str) -> Result<Option<DeviceNode>> {
     let handle=unsafe{SetupDiCreateDeviceInfoList(&DISPLAY_CLASS,null_mut())};
     if handle==INVALID_HANDLE_VALUE as isize { return Err(os_error("open exact device set",unsafe{GetLastError()})); }
     let devices=DevInfoSet(handle); let mut info:SP_DEVINFO_DATA=unsafe{zeroed()};info.cbSize=size_of::<SP_DEVINFO_DATA>() as u32;
@@ -952,20 +963,39 @@ fn open_demand_device(instance:&str) -> Result<Option<DeviceNode>> {
         if matches!(code,ERROR_NO_SUCH_DEVINST|ERROR_FILE_NOT_FOUND) { return Ok(None); }
         return Err(os_error("open exact virtual device",code));
     }
-    let hardware=property(devices.0,&info,SPDRP_HARDWAREID)?;
-    if !hardware.split('\0').any(|id|matches!(id.to_ascii_lowercase().as_str(),"root\\mttvdd"|"mttvdd")) { return Err(Error::Platform("recorded device no longer has the original hardware identity".into())); }
     Ok(Some(DeviceNode{devices,info,instance:instance.into(),registered:true,keep:true}))
 }
-pub(super) fn verify_demand_device(instance:&str,token:&str,ready:bool) -> Result<bool> {
-    let Some(device)=open_demand_device(instance)? else { return Ok(false); };
-    let owner=device.value("Eclipse","Owner");
-    if !owner.as_ref().is_ok_and(|value|value==token) {
-        if ready || property(device.devices.0,&device.info,SPDRP_DEVICEDESC)? != format!("Eclipse Virtual Display {token}") {
-            return Err(Error::Platform("recorded virtual device ownership changed; device was preserved".into()));
-        }
+impl DeviceNode {
+    fn is_mtt(&self) -> Result<bool> {
+        let hardware = property(self.devices.0, &self.info, SPDRP_HARDWAREID)?;
+        Ok(hardware.split('\0').any(|id| id.eq_ignore_ascii_case(r"root\mttvdd") || id.eq_ignore_ascii_case("mttvdd")))
     }
-    if ready && device.value("WUDF","DeviceGroupId")? != format!("EclipseVDD-{token}") { return Err(Error::Platform("recorded UMDF isolation group changed; device was preserved".into())); }
-    Ok(true)
+
+    fn demand_identity(&self) -> Result<Node> {
+        if !self.is_mtt()? { return Ok(Node::OtherHardware); }
+        let owner = self.value("Eclipse", "Owner")?;
+        let group = self.value("WUDF", "DeviceGroupId")?;
+        let registration_description = if owner.is_none() {
+            Some(property(self.devices.0, &self.info, SPDRP_DEVICEDESC)?)
+        } else { None };
+        Ok(Node::Mtt { owner, group, registration_description })
+    }
+}
+fn open_demand_device(instance: &str) -> Result<Option<DeviceNode>> {
+    let device = open_exact_device(instance)?;
+    if let Some(node) = &device {
+        if !node.is_mtt()? { return Err(Error::DeviceOwnershipChanged); }
+    }
+    Ok(device)
+}
+pub(super) fn demand_identity(instance: &str) -> Result<Node> {
+    match open_exact_device(instance)? {
+        None => Ok(Node::Absent),
+        Some(node) => node.demand_identity(),
+    }
+}
+pub(super) fn verify_demand_device(instance:&str,token:&str,ready:bool) -> Result<bool> {
+    demand_identity(instance)?.verify(token, ready)
 }
 pub(super) fn demand_problem(instance:&str) -> String {
     match open_demand_device(instance) {
@@ -1017,11 +1047,11 @@ fn uninstall_isolated_device(device: &mut DeviceNode) -> Result<()> {
     result
 }
 pub(super) fn remove_demand_device(instance:&str,token:&str,ready:bool) -> Result<bool> {
-    if !verify_demand_device(instance,token,ready)? { return Ok(false); }
-    if let Some(mut device)=open_demand_device(instance)? {
-        if device.value("WUDF","DeviceGroupId").is_ok_and(|group|group==format!("EclipseVDD-{token}")) {uninstall_isolated_device(&mut device)?;} else {device.rollback()?;}
-    }
-    if open_demand_device(instance)?.is_some() { return Err(Error::Platform("exact virtual device removal is not yet complete".into())); }
+    let Some(mut device) = open_exact_device(instance)? else { return Ok(false); };
+    let node = device.demand_identity()?;
+    node.verify(token, ready)?;
+    if node.matches(token, true) { uninstall_isolated_device(&mut device)?; } else { device.rollback()?; }
+    if open_exact_device(instance)?.is_some() { return Err(Error::Platform("exact virtual device removal is not yet complete".into())); }
     Ok(true)
 }
 /// Only the receipt, pinned driver and inactive-target checks in the capacity
@@ -1485,7 +1515,7 @@ pub(super) fn remove_monitor_configuration(base:&Path,token:Uuid,restore:Option<
 pub(super) fn rename_demand_monitor(key:&TargetKey,token:&str,name:&str)->Result<()> {
     // Prove adapter ownership before opening a child monitor's registry data.
     let matched=demand_instances()?.into_iter().find(|instance|super::windows::targets_for_instance(instance).is_ok_and(|targets|targets.iter().any(|t|t.key==*key))).ok_or(Error::UnknownSlot)?;
-    verify_demand_device(&matched,token,true)?;
+    if !verify_demand_device(&matched,token,true)? { return Err(Error::UnknownSlot); }
     let path=key.monitor_path.strip_prefix(r"\\?\").ok_or(Error::UnknownSlot)?;
     let pieces:Vec<_>=path.split('#').collect();
     if pieces.len()!=4||!pieces[0].eq_ignore_ascii_case("display") {return Err(Error::UnknownSlot);}

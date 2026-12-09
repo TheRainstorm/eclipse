@@ -460,18 +460,27 @@ impl Manager {
             .lock()
             .map_err(|_| platform("saved display policy is poisoned"))?
             .restore_pending = false;
+        let mut first_display_error = None;
         for saved in policy.displays.into_iter().filter(|d|d.enabled&&d.persistent) {
             let display = match self.create_restored(LeaseId(saved.id)) {
                 Ok(Some(display)) => display,
                 Ok(None) => continue,
-                Err(error) => {
-                    if self.has_queued_preparation() || matches!(error, Error::Claimed|Error::TargetPending) {
-                        let mut state = self
-                            .policy
-                            .lock()
-                            .map_err(|_| platform("saved display policy is poisoned"))?;
+                Err(error @ (Error::DeviceOwnershipChanged | Error::Claimed | Error::TargetPending)) => {
+                    // This one device cannot be adopted. Other enabled
+                    // definitions have independent receipts and claims.
+                    if !matches!(error, Error::DeviceOwnershipChanged) {
+                        let mut state = self.policy.lock().map_err(|_| platform("saved display policy is poisoned"))?;
                         state.restore_pending = true;
-                        state.waiting_for_capacity = !matches!(error, Error::Claimed|Error::TargetPending);
+                        state.waiting_for_capacity = false;
+                    }
+                    first_display_error.get_or_insert(error);
+                    continue;
+                }
+                Err(error) => {
+                    if self.has_queued_preparation() {
+                        let mut state = self.policy.lock().map_err(|_| platform("saved display policy is poisoned"))?;
+                        state.restore_pending = true;
+                        state.waiting_for_capacity = true;
                     }
                     return Err(error);
                 }
@@ -482,7 +491,7 @@ impl Manager {
                 self.configure_display_inner(display.id, display.name.clone(), display.spec, true)?;
             }
         }
-        Ok(())
+        first_display_error.map_or(Ok(()), Err)
     }
     pub fn close_all(&self) -> Result<()> {
         let mut ids:std::collections::BTreeSet<_>=self.lock()?.keys().copied().collect();

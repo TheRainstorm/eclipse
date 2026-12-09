@@ -28,6 +28,8 @@ mod capacity_recovery;
 mod color_state;
 #[cfg(any(windows, test))]
 mod config_apply;
+#[cfg(any(windows, test))]
+mod demand_ownership;
 #[cfg(windows)]
 mod install_windows;
 #[cfg(windows)]
@@ -307,6 +309,8 @@ pub enum Error {
     InvalidSpec,
     #[error("this virtual display belongs to another session or was created manually")]
     WrongOwner,
+    #[error("{}", uu_i18n::text("此虚拟显示器的 Windows 设备归属与本配置的登记不符，已保留现有设备。"))]
+    DeviceOwnershipChanged,
     #[error("the authenticated connection is closed or has no display owner guard")]
     SessionClosed,
     #[error("the host is stopping and no longer accepts manual virtual displays")]

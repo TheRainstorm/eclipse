@@ -155,6 +155,12 @@ fn scoped_worker<T: Send>(f: impl FnOnce() -> T + Send) -> Result<T> {
 }
 
 impl Windows {
+    fn configure(&self, key: &TargetKey, spec: Spec, creation: bool) -> std::result::Result<Target, ActivationFailure> {
+        let failure = |error: Error| ActivationFailure { message: error.to_string(), activated: false };
+        let (scope, _) = self.demand_scope().map_err(failure)?;
+        scoped_worker(|| configure_owned_mode(&scope, key, spec, creation)).map_err(failure)?
+    }
+
     fn demand_scope(&self) -> Result<(String, BTreeSet<TargetKey>)> {
         let mut scope = self.scope.lock().map_err(|_| Error::Platform("display owner is poisoned".into()))?;
         if let Some(scope) = scope.as_ref() {
@@ -240,7 +246,8 @@ impl Backend for Windows {
         worker({let key=key.clone();move||position_of(&query(QDC_ONLY_ACTIVE_PATHS)?,&key)})?
     }
     fn rename(&self,key:&TargetKey,name:&str)->Result<()> {
-        scoped_worker(||demand::rename(key,name))?
+        let (scope, _) = self.demand_scope()?;
+        scoped_worker(||demand::rename(&scope,key,name))?
     }
     fn recover(&self) -> Result<()> {
         Ok(())
@@ -284,30 +291,23 @@ impl Backend for Windows {
         let scope=self.scope.lock().map_err(|_|Error::Platform("display owner is poisoned".into()))?.as_ref().map(|(id,_)|id.clone());
         worker(move||demand::inventory(scope.as_deref()))?
     }
-    fn activate(
-        &self,
-        key: &TargetKey,
-        spec: Spec,
-    ) -> std::result::Result<Target, ActivationFailure> {
-        let key = key.clone();
-        worker(move || configure_owned_mode(&key, spec, true)).unwrap_or_else(|error| {
-            Err(ActivationFailure {
-                message: error.to_string(),
-                activated: false,
-            })
-        })
+    fn activate(&self, key: &TargetKey, spec: Spec) -> std::result::Result<Target, ActivationFailure> {
+        self.configure(key, spec, true)
     }
     fn deactivate(&self, key: &TargetKey) -> Result<()> {
+        let (scope, _) = self.demand_scope()?;
         let key = key.clone();
-        worker(move || demand::remove(&key))?
+        worker(move || demand::remove(&scope, &key))?
     }
-    fn reconfigure(&self,key:&TargetKey,spec:Spec)->std::result::Result<Target,ActivationFailure> {
-        let key=key.clone();
-        worker(move||configure_owned_mode(&key,spec,false)).unwrap_or_else(|error|Err(ActivationFailure{message:error.to_string(),activated:false}))
+    fn reconfigure(&self, key: &TargetKey, spec: Spec) -> std::result::Result<Target, ActivationFailure> {
+        self.configure(key, spec, false)
     }
     fn prepare(&self, key: &TargetKey) -> Result<()> {
-        let key = key.clone();
-        worker(move || deactivate_checked(&key, true))?
+        let (scope, _) = self.demand_scope()?;
+        scoped_worker(|| {
+            if !demand::owned_keys(&scope)?.contains(key) { return Err(Error::DeviceOwnershipChanged); }
+            deactivate_checked(key, true)
+        })?
     }
 }
 
@@ -1053,15 +1053,20 @@ fn mode_matches(requested: Spec, observed: Spec) -> bool {
         && requested.refresh_millihz.abs_diff(observed.refresh_millihz) <= 1
         && requested.hdr == observed.hdr
 }
-fn configure_owned_set(desired:&[(TargetKey,Spec,Option<Position>)],before:Option<&DisplaySnapshot>,retiring:Option<&TargetKey>)->Result<()> {
+fn configure_owned_set(scope:&str,desired:&[(TargetKey,Spec,Option<Position>)],before:Option<&DisplaySnapshot>,retiring:Option<&TargetKey>)->Result<()> {
     if desired.is_empty()&&retiring.is_none() {return Ok(());}
     let mut owned:BTreeSet<_>=desired.iter().map(|(k,_,_)|k.clone()).collect();
     if let Some(key)=retiring {owned.insert(key.clone());}
     // Every desired path must still be backed by our exact same-scope ledger.
-    let anchor=desired.first().map(|v|&v.0).or(retiring).ok_or(Error::UnknownSlot)?;
-    let authorized=demand::owned_keys(anchor,retiring)?;
-    if !owned.is_subset(&authorized) {return Err(Error::WrongOwner);}
+    let mut authorized=demand::owned_keys(scope)?;
     let fresh=scene()?;
+    if let Some(key) = retiring {
+        // Only the caller that just completed exact removal can retire this
+        // key. If Windows has already recycled it, leave the new device alone.
+        if fresh.supported_adapters.contains_key(&key.adapter) { return Err(Error::TargetPending); }
+        authorized.insert(key.clone());
+    }
+    if !owned.is_subset(&authorized) {return Err(Error::WrongOwner);}
     let foreign=|topology:&Topology|->Result<_> {
         let paths=topology.paths.iter().filter_map(|p|target_key(p).ok().filter(|(k,_)|!owned.contains(k)).map(|_|*p)).collect();
         mode_fingerprints(&Topology{paths,modes:topology.modes.clone()},None)
@@ -1144,11 +1149,16 @@ fn configure_owned_set(desired:&[(TargetKey,Spec,Option<Position>)],before:Optio
     if let Err(error)=provision::capacity::persist_owned_live(&authorized) {tracing::warn!(%error,"Windows connected-display preference was not saved");}
     Ok(())
 }
-fn configure_owned_mode(key:&TargetKey,spec:Spec,creation:bool)->std::result::Result<Target,ActivationFailure> {
+fn configure_owned_mode(scope:&str,key:&TargetKey,spec:Spec,creation:bool)->std::result::Result<Target,ActivationFailure> {
     // A new PnP monitor may become active between enumeration and this call
     // when Windows applies its saved connected-display configuration. The
     // exact owned claim permits both states; observe it afresh under the lock.
-    let observed=(||->Result<_>{let owned=demand::owned_keys(key,None)?;let active=scene()?.active.paths.iter().any(|p|target_key(p).is_ok_and(|(candidate,_)|&candidate==key));Ok((owned,active))})();
+    let observed = (|| -> Result<_> {
+        let owned = demand::owned_keys(scope)?;
+        if !owned.contains(key) { return Err(Error::DeviceOwnershipChanged); }
+        let active = scene()?.active.paths.iter().any(|p| target_key(p).is_ok_and(|(candidate, _)| &candidate == key));
+        Ok((owned, active))
+    })();
     let (owned,active)=observed.map_err(|error|ActivationFailure{message:error.to_string(),activated:false})?;
     let target=configure_mode(key,spec,active,creation)?;
     if let Err(error) = provision::capacity::persist_owned_live(&owned) {

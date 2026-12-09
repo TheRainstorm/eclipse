@@ -2,7 +2,7 @@
 //! published, and deleting a lease uninstalls only its recorded PnP instance.
 //! All entry points run under the global display lifecycle mutex.
 use super::*;
-use crate::virtual_display::{capacity_config, install_windows as driver};
+use crate::virtual_display::{capacity_config, demand_ownership::{self, Node}, install_windows as driver};
 use provision::capacity::{self, store};
 use std::{
     path::{Path, PathBuf},
@@ -26,6 +26,17 @@ struct Record {
     ready: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     restore_configuration: Option<PathBuf>,
+}
+impl Record {
+    // Marking a published target pending for rollback must never relax proof.
+    fn installed(&self) -> bool { self.ready || self.target.is_some() }
+
+    fn instance(&self) -> Result<Option<String>> {
+        match &self.instance {
+            Some(instance) => Ok(Some(instance.clone())),
+            None => driver::find_unbound_demand(&self.token.to_string()),
+        }
+    }
 }
 fn fail(message: impl Into<String>) -> Error {
     Error::Platform(message.into())
@@ -130,12 +141,8 @@ pub(super) fn check_reinstall(scope: &str, captures: &[(String, Option<String>)]
     let mut owned = BTreeSet::new();
     for record in &state.records {
         let token = record.token.to_string();
-        let instance = match &record.instance {
-            Some(instance) => Some(instance.clone()),
-            None => driver::find_unbound_demand(&token)?,
-        };
-        if let Some(instance) = instance {
-            if driver::verify_demand_device(&instance, &token, record.ready)? {
+        if let Some(instance) = record.instance()? {
+            if driver::verify_demand_device(&instance, &token, record.installed())? {
                 owned.insert(instance.to_ascii_lowercase());
             }
         }
@@ -177,21 +184,58 @@ pub(super) fn retire_idle_pool() -> Result<()> {
     capacity::retire_legacy_pool(&directory, &BTreeSet::new())?;
     driver::retire_uninstalled_configuration(&directory)
 }
-fn recover_record(record: &Record) -> Result<bool> {
+fn recover_record(state: &State, record: &Record) -> Result<bool> {
     let token = record.token.to_string();
-    let instance = match &record.instance {
-        Some(instance) => Some(instance.clone()),
-        None => driver::find_unbound_demand(&token)?,
-    };
-    let removed = match instance {
-        Some(instance) => driver::remove_demand_device(&instance, &token, record.ready)?,
+    let removed = match record.instance()? {
+        Some(instance) => driver::remove_demand_device(&instance, &token, record.installed())?,
         None => false,
     };
-    if let Some(base) = load()?.directory {
-        driver::remove_monitor_configuration(&base, record.token, record.restore_configuration.as_deref())?;
+    if let Some(base) = &state.directory {
+        let directory = base.join(format!("monitor-{}", record.token));
+        // A different installer can choose our directory as its global
+        // VDDPATH. Its live driver now depends on those files.
+        if driver::current_configuration()?.as_ref() == Some(&directory)
+            && !owns_all_instances(state, &driver::demand_instances()?)?
+        {
+            tracing::warn!("preserved virtual display configuration in use by an unowned adapter");
+        } else {
+            driver::remove_monitor_configuration(base, record.token, record.restore_configuration.as_deref())?;
+        }
     }
     Ok(removed)
 }
+// Background reconciliation may meet an old reference to a replaced device,
+// or a live claim from another process. Neither is authority to retire it.
+fn recovery_keys(record: &Record) -> Result<Option<BTreeSet<TargetKey>>> {
+    let mut keys: BTreeSet<_> = record.target.iter().cloned().collect();
+    if let Some(instance) = record.instance()? {
+        let node = driver::demand_identity(&instance)?;
+        if !matches!(node, Node::Absent) {
+            if !node.matches(&record.token.to_string(), record.installed()) {
+                return Ok(None);
+            }
+            if node.matches(&record.token.to_string(), true) {
+                keys.extend(targets_for_instance(&instance)?.into_iter().map(|target| target.key));
+            }
+        }
+    }
+    Ok(Some(keys))
+}
+fn reclaim_unheld(state: &mut State, record: &Record) -> Result<()> {
+    let Some(keys) = recovery_keys(record)? else { return Ok(()); };
+    let mut claims = Vec::new();
+    for key in keys {
+        match super::super::ownership_windows::claim(&key) {
+            Ok(claim) => claims.push(claim),
+            Err(Error::Claimed) => return Ok(()),
+            Err(error) => return Err(error),
+        }
+    }
+    recover_record(state, record)?;
+    state.records.retain(|r| r.token != record.token);
+    save(state)
+}
+
 pub(super) fn reconcile_owner(scope: &str, retained: &BTreeSet<Uuid>) -> Result<()> {
     let mut state = load()?;
     let records: Vec<_> = state
@@ -204,14 +248,7 @@ pub(super) fn reconcile_owner(scope: &str, retained: &BTreeSet<Uuid>) -> Result<
         // A ready persistent device outlives the previous process. Its next
         // owner verifies the exact instance and acquires a new target claim.
         if record.ready && retained.contains(&record.lease) { continue; }
-        let _claim = record
-            .target
-            .as_ref()
-            .map(|key| super::super::ownership_windows::claim(key))
-            .transpose()?;
-        recover_record(&record)?;
-        state.records.retain(|r| r.token != record.token);
-        save(&state)?;
+        reclaim_unheld(&mut state, &record)?;
     }
     Ok(())
 }
@@ -239,10 +276,8 @@ fn shared_configuration(current: Option<PathBuf>) -> Result<Configuration> {
 }
 fn owns_all_instances(state: &State, installed: &[String]) -> Result<bool> {
     for instance in installed {
-        let Some(record) = state.records.iter().find(|record| record.instance.as_ref() == Some(instance)) else {
-            return Ok(false);
-        };
-        if !driver::verify_demand_device(instance, &record.token.to_string(), true)? {
+        let receipts = state.records.iter().filter_map(|r| Some((r.instance.as_deref()?, r.token)));
+        if !driver::demand_identity(instance)?.has_receipt(instance, receipts) {
             return Ok(false);
         }
     }
@@ -326,14 +361,22 @@ pub(super) fn create_configured(scope:&str,id:LeaseId,saved:&BTreeSet<TargetKey>
         }
     }
     let before=snapshot()?;
-    let mut desired=owned_placements(&before.scene.active,existing)?;
+    let authorized = owned_keys(scope)?;
+    let existing: Vec<_> = existing.iter().filter(|(key, _)| authorized.contains(key)).cloned().collect();
+    let mut desired=owned_placements(&before.scene.active,&existing)?;
     let (target,claim)=create_named(scope,id,saved,name,spec)?;
     desired.push((target.key.clone(),spec,position));
-    match configure_owned_set(&desired,Some(&before),None) {
-        Ok(())=>Ok((inventory(Some(scope))?.targets.into_iter().find(|t|t.key==target.key&&t.active).ok_or(Error::UnknownSlot)?,claim)),
+    let publish = configure_owned_set(scope, &desired, Some(&before), None).and_then(|()| {
+        let state = load()?;
+        let record = state.records.iter().find(|r| r.scope == scope && r.lease == id.0 && r.ready)
+            .ok_or(Error::UnknownSlot)?;
+        ready_target(record)?.filter(|t| t.key == target.key && t.active).ok_or(Error::UnknownSlot)
+    });
+    match publish {
+        Ok(active) => Ok((active, claim)),
         Err(error)=>{
-            mark_pending(&target.key)?;
-            match remove_with_context(&target.key,Some((&before,&desired[..desired.len()-1]))) {Ok(())=>Err(error),Err(cleanup)=>Err(fail(format!("{error}; cleanup: {cleanup}")))}
+            mark_pending(scope,id,&target.key)?;
+            match remove_with_context(scope,&target.key,Some((&before,&desired[..desired.len()-1]))) {Ok(())=>Err(error),Err(cleanup)=>Err(fail(format!("{error}; cleanup: {cleanup}")))}
         }
     }
 }
@@ -342,20 +385,11 @@ pub(super) fn create_named(scope:&str,id:LeaseId,saved:&BTreeSet<TargetKey>,name
         .map_err(|_| Error::AdministratorRequired)?;
     recover_uninstalled_legacy()?;
     let mut state = load()?;
-    if state.records.iter().any(|r| r.scope == scope && !r.ready) {
-        // A failed submission is recovered exactly before another allocation;
-        // failure keeps the record and never manufactures an extra adapter.
-        let pending: Vec<_> = state
-            .records
-            .iter()
-            .filter(|r| r.scope == scope && !r.ready)
-            .cloned()
-            .collect();
-        for record in pending {
-            recover_record(&record)?;
-            state.records.retain(|r| r.token != record.token);
-            save(&state)?;
-        }
+    let pending: Vec<_> = state.records.iter()
+        .filter(|r| r.scope == scope && !r.ready && r.lease != id.0)
+        .cloned().collect();
+    for record in pending {
+        reclaim_unheld(&mut state, &record)?;
     }
     if let Some(record) = state
         .records
@@ -365,31 +399,23 @@ pub(super) fn create_named(scope:&str,id:LeaseId,saved:&BTreeSet<TargetKey>,name
     {
         // A service crash can leave its device behind. An extant claim means
         // that another live owner still holds it and must not be interrupted.
-        let _claim = record
-            .target
-            .as_ref()
-            .map(|key| super::super::ownership_windows::claim(key))
-            .transpose()?;
-        recover_record(&record)?;
-        state.records.retain(|r| r.token != record.token);
-        save(&state)?;
+        reclaim_unheld(&mut state, &record)?;
+        if state.records.iter().any(|r| r.token == record.token) {
+            if let Some(instance) = record.instance()? {
+                driver::verify_demand_device(&instance, &record.token.to_string(), record.installed())?;
+            }
+            return Err(Error::Claimed);
+        }
     }
     let directory = match &state.directory {
         Some(directory) => directory.clone(),
         None => return Err(Error::DriverMissing),
     };
     verify_package(&directory)?;
-    let current=driver::current_configuration()?;
-    if let Some(record) = state.records.iter().find(|record| {
-        current.as_ref() == Some(&directory.join(format!("monitor-{}", record.token)))
-    }) {
-        driver::switch_demand_configuration(
-            &directory.join(format!("monitor-{}", record.token)),
-            record.restore_configuration.as_deref().unwrap_or(&directory),
-        )?;
-    }
+    if state.records.len() >= 128 { return Err(fail(uu_i18n::text("虚拟显示器登记数量已达上限"))); }
     let settings = select_configuration(&state, &directory, saved)?;
     let token = Uuid::new_v4();
+    let physical_id = demand_ownership::scoped_id(scope, id.0);
     let restore_configuration = match &settings {
         Configuration::Private(path) if path != &directory => Some(path.clone()),
         _ => None,
@@ -407,7 +433,7 @@ pub(super) fn create_named(scope:&str,id:LeaseId,saved:&BTreeSet<TargetKey>,name
     let result = (|| -> Result<(Target, Box<dyn Claim>)> {
         let private_override = match &settings {
             Configuration::Private(restore) => {
-                let path = driver::stage_monitor_configuration(&directory, token, id.0, name, spec)?;
+                let path = driver::stage_monitor_configuration(&directory, token, physical_id, name, spec)?;
                 driver::switch_demand_configuration(restore, &path)?;
                 Some((path, restore))
             }
@@ -419,7 +445,7 @@ pub(super) fn create_named(scope:&str,id:LeaseId,saved:&BTreeSet<TargetKey>,name
             }
         };
         let instance =
-            driver::create_demand_device(&directory, &token.to_string(), id.0, &mut |instance| {
+            driver::create_demand_device(&directory, &token.to_string(), physical_id, &mut |instance| {
                 state
                     .records
                     .iter_mut()
@@ -487,7 +513,7 @@ pub(super) fn create_named(scope:&str,id:LeaseId,saved:&BTreeSet<TargetKey>,name
                 .find(|r| r.token == token)
                 .unwrap()
                 .clone();
-            match recover_record(&record) {
+            match recover_record(&state, &record) {
                 Ok(_) => {
                     state.records.retain(|r| r.token != token);
                     save(&state)?;
@@ -500,21 +526,29 @@ pub(super) fn create_named(scope:&str,id:LeaseId,saved:&BTreeSet<TargetKey>,name
         }
     }
 }
-pub(super) fn mark_pending(key:&TargetKey)->Result<()> {
-    let mut state=load()?;
-    state.records.iter_mut().find(|r|r.target.as_ref()==Some(key)).ok_or(Error::UnknownSlot)?.ready=false;
+fn mark_pending(scope: &str, id: LeaseId, key: &TargetKey) -> Result<()> {
+    let mut state = load()?;
+    let record = state.records.iter_mut().find(|r| r.scope == scope && r.lease == id.0 && r.target.as_ref() == Some(key))
+        .ok_or(Error::UnknownSlot)?;
+    record.ready = false;
     save(&state)
 }
-pub(super) fn rename(key:&TargetKey,name:&str)->Result<()> {
-    let state=load()?;
-    let record=state.records.iter().find(|r|r.target.as_ref()==Some(key)).ok_or(Error::UnknownSlot)?;
-    driver::rename_demand_monitor(key,&record.token.to_string(),name)
+fn target_record<'a>(state: &'a State, scope: &str, key: &TargetKey) -> Result<Option<&'a Record>> {
+    let mut candidates = state.records.iter().filter(|r| r.scope == scope && r.target.as_ref() == Some(key));
+    let Some(record) = candidates.next() else { return Ok(None); };
+    if candidates.next().is_some() { return Err(Error::DeviceOwnershipChanged); }
+    Ok(Some(record))
 }
-pub(super) fn remove(key:&TargetKey)->Result<()> {remove_with_context(key,None)}
-fn remove_with_context(key: &TargetKey,context:Option<(&DisplaySnapshot,&[(TargetKey,Spec,Option<Position>)])>) -> Result<()> {
+pub(super) fn rename(scope: &str, key: &TargetKey, name: &str) -> Result<()> {
+    let state = load()?;
+    let record = target_record(&state, scope, key)?.ok_or(Error::UnknownSlot)?;
+    driver::rename_demand_monitor(key, &record.token.to_string(), name)
+}
+pub(super) fn remove(scope: &str, key: &TargetKey) -> Result<()> { remove_with_context(scope,key,None) }
+fn remove_with_context(scope: &str, key: &TargetKey,context:Option<(&DisplaySnapshot,&[(TargetKey,Spec,Option<Position>)])>) -> Result<()> {
     #[cfg(test)] let timer=Instant::now();
     let mut state = load()?;
-    let record=state.records.iter().find(|r|r.target.as_ref()==Some(key)).cloned();
+    let record = target_record(&state, scope, key)?.cloned();
     let Some(record)=record else {
         // A preceding uninstall can have committed its ledger deletion before
         // a later preference-cleanup error. Absence is idempotent only after
@@ -526,7 +560,10 @@ fn remove_with_context(key: &TargetKey,context:Option<(&DisplaySnapshot,&[(Targe
     let survivors:Vec<_>=inventory(Some(&record.scope))?.targets.into_iter().filter(|t|t.key!=*key&&t.active).filter_map(|t|t.actual.map(|spec|(t.key,spec))).collect();
     let survivors=owned_placements(&before.scene.active,&survivors)?;
     if let Some(instance)=&record.instance {
-        if driver::verify_demand_device(instance,&record.token.to_string(),record.ready)? {
+        if driver::verify_demand_device(instance,&record.token.to_string(),record.installed())? {
+            if !before.scene.supported_adapters.get(&key.adapter).is_some_and(|id| id.eq_ignore_ascii_case(instance)) {
+                return Err(Error::TargetPending);
+            }
             // Retire the path while Windows still knows its current topology.
             // Uninstalling a live IDD directly can replay a cached clone mode
             // for a surviving sibling even after a successful extension.
@@ -545,7 +582,7 @@ fn remove_with_context(key: &TargetKey,context:Option<(&DisplaySnapshot,&[(Targe
             #[cfg(test)] eprintln!("remove detached {:?}",timer.elapsed());
         }
     }
-    let removed = recover_record(&record)?;
+    let removed = recover_record(&state, &record)?;
     #[cfg(test)] eprintln!("remove uninstalled {:?}",timer.elapsed());
     // Windows can select an older mode for the new connected combination.
     // Restore only this scope's surviving, exactly owned display specifications
@@ -554,7 +591,7 @@ fn remove_with_context(key: &TargetKey,context:Option<(&DisplaySnapshot,&[(Targe
     // An external uninstall has already finished. Retire its ledger and
     // configuration without resubmitting a desktop on which another capture runs.
     if removed || context.is_some() {
-        configure_owned_set(survivors,Some(baseline),Some(key))?;
+        configure_owned_set(scope,survivors,Some(baseline),Some(key))?;
     }
     state.records.retain(|r| r.token != record.token);
     save(&state)?;
@@ -569,17 +606,20 @@ fn remove_with_context(key: &TargetKey,context:Option<(&DisplaySnapshot,&[(Targe
 }
 pub(super) fn inventory(scope: Option<&str>) -> Result<Inventory> {
     let state = load()?;
-    let mut targets = Vec::new();
-    for record in state
-        .records
-        .iter()
-        .filter(|r| r.ready && scope.is_some_and(|s| s == r.scope))
-    {
+    let mut instances = BTreeSet::new();
+    for record in state.records.iter().filter(|r| r.ready && Some(r.scope.as_str()) == scope) {
         if let Some(instance) = &record.instance {
-            if driver::verify_demand_device(instance, &record.token.to_string(), true)? {
-                targets.extend(targets_for_instance(instance)?);
+            if driver::demand_identity(instance)?.matches(&record.token.to_string(), true) {
+                instances.insert(instance.to_ascii_lowercase());
             }
         }
+    }
+    let mut targets = Vec::new();
+    if !instances.is_empty() {
+        let current = scene()?;
+        targets = super::inventory(&current)?.targets.into_iter().filter(|target| {
+            current.supported_adapters.get(&target.key.adapter).is_some_and(|instance| instances.contains(&instance.to_ascii_lowercase()))
+        }).collect();
     }
     Ok(Inventory {
         supported: true,
@@ -587,21 +627,13 @@ pub(super) fn inventory(scope: Option<&str>) -> Result<Inventory> {
         targets,
     })
 }
-pub(super) fn owned_keys(key: &TargetKey, retiring: Option<&TargetKey>) -> Result<BTreeSet<TargetKey>> {
-    let state = load()?;
-    let scope = &state
-        .records
-        .iter()
-        .find(|r| r.target.as_ref() == Some(key) && (r.ready || retiring == Some(key)))
-        .ok_or(Error::UnknownSlot)?
-        .scope;
-    Ok(state
-        .records
-        .iter()
-        .filter(|r| r.scope == *scope && (r.ready || retiring.is_some_and(|key| r.target.as_ref() == Some(key))))
-        .filter_map(|r| r.target.clone())
-        .collect())
+pub(super) fn owned_keys(scope: &str) -> Result<BTreeSet<TargetKey>> {
+    Ok(inventory(Some(scope))?.targets.into_iter().map(|target| target.key).collect())
 }
+
+#[cfg(test)]
+#[path = "demand_windows_authority_probe.rs"]
+mod authority_probe;
 
 #[cfg(test)]
 mod live_tests {
@@ -691,7 +723,7 @@ mod live_tests {
                 let clone=cloned.paths.iter().find(|p|target_key(p).is_ok_and(|(k,_)|k==second.key)).ok_or(Error::UnknownSlot)?;
                 let clone_source=unsafe{cloned.modes[source_mode_index(clone) as usize].Anonymous.sourceMode};
                 if clone_source.position.x!=first_source.position.x || clone_source.position.y!=first_source.position.y {return Err(fail("fixture did not enter the reported clone state"));}
-                configure_owned_mode(&second.key,spec,true).map_err(|e|fail(e.message))?;
+                configure_owned_mode(&scope,&second.key,spec,true).map_err(|e|fail(e.message))?;
                 eprintln!("clone extended {:?}",timer.elapsed());
                 let extended=query(QDC_ONLY_ACTIVE_PATHS)?;
                 let path=extended.paths.iter().find(|p|target_key(p).is_ok_and(|(k,_)|k==second.key)).ok_or(Error::UnknownSlot)?;
@@ -699,7 +731,7 @@ mod live_tests {
                 if source.position.x!=first_source.position.x+spec.width as i32 || source.position.y!=0 {return Err(fail("virtual clone was not split and saved at the right edge"));}
                 eprintln!("removing first {:?}",timer.elapsed());
                 let removing=Instant::now();
-                remove(&first.key)?;drop(first_claim);remove(&first.key)?;
+                remove(&scope,&first.key)?;drop(first_claim);remove(&scope,&first.key)?;
                 eprintln!("first removed {:?}",timer.elapsed());
                 if removing.elapsed()>=Duration::from_secs(10) {return Err(fail("owned removal waited for the driver stop timeout"));}
                 let settled=Instant::now()+Duration::from_secs(5);
@@ -710,16 +742,16 @@ mod live_tests {
                     if Instant::now()>=settled {return Err(fail(format!("removing one device interrupted its sibling: expected {:?}, observed {:?}",second.key,remaining.targets)));}
                     std::thread::sleep(Duration::from_millis(100));
                 }
-                remove(&second.key)?;drop(second_claim);
+                remove(&scope,&second.key)?;drop(second_claim);
                 eprintln!("second removed {:?}",timer.elapsed());
                 // Re-enable the same logical identity above the primary, then
                 // add two siblings and remove in the opposite order.
                 let above=Position{x:0,y:-(spec.height as i32)};
                 let (restored,restored_claim)=create_configured(&scope,first_id,&BTreeSet::new(),"Athena Luna",spec,Some(above),&[])?;
                 if position_of(&query(QDC_ONLY_ACTIVE_PATHS)?,&restored.key)?!=Some(above) {return Err(fail("saved position above primary was not restored"));}
-                let expected=format!("root\\display\\{}",first_id.0.simple());
+                let expected=format!("root\\display\\{}",demand_ownership::scoped_id(&scope, first_id.0).simple());
                 if load()?.records.iter().find(|r|r.lease==first_id.0).and_then(|r|r.instance.as_ref())!=Some(&expected) {return Err(fail("re-enable did not keep its logical PnP identity"));}
-                rename(&restored.key,"办公副屏 Atlas")?;
+                rename(&scope,&restored.key,"办公副屏 Atlas")?;
                 let sibling_spec=Spec{width:1920,height:1200,refresh_millihz:59_940,hdr:false};
                 let (sibling,sibling_claim)=create_configured(&scope,LeaseId(Uuid::new_v4()),&BTreeSet::new(),"Artemis Vega",sibling_spec,None,&[(restored.key.clone(),spec)])?;
                 if position_of(&query(QDC_ONLY_ACTIVE_PATHS)?,&restored.key)?!=Some(above) {return Err(fail("new sibling moved the screen above primary"));}
@@ -729,26 +761,26 @@ mod live_tests {
                 let third_spec=Spec{width:1280,height:720,..spec};
                 let (third,third_claim)=create_named(&scope,LeaseId(Uuid::new_v4()),&BTreeSet::new(),"Zeus Orion",third_spec)?;
                 // Simulate Windows disabling an existing sibling during PnP.
-                deactivate(&restored.key,&owned_keys(&third.key,None)?)?;
+                deactivate(&restored.key,&owned_keys(&scope)?)?;
                 desired.push((third.key.clone(),third_spec,None));
-                configure_owned_set(&desired,Some(&before),None)?;
+                configure_owned_set(&scope,&desired,Some(&before),None)?;
                 if position_of(&query(QDC_ONLY_ACTIVE_PATHS)?,&restored.key)?!=Some(above) {return Err(fail("hotplug did not reconnect the previously enabled screen"));}
                 if inventory(Some(&scope))?.targets.iter().filter(|t|t.active).count()!=3 {return Err(fail("third display left an enabled sibling disconnected"));}
-                remove(&third.key)?;drop(third_claim);
-                remove(&sibling.key)?;drop(sibling_claim);
+                remove(&scope,&third.key)?;drop(third_claim);
+                remove(&scope,&sibling.key)?;drop(sibling_claim);
                 // Detaching from the desktop leaves the owned PnP device
                 // enabled. Reclaiming it must not undo that Windows choice.
-                deactivate(&restored.key,&owned_keys(&restored.key,None)?)?;
+                deactivate(&restored.key,&owned_keys(&scope)?)?;
                 drop(restored_claim);
                 let detached_layout=active_signature()?;
                 let (detached,claim)=adopt_ready(&scope,first_id)?.ok_or(Error::UnknownSlot)?;
                 if detached.key!=restored.key || detached.active || detached.actual.is_some() || active_signature()?!=detached_layout {
                     return Err(fail("reclaim changed a device detached by Windows"));
                 }
-                remove(&detached.key)?;drop(claim);
+                remove(&scope,&detached.key)?;drop(claim);
                 let (right,right_claim)=create_configured(&scope,first_id,&BTreeSet::new(),"Athena Luna",spec,None,&[])?;
                 if position_of(&query(QDC_ONLY_ACTIVE_PATHS)?,&right.key)?.is_none_or(|p|p.y!=0||p.x<=0) {return Err(fail("restore off did not extend to primary right"));}
-                remove(&right.key)?;drop(right_claim);
+                remove(&scope,&right.key)?;drop(right_claim);
                 eprintln!("identity, both removal orders, saved position, restore off and third screen verified {:?}",timer.elapsed());
                 if driver::demand_instances()?!=original_instances {return Err(fail("deleted devices left disconnected adapter nodes"));}
                 let deadline=Instant::now()+Duration::from_secs(10);
