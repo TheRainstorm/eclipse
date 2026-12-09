@@ -24,6 +24,14 @@ This vendored winit retains its upstream license. Local platform changes:
   and each buffer drain yields after a redraw. Hardware input is dispatched
   before posted frame messages so animation cannot indefinitely precede it.
 
+- Windows: mouse button messages carry the signed client position of the
+  transition. Publish it before the button event when it changed or a leave
+  cleared the position. During a drag the originating window keeps capture
+  until its last button is released. If Windows takes capture first, retire
+  only that window's outstanding buttons at its last observed position.
+  See [WM_LBUTTONUP](https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-lbuttonup)
+  and [WM_CAPTURECHANGED](https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-capturechanged).
+
 Windows API contracts:
 [SetForegroundWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setforegroundwindow),
 [AllowSetForegroundWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-allowsetforegroundwindow).

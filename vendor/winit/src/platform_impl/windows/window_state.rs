@@ -68,7 +68,7 @@ pub struct SavedWindow {
 #[derive(Clone)]
 pub struct MouseProperties {
     pub(crate) selected_cursor: SelectedCursor,
-    pub capture_count: u32,
+    pub(crate) capture: super::mouse_capture::MouseCapture,
     cursor_flags: CursorFlags,
     pub last_position: Option<PhysicalPosition<f64>>,
 }
@@ -147,7 +147,7 @@ impl WindowState {
         WindowState {
             mouse: MouseProperties {
                 selected_cursor: SelectedCursor::default(),
-                capture_count: 0,
+                capture: Default::default(),
                 cursor_flags: CursorFlags::empty(),
                 last_position: None,
             },

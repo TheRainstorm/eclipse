@@ -66,7 +66,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::dpi::{PhysicalPosition, PhysicalSize};
 use crate::error::EventLoopError;
 use crate::event::{
-    DeviceEvent, Event, Force, Ime, InnerSizeWriter, RawKeyEvent, Touch, TouchPhase, WindowEvent,
+    DeviceEvent, ElementState, Event, Force, Ime, InnerSizeWriter, MouseButton, RawKeyEvent, Touch,
+    TouchPhase, WindowEvent,
 };
 use crate::event_loop::{ActiveEventLoop as RootAEL, ControlFlow, DeviceEvents, EventLoopClosed};
 use crate::keyboard::ModifiersState;
@@ -993,22 +994,28 @@ fn insert_event_target_window_data(
     unsafe { super::set_window_long(thread_msg_target, GWL_USERDATA, input_ptr as isize) };
 }
 
-/// Capture mouse input, allowing `window` to receive mouse events when the cursor is outside of
-/// the window.
-unsafe fn capture_mouse(window: HWND, window_state: &mut WindowState) {
-    window_state.mouse.capture_count += 1;
-    unsafe { SetCapture(window) };
+/// Preserve the coordinates carried by WM_*BUTTON messages. A last movement can
+/// be coalesced or followed by WM_MOUSELEAVE, which clears egui's position.
+fn button_position(window: HWND, userdata: &WindowData, position: PhysicalPosition<f64>) {
+    let send = {
+        let mut state = userdata.window_state_lock();
+        let mouse = &mut state.mouse;
+        let previous = mouse.last_position.replace(position);
+        previous != Some(position) || !mouse.cursor_flags().contains(CursorFlags::IN_WINDOW)
+    };
+    if send {
+        userdata.send_event(Event::WindowEvent {
+            window_id: RootWindowId(WindowId(window)),
+            event: WindowEvent::CursorMoved { device_id: DEVICE_ID, position },
+        });
+    }
 }
 
-/// Release mouse input, stopping windows on this thread from receiving mouse input when the cursor
-/// is outside the window.
-unsafe fn release_mouse(mut window_state: MutexGuard<'_, WindowState>) {
-    window_state.mouse.capture_count = window_state.mouse.capture_count.saturating_sub(1);
-    if window_state.mouse.capture_count == 0 {
-        // ReleaseCapture() causes a WM_CAPTURECHANGED where we lock the window_state.
-        drop(window_state);
-        unsafe { ReleaseCapture() };
-    }
+fn mouse_button(window: HWND, userdata: &WindowData, state: ElementState, button: MouseButton) {
+    userdata.send_event(Event::WindowEvent {
+        window_id: RootWindowId(WindowId(window)),
+        event: WindowEvent::MouseInput { device_id: DEVICE_ID, state, button },
+    });
 }
 
 fn normalize_pointer_pressure(pressure: u32) -> Option<Force> {
@@ -1814,159 +1821,62 @@ unsafe fn public_window_callback_inner(
             }
         },
 
-        WM_LBUTTONDOWN => {
-            use crate::event::ElementState::Pressed;
-            use crate::event::MouseButton::Left;
-            use crate::event::WindowEvent::MouseInput;
-
-            unsafe { capture_mouse(window, &mut userdata.window_state_lock()) };
-
-            update_modifiers(window, userdata);
-
-            userdata.send_event(Event::WindowEvent {
-                window_id: RootWindowId(WindowId(window)),
-                event: MouseInput { device_id: DEVICE_ID, state: Pressed, button: Left },
-            });
-            result = ProcResult::Value(0);
-        },
-
-        WM_LBUTTONUP => {
-            use crate::event::ElementState::Released;
-            use crate::event::MouseButton::Left;
-            use crate::event::WindowEvent::MouseInput;
-
-            unsafe { release_mouse(userdata.window_state_lock()) };
-
-            update_modifiers(window, userdata);
-
-            userdata.send_event(Event::WindowEvent {
-                window_id: RootWindowId(WindowId(window)),
-                event: MouseInput { device_id: DEVICE_ID, state: Released, button: Left },
-            });
-            result = ProcResult::Value(0);
-        },
-
-        WM_RBUTTONDOWN => {
-            use crate::event::ElementState::Pressed;
-            use crate::event::MouseButton::Right;
-            use crate::event::WindowEvent::MouseInput;
-
-            unsafe { capture_mouse(window, &mut userdata.window_state_lock()) };
-
-            update_modifiers(window, userdata);
-
-            userdata.send_event(Event::WindowEvent {
-                window_id: RootWindowId(WindowId(window)),
-                event: MouseInput { device_id: DEVICE_ID, state: Pressed, button: Right },
-            });
-            result = ProcResult::Value(0);
-        },
-
-        WM_RBUTTONUP => {
-            use crate::event::ElementState::Released;
-            use crate::event::MouseButton::Right;
-            use crate::event::WindowEvent::MouseInput;
-
-            unsafe { release_mouse(userdata.window_state_lock()) };
-
-            update_modifiers(window, userdata);
-
-            userdata.send_event(Event::WindowEvent {
-                window_id: RootWindowId(WindowId(window)),
-                event: MouseInput { device_id: DEVICE_ID, state: Released, button: Right },
-            });
-            result = ProcResult::Value(0);
-        },
-
-        WM_MBUTTONDOWN => {
-            use crate::event::ElementState::Pressed;
-            use crate::event::MouseButton::Middle;
-            use crate::event::WindowEvent::MouseInput;
-
-            unsafe { capture_mouse(window, &mut userdata.window_state_lock()) };
-
-            update_modifiers(window, userdata);
-
-            userdata.send_event(Event::WindowEvent {
-                window_id: RootWindowId(WindowId(window)),
-                event: MouseInput { device_id: DEVICE_ID, state: Pressed, button: Middle },
-            });
-            result = ProcResult::Value(0);
-        },
-
-        WM_MBUTTONUP => {
-            use crate::event::ElementState::Released;
-            use crate::event::MouseButton::Middle;
-            use crate::event::WindowEvent::MouseInput;
-
-            unsafe { release_mouse(userdata.window_state_lock()) };
-
-            update_modifiers(window, userdata);
-
-            userdata.send_event(Event::WindowEvent {
-                window_id: RootWindowId(WindowId(window)),
-                event: MouseInput { device_id: DEVICE_ID, state: Released, button: Middle },
-            });
-            result = ProcResult::Value(0);
-        },
-
-        WM_XBUTTONDOWN => {
-            use crate::event::ElementState::Pressed;
-            use crate::event::MouseButton::{Back, Forward, Other};
-            use crate::event::WindowEvent::MouseInput;
-            let xbutton = super::get_xbutton_wparam(wparam as u32);
-
-            unsafe { capture_mouse(window, &mut userdata.window_state_lock()) };
-
-            update_modifiers(window, userdata);
-
-            userdata.send_event(Event::WindowEvent {
-                window_id: RootWindowId(WindowId(window)),
-                event: MouseInput {
-                    device_id: DEVICE_ID,
-                    state: Pressed,
-                    button: match xbutton {
-                        1 => Back,
-                        2 => Forward,
-                        _ => Other(xbutton),
-                    },
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN |
+        WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP => {
+            let button = match msg {
+                WM_LBUTTONDOWN | WM_LBUTTONUP => MouseButton::Left,
+                WM_RBUTTONDOWN | WM_RBUTTONUP => MouseButton::Right,
+                WM_MBUTTONDOWN | WM_MBUTTONUP => MouseButton::Middle,
+                _ => match super::get_xbutton_wparam(wparam as u32) {
+                    1 => MouseButton::Back,
+                    2 => MouseButton::Forward,
+                    n => MouseButton::Other(n),
                 },
-            });
-            result = ProcResult::Value(0);
-        },
+            };
+            let down = matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN);
+            let capture = userdata.window_state_lock().mouse.capture.button(button, down);
 
-        WM_XBUTTONUP => {
-            use crate::event::ElementState::Released;
-            use crate::event::MouseButton::{Back, Forward, Other};
-            use crate::event::WindowEvent::MouseInput;
-            let xbutton = super::get_xbutton_wparam(wparam as u32);
-
-            unsafe { release_mouse(userdata.window_state_lock()) };
-
-            update_modifiers(window, userdata);
-
-            userdata.send_event(Event::WindowEvent {
-                window_id: RootWindowId(WindowId(window)),
-                event: MouseInput {
-                    device_id: DEVICE_ID,
-                    state: Released,
-                    button: match xbutton {
-                        1 => Back,
-                        2 => Forward,
-                        _ => Other(xbutton),
-                    },
+            // Both calls may synchronously deliver WM_CAPTURECHANGED. Update
+            // ownership first and never hold the window mutex across either.
+            use super::mouse_capture::CaptureChange;
+            match capture {
+                CaptureChange::Acquire => unsafe { SetCapture(window); },
+                CaptureChange::Release => unsafe { ReleaseCapture(); },
+                CaptureChange::Keep | CaptureChange::Unowned => (),
+                CaptureChange::AlreadyReleased => {
+                    result = ProcResult::Value(0);
+                    return;
                 },
-            });
+            }
+            update_modifiers(window, userdata);
+            if capture != CaptureChange::Unowned {
+                let position = PhysicalPosition::new(
+                    f64::from(super::get_x_lparam(lparam as u32)),
+                    f64::from(super::get_y_lparam(lparam as u32)),
+                );
+                button_position(window, userdata, position);
+            }
+            let state = if down { ElementState::Pressed } else { ElementState::Released };
+            mouse_button(window, userdata, state, button);
             result = ProcResult::Value(0);
         },
 
         WM_CAPTURECHANGED => {
-            // lparam here is a handle to the window which is gaining mouse capture.
-            // If it is the same as our window, then we're essentially retaining the capture. This
-            // can happen if `SetCapture` is called on our window when it already has the mouse
-            // capture.
             if lparam != window {
-                userdata.window_state_lock().mouse.capture_count = 0;
+                let (held, position) = {
+                    let mut state = userdata.window_state_lock();
+                    (state.mouse.capture.interrupt(), state.mouse.last_position)
+                };
+                // Normal final up already removed its button before
+                // ReleaseCapture. Only an interrupted gesture still owes ups.
+                if !held.is_empty() {
+                    if let Some(position) = position {
+                        button_position(window, userdata, position);
+                    }
+                    for button in held {
+                        mouse_button(window, userdata, ElementState::Released, button);
+                    }
+                }
             }
             result = ProcResult::Value(0);
         },
