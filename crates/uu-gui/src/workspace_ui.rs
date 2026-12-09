@@ -4,6 +4,7 @@ use super::{sessions::OpenMode, theme};
 mod device_management;
 mod device_menus;
 mod device_details;
+pub(crate) mod reports;
 mod connection_settings;
 mod assistance;
 use eframe::egui::{self, RichText};
@@ -197,6 +198,7 @@ pub(super) struct Workspace {
     pub(super) host_sessions_requested: bool,
     connection_history: super::connection_history_ui::State,
     statistics:super::stream_statistics::View,
+    reports: reports::Recent,
     servers: super::connection_service_ui::Servers,
     service_config: Option<uu_core::Config>,
     history_path: Option<std::path::PathBuf>,
@@ -1534,6 +1536,7 @@ impl Workspace {
             host: Default::default(),
             host_sessions_requested: false,
             connection_history: Default::default(),
+            reports: Default::default(),
             statistics:Default::default(),
             servers: Default::default(),
             service_config: config.cloned(),

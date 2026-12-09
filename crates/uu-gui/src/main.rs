@@ -14,6 +14,7 @@ use uu_core::controller::ControllerHandle;
 mod connection;
 mod connection_notice;
 mod connection_history_ui;
+mod report_view;
 mod connection_service_ui;
 mod input;
 mod input_trace;

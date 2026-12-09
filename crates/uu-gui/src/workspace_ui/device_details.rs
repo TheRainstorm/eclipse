@@ -57,6 +57,9 @@ impl Workspace {
                     card(ui,|ui|self.device_routes(ui,&profile));
                     card(ui,|ui|self.client_config_list(ui,&profile));
                 }
+                if let Some(config) = &self.service_config {
+                    card(ui, |ui| self.reports.show(ui, config, &self.book, Some(&profile.id)));
+                }
                 ui.collapsing(uu_i18n::text("设备身份与配对详情"),|ui| {
                     if let Some(peer)=&profile.peer {
                         muted(ui,uu_i18n::text("设备公钥指纹"));

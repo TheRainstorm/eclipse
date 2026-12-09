@@ -5652,6 +5652,7 @@ dependencies = [
  "wayland-protocols",
  "wayland-protocols-misc",
  "wayland-protocols-wlr",
+ "webbrowser",
  "windows-sys 0.59.0",
  "winit",
  "x11rb",

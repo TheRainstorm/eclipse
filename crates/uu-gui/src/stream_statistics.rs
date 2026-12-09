@@ -130,7 +130,7 @@ impl View {
     }
     pub fn show(&mut self,ctx:&egui::Context,config:Option<&uu_core::Config>,book:&uu_core::device_book::Book) {
         if !self.open{return;}
-        self.poll(config.map(|config|config.at("stream-statistics.json")),ctx);
+        if !self.history_tab {self.poll(config.map(|config|config.at("stream-statistics.json")),ctx);}
         let mut open=true;
         egui::Window::new(uu_i18n::text("串流统计")).id("stream-statistics".into()).open(&mut open)
             .collapsible(false).default_width(660.).max_width((ctx.screen_rect().width()-40.).max(280.))
@@ -186,3 +186,16 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 }
+    history_tab:bool,reports:crate::workspace_ui::reports::Recent,
+                if let Some(config)=config {
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.history_tab,false,uu_i18n::text("累计统计"));
+                        ui.selectable_value(&mut self.history_tab,true,uu_i18n::text("串流记录"));
+                    });
+                    ui.separator();
+                    if self.history_tab {
+                        egui::ScrollArea::vertical().id_salt("all-stream-reports").max_height((ctx.screen_rect().height()-180.).max(140.))
+                            .show(ui,|ui|self.reports.show(ui,config,book,None));
+                        return;
+                    }
+                }

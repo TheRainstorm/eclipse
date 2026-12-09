@@ -34,6 +34,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 tokio.workspace = true
 uuid.workspace = true
 url = "2"
+webbrowser = "1"
 eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
 uu-core = { path = "../uu-core" }
 uu-clipboard = { path = "../uu-clipboard" }
