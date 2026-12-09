@@ -45,7 +45,7 @@ pub fn logo_texture(ctx: &egui::Context) -> egui::TextureHandle {
 
 impl super::App {
     pub(super) fn local_dialog_open(&self) -> bool {
-        self.stream_settings_open || self.about_open || self.onboarding_open || self.native_ui.open || self.native_host.open || self.lan.host.open || self.connection_details_open || self.workspace.pairing_visible || self.virtual_display.open
+        self.stream_settings_open || self.about_open || self.onboarding_open || self.native_ui.open || self.native_host.open || self.lan.host.open || self.connection_details_open || self.workspace.pairing_visible || self.virtual_display.open || self.remote_files_open || self.port_forward_open
     }
 
     pub(super) fn open_about(&mut self) {

@@ -356,6 +356,10 @@ struct App {
     exit_requested: bool,
     window_edge_active: bool,
     forward_draft: transfer_ui::ForwardDraft,
+    remote_files_open: bool,
+    remote_path_input: String,
+    remote_last_req: u64,
+    port_forward_open: bool,
 }
 
 /// Preserve saved legacy indices. Native recommendations are calculated by the
@@ -657,6 +661,10 @@ impl App {
             exit_requested: false,
             window_edge_active: false,
             forward_draft: transfer_ui::ForwardDraft::default(),
+            remote_files_open: false,
+            remote_path_input: String::new(),
+            remote_last_req: 0,
+            port_forward_open: false,
         };
         if let Some(target)=&app.stream_target {
             app.view_only |= target.view_only || matches!(target.connection.base(),sessions::ConnectionTarget::NativeLoopback);
@@ -1822,6 +1830,7 @@ impl App {
         }
         self.about_ui(ctx);
         self.connection_details_ui(ctx);
+        self.transfer_dialogs_ui(ctx);
         if self.stream_target.is_none(){self.workspace_dialogs(ctx);}
         self.onboarding_ui(ctx);
         self.device_pairing_ui(ctx);

@@ -210,7 +210,7 @@ fn popup_frame(ui: &mut egui::Ui) -> egui::Frame {
     egui::Frame::popup(ui.style()).fill(super::theme::palette(ui.visuals()).overlay)
 }
 
-fn menu_row(
+pub(super) fn menu_row(
     ui: &mut egui::Ui,
     label: &str,
     kind: Option<Icon>,
@@ -1045,11 +1045,8 @@ impl super::App {
                                     });
                                     }
                                     if self.uses_engine_controls() {
-                                        side_submenu(ui, &mut blocked, Icon::Folder, uu_i18n::text("文件传输"), |ui| {
-                                            self.file_transfer_menu(ui);
-                                        });
-                                        side_submenu(ui, &mut blocked, Icon::Link, uu_i18n::text("端口转发"), |ui| {
-                                            self.port_forward_menu(ui);
+                                        side_submenu(ui, &mut blocked, Icon::Wrench, uu_i18n::text("工具"), |ui| {
+                                            self.tools_menu(ui);
                                         });
                                     }
                                     if menu_row(ui,uu_i18n::text("连接详情"),Some(Icon::Link),false,false,"",false).clicked(){self.open_connection_details();}

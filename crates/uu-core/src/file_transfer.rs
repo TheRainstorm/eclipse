@@ -77,9 +77,35 @@ impl TransferStatus {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TransferDirection {
+    Upload,
+    Download,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub mtime: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RemoteListing {
+    pub request_id: u64,
+    pub current_path: String,
+    pub parent_path: Option<String>,
+    pub entries: Vec<RemoteEntry>,
+    pub error: Option<String>,
+    pub loading: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct TransferSnapshot {
     pub transfer_id: u64,
+    pub direction: TransferDirection,
     pub file_name: String,
     pub local_path: PathBuf,
     pub total_bytes: u64,
@@ -138,6 +164,21 @@ pub enum ControlMessage {
     Cancel {
         transfer_id: u64,
         reason: String,
+    },
+    ListDir {
+        request_id: u64,
+        path: String,
+    },
+    ListDirResult {
+        request_id: u64,
+        current_path: String,
+        parent_path: Option<String>,
+        entries: Vec<RemoteEntry>,
+        error: Option<String>,
+    },
+    PullRequest {
+        transfer_id: u64,
+        remote_path: String,
     },
 }
 
@@ -217,21 +258,74 @@ pub fn sanitize_file_name(raw: &str) -> Result<String> {
     Ok(cleaned.chars().take(180).collect())
 }
 
-/// Default receive directory: `<Downloads>/Eclipse`.
+/// Resolve downloads directory from a Windows protected-service `user_data` path.
+/// For portable installs (`<install>\eclipse-data\data`), maps to `<install>\downloads`.
+/// Otherwise maps to `<user_data>\downloads`.
+#[cfg(any(windows, test))]
+fn downloads_dir_from_user_data(user_data: &Path) -> PathBuf {
+    if user_data.file_name().is_some_and(|n| n == "data") {
+        if let Some(parent) = user_data.parent() {
+            if parent.file_name().is_some_and(|n| n == "eclipse-data") {
+                if let Some(install_root) = parent.parent() {
+                    return install_root.join("downloads");
+                }
+            }
+        }
+    }
+    user_data.join("downloads")
+}
+
+/// Default receive directory: `<Eclipse install dir>/downloads` on Windows (resolving the
+/// active user profile when running as the protected SYSTEM service so files never land in
+/// `C:\Windows\System32\config\systemprofile\...`).
 pub fn default_receive_dir() -> PathBuf {
     #[cfg(windows)]
     {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(exe_dir) = exe.parent() {
+                let exe_lower = exe_dir.to_string_lossy().to_ascii_lowercase();
+                let is_protected_service = exe_lower.contains("eclipseremotehost\\versions\\")
+                    || exe_lower.contains("eclipseremotehost/versions/");
+                if !is_protected_service {
+                    return exe_dir.join("downloads");
+                }
+            }
+        }
+        if let Some(program_data) = std::env::var_os("ProgramData") {
+            let active = PathBuf::from(program_data)
+                .join("EclipseRemoteHost")
+                .join("active-profile.json");
+            if let Ok(raw) = std::fs::read_to_string(&active) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if let Some(user_data) = val.get("user_data").and_then(|v| v.as_str()) {
+                        let path = PathBuf::from(user_data);
+                        if path.is_absolute() {
+                            return downloads_dir_from_user_data(&path);
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(cfg) = crate::Config::from_env() {
+            return downloads_dir_from_user_data(&cfg.data_dir);
+        }
         if let Some(profile) = std::env::var_os("USERPROFILE") {
-            return PathBuf::from(profile).join("Downloads").join("Eclipse");
+            let p = PathBuf::from(profile);
+            if !p.to_string_lossy().to_ascii_lowercase().contains("systemprofile") {
+                return p.join("Downloads").join("Eclipse");
+            }
         }
     }
     #[cfg(not(windows))]
     {
+        if let Ok(cfg) = crate::Config::from_env() {
+            return cfg.data_dir.join("downloads");
+        }
         if let Some(home) = std::env::var_os("HOME") {
             return PathBuf::from(home).join("Downloads").join("Eclipse");
         }
     }
-    std::env::temp_dir().join("Eclipse").join("Downloads")
+    std::env::temp_dir().join("Eclipse").join("downloads")
 }
 
 /// Choose a non-colliding destination path inside `dir`.
@@ -386,8 +480,20 @@ impl EncryptedStream {
     }
 }
 
+enum PendingJob {
+    Upload {
+        transfer_id: u64,
+        local_path: PathBuf,
+    },
+    Download {
+        transfer_id: u64,
+        remote_path: String,
+    },
+}
+
 struct TransferEntry {
     transfer_id: u64,
+    direction: TransferDirection,
     file_name: String,
     local_path: PathBuf,
     total_bytes: u64,
@@ -413,6 +519,7 @@ impl TransferEntry {
         };
         TransferSnapshot {
             transfer_id: self.transfer_id,
+            direction: self.direction,
             file_name: self.file_name.clone(),
             local_path: self.local_path.clone(),
             total_bytes: self.total_bytes,
@@ -454,11 +561,14 @@ impl TransferEntry {
 /// Shared client-side file transfer state, attached to `MediaStats`.
 pub struct Client {
     next_id: AtomicU64,
+    next_list_id: AtomicU64,
     available: AtomicBool,
     direct_active: AtomicBool,
     stopped: AtomicBool,
     queue_notify: Notify,
-    pending_queue: Mutex<VecDeque<(u64, PathBuf)>>,
+    pending_queue: Mutex<VecDeque<PendingJob>>,
+    pending_list_dir: Mutex<Option<(u64, String)>>,
+    listing: Mutex<RemoteListing>,
     transfers: Mutex<Vec<TransferEntry>>,
 }
 
@@ -472,11 +582,14 @@ impl Client {
     pub fn new() -> Self {
         Self {
             next_id: AtomicU64::new(1),
+            next_list_id: AtomicU64::new(1),
             available: AtomicBool::new(false),
             direct_active: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             queue_notify: Notify::new(),
             pending_queue: Mutex::new(VecDeque::new()),
+            pending_list_dir: Mutex::new(None),
+            listing: Mutex::new(RemoteListing::default()),
             transfers: Mutex::new(Vec::new()),
         }
     }
@@ -496,6 +609,44 @@ impl Client {
         self.queue_notify.notify_waiters();
     }
 
+    /// Request a directory listing from the remote host (empty path returns quick roots).
+    pub fn list_remote_dir(&self, path: impl Into<String>) -> u64 {
+        let req_id = self.next_list_id.fetch_add(1, Ordering::AcqRel);
+        let path = path.into();
+        {
+            let mut listing = self.listing.lock().unwrap();
+            listing.request_id = req_id;
+            listing.loading = true;
+            listing.error = None;
+        }
+        *self.pending_list_dir.lock().unwrap() = Some((req_id, path));
+        self.queue_notify.notify_waiters();
+        req_id
+    }
+
+    pub fn remote_listing(&self) -> RemoteListing {
+        self.listing.lock().unwrap().clone()
+    }
+
+    fn apply_listing_result(
+        &self,
+        request_id: u64,
+        current_path: String,
+        parent_path: Option<String>,
+        entries: Vec<RemoteEntry>,
+        error: Option<String>,
+    ) {
+        let mut listing = self.listing.lock().unwrap();
+        if request_id >= listing.request_id {
+            listing.request_id = request_id;
+            listing.current_path = current_path;
+            listing.parent_path = parent_path;
+            listing.entries = entries;
+            listing.error = error;
+            listing.loading = false;
+        }
+    }
+
     pub fn send_file(&self, path: PathBuf) -> Result<u64> {
         let meta = std::fs::metadata(&path)
             .with_context(|| format!("无法读取文件信息：{}", path.display()))?;
@@ -508,6 +659,7 @@ impl Client {
         let transfer_id = self.next_id.fetch_add(1, Ordering::AcqRel);
         let entry = TransferEntry {
             transfer_id,
+            direction: TransferDirection::Upload,
             file_name,
             local_path: path.clone(),
             total_bytes: meta.len(),
@@ -528,9 +680,62 @@ impl Client {
         self.pending_queue
             .lock()
             .unwrap()
-            .push_back((transfer_id, path));
+            .push_back(PendingJob::Upload {
+                transfer_id,
+                local_path: path,
+            });
         self.queue_notify.notify_one();
         Ok(transfer_id)
+    }
+
+    /// Queue a Remote -> Local file download into the local `default_receive_dir()`.
+    pub fn pull_file(
+        &self,
+        remote_path: String,
+        file_name: String,
+        file_size: u64,
+    ) -> Result<u64> {
+        ensure!(!remote_path.trim().is_empty(), "远端文件路径不能为空");
+        let transfer_id = self.next_id.fetch_add(1, Ordering::AcqRel);
+        let entry = TransferEntry {
+            transfer_id,
+            direction: TransferDirection::Download,
+            file_name,
+            local_path: default_receive_dir(),
+            total_bytes: file_size,
+            transferred_bytes: 0,
+            started_at: None,
+            last_sample_at: None,
+            last_sample_bytes: 0,
+            speed_bytes_per_sec: 0.0,
+            mode: if self.direct_active() {
+                TransportMode::DirectP2p
+            } else {
+                TransportMode::Pending
+            },
+            status: TransferStatus::Queued,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        self.transfers.lock().unwrap().push(entry);
+        self.pending_queue
+            .lock()
+            .unwrap()
+            .push_back(PendingJob::Download {
+                transfer_id,
+                remote_path,
+            });
+        self.queue_notify.notify_one();
+        Ok(transfer_id)
+    }
+
+    fn set_total_bytes(&self, transfer_id: u64, total_bytes: u64, file_name: Option<&str>) {
+        let mut guard = self.transfers.lock().unwrap();
+        if let Some(t) = guard.iter_mut().find(|e| e.transfer_id == transfer_id) {
+            t.total_bytes = total_bytes;
+            if let Some(name) = file_name {
+                t.file_name = name.to_owned();
+            }
+        }
     }
 
     pub fn cancel(&self, transfer_id: u64) {
@@ -619,12 +824,136 @@ struct ActiveReceive {
     hasher: Sha256,
 }
 
+async fn build_dir_listing(receive_dir: &Path, path: &str) -> ControlMessage {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        let mut entries = Vec::new();
+        let _ = fs::create_dir_all(receive_dir).await;
+        entries.push(RemoteEntry {
+            name: "Eclipse 下载目录".into(),
+            path: receive_dir.display().to_string(),
+            is_dir: true,
+            size: 0,
+            mtime: 0,
+        });
+        #[cfg(windows)]
+        {
+            for letter in b'A'..=b'Z' {
+                let drive = format!("{}:\\", letter as char);
+                if Path::new(&drive).exists() {
+                    entries.push(RemoteEntry {
+                        name: format!("本地磁盘 ({}:)", letter as char),
+                        path: drive,
+                        is_dir: true,
+                        size: 0,
+                        mtime: 0,
+                    });
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            if let Some(home) = std::env::var_os("HOME") {
+                let hp = PathBuf::from(home);
+                if hp.exists() {
+                    entries.push(RemoteEntry {
+                        name: "主目录 (~)".into(),
+                        path: hp.display().to_string(),
+                        is_dir: true,
+                        size: 0,
+                        mtime: 0,
+                    });
+                }
+            }
+            entries.push(RemoteEntry {
+                name: "根目录 (/)".into(),
+                path: "/".into(),
+                is_dir: true,
+                size: 0,
+                mtime: 0,
+            });
+        }
+        return ControlMessage::ListDirResult {
+            request_id: 0,
+            current_path: String::new(),
+            parent_path: None,
+            entries,
+            error: None,
+        };
+    }
+
+    let dir = PathBuf::from(trimmed);
+    let mut rd = match fs::read_dir(&dir).await {
+        Ok(rd) => rd,
+        Err(e) => {
+            return ControlMessage::ListDirResult {
+                request_id: 0,
+                current_path: trimmed.to_owned(),
+                parent_path: dir
+                    .parent()
+                    .map(|p| p.display().to_string())
+                    .or_else(|| Some(String::new())),
+                entries: Vec::new(),
+                error: Some(format!("无法读取目录：{e}")),
+            };
+        }
+    };
+
+    let mut entries = Vec::new();
+    while let Ok(Some(entry)) = rd.next_entry().await {
+        if entries.len() >= 500 {
+            break;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let entry_path = entry.path().display().to_string();
+        let Ok(meta) = entry.metadata().await else {
+            continue;
+        };
+        let is_dir = meta.is_dir();
+        let size = if is_dir { 0 } else { meta.len() };
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        entries.push(RemoteEntry {
+            name,
+            path: entry_path,
+            is_dir,
+            size,
+            mtime,
+        });
+    }
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    let parent_path = dir
+        .parent()
+        .map(|p| p.display().to_string())
+        .filter(|p| !p.is_empty() && p != trimmed)
+        .or_else(|| Some(String::new()));
+
+    ControlMessage::ListDirResult {
+        request_id: 0,
+        current_path: trimmed.to_owned(),
+        parent_path,
+        entries,
+        error: None,
+    }
+}
+
 async fn handle_host_frame(
     raw: &[u8],
     receive_dir: &Path,
     active: &mut HashMap<u64, ActiveReceive>,
+    active_pulls: &mut HashMap<u64, tokio::sync::oneshot::Sender<Result<u64>>>,
+    pull_cancels: &mut HashMap<u64, Arc<AtomicBool>>,
     reply_tx: &mpsc::Sender<Vec<u8>>,
     send_acks: bool,
+    chunk_size: usize,
 ) -> Result<()> {
     match decode_frame(raw)? {
         WireFrame::Control(ControlMessage::Offer {
@@ -791,13 +1120,162 @@ async fn handle_host_frame(
                     .await;
             }
         }
+        WireFrame::Control(ControlMessage::ListDir { request_id, path }) => {
+            let mut result = build_dir_listing(receive_dir, &path).await;
+            if let ControlMessage::ListDirResult {
+                request_id: ref mut id,
+                ..
+            } = result
+            {
+                *id = request_id;
+            }
+            let _ = reply_tx.send(encode_control(&result)?).await;
+        }
+        WireFrame::Control(ControlMessage::PullRequest {
+            transfer_id,
+            remote_path,
+        }) => {
+            let path = PathBuf::from(&remote_path);
+            let meta = match fs::metadata(&path).await {
+                Ok(m) if m.is_file() => m,
+                Ok(_) => {
+                    let _ = reply_tx
+                        .send(encode_control(&ControlMessage::Cancel {
+                            transfer_id,
+                            reason: "目标不是普通文件".into(),
+                        })?)
+                        .await;
+                    return Ok(());
+                }
+                Err(e) => {
+                    let _ = reply_tx
+                        .send(encode_control(&ControlMessage::Cancel {
+                            transfer_id,
+                            reason: format!("无法读取远端文件：{e}"),
+                        })?)
+                        .await;
+                    return Ok(());
+                }
+            };
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("download.bin")
+                .to_owned();
+            let file_size = meta.len();
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+
+            let (accept_tx, accept_rx) = tokio::sync::oneshot::channel::<Result<u64>>();
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            active_pulls.insert(transfer_id, accept_tx);
+            pull_cancels.insert(transfer_id, cancel_flag.clone());
+
+            let _ = reply_tx
+                .send(encode_control(&ControlMessage::Offer {
+                    transfer_id,
+                    file_name,
+                    file_size,
+                    sha256: String::new(),
+                    mtime,
+                })?)
+                .await;
+
+            let tx = reply_tx.clone();
+            tokio::spawn(async move {
+                let resume_offset = match tokio::time::timeout(Duration::from_secs(15), accept_rx)
+                    .await
+                {
+                    Ok(Ok(Ok(off))) => off,
+                    _ => return,
+                };
+                let Ok(mut file) = File::open(&path).await else {
+                    if let Ok(frame) = encode_control(&ControlMessage::Cancel {
+                        transfer_id,
+                        reason: "无法打开远端文件".into(),
+                    }) {
+                        let _ = tx.send(frame).await;
+                    }
+                    return;
+                };
+                let mut hasher = Sha256::new();
+                let mut buf = vec![0u8; chunk_size];
+                if resume_offset > 0 {
+                    let mut remaining = resume_offset;
+                    while remaining > 0 {
+                        let to_read = (remaining as usize).min(buf.len());
+                        match file.read(&mut buf[..to_read]).await {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                hasher.update(&buf[..n]);
+                                remaining -= n as u64;
+                            }
+                            Err(_) => return,
+                        }
+                    }
+                }
+                let mut offset = resume_offset;
+                while offset < file_size {
+                    if cancel_flag.load(Ordering::Acquire) {
+                        return;
+                    }
+                    match file.read(&mut buf).await {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            hasher.update(&buf[..n]);
+                            let chunk = encode_chunk(transfer_id, offset, &buf[..n]);
+                            if tx.send(chunk).await.is_err() {
+                                return;
+                            }
+                            offset += n as u64;
+                        }
+                        Err(e) => {
+                            if let Ok(frame) = encode_control(&ControlMessage::Cancel {
+                                transfer_id,
+                                reason: format!("读取远端文件失败：{e}"),
+                            }) {
+                                let _ = tx.send(frame).await;
+                            }
+                            return;
+                        }
+                    }
+                }
+                let sha256 = hex::encode(hasher.finalize());
+                if let Ok(finish) = encode_control(&ControlMessage::Finish {
+                    transfer_id,
+                    sha256,
+                }) {
+                    let _ = tx.send(finish).await;
+                }
+            });
+        }
+        WireFrame::Control(ControlMessage::Accept {
+            transfer_id,
+            resume_offset,
+        }) => {
+            if let Some(tx) = active_pulls.remove(&transfer_id) {
+                let _ = tx.send(Ok(resume_offset));
+            }
+        }
         WireFrame::Control(ControlMessage::Cancel {
             transfer_id,
             reason,
         }) => {
-            tracing::info!(transfer_id, %reason, "file transfer cancelled by sender");
-            // Keep .part file for future resume unless explicitly corrupted.
+            tracing::info!(transfer_id, %reason, "file transfer cancelled");
+            if let Some(flag) = pull_cancels.remove(&transfer_id) {
+                flag.store(true, Ordering::Release);
+            }
+            if let Some(tx) = active_pulls.remove(&transfer_id) {
+                let _ = tx.send(Err(anyhow!("{reason}")));
+            }
             active.remove(&transfer_id);
+        }
+        WireFrame::Control(ControlMessage::Complete { transfer_id, .. }) => {
+            pull_cancels.remove(&transfer_id);
         }
         _ => {}
     }
@@ -903,14 +1381,35 @@ pub(crate) fn host_channel(
         });
 
         let mut active: HashMap<u64, ActiveReceive> = HashMap::new();
-        while let Some(raw) = dc_rx_rx.recv().await {
-            if let Err(e) = handle_host_frame(&raw, &receive_dir, &mut active, &reply_tx, true).await {
+        let mut active_pulls: HashMap<u64, tokio::sync::oneshot::Sender<Result<u64>>> =
+            HashMap::new();
+        let mut pull_cancels: HashMap<u64, Arc<AtomicBool>> = HashMap::new();
+        loop {
+            let raw = tokio::select! {
+                _ = stop.changed() => break,
+                msg = dc_rx_rx.recv() => match msg {
+                    Some(raw) => raw,
+                    None => break,
+                }
+            };
+            if let Err(e) = handle_host_frame(
+                &raw,
+                &receive_dir,
+                &mut active,
+                &mut active_pulls,
+                &mut pull_cancels,
+                &reply_tx,
+                true,
+                DC_CHUNK_SIZE,
+            )
+            .await
+            {
                 tracing::warn!(error = %e, "file transfer DataChannel frame error");
             }
         }
 
         drop(reply_tx);
-        let _ = reply_task.await;
+        reply_task.abort();
         if let Some(h) = direct_handle {
             h.abort();
         }
@@ -948,14 +1447,19 @@ async fn run_direct_host_connection(
     });
 
     let mut active: HashMap<u64, ActiveReceive> = HashMap::new();
+    let mut active_pulls: HashMap<u64, tokio::sync::oneshot::Sender<Result<u64>>> = HashMap::new();
+    let mut pull_cancels: HashMap<u64, Arc<AtomicBool>> = HashMap::new();
     let mut scratch = Vec::with_capacity(DIRECT_CHUNK_SIZE + 64);
     while let Some(plain_len) = rx_crypto.read_frame(&mut reader, &mut scratch).await? {
         handle_host_frame(
             &scratch[..plain_len],
             &receive_dir,
             &mut active,
+            &mut active_pulls,
+            &mut pull_cancels,
             &reply_tx,
             false,
+            DIRECT_CHUNK_SIZE,
         )
         .await?;
     }
@@ -1098,48 +1602,89 @@ pub(crate) async fn viewer_channel(
             }
         }
 
-        // Main send loop: process queued transfers sequentially.
+        // Main loop: process directory listing requests and queued Upload/Download jobs.
         loop {
             if client.stopped.load(Ordering::Acquire) {
                 break;
             }
+            // Dispatch any pending remote directory listing request via DataChannel.
+            let pending_list = client.pending_list_dir.lock().unwrap().take();
+            if let Some((request_id, path)) = pending_list {
+                if let Ok(frame) = encode_control(&ControlMessage::ListDir { request_id, path }) {
+                    let _ = dc.send(&Bytes::from(frame)).await;
+                }
+            }
+            // Drain any buffered control messages (e.g. ListDirResult).
+            while let Some(msg) = buffered_ctrl.pop_front() {
+                if let ControlMessage::ListDirResult {
+                    request_id,
+                    current_path,
+                    parent_path,
+                    entries,
+                    error,
+                } = msg
+                {
+                    client.apply_listing_result(request_id, current_path, parent_path, entries, error);
+                }
+            }
+
             let next = client.pending_queue.lock().unwrap().pop_front();
-            let Some((transfer_id, path)) = next else {
+            let Some(job) = next else {
                 tokio::select! {
+                    _ = stop.changed() => break,
                     _ = client.queue_notify.notified() => continue,
                     msg = dc_rx_rx.recv() => {
                         match msg {
                             Some(raw) => {
-                                // Late DirectReady arrival: upgrade before next transfer.
-                                if direct_conn.is_none() {
-                                    if let Ok(WireFrame::Control(ControlMessage::DirectReady { port, key_b64, token_b64 })) = decode_frame(&raw) {
-                                        if let (Ok(k), Ok(t)) = (
-                                            base64::engine::general_purpose::STANDARD.decode(key_b64),
-                                            base64::engine::general_purpose::STANDARD.decode(token_b64),
-                                        ) {
-                                            if k.len() == 32 && t.len() == 16 {
-                                                let mut key = [0u8; 32];
-                                                let mut token = [0u8; 16];
-                                                key.copy_from_slice(&k);
-                                                token.copy_from_slice(&t);
-                                                let mut ips = Vec::new();
-                                                if let Some(ip) = lan_peer { ips.push(ip); }
-                                                if let Some(pc_ref) = pc_weak.upgrade() {
-                                                    if let Some(p) = crate::connection_info::selected_path(&pc_ref).await {
-                                                        if !p.relayed() && !ips.contains(&p.remote.address.ip()) {
-                                                            ips.push(p.remote.address.ip());
+                                if let Ok(WireFrame::Control(ctrl)) = decode_frame(&raw) {
+                                    match ctrl {
+                                        ControlMessage::ListDirResult {
+                                            request_id,
+                                            current_path,
+                                            parent_path,
+                                            entries,
+                                            error,
+                                        } => {
+                                            client.apply_listing_result(
+                                                request_id,
+                                                current_path,
+                                                parent_path,
+                                                entries,
+                                                error,
+                                            );
+                                        }
+                                        ControlMessage::DirectReady { port, key_b64, token_b64 }
+                                            if direct_conn.is_none() =>
+                                        {
+                                            if let (Ok(k), Ok(t)) = (
+                                                base64::engine::general_purpose::STANDARD.decode(key_b64),
+                                                base64::engine::general_purpose::STANDARD.decode(token_b64),
+                                            ) {
+                                                if k.len() == 32 && t.len() == 16 {
+                                                    let mut key = [0u8; 32];
+                                                    let mut token = [0u8; 16];
+                                                    key.copy_from_slice(&k);
+                                                    token.copy_from_slice(&t);
+                                                    let mut ips = Vec::new();
+                                                    if let Some(ip) = lan_peer { ips.push(ip); }
+                                                    if let Some(pc_ref) = pc_weak.upgrade() {
+                                                        if let Some(p) = crate::connection_info::selected_path(&pc_ref).await {
+                                                            if !p.relayed() && !ips.contains(&p.remote.address.ip()) {
+                                                                ips.push(p.remote.address.ip());
+                                                            }
                                                         }
                                                     }
-                                                }
-                                                for ip in ips {
-                                                    if let Ok(conn) = connect_direct_client(SocketAddr::new(ip, port), key, token).await {
-                                                        client.direct_active.store(true, Ordering::Release);
-                                                        direct_conn = Some(conn);
-                                                        break;
+                                                    for ip in ips {
+                                                        if let Ok(conn) = connect_direct_client(SocketAddr::new(ip, port), key, token).await {
+                                                            client.direct_active.store(true, Ordering::Release);
+                                                            direct_conn = Some(conn);
+                                                            break;
+                                                        }
                                                     }
                                                 }
                                             }
                                         }
+                                        _ => {}
                                     }
                                 }
                             }
@@ -1150,27 +1695,68 @@ pub(crate) async fn viewer_channel(
                 continue;
             };
 
-            let result = if let Some((reader, writer, rx_crypto, tx_crypto)) = &mut direct_conn {
-                send_file_over_direct(
-                    &client,
+            let (transfer_id, result) = match job {
+                PendingJob::Upload {
                     transfer_id,
-                    &path,
-                    reader,
-                    writer,
-                    rx_crypto,
-                    tx_crypto,
-                )
-                .await
-            } else {
-                send_file_over_datachannel(
-                    &client,
+                    local_path,
+                } => {
+                    let res = if let Some((reader, writer, rx_crypto, tx_crypto)) = &mut direct_conn
+                    {
+                        send_file_over_direct(
+                            &client,
+                            transfer_id,
+                            &local_path,
+                            reader,
+                            writer,
+                            rx_crypto,
+                            tx_crypto,
+                        )
+                        .await
+                    } else {
+                        send_file_over_datachannel(
+                            &client,
+                            transfer_id,
+                            &local_path,
+                            &dc,
+                            &mut dc_rx_rx,
+                            &mut buffered_ctrl,
+                        )
+                        .await
+                    };
+                    (transfer_id, res)
+                }
+                PendingJob::Download {
                     transfer_id,
-                    &path,
-                    &dc,
-                    &mut dc_rx_rx,
-                    &mut buffered_ctrl,
-                )
-                .await
+                    remote_path,
+                } => {
+                    let local_dir = default_receive_dir();
+                    let res = if let Some((reader, writer, rx_crypto, tx_crypto)) = &mut direct_conn
+                    {
+                        pull_file_over_direct(
+                            &client,
+                            transfer_id,
+                            &remote_path,
+                            &local_dir,
+                            reader,
+                            writer,
+                            rx_crypto,
+                            tx_crypto,
+                        )
+                        .await
+                    } else {
+                        pull_file_over_datachannel(
+                            &client,
+                            transfer_id,
+                            &remote_path,
+                            &local_dir,
+                            &dc,
+                            &mut dc_rx_rx,
+                            &mut buffered_ctrl,
+                        )
+                        .await
+                    };
+                    (transfer_id, res)
+                }
             };
 
             if let Err(e) = result {
@@ -1596,9 +2182,389 @@ pub async fn benchmark_direct_transfer(
     Ok((mb_per_sec, saved_path))
 }
 
+async fn prepare_local_pull_part(
+    local_dir: &Path,
+    file_name: &str,
+    file_size: u64,
+    mtime: u64,
+) -> Result<(String, PathBuf, File, u64, Sha256)> {
+    let sanitized = sanitize_file_name(file_name)?;
+    fs::create_dir_all(local_dir).await?;
+    let part_path = local_dir.join(format!(".{sanitized}.{file_size}-{mtime}.part"));
+    let mut resume_offset = 0u64;
+    let mut hasher = Sha256::new();
+    if fs::try_exists(&part_path).await.unwrap_or(false) {
+        if let Ok(meta) = fs::metadata(&part_path).await {
+            if meta.is_file() && meta.len() <= file_size {
+                resume_offset = meta.len();
+                let mut existing = File::open(&part_path).await?;
+                let mut buf = vec![0u8; 256 * 1024];
+                let mut remaining = resume_offset;
+                while remaining > 0 {
+                    let to_read = (remaining as usize).min(buf.len());
+                    let n = existing.read(&mut buf[..to_read]).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    hasher.update(&buf[..n]);
+                    remaining -= n as u64;
+                }
+            }
+        }
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .open(&part_path)
+        .await?;
+    file.set_len(resume_offset).await?;
+    file.seek(std::io::SeekFrom::Start(resume_offset)).await?;
+    Ok((sanitized, part_path, file, resume_offset, hasher))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn pull_file_over_direct(
+    client: &Client,
+    transfer_id: u64,
+    remote_path: &str,
+    local_dir: &Path,
+    reader: &mut tokio::net::tcp::OwnedReadHalf,
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    rx_crypto: &mut EncryptedStream,
+    tx_crypto: &mut EncryptedStream,
+) -> Result<()> {
+    let cancel_flag = client
+        .cancel_flag(transfer_id)
+        .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+    if cancel_flag.load(Ordering::Acquire) {
+        return Ok(());
+    }
+
+    client.update_status(
+        transfer_id,
+        TransferStatus::Transferring,
+        Some(TransportMode::DirectP2p),
+    );
+    let req = encode_control(&ControlMessage::PullRequest {
+        transfer_id,
+        remote_path: remote_path.to_owned(),
+    })?;
+    tx_crypto.write_frame(writer, &req).await?;
+
+    let mut scratch = Vec::with_capacity(DIRECT_CHUNK_SIZE + 64);
+    let (file_name, file_size, mtime) = loop {
+        let Some(len) = rx_crypto.read_frame(reader, &mut scratch).await? else {
+            bail!("直连通道在等待远端文件信息时关闭");
+        };
+        match decode_frame(&scratch[..len])? {
+            WireFrame::Control(ControlMessage::Offer {
+                transfer_id: id,
+                file_name,
+                file_size,
+                mtime,
+                ..
+            }) if id == transfer_id => break (file_name, file_size, mtime),
+            WireFrame::Control(ControlMessage::Cancel {
+                transfer_id: id,
+                reason,
+            }) if id == transfer_id => bail!("远端拒绝下载：{reason}"),
+            _ => {}
+        }
+    };
+
+    client.set_total_bytes(transfer_id, file_size, Some(&file_name));
+    let (sanitized, part_path, mut file, resume_offset, mut hasher) =
+        prepare_local_pull_part(local_dir, &file_name, file_size, mtime).await?;
+    let mut written = resume_offset;
+    client.update_progress(transfer_id, written, TransportMode::DirectP2p);
+
+    let accept = encode_control(&ControlMessage::Accept {
+        transfer_id,
+        resume_offset,
+    })?;
+    tx_crypto.write_frame(writer, &accept).await?;
+
+    loop {
+        if cancel_flag.load(Ordering::Acquire) {
+            let cancel = encode_control(&ControlMessage::Cancel {
+                transfer_id,
+                reason: "下载已取消".into(),
+            })?;
+            let _ = tx_crypto.write_frame(writer, &cancel).await;
+            return Ok(());
+        }
+        let Some(len) = rx_crypto.read_frame(reader, &mut scratch).await? else {
+            bail!("直连下载连接意外中断");
+        };
+        match decode_frame(&scratch[..len])? {
+            WireFrame::Chunk {
+                transfer_id: id,
+                offset,
+                data,
+            } if id == transfer_id => {
+                ensure!(
+                    offset == written,
+                    "下载分块偏移不连续：期望 {written}，收到 {offset}"
+                );
+                file.write_all(data).await?;
+                hasher.update(data);
+                written += data.len() as u64;
+                client.update_progress(transfer_id, written, TransportMode::DirectP2p);
+            }
+            WireFrame::Control(ControlMessage::Finish {
+                transfer_id: id,
+                sha256,
+            }) if id == transfer_id => {
+                client.update_status(
+                    transfer_id,
+                    TransferStatus::Verifying,
+                    Some(TransportMode::DirectP2p),
+                );
+                file.flush().await?;
+                drop(file);
+                let actual = hex::encode(hasher.finalize());
+                ensure!(actual == sha256, "下载文件 SHA-256 校验失败");
+                let target = unique_target_path(local_dir, &sanitized).await;
+                fs::rename(&part_path, &target).await?;
+                let saved_path = target.display().to_string();
+                let complete = encode_control(&ControlMessage::Complete {
+                    transfer_id,
+                    saved_path: saved_path.clone(),
+                })?;
+                let _ = tx_crypto.write_frame(writer, &complete).await;
+                client.update_status(
+                    transfer_id,
+                    TransferStatus::Completed { saved_path },
+                    Some(TransportMode::DirectP2p),
+                );
+                return Ok(());
+            }
+            WireFrame::Control(ControlMessage::Cancel {
+                transfer_id: id,
+                reason,
+            }) if id == transfer_id => bail!("远端中止下载：{reason}"),
+            _ => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn pull_file_over_datachannel(
+    client: &Client,
+    transfer_id: u64,
+    remote_path: &str,
+    local_dir: &Path,
+    dc: &Arc<RTCDataChannel>,
+    dc_rx: &mut mpsc::Receiver<Vec<u8>>,
+    _buffered_ctrl: &mut VecDeque<ControlMessage>,
+) -> Result<()> {
+    let cancel_flag = client
+        .cancel_flag(transfer_id)
+        .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+    if cancel_flag.load(Ordering::Acquire) {
+        return Ok(());
+    }
+
+    client.update_status(
+        transfer_id,
+        TransferStatus::Transferring,
+        Some(TransportMode::DataChannel),
+    );
+    let req = encode_control(&ControlMessage::PullRequest {
+        transfer_id,
+        remote_path: remote_path.to_owned(),
+    })?;
+    dc.send(&Bytes::from(req)).await?;
+
+    let (file_name, file_size, mtime) = loop {
+        let Some(raw) = dc_rx.recv().await else {
+            bail!("DataChannel 在等待远端文件信息时关闭");
+        };
+        match decode_frame(&raw)? {
+            WireFrame::Control(ControlMessage::Offer {
+                transfer_id: id,
+                file_name,
+                file_size,
+                mtime,
+                ..
+            }) if id == transfer_id => break (file_name, file_size, mtime),
+            WireFrame::Control(ControlMessage::Cancel {
+                transfer_id: id,
+                reason,
+            }) if id == transfer_id => bail!("远端拒绝下载：{reason}"),
+            WireFrame::Control(ControlMessage::ListDirResult {
+                request_id,
+                current_path,
+                parent_path,
+                entries,
+                error,
+            }) => {
+                client.apply_listing_result(request_id, current_path, parent_path, entries, error);
+            }
+            _ => {}
+        }
+    };
+
+    client.set_total_bytes(transfer_id, file_size, Some(&file_name));
+    let (sanitized, part_path, mut file, resume_offset, mut hasher) =
+        prepare_local_pull_part(local_dir, &file_name, file_size, mtime).await?;
+    let mut written = resume_offset;
+    client.update_progress(transfer_id, written, TransportMode::DataChannel);
+
+    let accept = encode_control(&ControlMessage::Accept {
+        transfer_id,
+        resume_offset,
+    })?;
+    dc.send(&Bytes::from(accept)).await?;
+
+    loop {
+        if cancel_flag.load(Ordering::Acquire) {
+            let cancel = encode_control(&ControlMessage::Cancel {
+                transfer_id,
+                reason: "下载已取消".into(),
+            })?;
+            let _ = dc.send(&Bytes::from(cancel)).await;
+            return Ok(());
+        }
+        let Some(raw) = dc_rx.recv().await else {
+            bail!("DataChannel 下载连接意外中断");
+        };
+        match decode_frame(&raw)? {
+            WireFrame::Chunk {
+                transfer_id: id,
+                offset,
+                data,
+            } if id == transfer_id => {
+                ensure!(
+                    offset == written,
+                    "下载分块偏移不连续：期望 {written}，收到 {offset}"
+                );
+                file.write_all(data).await?;
+                hasher.update(data);
+                written += data.len() as u64;
+                client.update_progress(transfer_id, written, TransportMode::DataChannel);
+            }
+            WireFrame::Control(ControlMessage::Finish {
+                transfer_id: id,
+                sha256,
+            }) if id == transfer_id => {
+                client.update_status(
+                    transfer_id,
+                    TransferStatus::Verifying,
+                    Some(TransportMode::DataChannel),
+                );
+                file.flush().await?;
+                drop(file);
+                let actual = hex::encode(hasher.finalize());
+                ensure!(actual == sha256, "下载文件 SHA-256 校验失败");
+                let target = unique_target_path(local_dir, &sanitized).await;
+                fs::rename(&part_path, &target).await?;
+                let saved_path = target.display().to_string();
+                let complete = encode_control(&ControlMessage::Complete {
+                    transfer_id,
+                    saved_path: saved_path.clone(),
+                })?;
+                let _ = dc.send(&Bytes::from(complete)).await;
+                client.update_status(
+                    transfer_id,
+                    TransferStatus::Completed { saved_path },
+                    Some(TransportMode::DataChannel),
+                );
+                return Ok(());
+            }
+            WireFrame::Control(ControlMessage::Cancel {
+                transfer_id: id,
+                reason,
+            }) if id == transfer_id => bail!("远端中止下载：{reason}"),
+            WireFrame::Control(ControlMessage::ListDirResult {
+                request_id,
+                current_path,
+                parent_path,
+                entries,
+                error,
+            }) => {
+                client.apply_listing_result(request_id, current_path, parent_path, entries, error);
+            }
+            _ => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn downloads_dir_from_portable_user_data_uses_install_dir() {
+        let portable = Path::new("/opt/eclipse/eclipse-data/data");
+        assert_eq!(
+            downloads_dir_from_user_data(portable),
+            PathBuf::from("/opt/eclipse/downloads")
+        );
+        let standard = Path::new("/home/user/.local/share/eclipse");
+        assert_eq!(
+            downloads_dir_from_user_data(standard),
+            PathBuf::from("/home/user/.local/share/eclipse/downloads")
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_p2p_pull_remote_to_local_transfers_with_sha256() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote_dir = dir.path().join("remote");
+        let local_dir = dir.path().join("local");
+        std::fs::create_dir_all(&remote_dir).unwrap();
+        std::fs::create_dir_all(&local_dir).unwrap();
+
+        let remote_file = remote_dir.join("from-host.bin");
+        let payload: Vec<u8> = (0..(4 * 1024 * 1024)).map(|i| ((i * 31) % 253) as u8).collect();
+        std::fs::write(&remote_file, &payload).unwrap();
+
+        let key = [11u8; 32];
+        let token = [22u8; 16];
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let remote_dir_clone = remote_dir.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            run_direct_host_connection(stream, key, token, remote_dir_clone)
+                .await
+                .unwrap();
+        });
+
+        let client = Arc::new(Client::new());
+        let id = client
+            .pull_file(
+                remote_file.display().to_string(),
+                "from-host.bin".into(),
+                payload.len() as u64,
+            )
+            .unwrap();
+        let (mut r, mut w, mut rx_c, mut tx_c) =
+            connect_direct_client(addr, key, token).await.unwrap();
+        pull_file_over_direct(
+            &client,
+            id,
+            &remote_file.display().to_string(),
+            &local_dir,
+            &mut r,
+            &mut w,
+            &mut rx_c,
+            &mut tx_c,
+        )
+        .await
+        .unwrap();
+        drop(w);
+        drop(r);
+        server.await.unwrap();
+
+        let downloaded = local_dir.join("from-host.bin");
+        assert!(downloaded.exists());
+        assert_eq!(std::fs::read(&downloaded).unwrap(), payload);
+        let snap = client.snapshot().into_iter().find(|s| s.transfer_id == id).unwrap();
+        assert_eq!(snap.direction, TransferDirection::Download);
+        assert!(matches!(snap.status, TransferStatus::Completed { .. }));
+    }
 
     #[test]
     fn sanitize_blocks_path_traversal_and_illegal_chars() {

@@ -332,8 +332,11 @@ pub(crate) fn host_channel(
             }
         });
 
-        run_host_mux(&mut in_rx, out_tx).await;
-        let _ = writer_task.await;
+        tokio::select! {
+            _ = run_host_mux(&mut in_rx, out_tx) => {}
+            _ = stop.changed() => {}
+        }
+        writer_task.abort();
     });
 }
 
@@ -505,8 +508,14 @@ pub(crate) async fn viewer_channel(
             }
         });
 
-        run_client_mux(client, &mut in_rx, out_tx).await;
-        let _ = writer_task.await;
+        let stop_client = client.clone();
+        tokio::select! {
+            _ = run_client_mux(client, &mut in_rx, out_tx) => {}
+            _ = stop.changed() => {
+                stop_client.stop();
+            }
+        }
+        writer_task.abort();
     });
 
     Ok(channel)
@@ -598,10 +607,20 @@ fn start_rule_listener(
     streams: &Arc<Mutex<HashMap<u32, ClientStreamState>>>,
     out_tx: &mpsc::Sender<Frame>,
 ) {
-    // Stop any previous listener with the same rule id.
-    if let Some(prev) = client.running.lock().unwrap().remove(&rule.id) {
-        prev.stop.notify_waiters();
-        prev.handle.abort();
+    // Stop any previous listener with the same rule id or same local_port.
+    let to_remove: Vec<String> = {
+        let guard = client.running.lock().unwrap();
+        guard
+            .iter()
+            .filter(|(id, r)| *id == &rule.id || r.rule.local_port == rule.local_port)
+            .map(|(id, _)| id.clone())
+            .collect()
+    };
+    for id in to_remove {
+        if let Some(prev) = client.running.lock().unwrap().remove(&id) {
+            prev.stop.notify_waiters();
+            prev.handle.abort();
+        }
     }
 
     let metrics = Arc::new(RuleMetrics::new());

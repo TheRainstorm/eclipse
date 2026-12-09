@@ -1,8 +1,9 @@
-//! Stream window file-transfer drag-and-drop, progress HUD, and runtime port-forwarding controls.
+//! Stream window file-transfer drag-and-drop, progress HUD, remote file browser, and port-forwarding dialog.
 use super::{theme, App};
 use eframe::egui::{self, Align2, Color32, RichText, Vec2};
-use uu_core::file_transfer::{TransferStatus, TransportMode};
+use uu_core::file_transfer::{TransferDirection, TransferStatus, TransportMode};
 use uu_core::port_forward::ForwardRule;
+use uu_plugin_sdk::ui::Icon;
 
 #[derive(Clone, Default)]
 pub(super) struct ForwardDraft {
@@ -78,6 +79,32 @@ pub(super) fn format_eta(secs: f64) -> String {
 }
 
 impl App {
+    pub(super) fn open_remote_files(&mut self) {
+        self.remote_files_open = true;
+        self.port_forward_open = false;
+        self.stream_menu.open = false;
+        self.displays.menu_open = false;
+        self.context.memory_mut(|m| m.close_popup());
+        self.release_all_keys();
+        self.release_pointer_capture(&self.context.clone());
+        if let Some(handle) = self.controller.as_ref() {
+            let path = self.remote_path_input.clone();
+            handle.stats.file_transfer.list_remote_dir(path);
+        }
+        self.context.request_repaint();
+    }
+
+    pub(super) fn open_port_forward_dialog(&mut self) {
+        self.port_forward_open = true;
+        self.remote_files_open = false;
+        self.stream_menu.open = false;
+        self.displays.menu_open = false;
+        self.context.memory_mut(|m| m.close_popup());
+        self.release_all_keys();
+        self.release_pointer_capture(&self.context.clone());
+        self.context.request_repaint();
+    }
+
     /// Listen to OS file drag-and-drop on the streaming window.
     pub(super) fn handle_stream_file_drop(&mut self, ctx: &egui::Context) {
         let Some(handle) = self.controller.as_ref() else {
@@ -161,7 +188,7 @@ impl App {
                     .rounding(10.0)
                     .inner_margin(egui::Margin::same(12.0))
                     .show(ui, |ui| {
-                        ui.set_width(340.0);
+                        ui.set_width(350.0);
                         ui.horizontal(|ui| {
                             ui.strong(RichText::new(uu_i18n::text("文件传输")).color(Color32::WHITE));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -182,6 +209,11 @@ impl App {
                             ui.separator();
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
+                                let (dir_tag, dir_color) = match snap.direction {
+                                    TransferDirection::Upload => ("↑", palette.accent),
+                                    TransferDirection::Download => ("↓", palette.success),
+                                };
+                                ui.label(RichText::new(dir_tag).strong().color(dir_color));
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(&snap.file_name)
@@ -259,30 +291,44 @@ impl App {
         Some(resp.response.rect)
     }
 
-    /// Stream menu submenu for File Transfer.
-    pub(super) fn file_transfer_menu(&mut self, ui: &mut egui::Ui) {
+    /// Lightweight "工具" (wrench) submenu body: only pure menu rows (never embeds TextEdit inside popup).
+    pub(super) fn tools_menu(&mut self, ui: &mut egui::Ui) {
         let Some(handle) = self.controller.as_ref() else {
-            ui.weak(uu_i18n::text("尚未连接到远端设备"));
+            ui.add_enabled(false, egui::Label::new(uu_i18n::text("尚未连接到远端设备")));
             return;
         };
-        let ready = handle.stats.file_transfer.available();
-        let mode_text = if !ready {
-            "通道未就绪"
-        } else if handle.stats.file_transfer.direct_active() {
-            "P2P 直连高速通道已就绪"
+        let ft = handle.stats.file_transfer.clone();
+        let pf = handle.stats.port_forward.clone();
+        let ft_ready = ft.available();
+        let pf_ready = pf.available();
+
+        let mode_hint = if !ft_ready {
+            "未就绪"
+        } else if ft.direct_active() {
+            "P2P直连"
         } else {
-            "DataChannel 传输通道已就绪"
+            "回退通道"
         };
-        ui.weak(mode_text);
-        ui.add_space(4.0);
+
         if ui
-            .add_enabled(
-                ready,
-                theme::primary_button(uu_i18n::text("选择文件发送到远端…")),
-            )
+            .add_enabled_ui(ft_ready, |ui| {
+                super::stream_menu::menu_row(
+                    ui,
+                    uu_i18n::text("发送文件到远端…"),
+                    Some(Icon::Folder),
+                    false,
+                    false,
+                    mode_hint,
+                    false,
+                )
+            })
+            .inner
+            .on_hover_text(uu_i18n::text(
+                "选择本地文件发送到远端 Eclipse 安装目录的 downloads 文件夹；也可直接将文件拖入串流窗口。",
+            ))
             .clicked()
         {
-            let transfer_client = handle.stats.file_transfer.clone();
+            let transfer_client = ft.clone();
             let ctx = ui.ctx().clone();
             std::thread::spawn(move || {
                 let dialog = rfd::FileDialog::new().set_title("选择要发送到远端的文件");
@@ -293,91 +339,402 @@ impl App {
                     ctx.request_repaint();
                 }
             });
-            ui.close_menu();
+            self.stream_menu.open = false;
+            ui.ctx().memory_mut(|m| m.close_popup());
         }
-        ui.add_space(4.0);
-        ui.weak(uu_i18n::text("提示：也可直接把文件拖入串流窗口发送，接收默认保存到远端 Downloads/Eclipse/。"));
+
+        if ui
+            .add_enabled_ui(ft_ready, |ui| {
+                super::stream_menu::menu_row(
+                    ui,
+                    uu_i18n::text("从远端下载文件…"),
+                    Some(Icon::Folder),
+                    false,
+                    false,
+                    "",
+                    false,
+                )
+            })
+            .inner
+            .on_hover_text(uu_i18n::text(
+                "浏览远端设备目录并高速下载文件到本地 Eclipse 安装目录的 downloads 文件夹。",
+            ))
+            .clicked()
+        {
+            self.open_remote_files();
+        }
+
+        ui.separator();
+
+        let active_count = pf.snapshots().iter().filter(|s| s.active).count();
+        let pf_hint = if !pf_ready {
+            "未就绪".to_owned()
+        } else if active_count > 0 {
+            format!("{active_count} 运行中")
+        } else {
+            String::new()
+        };
+
+        if ui
+            .add_enabled_ui(pf_ready, |ui| {
+                super::stream_menu::menu_row(
+                    ui,
+                    uu_i18n::text("端口转发…"),
+                    Some(Icon::Link),
+                    false,
+                    false,
+                    &pf_hint,
+                    false,
+                )
+            })
+            .inner
+            .on_hover_text(uu_i18n::text(
+                "管理当前会话的 TCP 端口转发隧道，或快速开启临时端口转发。",
+            ))
+            .clicked()
+        {
+            self.open_port_forward_dialog();
+        }
     }
 
-    /// Stream menu submenu for Port Forwarding.
-    pub(super) fn port_forward_menu(&mut self, ui: &mut egui::Ui) {
+    /// Render the dedicated Remote File Browser and Port Forwarding dialogs when open.
+    pub(super) fn transfer_dialogs_ui(&mut self, ctx: &egui::Context) {
+        if self.stream_target.is_none() || self.controller.is_none() {
+            self.remote_files_open = false;
+            self.port_forward_open = false;
+            return;
+        }
+        if self.remote_files_open {
+            self.remote_files_dialog_ui(ctx);
+        }
+        if self.port_forward_open {
+            self.port_forward_dialog_ui(ctx);
+        }
+    }
+
+    fn remote_files_dialog_ui(&mut self, ctx: &egui::Context) {
         let Some(handle) = self.controller.as_ref() else {
-            ui.weak(uu_i18n::text("尚未连接到远端设备"));
+            self.remote_files_open = false;
+            return;
+        };
+        let ft = handle.stats.file_transfer.clone();
+        let listing = ft.remote_listing();
+        if listing.loading {
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        }
+
+        // Sync text box when a new directory listing arrives and user isn't editing it.
+        if self.remote_last_req != listing.request_id && !listing.loading {
+            self.remote_last_req = listing.request_id;
+            self.remote_path_input = listing.current_path.clone();
+        }
+
+        let mut open = self.remote_files_open;
+        let palette = theme::palette(&ctx.style().visuals);
+        let save_dir = uu_core::file_transfer::default_receive_dir();
+
+        egui::Window::new(uu_i18n::text("从远端下载文件"))
+            .id(egui::Id::new("remote-files-dialog"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(600.0)
+            .default_height(440.0)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .fill(palette.overlay)
+                    .rounding(theme::RADIUS)
+                    .inner_margin(14.0),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(theme::secondary_button(uu_i18n::text("根目录")).small())
+                        .clicked()
+                    {
+                        self.remote_path_input.clear();
+                        ft.list_remote_dir("");
+                    }
+                    if ui
+                        .add_enabled(
+                            listing.parent_path.is_some(),
+                            theme::secondary_button(uu_i18n::text("上一级")).small(),
+                        )
+                        .clicked()
+                    {
+                        if let Some(parent) = listing.parent_path.clone() {
+                            self.remote_path_input = parent.clone();
+                            ft.list_remote_dir(parent);
+                        }
+                    }
+                    let path_resp = ui.add(
+                        theme::Input::new(&mut self.remote_path_input)
+                            .hint_text(uu_i18n::text("输入远端路径，留空显示驱动器与常用目录"))
+                            .desired_width((ui.available_width() - 120.0).max(160.0))
+                            .compact(true),
+                    );
+                    let enter = path_resp.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if enter
+                        || ui
+                            .add(theme::secondary_button(uu_i18n::text("前往")).small())
+                            .clicked()
+                    {
+                        ft.list_remote_dir(self.remote_path_input.clone());
+                    }
+                    if ui
+                        .add(theme::secondary_button(uu_i18n::text("刷新")).small())
+                        .clicked()
+                    {
+                        ft.list_remote_dir(listing.current_path.clone());
+                    }
+                });
+
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let mode_label = if ft.direct_active() {
+                        "P2P 直连高速通道"
+                    } else {
+                        "DataChannel 回退通道"
+                    };
+                    ui.colored_label(palette.success, mode_label);
+                    ui.label("·");
+                    ui.weak(format!("下载保存到：{}", save_dir.display()));
+                });
+                ui.separator();
+
+                if listing.loading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(uu_i18n::text("正在读取远端目录…"));
+                    });
+                } else if let Some(err) = &listing.error {
+                    ui.colored_label(palette.danger, err);
+                } else if listing.entries.is_empty() {
+                    ui.weak(uu_i18n::text("该目录为空"));
+                } else {
+                    egui::ScrollArea::vertical()
+                        .max_height(310.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            egui::Grid::new("remote-files-grid")
+                                .num_columns(3)
+                                .striped(true)
+                                .spacing([12.0, 6.0])
+                                .min_col_width(60.0)
+                                .show(ui, |ui| {
+                                    for entry in &listing.entries {
+                                        if entry.is_dir {
+                                            let label = format!("📁 {}", entry.name);
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(label)
+                                                        .frame(false)
+                                                        .truncate(),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.remote_path_input = entry.path.clone();
+                                                ft.list_remote_dir(entry.path.clone());
+                                            }
+                                            ui.weak(uu_i18n::text("文件夹"));
+                                            if ui
+                                                .add(
+                                                    theme::secondary_button(uu_i18n::text("打开"))
+                                                        .small(),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.remote_path_input = entry.path.clone();
+                                                ft.list_remote_dir(entry.path.clone());
+                                            }
+                                        } else {
+                                            ui.add(
+                                                egui::Label::new(format!("📄 {}", entry.name))
+                                                    .truncate(),
+                                            );
+                                            ui.weak(format_bytes(entry.size));
+                                            if ui
+                                                .add(
+                                                    theme::primary_button(uu_i18n::text("下载"))
+                                                        .small(),
+                                                )
+                                                .clicked()
+                                            {
+                                                let _ = ft.pull_file(
+                                                    entry.path.clone(),
+                                                    entry.name.clone(),
+                                                    entry.size,
+                                                );
+                                            }
+                                        }
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                }
+            });
+
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            open = false;
+        }
+        self.remote_files_open = open;
+    }
+
+    fn port_forward_dialog_ui(&mut self, ctx: &egui::Context) {
+        let Some(handle) = self.controller.as_ref() else {
+            self.port_forward_open = false;
             return;
         };
         let pf = handle.stats.port_forward.clone();
-        if !pf.available() {
-            ui.weak(uu_i18n::text("端口转发通道未就绪或主机未授权"));
-            return;
-        }
         let running = pf.snapshots();
-        if running.is_empty() {
-            ui.weak(uu_i18n::text("当前没有运行中的端口转发隧道"));
-        } else {
-            for st in &running {
-                ui.horizontal(|ui| {
-                    let dot = if st.active { "●" } else { "○" };
-                    let color = if st.active {
-                        theme::palette(ui.visuals()).success
-                    } else {
-                        theme::palette(ui.visuals()).danger
-                    };
-                    ui.colored_label(color, dot);
-                    ui.label(format!(
-                        "{} (127.0.0.1:{} → :{})",
-                        st.rule.display_name(),
-                        st.rule.local_port,
-                        st.rule.remote_port
-                    ));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button(uu_i18n::text("停止")).clicked() {
-                            pf.stop_rule(&st.rule.id);
-                        }
-                    });
-                });
-                if let Some(err) = &st.error {
-                    ui.colored_label(theme::palette(ui.visuals()).danger, err);
+        if !running.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        }
+
+        let mut open = self.port_forward_open;
+        let palette = theme::palette(&ctx.style().visuals);
+
+        egui::Window::new(uu_i18n::text("端口转发"))
+            .id(egui::Id::new("port-forward-dialog"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(480.0)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .fill(palette.overlay)
+                    .rounding(theme::RADIUS)
+                    .inner_margin(14.0),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(452.0);
+                if !pf.available() {
+                    ui.colored_label(
+                        palette.danger,
+                        uu_i18n::text("端口转发通道未就绪或远端主机未授权"),
+                    );
+                    return;
+                }
+
+                ui.strong(uu_i18n::text("当前活动隧道"));
+                ui.add_space(6.0);
+                if running.is_empty() {
+                    ui.weak(uu_i18n::text("当前没有运行中的端口转发隧道。"));
                 } else {
-                    ui.weak(format!(
-                        "连接数: {}  ↑ {}  ↓ {}",
-                        st.active_connections,
-                        format_bytes(st.bytes_tx),
-                        format_bytes(st.bytes_rx)
-                    ));
+                    egui::ScrollArea::vertical()
+                        .max_height(200.0)
+                        .show(ui, |ui| {
+                            egui::Grid::new("active-port-forwards-grid")
+                                .num_columns(3)
+                                .striped(true)
+                                .spacing([12.0, 8.0])
+                                .show(ui, |ui| {
+                                    for st in &running {
+                                        ui.horizontal(|ui| {
+                                            let (dot, color) = if st.active {
+                                                ("●", palette.success)
+                                            } else {
+                                                ("○", palette.danger)
+                                            };
+                                            ui.colored_label(color, dot);
+                                            ui.label(format!(
+                                                "{}  127.0.0.1:{} → :{}",
+                                                st.rule.display_name(),
+                                                st.rule.local_port,
+                                                st.rule.remote_port
+                                            ));
+                                        });
+                                        if let Some(err) = &st.error {
+                                            ui.colored_label(palette.danger, err);
+                                        } else {
+                                            ui.weak(format!(
+                                                "{} 连接 · ↑{} ↓{}",
+                                                st.active_connections,
+                                                format_bytes(st.bytes_tx),
+                                                format_bytes(st.bytes_rx)
+                                            ));
+                                        }
+                                        if ui
+                                            .add(
+                                                theme::secondary_button(uu_i18n::text("停止"))
+                                                    .small(),
+                                            )
+                                            .clicked()
+                                        {
+                                            pf.stop_rule(&st.rule.id);
+                                        }
+                                        ui.end_row();
+                                    }
+                                });
+                        });
                 }
-            }
-        }
-        ui.separator();
-        ui.strong(uu_i18n::text("快速开启临时转发"));
-        ui.horizontal(|ui| {
-            ui.label(uu_i18n::text("本地"));
-            ui.add_sized(
-                [64.0, 24.0],
-                theme::Input::new(&mut self.forward_draft.local_port).hint_text("8080"),
-            );
-            ui.label("→ 远端");
-            ui.add_sized(
-                [64.0, 24.0],
-                theme::Input::new(&mut self.forward_draft.remote_port).hint_text("8080"),
-            );
-            if ui
-                .add(theme::secondary_button(uu_i18n::text("开启")).small())
-                .clicked()
-            {
-                match self.forward_draft.build_rule() {
-                    Ok(rule) => {
-                        if let Err(err) = pf.start_rule(rule) {
-                            self.forward_draft.error = err.to_string();
-                        } else {
-                            self.forward_draft.clear();
-                        }
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+                ui.strong(uu_i18n::text("快速开启临时转发"));
+                ui.add_space(6.0);
+
+                let mut submit = false;
+                ui.horizontal(|ui| {
+                    ui.add(
+                        theme::Input::new(&mut self.forward_draft.name)
+                            .hint_text(uu_i18n::text("名称(可选)"))
+                            .desired_width(110.0)
+                            .compact(true),
+                    );
+                    ui.label("127.0.0.1:");
+                    let local_r = ui.add(
+                        theme::Input::new(&mut self.forward_draft.local_port)
+                            .hint_text("8080")
+                            .desired_width(68.0)
+                            .compact(true),
+                    );
+                    ui.label("→ :");
+                    let remote_r = ui.add(
+                        theme::Input::new(&mut self.forward_draft.remote_port)
+                            .hint_text("8080")
+                            .desired_width(68.0)
+                            .compact(true),
+                    );
+                    if (local_r.lost_focus() || remote_r.lost_focus())
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    {
+                        submit = true;
                     }
-                    Err(msg) => self.forward_draft.error = msg,
+                    if ui
+                        .add(theme::primary_button(uu_i18n::text("开启")).small())
+                        .clicked()
+                    {
+                        submit = true;
+                    }
+                });
+
+                if submit {
+                    match self.forward_draft.build_rule() {
+                        Ok(rule) => {
+                            if let Err(err) = pf.start_rule(rule) {
+                                self.forward_draft.error = err.to_string();
+                            } else {
+                                self.forward_draft.clear();
+                            }
+                        }
+                        Err(msg) => self.forward_draft.error = msg,
+                    }
                 }
-            }
-        });
-        if !self.forward_draft.error.is_empty() {
-            ui.colored_label(theme::palette(ui.visuals()).danger, &self.forward_draft.error);
+
+                if !self.forward_draft.error.is_empty() {
+                    ui.add_space(4.0);
+                    ui.colored_label(palette.danger, &self.forward_draft.error);
+                }
+            });
+
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            open = false;
         }
+        self.port_forward_open = open;
     }
 }
