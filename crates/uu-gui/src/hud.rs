@@ -15,6 +15,7 @@ pub(super) struct Cache {
     history_owner:std::sync::Weak<uu_core::media::MediaStats>,
 }
 impl Cache {
+    pub(super) fn latest(&self)->&Metrics {&self.metrics}
     pub(super) fn control_rect(&self) -> Option<Rect> { self.hover.bounds }
     pub(super) fn keyboard_owned(&self)->bool {self.hover.keyboard_owned()}
     pub(super) fn hide(&mut self) {self.hover.hide();}

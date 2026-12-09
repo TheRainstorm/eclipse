@@ -113,6 +113,7 @@ pub(crate) async fn view_via(
             book.bind(profile, &remote.device.id())?;
         }
         tokio::select! {result=bootstrap.ready(false)=>result?,_=cancelled(&mut stop)=>return Ok(())};
+        stats.native_progress.authenticated_host(remote.device);
         native::view_direct(&mut bootstrap, &ice, frames, stats.clone(), stop, input).await
     }
     .await;

@@ -3,7 +3,7 @@
 use eframe::egui;
 use fs2::FileExt as _;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::{Path,PathBuf}, sync::mpsc, thread::JoinHandle, time::{Duration,Instant}};
+use std::{collections::{BTreeMap,VecDeque}, path::{Path,PathBuf}, sync::{mpsc,Arc,Condvar,Mutex}, thread::JoinHandle, time::{Duration,Instant}};
 
 #[derive(Clone,Default,Serialize,Deserialize)]
 struct Device {name:String,millis:u64,connections:u64}
@@ -37,36 +37,133 @@ fn persist(path:&Path,delta:&Devices)->anyhow::Result<()> {
     crate::settings::save_json(&data,path)
 }
 
+#[derive(Default)]
+struct Pending {
+    usage: Devices,
+    reports: VecDeque<(String, uu_core::stream_performance::Report)>,
+    stop: bool,
+}
+impl Pending {
+    fn limit_reports(&mut self) {
+        if self.reports.len() > uu_core::connection_history::LIMIT {
+            let expired = self.reports.len() - uu_core::connection_history::LIMIT;
+            self.reports.drain(..expired);
+            eprintln!(
+                "stream reports: {expired} pending records expired while storage was unavailable"
+            );
+        }
+    }
+
+    fn idle(&self) -> bool {
+        self.usage.is_empty() && self.reports.is_empty() && !self.stop
+    }
+}
+
+#[derive(Default)]
+struct Writer {
+    pending: Mutex<Pending>,
+    wake: Condvar,
+}
+
+impl Writer {
+    fn submit(&self, add: impl FnOnce(&mut Pending)) {
+        add(&mut self.pending.lock().unwrap());
+        self.wake.notify_one();
+    }
+
+    fn run(&self, path: PathBuf) {
+        let archive =
+            uu_core::stream_performance::Store::new(path.with_file_name("stream-reports"));
+        let mut retry = Pending::default();
+        loop {
+            // Hold the queue lock only to exchange batches. A disk lock, full
+            // disk or slow filesystem must never run under the GUI-side lock.
+            let mut jobs = {
+                let jobs = self.pending.lock().unwrap();
+                let mut jobs = if retry.idle() {
+                    self.wake.wait_while(jobs, |jobs| jobs.idle()).unwrap()
+                } else {
+                    self.wake
+                        .wait_timeout_while(jobs, Duration::from_secs(5), |jobs| jobs.idle())
+                        .unwrap()
+                        .0
+                };
+                std::mem::take(&mut *jobs)
+            };
+            merge(&mut retry.usage, jobs.usage);
+            retry.reports.append(&mut jobs.reports);
+            retry.limit_reports();
+            if !retry.usage.is_empty() {
+                match persist(&path, &retry.usage) {
+                    Ok(()) => retry.usage.clear(),
+                    Err(error) => eprintln!("stream statistics: {error:#}"),
+                }
+            }
+            while let Some((device, report)) = retry.reports.front() {
+                if let Err(error) = archive.save(device, report) {
+                    eprintln!("stream report save: {error:#}");
+                    break;
+                }
+                retry.reports.pop_front();
+            }
+            if jobs.stop {
+                break;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct ReportSink(Option<Arc<Writer>>);
+impl ReportSink {
+    pub fn enabled(&self) -> bool {
+        self.0.is_some()
+    }
+    pub fn finish(&self, device: String, report: uu_core::stream_performance::Report) {
+        if let Some(writer) = &self.0 {
+            writer.submit(|jobs| {
+                jobs.reports.push_back((device, report));
+                jobs.limit_reports();
+            });
+        }
+    }
+}
+
 pub(super) struct Tracker {
-    active:BTreeMap<String,String>,pending:Devices,last:Instant,flushed:Instant,
-    send:Option<mpsc::SyncSender<Devices>>,worker:Option<JoinHandle<()>>,
+    active: BTreeMap<String, String>,
+    pending: Devices,
+    last: Instant,
+    flushed: Instant,
+    sink: ReportSink,
+    worker: Option<JoinHandle<()>>,
 }
 impl Tracker {
-    pub fn new(path:Option<PathBuf>)->Self {
-        let (send,worker)=if let Some(path)=path {
-            let (send,receive)=mpsc::sync_channel::<Devices>(8);
-            let worker=std::thread::spawn(move|| {
-                let mut pending=Devices::new();
-                while let Ok(delta)=receive.recv() {
-                    merge(&mut pending,delta);
-                    match persist(&path,&pending) {
-                        Ok(())=>pending.clear(),Err(error)=>eprintln!("stream statistics: {error:#}"),
-                    }
-                }
-                if !pending.is_empty(){if let Err(error)=persist(&path,&pending){eprintln!("stream statistics final save: {error:#}");}}
-            });
-            (Some(send),Some(worker))
-        }else{(None,None)};
-        Self{active:Default::default(),pending:Default::default(),last:Instant::now(),flushed:Instant::now(),send,worker}
+    pub fn new(path: Option<PathBuf>) -> Self {
+        let (sink, worker) = if let Some(path) = path {
+            let writer = Arc::new(Writer::default());
+            let sink = ReportSink(Some(writer.clone()));
+            (sink, Some(std::thread::spawn(move || writer.run(path))))
+        } else {
+            (ReportSink::default(), None)
+        };
+        Self {
+            active: Default::default(),
+            pending: Default::default(),
+            last: Instant::now(),
+            flushed: Instant::now(),
+            sink,
+            worker,
+        }
     }
-    pub fn tick(&mut self,devices:impl IntoIterator<Item=(String,String)>) {
-        self.sample(Instant::now(),devices.into_iter().collect());
-        if !self.pending.is_empty() && self.flushed.elapsed()>=Duration::from_secs(5) {
-            if let Some(send)=&self.send {
-                match send.try_send(std::mem::take(&mut self.pending)) {
-                    Ok(())=>self.flushed=Instant::now(),
-                    Err(mpsc::TrySendError::Full(delta)|mpsc::TrySendError::Disconnected(delta))=>merge(&mut self.pending,delta),
-                }
+    pub fn report_sink(&self) -> ReportSink {
+        self.sink.clone()
+    }
+    pub fn tick(&mut self, devices: impl IntoIterator<Item = (String, String)>) {
+        self.sample(Instant::now(), devices.into_iter().collect());
+        if !self.pending.is_empty() && self.flushed.elapsed() >= Duration::from_secs(5) {
+            if let Some(writer) = &self.sink.0 {
+                writer.submit(|jobs| merge(&mut jobs.usage, std::mem::take(&mut self.pending)));
+                self.flushed = Instant::now();
             }
         }
     }
@@ -87,7 +184,9 @@ impl Tracker {
 impl Drop for Tracker {
     fn drop(&mut self) {
         self.sample(Instant::now(),Default::default());
-        if let Some(send)=self.send.take(){if !self.pending.is_empty(){let _=send.send(std::mem::take(&mut self.pending));}}
+        if let Some(writer)=self.sink.0.take(){
+            writer.submit(|jobs|{merge(&mut jobs.usage,std::mem::take(&mut self.pending));jobs.stop=true;});
+        }
         if let Some(worker)=self.worker.take(){let _=worker.join();}
     }
 }
@@ -110,6 +209,7 @@ pub(super) fn duration(millis:u64)->String {
 
 #[derive(Default)]
 pub(super) struct View {
+    history_tab:bool,reports:crate::workspace_ui::reports::Recent,
     pub open:bool,data:Data,error:String,read:Option<mpsc::Receiver<Result<Data,String>>>,next:Option<Instant>,
 }
 impl View {
@@ -135,6 +235,18 @@ impl View {
         egui::Window::new(uu_i18n::text("串流统计")).id("stream-statistics".into()).open(&mut open)
             .collapsible(false).default_width(660.).max_width((ctx.screen_rect().width()-40.).max(280.))
             .show(ctx,|ui| {
+                if let Some(config)=config {
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.history_tab,false,uu_i18n::text("累计统计"));
+                        ui.selectable_value(&mut self.history_tab,true,uu_i18n::text("串流记录"));
+                    });
+                    ui.separator();
+                    if self.history_tab {
+                        egui::ScrollArea::vertical().id_salt("all-stream-reports").max_height((ctx.screen_rect().height()-180.).max(140.))
+                            .show(ui,|ui|self.reports.show(ui,config,book,None));
+                        return;
+                    }
+                }
                 let total=self.data.devices.values().map(|entry|entry.millis).fold(0u64,u64::saturating_add);
                 let connections=self.data.devices.values().map(|entry|entry.connections).sum::<u64>();
                 ui.columns(3,|columns|{
@@ -186,16 +298,3 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 }
-    history_tab:bool,reports:crate::workspace_ui::reports::Recent,
-                if let Some(config)=config {
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(&mut self.history_tab,false,uu_i18n::text("累计统计"));
-                        ui.selectable_value(&mut self.history_tab,true,uu_i18n::text("串流记录"));
-                    });
-                    ui.separator();
-                    if self.history_tab {
-                        egui::ScrollArea::vertical().id_salt("all-stream-reports").max_height((ctx.screen_rect().height()-180.).max(140.))
-                            .show(ui,|ui|self.reports.show(ui,config,book,None));
-                        return;
-                    }
-                }

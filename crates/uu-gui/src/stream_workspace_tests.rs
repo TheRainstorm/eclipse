@@ -55,7 +55,7 @@ fn generated_screen(id:i32)->uu_core::screen_control::RemoteScreen {
     uu_core::screen_control::RemoteScreen{id,display_name:format!("Generated source {id}"),refresh_hz:60,kind:0,width:320,height:192,dpi_scale:None,primary:id==0,video_track_index:if id==0{0}else{-1}}
 }
 pub(super) fn owned_state()->State {
-    State {mirrors:vec![],mirror_probes:vec![],sources:vec![],inquiries:Default::default(),input_owner:None,gamepad:Default::default(),windows:vec![Window::new(1,vec![],None)],gl:None,vsync:false,next:2,actions:Default::default(),local_desktop:false,restore_window:None,budget:Default::default()}
+    State {reports:Default::default(),mirrors:vec![],mirror_probes:vec![],sources:vec![],inquiries:Default::default(),input_owner:None,gamepad:Default::default(),windows:vec![Window::new(1,vec![],None)],gl:None,vsync:false,next:2,actions:Default::default(),local_desktop:false,restore_window:None,budget:Default::default()}
 }
 fn owned_target(name:&str)->StreamTarget {
     StreamTarget {connection:ConnectionTarget::NativeDevice(format!("generated-{name}")),alias:name.into(),view_only:true}
@@ -322,14 +322,14 @@ fn group_shortcut_menu_and_window_close_hide_before_cleanup_and_reject_late_fram
         let output=ctx.run(Default::default(),|ctx| {
             state.windows[0].poll_closing(ctx);
             let window=&mut state.windows[0];
-            window.show(ctx,&None,false,false,&mut state.next,state.actions.clone(),&state.gamepad);
+            window.show(ctx,&None,false,false,&mut state.next,state.actions.clone(),&state.gamepad,&state.reports);
         });
         assert!(output.viewport_output.values().any(|out|out.commands.iter().any(|cmd|matches!(cmd,egui::ViewportCommand::Visible(false)))));
         assert!(state.windows[0].sessions.iter().all(|s|s.app.controller.is_some()&&s.app.textures.is_empty()),
             "{entry}: retain the cleanup owners without uploading late frames");
         for stopped in stops {stopped.store(true,Ordering::Release);}
         let _=ctx.run(Default::default(),|ctx| {
-            state.windows[0].show(ctx,&None,false,false,&mut state.next,state.actions.clone(),&state.gamepad);
+            state.windows[0].show(ctx,&None,false,false,&mut state.next,state.actions.clone(),&state.gamepad,&state.reports);
         });
         assert!(state.windows[0].sessions.is_empty(),"{entry}: release after the real completion signal");
     }
@@ -651,7 +651,7 @@ fn computer_navigation_uses_its_last_view_and_falls_back_when_it_was_closed() {
 
 #[test]
 fn independent_display_ipc_creates_separate_pending_windows_and_reuses_a_stable_source() {
-    let mut state=State{mirrors:vec![],mirror_probes:vec![],sources:vec![],inquiries:Default::default(),input_owner:None,gamepad:Default::default(),windows:vec![Window::new(1,Vec::new(),None)],gl:None,vsync:false,next:2,actions:Default::default(),local_desktop:false,restore_window:None,budget:Default::default()};
+    let mut state=State{reports:Default::default(),mirrors:vec![],mirror_probes:vec![],sources:vec![],inquiries:Default::default(),input_owner:None,gamepad:Default::default(),windows:vec![Window::new(1,Vec::new(),None)],gl:None,vsync:false,next:2,actions:Default::default(),local_desktop:false,restore_window:None,budget:Default::default()};
     let target=StreamTarget{connection:ConnectionTarget::NativeDevice("01234567-89ab-4cde-8fab-0123456789ab".into()),alias:"Generated computer".into(),view_only:true};
     assert!(state.attach(display_launch(&target,&generated_screen(1)).unwrap()));
     assert!(state.attach(display_launch(&target,&generated_screen(2)).unwrap()));
@@ -668,7 +668,7 @@ fn independent_display_ipc_creates_separate_pending_windows_and_reuses_a_stable_
 
 #[test]
 fn merge_uses_live_pending_windows_and_ignores_retired_or_closing_containers() {
-    let mut state=State{mirrors:vec![],mirror_probes:vec![],sources:vec![],inquiries:Default::default(),input_owner:None,gamepad:Default::default(),windows:vec![Window::new(2,Vec::new(),None)],gl:None,vsync:false,next:3,actions:Default::default(),local_desktop:false,restore_window:None,budget:Default::default()};
+    let mut state=State{reports:Default::default(),mirrors:vec![],mirror_probes:vec![],sources:vec![],inquiries:Default::default(),input_owner:None,gamepad:Default::default(),windows:vec![Window::new(2,Vec::new(),None)],gl:None,vsync:false,next:3,actions:Default::default(),local_desktop:false,restore_window:None,budget:Default::default()};
     assert_eq!(state.oldest_other_window(2),None);assert_eq!(state.windows.len(),1);assert_eq!(state.next,3);
     let third=state.next;state.next+=1;
     state.windows.push(Window::new(third,vec![launch("generated-only.json".into(),"Pending")],None));
@@ -1562,4 +1562,14 @@ fn native_windows_attach_reorder_and_detach_two_live_generated_sessions() {
         *passed.lock().unwrap(),
         "all native window transitions must complete"
     );
+    // The two sources use diagnostic invitations, without a saved profile.
+    // Both closed windows must leave one independently viewable viewer report.
+    let reports=uu_core::stream_performance::Store::new(uu_core::Config::from_env().unwrap().at("stream-reports"));
+    let entries=reports.recent_viewer().unwrap();
+    assert_eq!(entries.len(),2);
+    for entry in entries {
+        let report=reports.load_viewer_by_id(entry.id).unwrap();
+        let received=&report.summary[uu_core::stream_performance::Metric::ReceivedFps.index()];
+        assert!(report.samples_seen>0 && received.count>0 && received.max>0.);
+    }
 }

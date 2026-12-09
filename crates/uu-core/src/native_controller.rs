@@ -33,13 +33,41 @@ impl Stage {
 }
 
 /// Latest connection phase, without queuing old progress behind media work.
-pub struct Progress(watch::Sender<Option<Stage>>);
+pub struct Progress {
+    stage: watch::Sender<Option<Stage>>,
+    first_connected: std::sync::OnceLock<std::time::Instant>,
+    host: std::sync::OnceLock<crate::device_trust::PublicDevice>,
+}
 impl Default for Progress {
-    fn default() -> Self { Self(watch::channel(None).0) }
+    fn default() -> Self {
+        Self {
+            stage: watch::channel(None).0,
+            first_connected: Default::default(),
+            host: Default::default(),
+        }
+    }
 }
 impl Progress {
-    pub(crate) fn set(&self, stage: Stage) { self.0.send_replace(Some(stage)); }
-    pub(crate) fn subscribe(&self) -> watch::Receiver<Option<Stage>> { self.0.subscribe() }
+    pub(crate) fn set(&self, stage: Stage) {
+        if matches!(stage, Stage::WaitingVideo | Stage::Streaming) {
+            self.first_connected.get_or_init(std::time::Instant::now);
+        }
+        self.stage.send_replace(Some(stage));
+    }
+    /// Remains available after teardown if a short connection opened and
+    /// closed before the GUI had a chance to poll the controller.
+    pub fn first_connected(&self) -> Option<std::time::Instant> {
+        self.first_connected.get().copied()
+    }
+    pub(crate) fn authenticated_host(&self, host: crate::device_trust::PublicDevice) {
+        let _ = self.host.set(host);
+    }
+    pub fn host(&self) -> Option<&crate::device_trust::PublicDevice> {
+        self.host.get()
+    }
+    pub(crate) fn subscribe(&self) -> watch::Receiver<Option<Stage>> {
+        self.stage.subscribe()
+    }
 }
 
 /// A fresh, private read-only host is owned by this viewing session.

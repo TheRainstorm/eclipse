@@ -90,6 +90,7 @@ mod wallpapers;
 mod wallpaper_favorites;
 mod wallpaper_cache;
 mod stream_statistics;
+mod stream_report;
 mod wallpaper_download;
 mod virtual_display_ui;
 mod virtual_display_presets;
@@ -286,6 +287,7 @@ struct App {
     background:background::Background,
     preview_writer:device_preview::Writer,
     recorded_connection:bool,
+    performance:stream_report::State,
     frame_count: std::collections::HashMap<u32, u32>,
     fps: std::collections::HashMap<u32, f32>,
     last_fps: std::time::Instant,
@@ -578,7 +580,7 @@ impl App {
             _launcher_identity: launcher_identity,
             context: window_context::Context::new(ctx),
             status: String::new(),
-            preview_writer:Default::default(),recorded_connection:false,
+            preview_writer:Default::default(),recorded_connection:false,performance:Default::default(),
             background:background::Background::new(config.as_ref().map(|c|c.at("appearance/wallpaper.jpg"))).archive_to(wallpaper_cache::directory()),
             storage: storage_ui::Storage::new(config.as_ref()),
             config,
@@ -772,6 +774,8 @@ impl App {
                 } else { uu_i18n::text("远端拒绝了画质设置，请重新选择").into() };
             }
         }
+        self.begin_stream_report();
+        if !self.active_session || self.boss_hidden {self.sample_stream_report(None);}
         self.poll_displays(&arrived);
         if apply_settings {
             self.send_capture_settings();
@@ -780,6 +784,7 @@ impl App {
     }
     fn retire_stopped_controller(&mut self,ctx:&egui::Context) {
         if self.controller.stopped() {
+            self.finish_stream_report();
             if let Some(h)=self.controller.as_ref() {h.stats.audio.stop();h.stats.clipboard.stopped.store(true,std::sync::atomic::Ordering::Release);}
             // The native window owns client-command key-ups; a retiring
             // connection must not clear the surviving tab's held commands.
@@ -1289,6 +1294,7 @@ impl App {
     }
 
     fn stop_connection(&mut self, save_preview: bool, after: connection::AfterClose) {
+        self.finish_stream_report();
         if self.controller.closing() {
             self.controller.request_close(after);
             return;
@@ -1348,6 +1354,7 @@ impl Drop for App {
     fn drop(&mut self) {
         // The App moves with its Session between native containers. Only its
         // final destruction retires the route shared by asynchronous callbacks.
+        self.finish_stream_report();
         self.context.retire();
     }
 }
@@ -1592,6 +1599,7 @@ impl App {
         });
         for (track,texture) in &self.textures {texture.set_continuity_active(observed&&*track==self.selected_track,expected);}
         self.sample_hud(ctx);
+        self.sample_stream_report(Some(ctx));
         #[cfg(windows)]
         {
             let gpu_video=self.textures.get(&self.selected_track).is_some_and(|t|t.native_gpu_source());

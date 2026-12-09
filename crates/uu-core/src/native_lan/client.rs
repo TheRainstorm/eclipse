@@ -110,6 +110,7 @@ fn remembered_pin(store: &TrustStore, id: &str, write: Option<&[u8]>) -> Result<
 }
 
 pub struct MediaSession {
+    peer: PublicDevice,
     bootstrap: Bootstrap,
     ice: InternetIce,
     address: SocketAddr,
@@ -125,6 +126,7 @@ impl MediaSession {
         stop: watch::Receiver<bool>,
         input: Option<crate::native_input::NativeInputReceiver>,
     ) -> Result<()> {
+        stats.native_progress.authenticated_host(self.peer);
         stats.connection.set_service(uu_i18n::text("IP 直连"));
         let result =
             native::view_direct(&mut self.bootstrap, &self.ice, frames, stats, stop, input).await;
@@ -246,6 +248,7 @@ pub(crate) async fn connect_device_with_udp_range(
     };
     let session = if media {
         Some(MediaSession {
+            peer: peer.clone(),
             bootstrap,
             ice,
             address: found.address,

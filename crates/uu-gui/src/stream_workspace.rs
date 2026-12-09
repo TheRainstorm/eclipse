@@ -632,6 +632,7 @@ impl Window {
         next: &mut u64,
         actions: Rc<RefCell<Vec<Action>>>,
         gamepad: &Rc<RefCell<crate::gamepad::Reader>>,
+        reports:&crate::stream_statistics::ReportSink,
     ) {
         #[cfg(test)]
         tests::observe_screenshot(ctx);
@@ -733,6 +734,7 @@ impl Window {
                 plugin_payload,
                 deferred,
             );
+            app.performance.sink=reports.clone();
             app.mirror_target = self.views.iter().find(|view|view.id==id)
                 .and_then(|view|view.mirror.as_ref()).map(|assignment|assignment.target.clone());
             app.fullscreen=ctx.input(|input|input.viewport().fullscreen.unwrap_or(false));
@@ -811,6 +813,7 @@ impl Window {
 }
 
 struct State {
+    reports:crate::stream_statistics::ReportSink,
     mirrors:Vec<mirror::Request>,
     mirror_probes:Vec<mirror::Cleanup>,
     sources:Vec<SourceRecord>,
@@ -842,8 +845,10 @@ impl Workspace {
         owner.set_waker(move || context.request_repaint_of(egui::ViewportId::ROOT));
         let mut window = Window::new(1, Vec::new(), None);
         window.origin = origin;
+        let usage=crate::stream_statistics::Tracker::new(uu_core::Config::from_env().ok().map(|config|config.at("stream-statistics.json")));
         STATE.with(|state| {
             let mut initial = State {
+                reports:usage.report_sink(),
                 mirrors:Vec::new(),
                 mirror_probes:Vec::new(),
                 sources:Vec::new(),
@@ -862,7 +867,7 @@ impl Workspace {
             if launch.clone_local_displays {initial.begin_mirror(launch, None);} else {initial.windows[0].pending.push(launch);}
             *state.borrow_mut() = Some(initial);
         });
-        Self { owner,usage:crate::stream_statistics::Tracker::new(uu_core::Config::from_env().ok().map(|config|config.at("stream-statistics.json"))) }
+        Self { owner,usage }
     }
 }
 // Glow's UI and window lifetimes are confined to the event-loop thread. The
@@ -1279,12 +1284,13 @@ impl eframe::App for Workspace {
                             next,
                             actions,
                             gamepad,
+                            reports,
                             input_owner,
                             local_desktop,
                             ..
                         } = state;
                         if let Some(window) = windows.iter_mut().find(|w| w.id == id) {
-                            window.show(ctx, gl, *vsync, *local_desktop||crate::boss_key::hidden(), next, actions.clone(), gamepad);
+                            window.show(ctx, gl, *vsync, *local_desktop||crate::boss_key::hidden(), next, actions.clone(), gamepad, reports);
                             if focused {
                                 *input_owner = (window.active!=0).then_some(window.active);
                             }

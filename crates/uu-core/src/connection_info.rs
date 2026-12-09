@@ -131,6 +131,8 @@ impl Details {
         self.requested.store(true, Ordering::Release);
         self.snapshot.read().unwrap().clone()
     }
+    /// Read only the path classification without requesting probes or cloning addresses.
+    pub fn selected_relay(&self)->Option<bool> {self.snapshot.try_read().ok()?.selected.as_ref().map(SelectedPath::relayed)}
     pub fn snapshot(&self) -> Snapshot {
         self.snapshot.read().unwrap().clone()
     }

@@ -46,6 +46,7 @@ pub mod device_auth;
 pub mod device_channel;
 pub mod shared_host;
 pub mod connection_history;
+pub mod stream_performance;
 pub mod connection_notice;
 pub mod host_runtime;
 pub mod service_admin;

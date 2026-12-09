@@ -173,6 +173,7 @@ impl App {
         let context=self.context.clone();handle.frames.enable_planar();handle.frames.set_waker(move||context.request_video_frame());
         if let Err(error)=super::clipboard::start_following(handle.stats.clipboard.clone(),self.clipboard_window.clone()){handle.stats.clipboard.available.store(false,std::sync::atomic::Ordering::Release);handle.stats.clipboard.status(error.to_string());}
         handle.stats.audio.parked.store(self.audio_parked,std::sync::atomic::Ordering::Release);
+        self.performance.arm();
         self.controller=crate::connection::Controller::new(handle);
         if self.workspace_tabs.is_some() {self.window_sizing.borrow_mut().begin_view();}
         else {self.window_sizing.borrow_mut().begin_stream();}
@@ -368,6 +369,7 @@ impl App {
                     }
                     settings
                 };
+                self.performance.internet_profile=crate::stream_report::internet_profile(&self.workspace.book,&settings);
                 uu_core::native_controller::spawn_internet(settings,config,stats,requested)
             })()
         }else if let Some(id)=device {
