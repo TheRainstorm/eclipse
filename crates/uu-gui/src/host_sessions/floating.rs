@@ -1,6 +1,8 @@
 //! A ball and its panel have separate native lifetimes and share no stream resources.
 use eframe::egui::{self, Pos2, Rect, Vec2};
 use uu_plugin_sdk::ui::{icon_button, Icon};
+mod desktop;
+use desktop::WorkArea;
 
 const BALL: f32 = 64.;
 const PANEL: Vec2 = egui::vec2(420., 480.);
@@ -16,7 +18,13 @@ pub(crate) struct Floating {
     open: bool,
     expanded: bool,
     focus: bool,
-    placement: Option<Rect>,
+    // Only a newly created viewport consumes a requested position. Subsequent
+    // parent repaints never replay it over a mouse move or window resize.
+    pending_origin: Option<Pos2>,
+    ball_origin: Option<Pos2>,
+    panel_size: Option<Vec2>,
+    return_anchor: Vec2,
+    gesture: Gesture,
 }
 impl Floating {
     pub fn open(&mut self) {
@@ -32,21 +40,17 @@ impl Floating {
         if !self.open {
             return;
         }
-        if self.placement.is_none() {
-            let work = crate::window::native_geometry(ctx)
-                .map(|g| g.work)
-                .or_else(|| {
-                    ctx.input(|i| {
-                        i.viewport()
-                            .monitor_size
-                            .map(|size| Rect::from_min_size(Pos2::ZERO, size))
-                    })
-                });
-            if let Some(work) = work {
-                self.placement = Some(Rect::from_min_size(
-                    egui::pos2(work.right() - BALL - 20., work.top() + work.height() * 0.3),
-                    Vec2::splat(BALL),
-                ));
+        if self.ball_origin.is_none() && self.pending_origin.is_none() {
+            if let Some(window) = eframe::viewport_window(ctx) {
+                if let Some(work) = desktop::outer(&window)
+                    .and_then(|rect| desktop::work_at(&window, rect.center(), ctx.zoom_factor()))
+                {
+                    let at = egui::pos2(
+                        work.rect.right() - (BALL + 20.) * work.scale,
+                        work.rect.top() + work.rect.height() * 0.3,
+                    );
+                    self.pending_origin = Some(work.fit(at, Vec2::splat(BALL)).min);
+                }
             }
         }
         let id = egui::ViewportId::from_hash_of(if self.expanded {
@@ -55,7 +59,7 @@ impl Floating {
             "host-session-ball"
         });
         let size = if self.expanded {
-            PANEL
+            self.panel_size.unwrap_or(PANEL)
         } else {
             Vec2::splat(BALL)
         };
@@ -70,11 +74,13 @@ impl Floating {
             .with_active(self.expanded);
         if self.expanded {
             builder = builder.with_min_inner_size([320., 240.]);
-        } else {
-            builder = builder.with_min_inner_size(size).with_max_inner_size(size);
         }
-        if let Some(rect) = self.placement {
-            builder = builder.with_position(rect.min).with_inner_size(rect.size());
+        // A non-resizable ball needs no pixel-sized min/max constraints.
+        // Windows can then rescale it to 64 UI points when its monitor changes.
+        if let Some(origin) = self.pending_origin {
+            // A hint for creation; the actual child HWND is placed in physical
+            // pixels below once its destination DPI and work area are known.
+            builder = builder.with_position(origin / ctx.pixels_per_point());
         }
         if std::mem::take(&mut self.focus) {
             ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Minimized(false));
@@ -83,23 +89,17 @@ impl Floating {
             }
         }
         ctx.show_viewport_immediate(id, builder, |ctx, _| {
-            if ctx.input(|input| input.viewport().close_requested()) {
-                self.close();
-                return;
+            let window = eframe::viewport_window(ctx);
+            if let (Some(origin), Some(window)) = (self.pending_origin, window.as_deref()) {
+                if let Some(work) = desktop::work_at(window, origin, ctx.zoom_factor()) {
+                    let fitted = work.fit(origin, size);
+                    desktop::move_to(window, fitted.min);
+                    if !self.expanded {
+                        self.ball_origin = Some(fitted.min);
+                    }
+                }
+                self.pending_origin = None;
             }
-            let geometry = crate::window::native_geometry(ctx);
-            let (outer, work) = geometry
-                .map(|g| (Some(g.outer), Some(g.work)))
-                .unwrap_or_else(|| {
-                    ctx.input(|i| {
-                        (
-                            i.viewport().outer_rect,
-                            i.viewport()
-                                .monitor_size
-                                .map(|size| Rect::from_min_size(Pos2::ZERO, size)),
-                        )
-                    })
-                });
             let before = self.expanded;
             if self.expanded {
                 crate::window::resize_border(ctx, false);
@@ -124,20 +124,80 @@ impl Floating {
                     .frame(egui::Frame::none())
                     .show(ctx, |ui| {
                         let response = ball(ui, summary);
-                        if response.drag_started() {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                        let threshold = ctx.options(|options| options.input_options.max_click_dist);
+                        let motion = ctx.input(|input| {
+                            self.gesture.update(response.rect, &input.events, threshold)
+                        });
+                        if let Some(grab) = motion.grab {
+                            let desktop_move = window.as_deref().and_then(|window| {
+                                desktop::outer(window)?;
+                                let pointer = desktop::pointer()?;
+                                let work = desktop::work_at(window, pointer, ctx.zoom_factor())?;
+                                let origin = work
+                                    .fit(pointer - grab * BALL * work.scale, Vec2::splat(BALL))
+                                    .min;
+                                desktop::move_to(window, origin);
+                                self.ball_origin = Some(origin);
+                                Some(())
+                            });
+                            if desktop_move.is_none() && motion.started && self.gesture.dragging {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                            }
                         }
-                        if response.clicked() {
+                        if response.clicked() && !motion.suppress_click {
                             self.expanded = true;
                         }
                     });
             }
-            if self.open && before != self.expanded {
-                let outer = outer.unwrap_or_else(|| Rect::from_min_size(Pos2::new(40., 80.), size));
-                let desired = placement(outer, work, self.expanded);
-                self.placement = Some(desired);
-                // The parent declares the other viewport on its next pass.
-                // A fixed-size ball never leaves stale size constraints on the panel.
+            if ctx.input(|input| input.viewport().close_requested()) {
+                self.close();
+            }
+            // The expanded panel belongs to the native window manager until it
+            // closes or folds back. Only the trigger needs ongoing edge clamping.
+            let track_position = (!before && !self.gesture.dragging) || (before && !self.expanded);
+            if let Some((window, outer, work)) =
+                window.as_deref().filter(|_| track_position).and_then(|w| {
+                    let outer = desktop::outer(w)?;
+                    Some((
+                        w,
+                        outer,
+                        desktop::work_at(w, outer.center(), ctx.zoom_factor())?,
+                    ))
+                })
+            {
+                if !before {
+                    let fitted = work.fit(outer.min, Vec2::splat(BALL));
+                    if self.open && !self.expanded {
+                        desktop::move_to(window, fitted.min);
+                    }
+                    self.ball_origin = Some(fitted.min);
+                    if self.expanded {
+                        let size = self
+                            .panel_size
+                            .unwrap_or(PANEL)
+                            .min(work.rect.size() / work.scale);
+                        self.panel_size = Some(size);
+                        let panel = work.fit(
+                            egui::pos2(outer.right() - size.x * work.scale, outer.top()),
+                            size,
+                        );
+                        self.return_anchor = anchor_fraction(fitted, panel);
+                        self.pending_origin = Some(panel.min);
+                    }
+                } else if before && !self.expanded {
+                    self.panel_size = Some(outer.size() / work.scale);
+                    let room = (outer.size() - Vec2::splat(BALL * work.scale)).max(Vec2::ZERO);
+                    self.ball_origin = Some(
+                        work.fit(outer.min + room * self.return_anchor, Vec2::splat(BALL))
+                            .min,
+                    );
+                }
+            }
+            if !self.expanded && (before || !self.open) {
+                self.pending_origin = self.ball_origin;
+            }
+            if before != self.expanded {
+                self.gesture = Gesture::default();
                 ctx.request_repaint_of(egui::ViewportId::ROOT);
             }
             if !self.open {
@@ -173,7 +233,7 @@ impl Floating {
     fn close(&mut self) {
         self.open = false;
         self.expanded = false;
-        self.placement = None;
+        self.gesture = Gesture::default();
     }
 }
 
@@ -181,31 +241,66 @@ pub(crate) fn ball(ui: &mut egui::Ui, summary: Summary) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(BALL), egui::Sense::click_and_drag());
     let p = crate::theme::palette(ui.visuals());
     let center = rect.center();
-    ui.painter().circle_filled(
-        center,
-        25.,
-        if response.hovered() { p.hover } else { p.card },
-    );
-    ui.painter().circle_stroke(
-        center,
-        25.,
-        egui::Stroke::new(1.5, if summary.paused { p.warning } else { p.accent }),
-    );
-    // Eclipse's simple overlapping circles stay sharp at every desktop DPI.
+    let body = Rect::from_center_size(center, Vec2::splat(46.));
+    let shadow = egui::epaint::Shadow {
+        offset: egui::vec2(0., 2.),
+        blur: 5.,
+        spread: 0.,
+        color: egui::Color32::from_black_alpha(if ui.visuals().dark_mode { 95 } else { 54 }),
+    };
+    ui.painter().add(shadow.as_shape(body, 14.));
+    let texture = crate::brand::logo_texture(ui.ctx());
+    egui::Image::new(&texture).rounding(14.).paint_at(ui, body);
+    let stroke = if response.hovered() || response.has_focus() {
+        p.accent
+    } else {
+        p.control_border
+    };
     ui.painter()
-        .circle_filled(center - egui::vec2(3., 0.), 12., p.accent);
-    ui.painter()
-        .circle_filled(center + egui::vec2(5., -3.), 10., p.card);
-    if summary.connections > 0 {
-        let badge = center + egui::vec2(18., 18.);
-        ui.painter().circle_filled(badge, 10., p.primary);
-        ui.painter().text(
-            badge,
-            egui::Align2::CENTER_CENTER,
-            summary.connections.to_string(),
+        .rect_stroke(body, 14., egui::Stroke::new(1., stroke));
+    if summary.connections > 0 || summary.paused {
+        let count = if summary.connections > 99 {
+            "99+".to_owned()
+        } else {
+            summary.connections.to_string()
+        };
+        let text = ui.painter().layout_no_wrap(
+            count,
             egui::FontId::proportional(11.),
-            p.primary_text,
+            if summary.paused {
+                p.warning
+            } else {
+                p.primary_text
+            },
         );
+        let pause_width = if summary.paused { 9. } else { 0. };
+        let width = (text.size().x + pause_width + 9.).max(17.);
+        let badge = Rect::from_min_size(
+            egui::pos2(rect.right() - width - 3., body.bottom() - 11.),
+            egui::vec2(width, 17.),
+        );
+        ui.painter().rect(
+            badge,
+            8.5,
+            if summary.paused {
+                p.warning_bg
+            } else {
+                p.primary
+            },
+            egui::Stroke::new(1., if summary.paused { p.warning } else { p.card }),
+        );
+        if summary.paused {
+            let top = badge.center().y - 3.;
+            for dx in [4.5, 8.] {
+                ui.painter().rect_filled(
+                    Rect::from_min_size(egui::pos2(badge.left() + dx, top), egui::vec2(1.75, 6.)),
+                    0.75,
+                    p.warning,
+                );
+            }
+        }
+        let at = badge.center() - text.size() / 2. + egui::vec2(pause_width / 2., 0.);
+        ui.painter().galley(at, text, p.primary_text);
     }
     response.widget_info(|| {
         egui::WidgetInfo::labeled(
@@ -214,40 +309,184 @@ pub(crate) fn ball(ui: &mut egui::Ui, summary: Summary) -> egui::Response {
             uu_i18n::text("展开会话中心"),
         )
     });
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    let cursor = if response.dragged() {
+        egui::CursorIcon::Grabbing
+    } else {
+        egui::CursorIcon::Grab
+    };
+    response.on_hover_cursor(cursor)
 }
 
-fn placement(outer: Rect, work: Option<Rect>, expanded: bool) -> Rect {
-    let size = if expanded { PANEL } else { Vec2::splat(BALL) };
-    let min = Pos2::new(outer.right() - size.x, outer.top());
-    if let Some(work) = work {
-        let size = size.min(work.size());
-        let min = Pos2::new(
-            min.x.clamp(work.left(), work.right() - size.x),
-            min.y.clamp(work.top(), work.bottom() - size.y),
-        );
-        Rect::from_min_size(min, size)
-    } else {
-        Rect::from_min_size(min, size)
+// Remember where the ball sat within the fitted panel. At a work-area edge the
+// panel can be shifted far from the ball; collapsing must return to the ball.
+fn anchor_fraction(ball: Rect, panel: Rect) -> Vec2 {
+    ((ball.min - panel.min) / (panel.size() - ball.size()).max(Vec2::splat(1.)))
+        .clamp(Vec2::ZERO, Vec2::splat(1.))
+}
+
+#[derive(Default)]
+struct Gesture {
+    press: Option<Pos2>,
+    dragging: bool,
+    discard_release: bool,
+}
+#[derive(Default)]
+struct Motion {
+    grab: Option<Vec2>,
+    started: bool,
+    suppress_click: bool,
+}
+impl Gesture {
+    fn update(&mut self, rect: Rect, events: &[egui::Event], threshold: f32) -> Motion {
+        let mut motion = Motion {
+            suppress_click: self.dragging || self.discard_release,
+            ..Motion::default()
+        };
+        for event in events {
+            match event {
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    ..
+                } => {
+                    self.discard_release = false;
+                    motion.suppress_click = false;
+                    self.press = rect.contains(*pos).then_some(*pos);
+                    self.dragging = false;
+                }
+                egui::Event::PointerMoved(pos)
+                | egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    ..
+                } => {
+                    if let Some(press) = self.press {
+                        if !self.dragging && press.distance(*pos) > threshold {
+                            self.dragging = true;
+                            motion.started = true;
+                        }
+                        if self.dragging {
+                            motion.grab = Some((press - rect.min) / rect.size());
+                            motion.suppress_click = true;
+                        }
+                    }
+                    if matches!(event, egui::Event::PointerButton { .. }) {
+                        *self = Self::default();
+                    }
+                }
+                egui::Event::WindowFocused(false) => {
+                    motion.grab = None;
+                    motion.suppress_click = true;
+                    self.discard_release |= self.press.take().is_some();
+                    self.dragging = false;
+                }
+                _ => {}
+            }
+        }
+        motion
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn button(pos: Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        }
+    }
+
     #[test]
-    fn expansion_and_collapse_stay_on_the_same_monitor_including_negative_origins() {
+    fn click_jitter_and_long_hold_do_not_move_the_window() {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(BALL));
+        let pos = rect.center();
+        let mut gesture = Gesture::default();
+        let held = gesture.update(
+            rect,
+            &[
+                button(pos, true),
+                egui::Event::PointerMoved(pos + egui::vec2(2., 2.)),
+            ],
+            6.,
+        );
+        assert!(!held.started && held.grab.is_none());
+        assert!(gesture.update(rect, &[], 6.).grab.is_none());
+        let click = gesture.update(rect, &[button(pos, false)], 6.);
+        assert!(!click.suppress_click && click.grab.is_none());
+    }
+
+    #[test]
+    fn leaving_window_then_releasing_suppresses_click_even_in_one_batch() {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(BALL));
+        let pos = egui::pos2(16., 48.);
+        let mut gesture = Gesture::default();
+        let drag = gesture.update(
+            rect,
+            &[
+                button(pos, true),
+                egui::Event::PointerMoved(egui::pos2(-160., 48.)),
+                egui::Event::PointerGone,
+                button(pos, false),
+            ],
+            6.,
+        );
+        assert_eq!(drag.grab, Some(egui::vec2(0.25, 0.75)));
+        assert!(drag.started && drag.suppress_click && !gesture.dragging);
+        let next = gesture.update(rect, &[button(pos, true), button(pos, false)], 6.);
+        assert!(!next.suppress_click && next.grab.is_none());
+    }
+
+    #[test]
+    fn focus_loss_abandons_drag_and_late_release_does_not_restart_it() {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(BALL));
+        let pos = rect.center();
+        let mut gesture = Gesture::default();
+        let first = gesture.update(
+            rect,
+            &[
+                button(pos, true),
+                egui::Event::PointerMoved(pos + egui::vec2(12., 0.)),
+            ],
+            6.,
+        );
+        assert!(first.started);
+        let cancel = gesture.update(rect, &[egui::Event::WindowFocused(false)], 6.);
+        assert!(cancel.suppress_click && cancel.grab.is_none() && !gesture.dragging);
+        let late = gesture.update(rect, &[button(pos, false)], 6.);
+        assert!(late.grab.is_none() && late.suppress_click);
+    }
+
+    #[test]
+    fn return_to_exact_ball_position_after_expansion_on_mixed_dpi_and_negative_origins() {
         for work in [
-            Rect::from_min_size(Pos2::ZERO, egui::vec2(1920., 1040.)),
-            Rect::from_min_size(egui::pos2(-1600., -300.), egui::vec2(1600., 900.)),
+            WorkArea {
+                rect: Rect::from_min_size(egui::pos2(40., 0.), egui::vec2(1880., 1040.)),
+                scale: 1.,
+            },
+            WorkArea {
+                rect: Rect::from_min_size(egui::pos2(-2560., -300.), egui::vec2(2560., 1368.)),
+                scale: 1.5,
+            },
         ] {
-            for anchor in [work.min, work.max - Vec2::splat(BALL)] {
-                let ball = Rect::from_min_size(anchor, Vec2::splat(BALL));
-                let panel = placement(ball, Some(work), true);
-                assert!(work.contains_rect(panel));
-                let collapsed = placement(panel, Some(work), false);
-                assert!(work.contains_rect(collapsed));
-                assert_eq!(placement(collapsed, Some(work), true), panel);
+            for origin in [work.rect.min, work.rect.center(), work.rect.max] {
+                let ball = work.fit(origin, Vec2::splat(BALL));
+                let panel = work.fit(
+                    egui::pos2(ball.right() - PANEL.x * work.scale, ball.top()),
+                    PANEL,
+                );
+                let anchor = anchor_fraction(ball, panel);
+                let returned = work.fit(
+                    panel.min + (panel.size() - ball.size()) * anchor,
+                    Vec2::splat(BALL),
+                );
+                assert!(work.rect.contains_rect(panel));
+                assert!(returned.min.distance(ball.min) < 0.01);
             }
         }
     }

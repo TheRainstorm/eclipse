@@ -11,9 +11,22 @@ pub fn window_icon() -> egui::IconData {
 }
 
 pub fn paint_logo(painter: &egui::Painter, rect: egui::Rect) {
+    let texture = logo_texture(painter.ctx());
+    let square = egui::Rect::from_center_size(
+        rect.center(),
+        egui::Vec2::splat(rect.width().min(rect.height())),
+    );
+    painter.image(
+        texture.id(),
+        square,
+        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+        egui::Color32::WHITE,
+    );
+}
+
+pub fn logo_texture(ctx: &egui::Context) -> egui::TextureHandle {
     let id = egui::Id::new("eclipse-brand-texture");
-    let ctx = painter.ctx();
-    let texture = ctx
+    ctx
         .data_mut(|data| data.get_temp::<egui::TextureHandle>(id))
         .unwrap_or_else(|| {
             let image = window_icon();
@@ -27,17 +40,7 @@ pub fn paint_logo(painter: &egui::Painter, rect: egui::Rect) {
             );
             ctx.data_mut(|data| data.insert_temp(id, texture.clone()));
             texture
-        });
-    let square = egui::Rect::from_center_size(
-        rect.center(),
-        egui::Vec2::splat(rect.width().min(rect.height())),
-    );
-    painter.image(
-        texture.id(),
-        square,
-        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-        egui::Color32::WHITE,
-    );
+        })
 }
 
 impl super::App {
