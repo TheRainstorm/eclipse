@@ -30,9 +30,19 @@ impl MirrorTarget {
 pub(super) struct Assignment {
     local_id: String,
     pub(super) primary: bool,
-    spec: Spec,
+    local_spec: Spec,
     pub(super) target: MirrorTarget,
     created: bool,
+}
+
+impl Assignment {
+    fn applies_to(&self, local: &LocalMonitor) -> bool {
+        self.local_id == local.id
+            && match &self.target {
+                MirrorTarget::Existing(mode) => match_rank(local, mode).is_some(),
+                MirrorTarget::Temporary => self.local_spec == spec(local),
+            }
+    }
 }
 
 pub(super) struct Placement {
@@ -96,10 +106,15 @@ impl App {
 }
 
 pub(crate) fn same_nominal_refresh(offer: uu_core::virtual_display::RefreshAlternative) -> bool {
-    let requested = offer.requested.refresh_millihz;
-    let available = offer.available.refresh_millihz;
-    // Half the 1000/1001 cadence offset. Keep 59.94 distinct from 60.
-    u64::from(requested.abs_diff(available)) * 2000 <= u64::from(available)
+    compatible_refresh(
+        offer.requested.refresh_millihz,
+        offer.available.refresh_millihz,
+    )
+}
+
+fn compatible_refresh(a: u32, b: u32) -> bool {
+    // The smaller rate keeps the 0.05% tolerance symmetric. 59.94 and 60 stay distinct.
+    a.min(b) > 0 && u64::from(a.abs_diff(b)) * 2000 <= u64::from(a.min(b))
 }
 
 struct Plan {
@@ -108,52 +123,151 @@ struct Plan {
     view: Option<u64>,
 }
 
-/// Preserve assignments before resolving equal-mode ties. Each remote
-/// interface may occur only once, including on identical local monitors.
+/// Order the four reuse classes from weakest to strongest. Test the aspect
+/// ratio in physical pixels without rounding, including for rotated displays.
+fn match_rank(local: &LocalMonitor, mode: &ExactMode) -> Option<u32> {
+    if !compatible_refresh(local.refresh_millihz, mode.refresh_millihz)
+        || local.width == 0
+        || local.height == 0
+        || mode.width == 0
+        || mode.height == 0
+        || u64::from(local.width) * u64::from(mode.height)
+            != u64::from(mode.width) * u64::from(local.height)
+    {
+        return None;
+    }
+    let same_size = local.width == mode.width && local.height == mode.height;
+    Some(2 * u32::from(same_size) + u32::from(local.refresh_millihz == mode.refresh_millihz))
+}
+
+/// Maximum-weight one-to-one assignment (rectangular Hungarian algorithm).
+/// Rows are authenticated remote outputs (at most 16). A zero-weight edge or
+/// padded column leaves its output unused. Runs in O(outputs² × columns).
+fn assign_modes(weights: &[Vec<i64>], locals: usize) -> Vec<Option<usize>> {
+    let columns = locals.max(weights.len());
+    // Index 0 is the starting column of each alternating path.
+    let mut owner = vec![0; columns + 1];
+    let mut row_price = vec![0; weights.len() + 1];
+    let mut column_price = vec![0; columns + 1];
+    let mut predecessor = vec![0; columns + 1];
+    for row in 1..=weights.len() {
+        owner[0] = row;
+        let mut column = 0;
+        let mut visited = vec![false; columns + 1];
+        let mut distance = vec![i64::MAX; columns + 1];
+        loop {
+            visited[column] = true;
+            let current = owner[column];
+            let mut next = 0;
+            for candidate in 1..=columns {
+                if visited[candidate] {
+                    continue;
+                }
+                let weight = weights[current - 1]
+                    .get(candidate - 1)
+                    .copied()
+                    .unwrap_or(0);
+                let cost = -weight - row_price[current] - column_price[candidate];
+                if cost < distance[candidate] {
+                    distance[candidate] = cost;
+                    predecessor[candidate] = column;
+                }
+                if next == 0 || distance[candidate] < distance[next] {
+                    next = candidate;
+                }
+            }
+            let delta = distance[next];
+            for index in 0..=columns {
+                if visited[index] {
+                    row_price[owner[index]] += delta;
+                    column_price[index] -= delta;
+                } else {
+                    distance[index] -= delta;
+                }
+            }
+            column = next;
+            if owner[column] == 0 {
+                break;
+            }
+        }
+        while column != 0 {
+            let previous = predecessor[column];
+            owner[column] = owner[previous];
+            column = previous;
+        }
+    }
+    (0..locals)
+        .map(|index| {
+            let output = owner[index + 1].checked_sub(1)?;
+            (weights[output][index] > 0).then_some(output)
+        })
+        .collect()
+}
+
 fn plan(
     monitors: &[LocalMonitor],
     modes: &[ExactMode],
     previous: &[(u64, Assignment)],
 ) -> Vec<Plan> {
-    let mut used = HashSet::new();
-    let mut plans: Vec<_> = monitors
+    // The authenticated catalog already enforces unique output interfaces.
+    let mut outputs: Vec<_> = modes.iter().collect();
+    outputs.sort_by_key(|mode| mode.id);
+    let old: Vec<_> = monitors
         .iter()
-        .map(|local| {
-            let old = previous
+        .map(|local| previous.iter().find(|(_, a)| a.applies_to(local)))
+        .collect();
+
+    // Each base digit counts matches, so one higher-class match always wins
+    // over every possible lower-class tie. After the four reuse classes,
+    // preserve existing real-output assignments, spare reusable temporary
+    // leases, then pair primary with primary when all else is equal.
+    let base = 1 + monitors.len().min(outputs.len()) as i64;
+    let weight = |local: &LocalMonitor, output: &ExactMode, assigned: Option<&MirrorTarget>| {
+        let Some(rank) = match_rank(local, output) else {
+            return 0;
+        };
+        let kept =
+            matches!(assigned, Some(MirrorTarget::Existing(old)) if old.same_output_mode(output));
+        base.pow(3 + rank)
+            + base.pow(2) * i64::from(kept)
+            + base * i64::from(!matches!(assigned, Some(MirrorTarget::Temporary)))
+            + i64::from(output.primary == local.primary)
+    };
+    let weights: Vec<_> = outputs
+        .iter()
+        .map(|output| {
+            monitors
                 .iter()
-                .find(|(_, a)| a.local_id == local.id && a.spec == spec(local));
-            let kept = old.and_then(|(id, a)| match &a.target {
-                MirrorTarget::Temporary => Some((*id, MirrorTarget::Temporary)),
-                MirrorTarget::Existing(old) => {
-                    let current = modes.iter().find(|m| {
-                        m.monitor_id == old.monitor_id
-                            && m.source == old.source
-                            && matches(m, a.spec)
-                    })?;
-                    used.insert(&current.monitor_id)
-                        .then(|| (*id, MirrorTarget::Existing(current.clone())))
+                .zip(&old)
+                .map(|(local, old)| weight(local, output, old.map(|(_, a)| &a.target)))
+                .collect()
+        })
+        .collect();
+    let matched = assign_modes(&weights, monitors.len());
+    monitors
+        .iter()
+        .zip(old)
+        .zip(matched)
+        .map(|((local, old), matched)| {
+            let target = matched.map_or(MirrorTarget::Temporary, |i| {
+                MirrorTarget::Existing(outputs[i].clone())
+            });
+            let view = old.and_then(|(id, a)| match (&target, &a.target) {
+                (MirrorTarget::Existing(current), MirrorTarget::Existing(old))
+                    if current.same_output_mode(old) =>
+                {
+                    Some(*id)
                 }
+                (MirrorTarget::Temporary, MirrorTarget::Temporary) => Some(*id),
+                _ => None,
             });
             Plan {
                 local: local.clone(),
-                target: kept
-                    .as_ref()
-                    .map_or(MirrorTarget::Temporary, |(_, target)| target.clone()),
-                view: kept.map(|(id, _)| id),
+                target,
+                view,
             }
         })
-        .collect();
-    for item in plans.iter_mut().filter(|item| item.view.is_none()) {
-        if let Some(mode) = modes
-            .iter()
-            .filter(|m| !used.contains(&m.monitor_id) && matches(m, spec(&item.local)))
-            .min_by_key(|m| (m.primary != item.local.primary, m.id))
-        {
-            used.insert(&mode.monitor_id);
-            item.target = MirrorTarget::Existing(mode.clone());
-        }
-    }
-    plans
+        .collect()
 }
 
 impl State {
@@ -348,6 +462,7 @@ impl State {
         };
         let monitors = request.monitors.as_ref().unwrap();
         let mut previous = Vec::new();
+        let mut unconfirmed = HashSet::new();
         for window in self.windows.iter().filter(|w| !w.closing) {
             for view in window
                 .views
@@ -357,10 +472,7 @@ impl State {
                 let Some(assignment) = &view.mirror else {
                     continue;
                 };
-                if !monitors
-                    .iter()
-                    .any(|local| local.id == assignment.local_id && spec(local) == assignment.spec)
-                {
+                if !monitors.iter().any(|local| assignment.applies_to(local)) {
                     continue;
                 }
                 if let Some(app) = window
@@ -374,18 +486,13 @@ impl State {
                     }
                     if let Some(handle) = app.controller.as_ref() {
                         if let Some(mode) = handle.stats.native_displays.confirmed_mode() {
-                            if matches!(&assignment.target,MirrorTarget::Existing(m) if m.monitor_id!=mode.monitor_id ||
-                                m.source!=mode.source || !matches(&mode, assignment.spec))
+                            if matches!(&assignment.target, MirrorTarget::Existing(expected)
+                                if !expected.same_output_mode(&mode))
                             {
                                 continue;
                             }
                         } else if app.recorded_connection && app.displays.ready() {
-                            anyhow::ensure!(
-                                wait.elapsed() < Duration::from_secs(12),
-                                "{}",
-                                uu_i18n::text("无法核实已有串流的显示模式，请重新连接")
-                            );
-                            return Ok(false);
+                            unconfirmed.insert(view.id);
                         }
                     }
                 }
@@ -393,6 +500,19 @@ impl State {
             }
         }
         let plans = plan(monitors, &modes, &previous);
+        // A replaced lease need not report its capture again before a better
+        // physical output can take over. Wait only for views we will retain.
+        if plans
+            .iter()
+            .any(|plan| plan.view.is_some_and(|id| unconfirmed.contains(&id)))
+        {
+            anyhow::ensure!(
+                wait.elapsed() < Duration::from_secs(12),
+                "{}",
+                uu_i18n::text("无法核实已有串流的显示模式，请重新连接")
+            );
+            return Ok(false);
+        }
         let needs_virtual = plans
             .iter()
             .any(|p| p.view.is_none() && matches!(p.target, MirrorTarget::Temporary));
@@ -545,7 +665,7 @@ impl State {
             view.mirror = Some(Assignment {
                 local_id: monitor.id.clone(),
                 primary: monitor.primary,
-                spec: spec(monitor),
+                local_spec: spec(monitor),
                 target: item.target.clone(),
                 created,
             });
@@ -678,25 +798,22 @@ impl State {
                                 .stats
                                 .native_displays
                                 .confirmed_mode()
-                                .is_some_and(|mode| {
-                                    mode.monitor_id == expected.monitor_id
-                                        && mode.source == expected.source
-                                        && mode.width == expected.width
-                                        && mode.height == expected.height
-                                        && mode.refresh_millihz == expected.refresh_millihz
-                                })
+                                .is_some_and(|mode| expected.same_output_mode(&mode))
                     } else {
-                        view.launch
-                            .target
-                            .connection
-                            .display()
-                            .is_some_and(|d| d.source == expected.source)
+                        // A manually opened or discovered tab has no verified
+                        // capture yet. Only take over an unstarted clone we own.
+                        view.mirror.as_ref().is_some_and(|assignment| {
+                            assignment.created
+                                && matches!(&assignment.target,
+                                MirrorTarget::Existing(mode) if mode.same_output_mode(expected))
+                        })
                     };
-                    valid.then_some((session.is_none(), view.id))
+                    let clone_owned = view.mirror.as_ref().is_some_and(|a| a.created);
+                    valid.then_some((!clone_owned, session.is_none(), view.id))
                 })
             })
             .min()
-            .map(|(_, id)| id)
+            .map(|(_, _, id)| id)
     }
 }
 
@@ -789,7 +906,7 @@ mod tests {
         let second = Assignment {
             local_id: monitors[1].id.clone(),
             primary: false,
-            spec: spec(&monitors[1]),
+            local_spec: spec(&monitors[1]),
             target: MirrorTarget::Existing(screen.clone()),
             created: true,
         };
@@ -804,6 +921,195 @@ mod tests {
         assert_eq!(
             result[2].target,
             MirrorTarget::Existing(remote(9, 59_940, false))
+        );
+    }
+
+    fn previous(local: &LocalMonitor, view: u64, target: MirrorTarget) -> (u64, Assignment) {
+        (
+            view,
+            Assignment {
+                local_id: local.id.clone(),
+                primary: local.primary,
+                local_spec: spec(local),
+                target,
+                created: true,
+            },
+        )
+    }
+
+    #[test]
+    fn scales_the_real_16_10_capture_and_keeps_the_1080p_output_native() {
+        let laptop = LocalMonitor {
+            width: 3072,
+            height: 1920,
+            ..local("laptop", 60_001, true)
+        };
+        let external = local("external", 60_000, false);
+        let source = ExactMode {
+            height: 1200,
+            ..remote(0, 60_026, true)
+        };
+        let source_1080 = remote(1, 60_000, false);
+        let modes = [source_1080.clone(), source.clone()];
+        let monitors = [laptop.clone(), external];
+        let stale_temp = previous(&laptop, 30, MirrorTarget::Temporary);
+        let result = plan(&monitors, &modes, &[stale_temp]);
+        assert_eq!(result[0].target, MirrorTarget::Existing(source.clone()));
+        assert_eq!(result[0].view, None);
+        assert_eq!(result[1].target, MirrorTarget::Existing(source_1080));
+
+        let kept = previous(&laptop, 31, result[0].target.clone());
+        let reordered_source = ExactMode { id: 4, ..source };
+        let resized_laptop = LocalMonitor {
+            width: 2560,
+            height: 1600,
+            ..laptop
+        };
+        let result = plan(&[resized_laptop], &[reordered_source.clone()], &[kept]);
+        assert_eq!(result[0].view, Some(31));
+        assert_eq!(result[0].target, MirrorTarget::Existing(reordered_source));
+    }
+
+    #[test]
+    fn reserves_identical_pixels_before_ratio_and_exact_cadence_before_compatible() {
+        let smaller = LocalMonitor {
+            width: 1280,
+            height: 800,
+            ..local("small", 60_000, true)
+        };
+        let native = LocalMonitor {
+            height: 1200,
+            ..local("native", 60_026, false)
+        };
+        let exact_for_smaller = ExactMode {
+            height: 1200,
+            ..remote(0, 60_000, true)
+        };
+        let prior = previous(
+            &smaller,
+            8,
+            MirrorTarget::Existing(exact_for_smaller.clone()),
+        );
+        let result = plan(
+            &[smaller, native.clone()],
+            &[exact_for_smaller.clone()],
+            &[prior],
+        );
+        assert_eq!(result[0].target, MirrorTarget::Temporary);
+        assert_eq!(result[1].target, MirrorTarget::Existing(exact_for_smaller));
+
+        let compatible = LocalMonitor {
+            id: "compatible".into(),
+            refresh_millihz: 60_000,
+            ..native.clone()
+        };
+        let source = ExactMode {
+            height: 1200,
+            ..remote(1, 60_026, false)
+        };
+        let prior = previous(&compatible, 9, MirrorTarget::Existing(source.clone()));
+        let result = plan(&[compatible, native], &[source.clone()], &[prior]);
+        assert_eq!(result[0].target, MirrorTarget::Temporary);
+        assert_eq!(result[1].target, MirrorTarget::Existing(source));
+    }
+
+    #[test]
+    fn assigns_overlapping_rate_ranges_globally_and_rejects_incompatible_shapes() {
+        // The first screen can use either output. The second can only use the
+        // primary output, so keeping the first one's old assignment would waste it.
+        let monitors = [
+            local("flexible", 60_016, true),
+            local("limited", 60_052, false),
+        ];
+        let limited = remote(2, 60_030, true);
+        let other = remote(3, 60_000, false);
+        let previous = previous(&monitors[0], 8, MirrorTarget::Existing(limited.clone()));
+        let result = plan(&monitors, &[limited.clone(), other.clone()], &[previous]);
+        assert_eq!(result[0].target, MirrorTarget::Existing(other));
+        assert_eq!(result[1].target, MirrorTarget::Existing(limited));
+
+        let small = LocalMonitor {
+            width: 1280,
+            height: 720,
+            ..local("small", 60_000, false)
+        };
+        assert!(match_rank(&small, &remote(0, 59_940, false)).is_none());
+        assert!(match_rank(
+            &small,
+            &ExactMode {
+                height: 1079,
+                ..remote(0, 60_000, false)
+            }
+        )
+        .is_none());
+        for (a, b, expected) in [
+            (60_001, 60_026, true),
+            (60_000, 60_030, true),
+            (59_999, 60_029, false),
+            (59_940, 60_000, false),
+            (0, 0, false),
+        ] {
+            assert_eq!(compatible_refresh(a, b), expected);
+            assert_eq!(compatible_refresh(b, a), expected);
+        }
+    }
+
+    #[test]
+    fn pending_manual_view_is_not_reassigned_or_retired_by_clone() {
+        let ctx = egui::Context::default();
+        let mut state = super::super::tests::owned_state();
+        let source = remote(2, 60_000, true);
+        let base = StreamTarget {
+            connection: ConnectionTarget::NativeDevice(uuid::Uuid::new_v4().to_string()),
+            alias: "Generated".into(),
+            view_only: false,
+        };
+        let launch = Launch::new(
+            StreamTarget {
+                connection: ConnectionTarget::NativeDisplay {
+                    connection: Box::new(base.connection.clone()),
+                    display: DisplayTarget {
+                        id: source.id,
+                        source: source.source.clone(),
+                    },
+                },
+                ..base.clone()
+            },
+            None,
+        )
+        .unwrap();
+        let manual = state.windows[0].record_launch(&launch, &mut state.next);
+        state.windows[0].select(manual);
+        let request = Request {
+            device: base_key(&base),
+            anchor: manual,
+            probe: false,
+            monitors: None,
+            waiting_since: None,
+        };
+        let local = LocalMonitor {
+            width: 2560,
+            height: 1440,
+            ..local("primary", 60_000, true)
+        };
+        let first = plan(std::slice::from_ref(&local), &[source], &[]);
+        state
+            .apply_mirror_plan(&request, &base, first, &ctx)
+            .unwrap();
+        assert!(state.windows[0].views[0].mirror.is_none());
+        assert_eq!(state.windows[0].active, manual);
+        let clone = &state.windows[1].views[0];
+        let previous = [(clone.id, clone.mirror.clone().unwrap())];
+        let changed = plan(&[local], &[], &previous);
+        state
+            .apply_mirror_plan(&request, &base, changed, &ctx)
+            .unwrap();
+        assert_eq!(state.windows[0].views[0].id, manual);
+        assert!(!state.windows[0].closing);
+        assert!(state.windows[1].views.is_empty());
+        assert_eq!(
+            state.windows[2].views[0].mirror.as_ref().unwrap().target,
+            MirrorTarget::Temporary
         );
     }
 

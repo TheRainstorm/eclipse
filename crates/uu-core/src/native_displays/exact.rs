@@ -46,7 +46,8 @@ impl ExactMode {
             && self.height > 0
             && self.refresh_millihz > 0
     }
-    fn same_output_mode(&self, other: &Self) -> bool {
+    /// Capture identity and physical mode remain stable across catalog reordering.
+    pub fn same_output_mode(&self, other: &Self) -> bool {
         self.monitor_id == other.monitor_id
             && self.source == other.source
             && self.width == other.width
