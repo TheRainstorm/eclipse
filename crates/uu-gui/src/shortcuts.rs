@@ -45,6 +45,14 @@ mod tests {
         assert_eq!(keys.key(Key::B,true,false,CHORD,false,false),KeyAction::Trigger(Action::BossKey));
     }
     #[test]
+    fn boss_key_can_be_repeatedly_toggled_while_holding_ctrl_alt() {
+        let mut keys=Shortcuts::default();
+        assert_eq!(keys.key(Key::B,true,false,CHORD,true,true),KeyAction::Trigger(Action::BossKey));
+        assert_eq!(keys.key(Key::B,true,true,CHORD,true,true),KeyAction::Consumed);
+        assert_eq!(keys.key(Key::B,false,false,CHORD,true,true),KeyAction::Consumed);
+        assert_eq!(keys.key(Key::B,true,false,CHORD,true,true),KeyAction::Trigger(Action::BossKey));
+    }
+    #[test]
     fn vsync_toggle_owns_repeat_and_release_across_capture_and_nested_changes() {
         let mut keys=Shortcuts::default();
         assert_eq!(keys.key(Key::V,true,false,CHORD,true,false),KeyAction::Trigger(Action::Vsync));

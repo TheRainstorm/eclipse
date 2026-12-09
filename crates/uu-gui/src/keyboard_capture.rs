@@ -659,6 +659,24 @@ mod tests {
     }
 
     #[test]
+    fn boss_key_can_be_triggered_repeatedly_while_holding_modifiers() {
+        let mut keys=RecipientKeys::new();let mut modifiers=Modifiers::new();
+        let route=WindowRoute{input:true,foreground:true,system_capture:true,shortcuts:true,nested_passthrough:false};
+        keys.select((10,1),&modifiers);
+        for modifier in [0xa2,0xa4] { // Ctrl, Alt
+            modifiers.observe(modifier,true);
+            assert_eq!(keys.event(modifier,true,route,&modifiers,false),Decision::virtual_remote(modifier, true));
+        }
+        // First B press -> triggers BossKey
+        assert_eq!(keys.event(0x42,true,route,&modifiers,false),Decision::Shortcut(Action::BossKey));
+        // While holding B down, auto-repeat -> consumed
+        assert_eq!(keys.event(0x42,true,route,&modifiers,true),Decision::Consume);
+        // Release B -> consumed
+        assert_eq!(keys.event(0x42,false,route,&modifiers,false),Decision::Consume);
+        // Press B again while Ctrl+Alt is still held down -> triggers BossKey again!
+        assert_eq!(keys.event(0x42,true,route,&modifiers,false),Decision::Shortcut(Action::BossKey));
+    }
+    #[test]
     fn local_commands_can_navigate_repeatedly_while_old_remote_modifiers_stay_suspended() {
         let mut keys=RecipientKeys::new();let mut modifiers=Modifiers::new();
         let route=WindowRoute{input:true,foreground:true,system_capture:true,shortcuts:true,nested_passthrough:false};
