@@ -22,6 +22,7 @@ pub(super) struct Displays {
     blocked: bool,
     unbound: bool,
     connection_error: Option<String>,
+    pub(super) refresh_alternative: Option<uu_core::virtual_display::RefreshAlternative>,
     pub notice: String,
     pub menu_open: bool,
     pub anchor: egui::Pos2,
@@ -56,7 +57,10 @@ impl Displays {
     }
     pub(super) fn for_retirement(&self) -> Self {
         let mut next = self.for_reconnect();
-        if let Some(error) = &self.connection_error { next.connection_failed(error.clone()); }
+        if let Some(error) = &self.connection_error {
+            next.connection_failed(error.clone());
+            next.refresh_alternative = self.refresh_alternative;
+        }
         next
     }
     fn for_connection(&self,connection:&super::sessions::ConnectionTarget)->Self {
@@ -153,6 +157,7 @@ impl Displays {
         // Keep the fixed source for an explicit reconnect. No late catalog,
         // progress or frame may turn a failed connection back into preparation.
         self.connection_error = Some(message);
+        self.refresh_alternative = None;
         self.initial_display = None;
         self.awaiting_virtual = false;
         self.pending = None;

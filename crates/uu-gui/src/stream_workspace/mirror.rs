@@ -70,6 +70,38 @@ fn matches(mode: &ExactMode, spec: Spec) -> bool {
         && mode.refresh_millihz == spec.refresh_millihz
 }
 
+impl App {
+    pub(crate) fn offered_clone_refresh(&self) -> Option<uu_core::virtual_display::RefreshAlternative> {
+        if !matches!(self.mirror_target, Some(MirrorTarget::Temporary)) || self.exit_requested {
+            return None;
+        }
+        let target = self.stream_target.as_ref()?.connection.virtual_display()?;
+        self.displays.refresh_alternative.filter(|offer| !target.persistent && target.spec == offer.requested)
+    }
+
+    pub(crate) fn accept_clone_refresh(&mut self) {
+        if self.controller.is_some() { return; }
+        let Some(offer) = self.offered_clone_refresh() else { return; };
+        if let Some(ConnectionTarget::NativeVirtual { virtual_display, .. }) =
+            self.stream_target.as_mut().map(|target| &mut target.connection)
+        {
+            // Keep the same view and launch identity through subsequent reconnects.
+            virtual_display.spec = offer.available;
+            self.displays = self.displays.for_reconnect();
+            self.status = uu_i18n::text("正在连接显示器…").into();
+            self.connect_deferred = true;
+            self.context.request_repaint();
+        }
+    }
+}
+
+pub(crate) fn same_nominal_refresh(offer: uu_core::virtual_display::RefreshAlternative) -> bool {
+    let requested = offer.requested.refresh_millihz;
+    let available = offer.available.refresh_millihz;
+    // Half the 1000/1001 cadence offset. Keep 59.94 distinct from 60.
+    u64::from(requested.abs_diff(available)) * 2000 <= u64::from(available)
+}
+
 struct Plan {
     local: LocalMonitor,
     target: MirrorTarget,
@@ -533,7 +565,12 @@ impl State {
                                 .stats
                                 .native_displays
                                 .confirmed_mode()
-                                .is_some_and(|mode| !matches(&mode, spec(monitor)))
+                                .is_some_and(|mode| {
+                                    let requested = app.stream_target.as_ref()
+                                        .and_then(|t| t.connection.virtual_display())
+                                        .map_or(spec(monitor), |target| target.spec);
+                                    !matches(&mode, requested)
+                                })
                 });
                 if retry {
                     app.stop_connection(false, crate::connection::AfterClose::Reconnect);

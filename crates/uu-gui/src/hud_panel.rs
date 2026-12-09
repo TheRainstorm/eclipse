@@ -15,6 +15,7 @@ pub struct Metrics {
     pub fps: [Option<f32>; 3],
     pub target_fps: u32,
     pub source_hz: Option<u32>,
+    pub source_millihz: Option<u32>,
     pub codec: String,
     pub mode: String,
     pub backend: String,
@@ -396,9 +397,14 @@ fn detail_rows(m:&Metrics)->Vec<DetailRow> {
         receive.push(field(uu_i18n::text("乱/重/迟/重置"),format!("{}/{}/{}/{}",n.reordered,n.duplicates,n.late,n.resyncs),uu_i18n::text("原始包乱序、重复、超宽限期迟到和无法解释序号跳变后的统计重置次数。")));
     }else {receive.push(field(uu_i18n::text("原始包统计"),"—",uu_i18n::text("当前还没有新鲜、可解释的原始包窗口；不会伪造零丢包。")));}
     let mut fps=vec![field(uu_i18n::text("接收"),format!("{} FPS",number(m.fps[0])),uu_i18n::text("进入接收管线的完整视频帧率。")),field(uu_i18n::text("解码"),format!("{} FPS",number(m.fps[1])),uu_i18n::text("成功解码帧率。")),field(uu_i18n::text("渲染"),format!("{} FPS",number(m.fps[2])),uu_i18n::text("当前视图提交的新画面帧率；不是显示器扫描输出帧率。"))];
-    fps.push(field(uu_i18n::text("源"),m.source_hz.map_or_else(||"—".into(),|v|format!("{v} Hz")),uu_i18n::text("主机报告的显示器模式刷新率，未知或旧主机显示缺省。")));
+    let source_rate = m.source_millihz.map(|v| f64::from(v) / 1000.0);
+    let source_label = source_rate.map(|hz| format!("{hz:.3} Hz"))
+        .or_else(|| m.source_hz.map(|hz| format!("{hz} Hz"))).unwrap_or_else(|| "—".into());
+    fps.push(field(uu_i18n::text("源"),source_label,uu_i18n::text("主机报告的显示器模式刷新率，未知或旧主机显示缺省。")));
     fps.push(field(uu_i18n::text("串流帧周期"),if m.target_fps>0{format!("{:.2} ms",1000./m.target_fps as f32)}else{"—".into()},uu_i18n::text("1000/目标FPS，只表示采样节拍，不是额外测得的等待，也不会加进E2E。30fps为33.33ms，60fps为16.67ms；实际等待取决于源画面和采集相位。")));
-    fps.push(field(uu_i18n::text("源帧周期"),m.source_hz.filter(|v|*v>0).map_or_else(||"—".into(),|hz|format!("{:.2} ms",1000./hz as f32)),uu_i18n::text("1000/主机显示器刷新率，是源显示节拍参考；不是客户端扫描或采集等待实测。")));
+    let source_period = source_rate.or_else(|| m.source_hz.map(f64::from))
+        .filter(|hz| *hz > 0.0).map_or_else(|| "—".into(), |hz| format!("{:.2} ms", 1000.0 / hz));
+    fps.push(field(uu_i18n::text("源帧周期"),source_period,uu_i18n::text("1000/主机显示器刷新率，是源显示节拍参考；不是客户端扫描或采集等待实测。")));
     let continuity_help=uu_i18n::text("仅统计前台可见串流提交的新画面。间隔超过3个预期帧周期且至少20ms记一次，预期帧率取目标与已知源刷新率较小值；持续停图只计一次，完成后保留60秒。失焦、最小化、切屏或帧率改变会重置比较基线。源空闲、丢帧、网络、解码或UI都可能产生长间隔，不能据此归因，也不等于物理屏幕卡顿。少于两帧时显示未知。");
     let mut continuity=Vec::new();
     continuity.push(field(uu_i18n::text("长间隔/60s"),m.continuity.as_ref().map_or_else(||"—".into(),|s|s.long_gaps.to_string()),continuity_help));

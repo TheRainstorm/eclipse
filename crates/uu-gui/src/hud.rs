@@ -49,11 +49,21 @@ impl super::App {
             let ms=|v:u32|v as f32/1000.;
             let configured=s.configured_fps.load(Relaxed);
             let decoder=s.decoder_report();
+            let confirmed = s.native_displays.confirmed_mode();
+            let (source_hz, source_millihz) = {
+                let screens = s.remote_screens.lock().unwrap();
+                let screen = screens.for_track(self.selected_track);
+                let exact = confirmed.as_ref().filter(|mode| {
+                    screen.is_some_and(|screen| screen.id == mode.id && screen.display_name == mode.source)
+                });
+                (screen.map(|screen| screen.refresh_hz).filter(|hz| *hz > 1), exact.map(|mode| mode.refresh_millihz))
+            };
             let mut m=Metrics {
                 size:[w,h],
                 fps:[received.then(||s.src_fps()),decoded.then(||s.dec_fps()),self.fps.get(&self.selected_track).copied()],
                 target_fps:if configured>0{configured}else{self.target_fps},
-                source_hz:s.remote_screens.lock().unwrap().for_track(self.selected_track).map(|v|v.refresh_hz).filter(|hz|*hz>1),
+                source_hz,
+                source_millihz,
                 codec:{let codec=s.codec.lock().unwrap().rsplit('/').next().unwrap_or("").to_uppercase();if codec.is_empty(){String::new()}else{format!("{codec} {}",self.stream_color(ctx).label())}},
                 mode:s.native_quality_current.lock().unwrap().and_then(|v|v.rate_control).map_or_else(String::new,|r|r.label().into()),
                 backend:decoder.backend,

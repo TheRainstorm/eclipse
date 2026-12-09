@@ -304,12 +304,27 @@ impl App {
                     }
                     if !self.controller.closing() && ui.put(Rect::from_center_size(center+egui::vec2(0.0,94.0),egui::vec2(116.0,34.0)),super::theme::secondary_button(uu_i18n::text("取消连接"))).clicked(){self.disconnect();}
                 } else {
-                    if ui.add_enabled_ui(self.controller.is_none(),|ui|ui.put(Rect::from_center_size(center+egui::vec2(-70.0,54.0),egui::vec2(124.0,36.0)),super::theme::primary_button(uu_i18n::text("重新连接")))).inner.clicked(){self.connect();}
-                    if ui.put(Rect::from_center_size(center+egui::vec2(70.0,54.0),egui::vec2(124.0,36.0)),super::theme::secondary_button(uu_i18n::text("断开此会话"))).clicked(){
+                    let offer = self.offered_clone_refresh();
+                    if let Some(offer) = offer {
+                        let hz = format!("{:.3}", f64::from(offer.available.refresh_millihz) / 1000.0);
+                        let label = uu_i18n::format!("以 {hz} Hz 继续");
+                        let button = Rect::from_center_size(center + egui::vec2(0.0, 54.0), egui::vec2(208.0, 36.0));
+                        if ui.add_enabled_ui(self.controller.is_none(), |ui| ui.put(button, super::theme::primary_button(label))).inner.clicked() {
+                            self.accept_clone_refresh();
+                        }
+                    }
+                    let row = if offer.is_some() { 100.0 } else { 54.0 };
+                    let reconnect = if offer.is_some() {
+                        super::theme::secondary_button(uu_i18n::text("重新连接"))
+                    } else {
+                        super::theme::primary_button(uu_i18n::text("重新连接"))
+                    };
+                    if ui.add_enabled_ui(self.controller.is_none(),|ui|ui.put(Rect::from_center_size(center+egui::vec2(-70.0,row),egui::vec2(124.0,36.0)),reconnect)).inner.clicked(){self.connect();}
+                    if ui.put(Rect::from_center_size(center+egui::vec2(70.0,row),egui::vec2(124.0,36.0)),super::theme::secondary_button(uu_i18n::text("断开此会话"))).clicked(){
                         if let Some(tabs)=&self.workspace_tabs {tabs.actions.borrow_mut().push(super::stream_workspace::Action::Close(tabs.active));}else{self.disconnect();}
                     }
                     if let Some(error)=self.displays.connection_error() {
-                        if ui.put(Rect::from_center_size(center+egui::vec2(0.0,104.0),egui::vec2(156.0,34.0)),super::theme::secondary_button(uu_i18n::text("复制错误信息"))).clicked(){ui.ctx().copy_text(error.to_owned());}
+                        if ui.put(Rect::from_center_size(center+egui::vec2(0.0,row+50.0),egui::vec2(156.0,34.0)),super::theme::secondary_button(uu_i18n::text("复制错误信息"))).clicked(){ui.ctx().copy_text(error.to_owned());}
                     }
                 }
             }

@@ -714,6 +714,7 @@ impl App {
                         // automatic diagnostics only record the state change.
                         h.stats.diagnostics.record(serde_json::json!({"event":"native_connection_failed","display_preparing":self.displays.preparing_initial_target()}));
                         self.displays.connection_failed(self.status.clone());
+                        self.displays.refresh_alternative = h.stats.native_displays.refresh_alternative();
                     }
                 },
             }
@@ -741,6 +742,12 @@ impl App {
             let uu_core::display_frames::FrameDelivery {image, observation, source_white_nits, ..} = delivery;
             let idx=match &image {uu_core::display_frames::DisplayImage::Rgba(f)=>f.0,uu_core::display_frames::DisplayImage::Decoded(track,..)=>*track};
             if !self.recorded_connection {
+                if self.mirror_target.is_some() {
+                    if let Some(mode) = h.stats.native_displays.confirmed_mode() {
+                        let hz = f64::from(mode.refresh_millihz) / 1000.0;
+                        self.native_ui.feedback.success(ui_feedback::Scope::Stream, format!("{} × {} · {hz:.3} Hz", mode.width, mode.height));
+                    }
+                }
                 if let (Some(sessions::ConnectionTarget::NativeProfile{id,..}),Some(store))=(self.stream_target.as_ref().map(|t|t.connection.base()),&self.workspace.store) {
                     self.preview_writer.submit(store.clone(),id.clone(),None);
                 }
@@ -793,6 +800,7 @@ impl App {
             // the stop request. Capturing another GPU frame here serializes
             // every closing display on the UI thread and makes bulk close hang.
             if self.should_capture_preview_on_stop() {self.save_last_remote_frame();}
+            let was_closing = self.controller.closing();
             let after = self.controller.retire_stopped();
             self.input_capture.release();
             // Only the selected session owns this viewport's presenter.
@@ -808,6 +816,8 @@ impl App {
             self.displays=if self.exit_requested {displays::Displays::default()} else {self.displays.for_retirement()};
             if after == Some(connection::AfterClose::Reconnect) && !self.exit_requested {
                 self.connect();
+            } else if !was_closing && self.offered_clone_refresh().is_some_and(stream_workspace::same_nominal_refresh) {
+                self.accept_clone_refresh();
             }
         }
     }

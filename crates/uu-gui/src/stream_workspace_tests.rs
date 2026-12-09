@@ -224,6 +224,44 @@ fn independent_window_starts_silent_and_merging_uses_the_destination_audio_state
     assert_eq!(b.audio.volume.load(Ordering::Acquire),73);
 }
 #[test]
+fn clone_refresh_retry_preserves_the_window_and_only_accepts_a_small_verified_difference_automatically() {
+    use uu_core::virtual_display::{RefreshAlternative, Spec};
+
+    for (local_rate, persistent, user_closed, automatic) in [
+        (60_026, false, false, true),
+        (59_940, false, false, false),
+        (60_026, true, false, false),
+        (60_026, false, true, false),
+    ] {
+        let (mut state, _, ctx, _) = catalog_state(vec![generated_screen(0)], 0);
+        let app = &mut state.windows[0].sessions[0].app;
+        let requested = Spec { width: 1920, height: 1200, refresh_millihz: local_rate, hdr: false };
+        let available = Spec { refresh_millihz: 60_000, ..requested };
+        let launch = virtual_launch(app.stream_target.as_ref().unwrap(), requested, persistent).unwrap();
+        let view_id = launch.target.connection.virtual_display().unwrap().id;
+        app.stream_target = Some(launch.target);
+        app.mirror_target = Some(MirrorTarget::Temporary);
+        app.connect_deferred = false;
+        if user_closed { app.disconnect_without_preview(); }
+        app.displays.connection_failed("generated unsupported mode".into());
+        app.displays.refresh_alternative = Some(RefreshAlternative { requested, available });
+        app.controller.as_ref().unwrap().stopped.store(true, Ordering::Release);
+        app.retire_stopped_controller(&ctx);
+
+        let current = app.stream_target.as_ref().unwrap().connection.virtual_display().unwrap();
+        assert_eq!(current.id, view_id);
+        assert_eq!(current.spec, if automatic { available } else { requested });
+        assert_eq!(app.connect_deferred, automatic);
+        if local_rate == 59_940 {
+            assert!(app.offered_clone_refresh().is_some());
+            app.accept_clone_refresh();
+            assert!(app.connect_deferred);
+        }
+        assert!(app.offered_clone_refresh().is_none());
+    }
+}
+
+#[test]
 fn failed_virtual_tab_disconnect_button_preserves_the_other_stream_and_window() {
     let (mut state,stats,ctx,live)=catalog_state(vec![generated_screen(0)],0);
     let target=state.windows[0].sessions[0].app.stream_target.as_ref().unwrap().clone();

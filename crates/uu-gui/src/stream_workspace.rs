@@ -15,7 +15,7 @@ mod inventory;
 mod budget;
 mod drag;
 mod mirror;
-pub(crate) use mirror::MirrorTarget;
+pub(crate) use mirror::{same_nominal_refresh, MirrorTarget};
 pub(crate) use drag::{DragPicture, DragRoute};
 use budget::Candidate as BudgetCandidate;
 
