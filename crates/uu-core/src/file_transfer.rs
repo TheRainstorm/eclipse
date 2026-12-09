@@ -180,6 +180,13 @@ pub enum ControlMessage {
         transfer_id: u64,
         remote_path: String,
     },
+    HostPush {
+        remote_path: String,
+        relative_path: String,
+    },
+    HostPushError {
+        message: String,
+    },
 }
 
 /// Encode a ControlMessage into our binary wire frame.
@@ -258,74 +265,417 @@ pub fn sanitize_file_name(raw: &str) -> Result<String> {
     Ok(cleaned.chars().take(180).collect())
 }
 
-/// Resolve downloads directory from a Windows protected-service `user_data` path.
-/// For portable installs (`<install>\eclipse-data\data`), maps to `<install>\downloads`.
-/// Otherwise maps to `<user_data>\downloads`.
+/// Files queued by the controlled desktop and pushed to the viewing device.
+#[derive(Clone, Debug)]
+pub(crate) struct HostPushFile {
+    pub path: PathBuf,
+    pub relative_path: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum HostPushJob {
+    Files(Vec<HostPushFile>),
+    Error(String),
+}
+
+const MAX_HOST_PUSH_FILES: usize = 4096;
+const MAX_HOST_PUSH_DEPTH: usize = 64;
+const MAX_RELATIVE_PATH_BYTES: usize = 4096;
+
+/// Validate one viewer-local destination path assembled from host metadata.
+/// The host never gets to choose an absolute path or escape Downloads.
+pub fn sanitize_relative_path(raw: &str) -> Result<PathBuf> {
+    ensure!(!raw.trim().is_empty(), "empty relative file path");
+    let mut out = PathBuf::new();
+    let mut parts = 0usize;
+    for part in raw.split(['/', '\\']) {
+        let part = part.trim();
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        ensure!(
+            part != "..",
+            "relative file path escapes the download directory"
+        );
+        ensure!(
+            out.as_os_str().len() < MAX_RELATIVE_PATH_BYTES,
+            "relative file path is too long"
+        );
+        let clean = sanitize_file_name(part)?;
+        out.push(clean);
+        parts += 1;
+    }
+    ensure!(parts > 0, "relative file path has no file name");
+    Ok(out)
+}
+
+fn push_relative_component(name: &std::ffi::OsStr) -> Option<String> {
+    let raw = name.to_string_lossy();
+    let clean = sanitize_file_name(&raw).ok()?;
+    (!clean.is_empty()).then_some(clean)
+}
+
+fn collect_host_push_dir(
+    dir: &Path,
+    relative: &mut PathBuf,
+    depth: usize,
+    out: &mut Vec<HostPushFile>,
+) -> Result<()> {
+    ensure!(depth <= MAX_HOST_PUSH_DEPTH, "文件夹层级过深，已停止发送");
+    for entry in
+        std::fs::read_dir(dir).with_context(|| format!("无法读取文件夹：{}", dir.display()))?
+    {
+        let entry = entry.with_context(|| format!("无法读取文件夹项：{}", dir.display()))?;
+        let file_type = entry.file_type()?;
+        // Never follow directory symlinks: a selected folder must not expand
+        // into an arbitrary tree or loop outside the host's explicit choice.
+        if file_type.is_symlink() {
+            continue;
+        }
+        let Some(name) = push_relative_component(&entry.file_name()) else {
+            continue;
+        };
+        relative.push(name);
+        let path = entry.path();
+        if file_type.is_dir() {
+            collect_host_push_dir(&path, relative, depth + 1, out)?;
+        } else if file_type.is_file() {
+            ensure!(
+                out.len() < MAX_HOST_PUSH_FILES,
+                "一次最多发送 {MAX_HOST_PUSH_FILES} 个文件"
+            );
+            let relative_path = relative.to_string_lossy().replace('\\', "/");
+            ensure!(
+                relative_path.len() <= MAX_RELATIVE_PATH_BYTES,
+                "文件相对路径过长"
+            );
+            out.push(HostPushFile {
+                path,
+                relative_path,
+            });
+        }
+        relative.pop();
+    }
+    Ok(())
+}
+
+/// Expand an explicit Explorer selection into bounded file entries. The
+/// selected directory itself becomes the first component on the viewer.
+pub(crate) fn collect_host_push_files(paths: &[PathBuf]) -> Result<Vec<HostPushFile>> {
+    let mut out = Vec::new();
+    for path in paths {
+        let meta = std::fs::symlink_metadata(path)
+            .with_context(|| format!("无法读取所选文件：{}", path.display()))?;
+        let Some(name) = path.file_name().and_then(push_relative_component) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_file() {
+            ensure!(
+                out.len() < MAX_HOST_PUSH_FILES,
+                "一次最多发送 {MAX_HOST_PUSH_FILES} 个文件"
+            );
+            out.push(HostPushFile {
+                path: path.clone(),
+                relative_path: name,
+            });
+        } else if meta.is_dir() {
+            let mut relative = PathBuf::from(name);
+            collect_host_push_dir(path, &mut relative, 1, &mut out)?;
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Deserialize, Default)]
+struct DownloadDirSetting {
+    #[serde(default)]
+    download_dir: Option<String>,
+}
+
+fn read_configured_download_dir_from(path: &Path) -> Option<PathBuf> {
+    let setting: DownloadDirSetting =
+        crate::config_file::read_with(path, 64 * 1024, |format, bytes| format.decode(bytes))
+            .ok()
+            .flatten()?;
+    let raw = setting.download_dir?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let dir = PathBuf::from(trimmed);
+    dir.is_absolute().then_some(dir)
+}
+
 #[cfg(any(windows, test))]
-fn downloads_dir_from_user_data(user_data: &Path) -> PathBuf {
-    if user_data.file_name().is_some_and(|n| n == "data") {
-        if let Some(parent) = user_data.parent() {
-            if parent.file_name().is_some_and(|n| n == "eclipse-data") {
-                if let Some(install_root) = parent.parent() {
-                    return install_root.join("downloads");
-                }
+fn expand_user_shell_folder_path(raw: &str, user_profile: Option<&str>) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let expanded = if let Some(profile) = user_profile {
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(pos) = lower.find("%userprofile%") {
+            let mut out = String::with_capacity(trimmed.len() + profile.len());
+            out.push_str(&trimmed[..pos]);
+            out.push_str(profile.trim_end_matches(['\\', '/']));
+            out.push_str(&trimmed[pos + "%userprofile%".len()..]);
+            out
+        } else {
+            trimmed.to_owned()
+        }
+    } else {
+        trimmed.to_owned()
+    };
+    if expanded.contains('%') {
+        return None;
+    }
+    let path = PathBuf::from(expanded);
+    if path
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .contains("systemprofile")
+    {
+        return None;
+    }
+    Some(path)
+}
+
+#[cfg(windows)]
+fn is_protected_windows_service() -> bool {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            let lower = exe_dir.to_string_lossy().to_ascii_lowercase();
+            if lower.contains("eclipseremotehost\\versions\\")
+                || lower.contains("eclipseremotehost/versions/")
+            {
+                return true;
             }
         }
     }
-    user_data.join("downloads")
+    std::env::var_os("USERPROFILE").is_some_and(|p| {
+        p.to_string_lossy()
+            .to_ascii_lowercase()
+            .contains("systemprofile")
+    })
 }
 
-/// Default receive directory: `<Eclipse install dir>/downloads` on Windows (resolving the
-/// active user profile when running as the protected SYSTEM service so files never land in
-/// `C:\Windows\System32\config\systemprofile\...`).
-pub fn default_receive_dir() -> PathBuf {
+#[cfg(windows)]
+fn windows_reg_string(
+    root: windows_sys::Win32::System::Registry::HKEY,
+    subkey: &str,
+    value_name: &str,
+    expand: bool,
+) -> Option<String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        RegGetValueW, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+    };
+
+    let subkey_w: Vec<u16> = OsStr::new(subkey)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let value_w: Vec<u16> = OsStr::new(value_name)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let flags = if expand {
+        RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ
+    } else {
+        RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND
+    };
+    let mut bytes = 0u32;
+    let status = unsafe {
+        RegGetValueW(
+            root,
+            subkey_w.as_ptr(),
+            value_w.as_ptr(),
+            flags,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut bytes,
+        )
+    };
+    if status != ERROR_SUCCESS || bytes == 0 || bytes > 65536 {
+        return None;
+    }
+    let mut buf = vec![0u16; (bytes as usize + 1) / 2];
+    let status = unsafe {
+        RegGetValueW(
+            root,
+            subkey_w.as_ptr(),
+            value_w.as_ptr(),
+            flags,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let text = String::from_utf16_lossy(&buf[..len]);
+    (!text.trim().is_empty()).then_some(text)
+}
+
+#[cfg(windows)]
+fn windows_owner_downloads_dir() -> Option<PathBuf> {
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, HKEY_USERS};
+
+    let program_data = std::env::var_os("ProgramData")?;
+    let service_json = PathBuf::from(program_data)
+        .join("EclipseRemoteHost")
+        .join("service.json");
+    let raw = std::fs::read_to_string(&service_json).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let sid = val.get("owner_sid").and_then(|v| v.as_str())?.trim();
+    if !sid.starts_with("S-1-") {
+        return None;
+    }
+    let profile_key =
+        format!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\{sid}");
+    let profile_path =
+        windows_reg_string(HKEY_LOCAL_MACHINE, &profile_key, "ProfileImagePath", true);
+    let shell_key = format!(
+        "{sid}\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders"
+    );
+    // {374DE290-123F-4565-9164-39C4925E467B} is the Windows Known Folder GUID for Downloads.
+    if let Some(shell_raw) = windows_reg_string(
+        HKEY_USERS,
+        &shell_key,
+        "{374DE290-123F-4565-9164-39C4925E467B}",
+        false,
+    ) {
+        if let Some(dir) = expand_user_shell_folder_path(&shell_raw, profile_path.as_deref()) {
+            if dir.is_absolute() {
+                return Some(dir);
+            }
+        }
+    }
+    if let Some(profile) = profile_path {
+        let dir = PathBuf::from(profile.trim()).join("Downloads");
+        if dir.is_absolute()
+            && !dir
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .contains("systemprofile")
+        {
+            return Some(dir);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn windows_known_downloads_dir() -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath};
+
+    let mut value = std::ptr::null_mut();
+    let hr =
+        unsafe { SHGetKnownFolderPath(&FOLDERID_Downloads, 0, std::ptr::null_mut(), &mut value) };
+    if hr < 0 || value.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    unsafe {
+        while *value.add(len) != 0 {
+            len += 1;
+        }
+    }
+    let path =
+        unsafe { PathBuf::from(OsString::from_wide(std::slice::from_raw_parts(value, len))) };
+    unsafe {
+        CoTaskMemFree(value.cast());
+    }
+    if path
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .contains("systemprofile")
+    {
+        return None;
+    }
+    Some(path)
+}
+
+/// System default Downloads directory (resolves the owning user's real Downloads folder
+/// even when running inside the Windows protected SYSTEM background service).
+pub fn system_downloads_dir() -> PathBuf {
     #[cfg(windows)]
     {
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(exe_dir) = exe.parent() {
-                let exe_lower = exe_dir.to_string_lossy().to_ascii_lowercase();
-                let is_protected_service = exe_lower.contains("eclipseremotehost\\versions\\")
-                    || exe_lower.contains("eclipseremotehost/versions/");
-                if !is_protected_service {
-                    return exe_dir.join("downloads");
-                }
+        if is_protected_windows_service() {
+            if let Some(dir) = windows_owner_downloads_dir() {
+                return dir;
             }
         }
-        if let Some(program_data) = std::env::var_os("ProgramData") {
-            let active = PathBuf::from(program_data)
-                .join("EclipseRemoteHost")
-                .join("active-profile.json");
-            if let Ok(raw) = std::fs::read_to_string(&active) {
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-                    if let Some(user_data) = val.get("user_data").and_then(|v| v.as_str()) {
-                        let path = PathBuf::from(user_data);
-                        if path.is_absolute() {
-                            return downloads_dir_from_user_data(&path);
-                        }
-                    }
-                }
-            }
-        }
-        if let Ok(cfg) = crate::Config::from_env() {
-            return downloads_dir_from_user_data(&cfg.data_dir);
+        if let Some(dir) = windows_known_downloads_dir() {
+            return dir;
         }
         if let Some(profile) = std::env::var_os("USERPROFILE") {
             let p = PathBuf::from(profile);
-            if !p.to_string_lossy().to_ascii_lowercase().contains("systemprofile") {
-                return p.join("Downloads").join("Eclipse");
+            if !p
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .contains("systemprofile")
+            {
+                return p.join("Downloads");
             }
         }
     }
     #[cfg(not(windows))]
     {
-        if let Ok(cfg) = crate::Config::from_env() {
-            return cfg.data_dir.join("downloads");
+        if let Some(xdg) = std::env::var_os("XDG_DOWNLOAD_DIR") {
+            let p = PathBuf::from(xdg);
+            if p.is_absolute() {
+                return p;
+            }
         }
         if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home).join("Downloads").join("Eclipse");
+            return PathBuf::from(home).join("Downloads");
         }
     }
-    std::env::temp_dir().join("Eclipse").join("downloads")
+    std::env::temp_dir().join("Eclipse").join("Downloads")
+}
+
+/// Custom download directory configured by the user in Software Settings (`gui-settings.yaml`),
+/// if set to a valid absolute path.
+pub fn configured_download_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        if is_protected_windows_service() {
+            if let Some(program_data) = std::env::var_os("ProgramData") {
+                let active = PathBuf::from(program_data)
+                    .join("EclipseRemoteHost")
+                    .join("active-profile.json");
+                if let Ok(raw) = std::fs::read_to_string(&active) {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        if let Some(user_data) = val.get("user_data").and_then(|v| v.as_str()) {
+                            let settings = PathBuf::from(user_data).join("gui-settings.yaml");
+                            if let Some(dir) = read_configured_download_dir_from(&settings) {
+                                return Some(dir);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let cfg = crate::Config::from_env().ok()?;
+    read_configured_download_dir_from(&cfg.at("gui-settings.yaml"))
+}
+
+/// Effective receive/download directory: user-configured path from Software Settings if set,
+/// otherwise the system Downloads directory.
+pub fn default_receive_dir() -> PathBuf {
+    configured_download_dir().unwrap_or_else(system_downloads_dir)
 }
 
 /// Choose a non-colliding destination path inside `dir`.
@@ -488,6 +838,7 @@ enum PendingJob {
     Download {
         transfer_id: u64,
         remote_path: String,
+        relative_path: Option<String>,
     },
 }
 
@@ -689,11 +1040,16 @@ impl Client {
     }
 
     /// Queue a Remote -> Local file download into the local `default_receive_dir()`.
-    pub fn pull_file(
+    pub fn pull_file(&self, remote_path: String, file_name: String, file_size: u64) -> Result<u64> {
+        self.queue_download(remote_path, file_name, file_size, None)
+    }
+
+    fn queue_download(
         &self,
         remote_path: String,
         file_name: String,
         file_size: u64,
+        relative_path: Option<String>,
     ) -> Result<u64> {
         ensure!(!remote_path.trim().is_empty(), "远端文件路径不能为空");
         let transfer_id = self.next_id.fetch_add(1, Ordering::AcqRel);
@@ -723,9 +1079,42 @@ impl Client {
             .push_back(PendingJob::Download {
                 transfer_id,
                 remote_path,
+                relative_path,
             });
         self.queue_notify.notify_one();
         Ok(transfer_id)
+    }
+
+    /// A controlled host selected `remote_path` in its native file picker.
+    /// Reuse the normal pull path so direct TCP, resume and SHA-256 remain the
+    /// same as a viewer-requested download.
+    fn queue_host_push(&self, remote_path: String, relative_path: String) -> Result<u64> {
+        let file_name = relative_path
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|name| !name.is_empty())
+            .unwrap_or("download.bin")
+            .to_owned();
+        self.queue_download(remote_path, file_name, 0, Some(relative_path))
+    }
+
+    fn queue_host_push_error(&self, message: String) {
+        let transfer_id = self.next_id.fetch_add(1, Ordering::AcqRel);
+        self.transfers.lock().unwrap().push(TransferEntry {
+            transfer_id,
+            direction: TransferDirection::Download,
+            file_name: uu_i18n::text("远端发送文件失败").into(),
+            local_path: default_receive_dir(),
+            total_bytes: 0,
+            transferred_bytes: 0,
+            started_at: None,
+            last_sample_at: None,
+            last_sample_bytes: 0,
+            speed_bytes_per_sec: 0.0,
+            mode: TransportMode::Pending,
+            status: TransferStatus::Failed { reason: message },
+            cancelled: Arc::new(AtomicBool::new(false)),
+        });
     }
 
     fn set_total_bytes(&self, transfer_id: u64, total_bytes: u64, file_name: Option<&str>) {
@@ -830,7 +1219,7 @@ async fn build_dir_listing(receive_dir: &Path, path: &str) -> ControlMessage {
         let mut entries = Vec::new();
         let _ = fs::create_dir_all(receive_dir).await;
         entries.push(RemoteEntry {
-            name: "Eclipse 下载目录".into(),
+            name: "下载目录 (Downloads)".into(),
             path: receive_dir.display().to_string(),
             is_dir: true,
             size: 0,
@@ -1287,6 +1676,7 @@ pub(crate) fn host_channel(
     channel: Arc<RTCDataChannel>,
     receive_dir: PathBuf,
     tasks: Arc<crate::native_tasks::Tasks>,
+    mut push_rx: mpsc::UnboundedReceiver<HostPushJob>,
 ) {
     let (dc_rx_tx, mut dc_rx_rx) = mpsc::channel::<Vec<u8>>(256);
     channel.on_message(Box::new(move |msg| {
@@ -1385,26 +1775,44 @@ pub(crate) fn host_channel(
             HashMap::new();
         let mut pull_cancels: HashMap<u64, Arc<AtomicBool>> = HashMap::new();
         loop {
-            let raw = tokio::select! {
+            tokio::select! {
                 _ = stop.changed() => break,
-                msg = dc_rx_rx.recv() => match msg {
-                    Some(raw) => raw,
-                    None => break,
+                push = push_rx.recv() => {
+                    let Some(push) = push else { break; };
+                    match push {
+                        HostPushJob::Files(files) => {
+                            for file in files {
+                                let Ok(frame) = encode_control(&ControlMessage::HostPush {
+                                    remote_path: file.path.display().to_string(),
+                                    relative_path: file.relative_path,
+                                }) else { continue; };
+                                if reply_tx.send(frame).await.is_err() { break; }
+                            }
+                        }
+                        HostPushJob::Error(message) => {
+                            if let Ok(frame) = encode_control(&ControlMessage::HostPushError {
+                                message: message.chars().take(1024).collect(),
+                            }) {
+                                let _ = reply_tx.send(frame).await;
+                            }
+                        }
+                    }
                 }
-            };
-            if let Err(e) = handle_host_frame(
-                &raw,
-                &receive_dir,
-                &mut active,
-                &mut active_pulls,
-                &mut pull_cancels,
-                &reply_tx,
-                true,
-                DC_CHUNK_SIZE,
-            )
-            .await
-            {
-                tracing::warn!(error = %e, "file transfer DataChannel frame error");
+                msg = dc_rx_rx.recv() => {
+                    let Some(raw) = msg else { break; };
+                    if let Err(e) = handle_host_frame(
+                        &raw,
+                        &receive_dir,
+                        &mut active,
+                        &mut active_pulls,
+                        &mut pull_cancels,
+                        &reply_tx,
+                        true,
+                        DC_CHUNK_SIZE,
+                    ).await {
+                        tracing::warn!(error = %e, "file transfer DataChannel frame error");
+                    }
+                }
             }
         }
 
@@ -1490,6 +1898,25 @@ async fn compute_file_sha256(path: &Path) -> Result<(u64, u64, String)> {
         hasher.update(&buf[..n]);
     }
     Ok((size, mtime, hex::encode(hasher.finalize())))
+}
+
+fn apply_host_push_control(client: &Client, control: ControlMessage) -> bool {
+    match control {
+        ControlMessage::HostPush {
+            remote_path,
+            relative_path,
+        } => {
+            if let Err(error) = client.queue_host_push(remote_path, relative_path) {
+                client.queue_host_push_error(error.to_string());
+            }
+            true
+        }
+        ControlMessage::HostPushError { message } => {
+            client.queue_host_push_error(message);
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Client-side entry point: creates `eclipse-transfer-v1` DataChannel, negotiates direct P2P TCP if possible,
@@ -1616,15 +2043,10 @@ pub(crate) async fn viewer_channel(
             }
             // Drain any buffered control messages (e.g. ListDirResult).
             while let Some(msg) = buffered_ctrl.pop_front() {
-                if let ControlMessage::ListDirResult {
-                    request_id,
-                    current_path,
-                    parent_path,
-                    entries,
-                    error,
-                } = msg
-                {
-                    client.apply_listing_result(request_id, current_path, parent_path, entries, error);
+                match msg {
+                    ControlMessage::ListDirResult { request_id, current_path, parent_path, entries, error } =>
+                        client.apply_listing_result(request_id, current_path, parent_path, entries, error),
+                    control => { apply_host_push_control(&client, control); }
                 }
             }
 
@@ -1652,6 +2074,10 @@ pub(crate) async fn viewer_channel(
                                                 entries,
                                                 error,
                                             );
+                                        }
+                                        control @ (ControlMessage::HostPush { .. } | ControlMessage::HostPushError { .. }) => {
+                                            apply_host_push_control(&client, control);
+                                            continue;
                                         }
                                         ControlMessage::DirectReady { port, key_b64, token_b64 }
                                             if direct_conn.is_none() =>
@@ -1728,6 +2154,7 @@ pub(crate) async fn viewer_channel(
                 PendingJob::Download {
                     transfer_id,
                     remote_path,
+                    relative_path,
                 } => {
                     let local_dir = default_receive_dir();
                     let res = if let Some((reader, writer, rx_crypto, tx_crypto)) = &mut direct_conn
@@ -1736,6 +2163,7 @@ pub(crate) async fn viewer_channel(
                             &client,
                             transfer_id,
                             &remote_path,
+                            relative_path.as_deref(),
                             &local_dir,
                             reader,
                             writer,
@@ -1748,6 +2176,7 @@ pub(crate) async fn viewer_channel(
                             &client,
                             transfer_id,
                             &remote_path,
+                            relative_path.as_deref(),
                             &local_dir,
                             &dc,
                             &mut dc_rx_rx,
@@ -2015,6 +2444,8 @@ async fn send_file_over_datachannel(
                 transfer_id: id,
                 reason,
             } if id == transfer_id => bail!("远端拒绝接收：{reason}"),
+            control @ (ControlMessage::HostPush { .. } | ControlMessage::HostPushError { .. }) =>
+                { apply_host_push_control(client, control); }
             _ => {}
         }
     };
@@ -2051,6 +2482,8 @@ async fn send_file_over_datachannel(
                             ControlMessage::Cancel { transfer_id: id, reason } if id == transfer_id => {
                                 bail!("远端取消：{reason}");
                             }
+                            control @ (ControlMessage::HostPush { .. } | ControlMessage::HostPushError { .. }) =>
+                                { apply_host_push_control(client, control); }
                             _ => {}
                         }
                     }
@@ -2062,15 +2495,13 @@ async fn send_file_over_datachannel(
             }
         }
 
-        // Drain any non-blocking ACKs.
+        // Drain any non-blocking ACKs and concurrent host pushes.
         while let Ok(raw) = dc_rx.try_recv() {
-            if let Ok(WireFrame::Control(ControlMessage::Ack {
-                transfer_id: id,
-                acknowledged_offset,
-            })) = decode_frame(&raw)
-            {
-                if id == transfer_id {
-                    acked = acked.max(acknowledged_offset);
+            if let Ok(WireFrame::Control(control)) = decode_frame(&raw) {
+                match control {
+                    ControlMessage::Ack { transfer_id: id, acknowledged_offset } if id == transfer_id =>
+                        acked = acked.max(acknowledged_offset),
+                    control => { apply_host_push_control(client, control); }
                 }
             }
         }
@@ -2117,6 +2548,8 @@ async fn send_file_over_datachannel(
                     transfer_id: id,
                     reason,
                 } if id == transfer_id => bail!("传输失败：{reason}"),
+                control @ (ControlMessage::HostPush { .. } | ControlMessage::HostPushError { .. }) =>
+                    { apply_host_push_control(client, control); }
                 _ => {}
             }
         }
@@ -2185,12 +2618,21 @@ pub async fn benchmark_direct_transfer(
 async fn prepare_local_pull_part(
     local_dir: &Path,
     file_name: &str,
+    relative_path: Option<&str>,
     file_size: u64,
     mtime: u64,
-) -> Result<(String, PathBuf, File, u64, Sha256)> {
-    let sanitized = sanitize_file_name(file_name)?;
-    fs::create_dir_all(local_dir).await?;
-    let part_path = local_dir.join(format!(".{sanitized}.{file_size}-{mtime}.part"));
+) -> Result<(String, PathBuf, String, PathBuf, File, u64, Sha256)> {
+    let relative = match relative_path {
+        Some(path) => sanitize_relative_path(path)?,
+        None => PathBuf::from(sanitize_file_name(file_name)?),
+    };
+    let final_name = relative.file_name().and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty()).ok_or_else(|| anyhow!("无效目标文件名"))?.to_owned();
+    let target_dir = relative.parent().filter(|parent| !parent.as_os_str().is_empty())
+        .map_or_else(|| local_dir.to_path_buf(), |parent| local_dir.join(parent));
+    let display_name = relative.to_string_lossy().replace('\\', "/");
+    fs::create_dir_all(&target_dir).await?;
+    let part_path = target_dir.join(format!(".{final_name}.{file_size}-{mtime}.part"));
     let mut resume_offset = 0u64;
     let mut hasher = Sha256::new();
     if fs::try_exists(&part_path).await.unwrap_or(false) {
@@ -2219,7 +2661,7 @@ async fn prepare_local_pull_part(
         .await?;
     file.set_len(resume_offset).await?;
     file.seek(std::io::SeekFrom::Start(resume_offset)).await?;
-    Ok((sanitized, part_path, file, resume_offset, hasher))
+    Ok((display_name, target_dir, final_name, part_path, file, resume_offset, hasher))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2227,6 +2669,7 @@ async fn pull_file_over_direct(
     client: &Client,
     transfer_id: u64,
     remote_path: &str,
+    relative_path: Option<&str>,
     local_dir: &Path,
     reader: &mut tokio::net::tcp::OwnedReadHalf,
     writer: &mut tokio::net::tcp::OwnedWriteHalf,
@@ -2268,13 +2711,15 @@ async fn pull_file_over_direct(
                 transfer_id: id,
                 reason,
             }) if id == transfer_id => bail!("远端拒绝下载：{reason}"),
+            WireFrame::Control(control @ (ControlMessage::HostPush { .. } | ControlMessage::HostPushError { .. })) =>
+                { apply_host_push_control(client, control); }
             _ => {}
         }
     };
 
-    client.set_total_bytes(transfer_id, file_size, Some(&file_name));
-    let (sanitized, part_path, mut file, resume_offset, mut hasher) =
-        prepare_local_pull_part(local_dir, &file_name, file_size, mtime).await?;
+    let (display_name, target_dir, final_name, part_path, mut file, resume_offset, mut hasher) =
+        prepare_local_pull_part(local_dir, &file_name, relative_path, file_size, mtime).await?;
+    client.set_total_bytes(transfer_id, file_size, Some(&display_name));
     let mut written = resume_offset;
     client.update_progress(transfer_id, written, TransportMode::DirectP2p);
 
@@ -2324,7 +2769,7 @@ async fn pull_file_over_direct(
                 drop(file);
                 let actual = hex::encode(hasher.finalize());
                 ensure!(actual == sha256, "下载文件 SHA-256 校验失败");
-                let target = unique_target_path(local_dir, &sanitized).await;
+                let target = unique_target_path(&target_dir, &final_name).await;
                 fs::rename(&part_path, &target).await?;
                 let saved_path = target.display().to_string();
                 let complete = encode_control(&ControlMessage::Complete {
@@ -2343,6 +2788,8 @@ async fn pull_file_over_direct(
                 transfer_id: id,
                 reason,
             }) if id == transfer_id => bail!("远端中止下载：{reason}"),
+            WireFrame::Control(control @ (ControlMessage::HostPush { .. } | ControlMessage::HostPushError { .. })) =>
+                { apply_host_push_control(client, control); }
             _ => {}
         }
     }
@@ -2353,6 +2800,7 @@ async fn pull_file_over_datachannel(
     client: &Client,
     transfer_id: u64,
     remote_path: &str,
+    relative_path: Option<&str>,
     local_dir: &Path,
     dc: &Arc<RTCDataChannel>,
     dc_rx: &mut mpsc::Receiver<Vec<u8>>,
@@ -2392,6 +2840,8 @@ async fn pull_file_over_datachannel(
                 transfer_id: id,
                 reason,
             }) if id == transfer_id => bail!("远端拒绝下载：{reason}"),
+            WireFrame::Control(control @ (ControlMessage::HostPush { .. } | ControlMessage::HostPushError { .. })) =>
+                { apply_host_push_control(client, control); }
             WireFrame::Control(ControlMessage::ListDirResult {
                 request_id,
                 current_path,
@@ -2405,9 +2855,9 @@ async fn pull_file_over_datachannel(
         }
     };
 
-    client.set_total_bytes(transfer_id, file_size, Some(&file_name));
-    let (sanitized, part_path, mut file, resume_offset, mut hasher) =
-        prepare_local_pull_part(local_dir, &file_name, file_size, mtime).await?;
+    let (display_name, target_dir, final_name, part_path, mut file, resume_offset, mut hasher) =
+        prepare_local_pull_part(local_dir, &file_name, relative_path, file_size, mtime).await?;
+    client.set_total_bytes(transfer_id, file_size, Some(&display_name));
     let mut written = resume_offset;
     client.update_progress(transfer_id, written, TransportMode::DataChannel);
 
@@ -2457,7 +2907,7 @@ async fn pull_file_over_datachannel(
                 drop(file);
                 let actual = hex::encode(hasher.finalize());
                 ensure!(actual == sha256, "下载文件 SHA-256 校验失败");
-                let target = unique_target_path(local_dir, &sanitized).await;
+                let target = unique_target_path(&target_dir, &final_name).await;
                 fs::rename(&part_path, &target).await?;
                 let saved_path = target.display().to_string();
                 let complete = encode_control(&ControlMessage::Complete {
@@ -2476,6 +2926,8 @@ async fn pull_file_over_datachannel(
                 transfer_id: id,
                 reason,
             }) if id == transfer_id => bail!("远端中止下载：{reason}"),
+            WireFrame::Control(control @ (ControlMessage::HostPush { .. } | ControlMessage::HostPushError { .. })) =>
+                { apply_host_push_control(client, control); }
             WireFrame::Control(ControlMessage::ListDirResult {
                 request_id,
                 current_path,
@@ -2495,16 +2947,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn downloads_dir_from_portable_user_data_uses_install_dir() {
-        let portable = Path::new("/opt/eclipse/eclipse-data/data");
+    fn configured_download_dir_and_shell_folder_expansion() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings_path = dir.path().join("gui-settings.yaml");
+        let target = dir.path().join("custom-downloads");
+
+        std::fs::write(
+            &settings_path,
+            format!("download_dir: \"{}\"\nother_key: 123\n", target.display()),
+        )
+        .unwrap();
         assert_eq!(
-            downloads_dir_from_user_data(portable),
-            PathBuf::from("/opt/eclipse/downloads")
+            read_configured_download_dir_from(&settings_path),
+            Some(target.clone())
         );
-        let standard = Path::new("/home/user/.local/share/eclipse");
+
+        // Relative or empty values are ignored so default_receive_dir falls back to system Downloads.
+        std::fs::write(&settings_path, "download_dir: \"relative/path\"\n").unwrap();
+        assert_eq!(read_configured_download_dir_from(&settings_path), None);
+        std::fs::write(&settings_path, "download_dir: \"   \"\n").unwrap();
+        assert_eq!(read_configured_download_dir_from(&settings_path), None);
+
+        // Windows User Shell Folder %USERPROFILE% expansion and systemprofile rejection.
         assert_eq!(
-            downloads_dir_from_user_data(standard),
-            PathBuf::from("/home/user/.local/share/eclipse/downloads")
+            expand_user_shell_folder_path(r"%USERPROFILE%\Downloads", Some(r"C:\Users\alice")),
+            Some(PathBuf::from(r"C:\Users\alice\Downloads"))
+        );
+        assert_eq!(
+            expand_user_shell_folder_path(r"D:\MyDownloads", Some(r"C:\Users\alice")),
+            Some(PathBuf::from(r"D:\MyDownloads"))
+        );
+        assert_eq!(
+            expand_user_shell_folder_path(
+                r"C:\Windows\System32\config\systemprofile\Downloads",
+                None
+            ),
+            None
         );
     }
 
@@ -2546,6 +3024,7 @@ mod tests {
             &client,
             id,
             &remote_file.display().to_string(),
+            None,
             &local_dir,
             &mut r,
             &mut w,
@@ -2564,6 +3043,62 @@ mod tests {
         let snap = client.snapshot().into_iter().find(|s| s.transfer_id == id).unwrap();
         assert_eq!(snap.direction, TransferDirection::Download);
         assert!(matches!(snap.status, TransferStatus::Completed { .. }));
+    }
+
+    #[tokio::test]
+    async fn pulled_folder_entries_land_below_downloads_without_flattening() {
+        let root = tempfile::tempdir().unwrap();
+        let (display, target_dir, final_name, part_path, _file, offset, _hasher) =
+            prepare_local_pull_part(
+                root.path(),
+                "report.txt",
+                Some("Selected/2026/report.txt"),
+                3,
+                42,
+            )
+            .await
+            .unwrap();
+        assert_eq!(display, "Selected/2026/report.txt");
+        assert_eq!(target_dir, root.path().join("Selected/2026"));
+        assert_eq!(final_name, "report.txt");
+        assert_eq!(offset, 0);
+        assert_eq!(part_path, target_dir.join(".report.txt.3-42.part"));
+    }
+
+    #[test]
+    fn host_push_paths_reject_escape_and_keep_folder_hierarchy() {
+        assert!(sanitize_relative_path("../secret.txt").is_err());
+        assert!(sanitize_relative_path("folder/../../secret.txt").is_err());
+        assert_eq!(
+            sanitize_relative_path("folder/sub/report.txt").unwrap(),
+            PathBuf::from("folder/sub/report.txt")
+        );
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("Selected");
+        std::fs::create_dir_all(folder.join("nested")).unwrap();
+        std::fs::write(folder.join("a.txt"), b"a").unwrap();
+        std::fs::write(folder.join("nested/b.txt"), b"b").unwrap();
+        let files = collect_host_push_files(&[folder]).unwrap();
+        let mut paths: Vec<_> = files.into_iter().map(|file| file.relative_path).collect();
+        paths.sort();
+        assert_eq!(paths, ["Selected/a.txt", "Selected/nested/b.txt"]);
+    }
+
+    #[test]
+    fn host_push_offer_queues_a_download_named_by_its_relative_path() {
+        let client = Client::new();
+        assert!(apply_host_push_control(
+            &client,
+            ControlMessage::HostPush {
+                remote_path: "/remote/Selected/a.txt".into(),
+                relative_path: "Selected/a.txt".into(),
+            }
+        ));
+        let snapshots = client.snapshot();
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].direction, TransferDirection::Download);
+        assert_eq!(snapshots[0].file_name, "a.txt");
+        assert!(matches!(snapshots[0].status, TransferStatus::Queued));
     }
 
     #[test]

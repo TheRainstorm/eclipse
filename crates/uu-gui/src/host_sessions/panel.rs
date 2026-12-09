@@ -6,6 +6,7 @@ use uu_core::{
     screen_control::RemoteScreen,
 };
 use uu_plugin_sdk::ui::{icon, icon_button, icon_button_selected, Icon};
+use super::Action;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum DeviceKey<'a> {
@@ -220,7 +221,7 @@ fn card(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
     });
 }
 
-pub(crate) fn show(ui: &mut egui::Ui, center: &SessionCenter) -> Vec<Request> {
+pub(crate) fn show(ui: &mut egui::Ui, center: &SessionCenter) -> Vec<Action> {
     let mut actions = Vec::new();
     let groups = devices(center);
     let settings = ui.make_persistent_id("host-global-session-settings");
@@ -248,7 +249,7 @@ pub(crate) fn show(ui: &mut egui::Ui, center: &SessionCenter) -> Vec<Request> {
                 "暂停远程键鼠"
             });
             if icon_button_selected(ui, Icon::Keyboard, label, paused).clicked() {
-                actions.push(Request::PauseHostInput { paused: !paused });
+                actions.push(Action::Request(Request::PauseHostInput { paused: !paused }));
             }
         });
     });
@@ -316,7 +317,7 @@ pub(crate) fn show(ui: &mut egui::Ui, center: &SessionCenter) -> Vec<Request> {
     actions
 }
 
-fn host_settings(ui: &mut egui::Ui, center: &SessionCenter, actions: &mut Vec<Request>) {
+fn host_settings(ui: &mut egui::Ui, center: &SessionCenter, actions: &mut Vec<Action>) {
     let mut policy = center.input.policy;
     ui.label(RichText::new(uu_i18n::text("输入权限")).strong());
     crate::theme::switch(ui, &mut policy.game_room, uu_i18n::text("共享游戏厅")).on_hover_text(
@@ -355,10 +356,10 @@ fn host_settings(ui: &mut egui::Ui, center: &SessionCenter, actions: &mut Vec<Re
         )
         .clicked()
     {
-        actions.push(Request::AllViewOnly);
+        actions.push(Action::Request(Request::AllViewOnly));
     }
     if policy != center.input.policy {
-        actions.push(Request::SetHostInput { policy });
+        actions.push(Action::Request(Request::SetHostInput { policy }));
     }
     if let Some(desktop) = &center.desktop {
         ui.separator();
@@ -379,11 +380,11 @@ fn host_settings(ui: &mut egui::Ui, center: &SessionCenter, actions: &mut Vec<Re
                 .add(crate::theme::secondary_button(uu_i18n::text("锁定本机")).small())
                 .clicked()
             {
-                actions.push(Request::LockDesktop);
+                actions.push(Action::Request(Request::LockDesktop));
             }
         });
         if policy != desktop.policy {
-            actions.push(Request::SetLockPolicy { policy });
+            actions.push(Action::Request(Request::SetLockPolicy { policy }));
         }
     }
 }
@@ -393,7 +394,7 @@ fn screen_row(
     session: &SessionControl,
     same_screen: bool,
     center: &SessionCenter,
-    actions: &mut Vec<Request>,
+    actions: &mut Vec<Action>,
 ) {
     let screen = selected_screen(session);
     let title = screen
@@ -437,9 +438,19 @@ fn screen_row(
         ui.label(RichText::new(uu_i18n::text("输入权限")).strong());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if icon_button(ui, Icon::Exit, uu_i18n::text("断开此会话")).clicked() {
-                actions.push(Request::Disconnect {
-                    session: session.id.clone(),
-                });
+                actions.push(Action::Request(Request::Disconnect { session: session.id.clone() }));
+            }
+            if session.control.as_ref().is_some_and(|control| control.file_transfer_available) {
+                if ui.add(crate::theme::secondary_button(uu_i18n::text("文件夹…")).small())
+                    .on_hover_text(uu_i18n::text("在远端使用系统文件管理器选择文件夹并发送")).clicked()
+                {
+                    actions.push(Action::ChooseFolder { session: session.id.clone() });
+                }
+                if ui.add(crate::theme::secondary_button(uu_i18n::text("发送文件…")).small())
+                    .on_hover_text(uu_i18n::text("在远端使用系统文件管理器选择文件并发送")).clicked()
+                {
+                    actions.push(Action::ChooseFiles { session: session.id.clone() });
+                }
             }
         });
     });
@@ -450,10 +461,7 @@ fn screen_row(
     let mut input = control.input;
     ui.horizontal_wrapped(|ui| {
         if crate::sharing_ui::input_permissions(ui, &mut input, control.max_input) {
-            actions.push(Request::SessionPermissions {
-                session: session.id.clone(),
-                input,
-            });
+            actions.push(Action::Request(Request::SessionPermissions { session: session.id.clone(), input }));
         }
         if control.gamepads > 0 {
             ui.weak(format!("×{}", control.gamepads))
@@ -483,10 +491,7 @@ fn screen_row(
                     }
                 });
             if let Some(id) = selected.filter(|id| Some(*id) != control.display) {
-                actions.push(Request::SessionDisplay {
-                    session: session.id.clone(),
-                    id,
-                });
+                actions.push(Action::Request(Request::SessionDisplay { session: session.id.clone(), id }));
             }
         });
     }
@@ -499,7 +504,7 @@ fn quality(
     ui: &mut egui::Ui,
     session: &SessionControl,
     current: (u32, u32),
-    actions: &mut Vec<Request>,
+    actions: &mut Vec<Action>,
 ) {
     let draft = ui.make_persistent_id("quality");
     let (previous, mut value) = ui
@@ -531,14 +536,10 @@ fn quality(
             .on_hover_text(uu_i18n::text("应用画质设置"))
             .clicked()
         {
-            actions.push(Request::SessionQuality {
+            actions.push(Action::Request(Request::SessionQuality {
                 session: session.id.clone(),
-                update: uu_core::native_quality::Update {
-                    fps,
-                    bitrate_kbps: Some(bitrate),
-                    rate_control: None,
-                },
-            });
+                update: uu_core::native_quality::Update { fps, bitrate_kbps: Some(bitrate), rate_control: None },
+            }));
         }
     });
     ui.data_mut(|d| d.insert_temp(draft, (current, (fps, bitrate))));
@@ -667,11 +668,13 @@ mod tests {
         );
         let (_, actions) = frame(Some(rect_of(&rows, uu_i18n::text("键盘")).center()));
         assert!(
-            matches!(actions.as_slice(),[Request::SessionPermissions{session,input}] if session=="demo-a2" && input.keyboard && !input.mouse)
+            matches!(actions.as_slice(),[Action::Request(Request::SessionPermissions{session,input})] if session=="demo-a2" && input.keyboard && !input.mouse)
         );
+        let (_, actions) = frame(Some(rect_of(&rows, uu_i18n::text("发送文件…")).center()));
+        assert!(matches!(actions.as_slice(),[Action::ChooseFiles{session}] if session=="demo-a2"),"{actions:?}");
         let (_, actions) = frame(Some(egui::pos2(width - 31., controls.center().y)));
         assert!(
-            matches!(actions.as_slice(),[Request::Disconnect{session}] if session=="demo-a2"),
+            matches!(actions.as_slice(),[Action::Request(Request::Disconnect{session})] if session=="demo-a2"),
             "{actions:?}"
         );
     }

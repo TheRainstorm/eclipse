@@ -207,43 +207,40 @@ impl Client {
     }
 
     /// Queue rules to auto-start as soon as the tunnel channel opens.
+    /// Never hold the pending-rule lock while looking up the command sender.
     pub fn set_auto_start_rules(&self, rules: Vec<ForwardRule>) {
-        let mut pending = self.pending_rules.lock().unwrap();
-        pending.clear();
-        for rule in rules {
-            if rule.auto_start && rule.validate().is_ok() {
-                if let Some(tx) = self.cmd_tx.lock().unwrap().as_ref() {
-                    let _ = tx.send(ClientCmd::StartRule(rule));
-                } else {
-                    pending.push(rule);
-                }
-            }
+        let rules:Vec<_>=rules.into_iter().filter(|r|r.auto_start&&r.validate().is_ok()).collect();
+        {let mut pending=self.pending_rules.lock().unwrap();pending.clear();pending.extend(rules);}
+        let tx=self.cmd_tx.lock().unwrap().clone();
+        if let Some(tx)=tx {
+            let rules:Vec<_>=self.pending_rules.lock().unwrap().drain(..).collect();
+            for rule in rules {let _=tx.send(ClientCmd::StartRule(rule));}
         }
     }
 
     pub fn start_rule(&self, rule: ForwardRule) -> Result<()> {
         rule.validate()?;
-        if let Some(tx) = self.cmd_tx.lock().unwrap().as_ref() {
-            let _ = tx.send(ClientCmd::StartRule(rule));
+        let command=ClientCmd::StartRule(rule);
+        let tx=self.cmd_tx.lock().unwrap().clone();
+        if let Some(tx)=tx {
+            if let Err(error)=tx.send(command) {
+                let ClientCmd::StartRule(rule)=error.0 else{unreachable!("start_rule only sends StartRule")};
+                let mut pending=self.pending_rules.lock().unwrap();
+                pending.retain(|r|r.id!=rule.id);pending.push(rule);
+            }
         } else {
-            let mut pending = self.pending_rules.lock().unwrap();
-            pending.retain(|r| r.id != rule.id);
-            pending.push(rule);
+            let ClientCmd::StartRule(rule)=command else{unreachable!("start_rule only builds StartRule")};
+            let mut pending=self.pending_rules.lock().unwrap();
+            pending.retain(|r|r.id!=rule.id);pending.push(rule);
         }
         Ok(())
     }
 
     pub fn stop_rule(&self, rule_id: &str) {
-        self.pending_rules
-            .lock()
-            .unwrap()
-            .retain(|r| r.id != rule_id);
-        if let Some(tx) = self.cmd_tx.lock().unwrap().as_ref() {
-            let _ = tx.send(ClientCmd::StopRule(rule_id.to_owned()));
-        } else if let Some(entry) = self.running.lock().unwrap().remove(rule_id) {
-            entry.stop.notify_waiters();
-            entry.handle.abort();
-        }
+        self.pending_rules.lock().unwrap().retain(|r|r.id!=rule_id);
+        let tx=self.cmd_tx.lock().unwrap().clone();
+        if let Some(tx)=tx {let _=tx.send(ClientCmd::StopRule(rule_id.to_owned()));}
+        else if let Some(entry)=self.running.lock().unwrap().remove(rule_id) {entry.stop.notify_waiters();entry.handle.abort();}
     }
 
     pub fn snapshots(&self) -> Vec<RuleStatus> {
@@ -764,6 +761,26 @@ fn start_rule_listener(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temporary_rule_updates_do_not_deadlock_with_auto_start_refresh() {
+        use std::sync::mpsc;
+        let client=Arc::new(Client::new());let worker=client.clone();
+        let (done,finished)=mpsc::channel();let barrier=Arc::new(std::sync::Barrier::new(2));let start=barrier.clone();
+        let ui=std::thread::spawn(move||{
+            start.wait();
+            for n in 1..=2000u16 {
+                let rule=ForwardRule::new(format!("temporary-{n}"),n,n,false).unwrap();
+                client.start_rule(rule).unwrap();
+                client.stop_rule(&format!("{n:08x}-0000-4000-8000-000000000000"));
+            }
+            done.send(()).unwrap();
+        });
+        barrier.wait();
+        for _ in 0..2000 {worker.set_auto_start_rules(vec![ForwardRule::new("auto",8080,80,true).unwrap()]);}
+        finished.recv_timeout(Duration::from_secs(5)).expect("temporary forwarding must not deadlock with auto-start refresh");
+        ui.join().unwrap();
+    }
 
     #[test]
     fn frame_roundtrip_all_variants() {

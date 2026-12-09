@@ -1,4 +1,4 @@
-//! Stream window file-transfer drag-and-drop, progress HUD, remote file browser, and port-forwarding dialog.
+//! Stream-window file transfer, progress HUD, and port-forwarding dialog.
 use super::{theme, App};
 use eframe::egui::{self, Align2, Color32, RichText, Vec2};
 use uu_core::file_transfer::{TransferDirection, TransferStatus, TransportMode};
@@ -79,29 +79,22 @@ pub(super) fn format_eta(secs: f64) -> String {
 }
 
 impl App {
-    pub(super) fn open_remote_files(&mut self) {
-        self.remote_files_open = true;
-        self.port_forward_open = false;
-        self.stream_menu.open = false;
-        self.displays.menu_open = false;
-        self.context.memory_mut(|m| m.close_popup());
-        self.release_all_keys();
-        self.release_pointer_capture(&self.context.clone());
-        if let Some(handle) = self.controller.as_ref() {
-            let path = self.remote_path_input.clone();
-            handle.stats.file_transfer.list_remote_dir(path);
-        }
-        self.context.request_repaint();
-    }
-
     pub(super) fn open_port_forward_dialog(&mut self) {
         self.port_forward_open = true;
-        self.remote_files_open = false;
-        self.stream_menu.open = false;
-        self.displays.menu_open = false;
-        self.context.memory_mut(|m| m.close_popup());
+        self.suspend_stream_input_for_dialog();
+    }
+
+    /// A local modal must take ownership before the next egui frame. Merely
+    /// setting the dialog flag leaves the Windows low-level hook swallowing keys
+    /// for one frame, which can make IME and text input appear frozen.
+    fn suspend_stream_input_for_dialog(&mut self) {
+        self.stream_menu.open=false;self.displays.menu_open=false;
+        self.context.memory_mut(|m|m.close_popup());
         self.release_all_keys();
         self.release_pointer_capture(&self.context.clone());
+        self.platform.window_keyboard(false,false,false,&self.preferences.hotkeys);
+        self.platform.capture_keyboard(false);
+        self.native_keyboard_capture=false;self.native_window_keyboard=false;
         self.context.request_repaint();
     }
 
@@ -324,14 +317,14 @@ impl App {
             })
             .inner
             .on_hover_text(uu_i18n::text(
-                "选择本地文件发送到远端 Eclipse 安装目录的 downloads 文件夹；也可直接将文件拖入串流窗口。",
+                "选择本地文件发送到远端系统的下载目录；也可直接将文件拖入串流窗口。",
             ))
             .clicked()
         {
             let transfer_client = ft.clone();
             let ctx = ui.ctx().clone();
             std::thread::spawn(move || {
-                let dialog = rfd::FileDialog::new().set_title("选择要发送到远端的文件");
+                let dialog=rfd::FileDialog::new().set_title(uu_i18n::text("选择要发送到远端的文件"));
                 if let Some(files) = dialog.pick_files() {
                     for path in files {
                         let _ = transfer_client.send_file(path);
@@ -341,27 +334,6 @@ impl App {
             });
             self.stream_menu.open = false;
             ui.ctx().memory_mut(|m| m.close_popup());
-        }
-
-        if ui
-            .add_enabled_ui(ft_ready, |ui| {
-                super::stream_menu::menu_row(
-                    ui,
-                    uu_i18n::text("从远端下载文件…"),
-                    Some(Icon::Folder),
-                    false,
-                    false,
-                    "",
-                    false,
-                )
-            })
-            .inner
-            .on_hover_text(uu_i18n::text(
-                "浏览远端设备目录并高速下载文件到本地 Eclipse 安装目录的 downloads 文件夹。",
-            ))
-            .clicked()
-        {
-            self.open_remote_files();
         }
 
         ui.separator();
@@ -399,187 +371,8 @@ impl App {
 
     /// Render the dedicated Remote File Browser and Port Forwarding dialogs when open.
     pub(super) fn transfer_dialogs_ui(&mut self, ctx: &egui::Context) {
-        if self.stream_target.is_none() || self.controller.is_none() {
-            self.remote_files_open = false;
-            self.port_forward_open = false;
-            return;
-        }
-        if self.remote_files_open {
-            self.remote_files_dialog_ui(ctx);
-        }
-        if self.port_forward_open {
-            self.port_forward_dialog_ui(ctx);
-        }
-    }
-
-    fn remote_files_dialog_ui(&mut self, ctx: &egui::Context) {
-        let Some(handle) = self.controller.as_ref() else {
-            self.remote_files_open = false;
-            return;
-        };
-        let ft = handle.stats.file_transfer.clone();
-        let listing = ft.remote_listing();
-        if listing.loading {
-            ctx.request_repaint_after(std::time::Duration::from_millis(120));
-        }
-
-        // Sync text box when a new directory listing arrives and user isn't editing it.
-        if self.remote_last_req != listing.request_id && !listing.loading {
-            self.remote_last_req = listing.request_id;
-            self.remote_path_input = listing.current_path.clone();
-        }
-
-        let mut open = self.remote_files_open;
-        let palette = theme::palette(&ctx.style().visuals);
-        let save_dir = uu_core::file_transfer::default_receive_dir();
-
-        egui::Window::new(uu_i18n::text("从远端下载文件"))
-            .id(egui::Id::new("remote-files-dialog"))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .default_width(600.0)
-            .default_height(440.0)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .frame(
-                egui::Frame::window(&ctx.style())
-                    .fill(palette.overlay)
-                    .rounding(theme::RADIUS)
-                    .inner_margin(14.0),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if ui
-                        .add(theme::secondary_button(uu_i18n::text("根目录")).small())
-                        .clicked()
-                    {
-                        self.remote_path_input.clear();
-                        ft.list_remote_dir("");
-                    }
-                    if ui
-                        .add_enabled(
-                            listing.parent_path.is_some(),
-                            theme::secondary_button(uu_i18n::text("上一级")).small(),
-                        )
-                        .clicked()
-                    {
-                        if let Some(parent) = listing.parent_path.clone() {
-                            self.remote_path_input = parent.clone();
-                            ft.list_remote_dir(parent);
-                        }
-                    }
-                    let path_resp = ui.add(
-                        theme::Input::new(&mut self.remote_path_input)
-                            .hint_text(uu_i18n::text("输入远端路径，留空显示驱动器与常用目录"))
-                            .desired_width((ui.available_width() - 120.0).max(160.0))
-                            .compact(true),
-                    );
-                    let enter = path_resp.lost_focus()
-                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if enter
-                        || ui
-                            .add(theme::secondary_button(uu_i18n::text("前往")).small())
-                            .clicked()
-                    {
-                        ft.list_remote_dir(self.remote_path_input.clone());
-                    }
-                    if ui
-                        .add(theme::secondary_button(uu_i18n::text("刷新")).small())
-                        .clicked()
-                    {
-                        ft.list_remote_dir(listing.current_path.clone());
-                    }
-                });
-
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    let mode_label = if ft.direct_active() {
-                        "P2P 直连高速通道"
-                    } else {
-                        "DataChannel 回退通道"
-                    };
-                    ui.colored_label(palette.success, mode_label);
-                    ui.label("·");
-                    ui.weak(format!("下载保存到：{}", save_dir.display()));
-                });
-                ui.separator();
-
-                if listing.loading {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(uu_i18n::text("正在读取远端目录…"));
-                    });
-                } else if let Some(err) = &listing.error {
-                    ui.colored_label(palette.danger, err);
-                } else if listing.entries.is_empty() {
-                    ui.weak(uu_i18n::text("该目录为空"));
-                } else {
-                    egui::ScrollArea::vertical()
-                        .max_height(310.0)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            egui::Grid::new("remote-files-grid")
-                                .num_columns(3)
-                                .striped(true)
-                                .spacing([12.0, 6.0])
-                                .min_col_width(60.0)
-                                .show(ui, |ui| {
-                                    for entry in &listing.entries {
-                                        if entry.is_dir {
-                                            let label = format!("📁 {}", entry.name);
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(label)
-                                                        .frame(false)
-                                                        .truncate(),
-                                                )
-                                                .clicked()
-                                            {
-                                                self.remote_path_input = entry.path.clone();
-                                                ft.list_remote_dir(entry.path.clone());
-                                            }
-                                            ui.weak(uu_i18n::text("文件夹"));
-                                            if ui
-                                                .add(
-                                                    theme::secondary_button(uu_i18n::text("打开"))
-                                                        .small(),
-                                                )
-                                                .clicked()
-                                            {
-                                                self.remote_path_input = entry.path.clone();
-                                                ft.list_remote_dir(entry.path.clone());
-                                            }
-                                        } else {
-                                            ui.add(
-                                                egui::Label::new(format!("📄 {}", entry.name))
-                                                    .truncate(),
-                                            );
-                                            ui.weak(format_bytes(entry.size));
-                                            if ui
-                                                .add(
-                                                    theme::primary_button(uu_i18n::text("下载"))
-                                                        .small(),
-                                                )
-                                                .clicked()
-                                            {
-                                                let _ = ft.pull_file(
-                                                    entry.path.clone(),
-                                                    entry.name.clone(),
-                                                    entry.size,
-                                                );
-                                            }
-                                        }
-                                        ui.end_row();
-                                    }
-                                });
-                        });
-                }
-            });
-
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            open = false;
-        }
-        self.remote_files_open = open;
+        if self.stream_target.is_none() || self.controller.is_none() {self.port_forward_open=false;return;}
+        if self.port_forward_open {self.port_forward_dialog_ui(ctx);}
     }
 
     fn port_forward_dialog_ui(&mut self, ctx: &egui::Context) {

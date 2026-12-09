@@ -607,6 +607,7 @@ pub(crate) struct HostControl {
     clipboard_version: std::sync::atomic::AtomicU8,
     file_transfer_allowed: AtomicBool,
     file_transfer_registered: AtomicBool,
+    file_transfer_push: Mutex<Option<mpsc::UnboundedSender<crate::file_transfer::HostPushJob>>>,
     port_forward_allowed: AtomicBool,
     port_forward_registered: AtomicBool,
     gamepad_registered: AtomicBool,
@@ -794,6 +795,28 @@ impl HostControl {
         }
         Ok(())
     }
+    pub(crate) fn push_host_files(&self, paths: Vec<std::path::PathBuf>) -> Result<()> {
+        ensure!(!paths.is_empty(), "请选择要发送的文件或文件夹");
+        ensure!(paths.len() <= 64, "一次最多选择 64 个文件或文件夹");
+        let total_path_bytes: usize = paths.iter().map(|path| path.as_os_str().len()).sum();
+        ensure!(total_path_bytes <= 64 * 1024, "所选路径总长度过大，请分批发送");
+        for path in &paths {
+            ensure!(path.is_absolute(), "发送路径必须是绝对路径");
+            ensure!(path.as_os_str().len() <= 32 * 1024, "单个发送路径过长");
+            std::fs::symlink_metadata(path).with_context(|| format!("无法读取所选路径：{}", path.display()))?;
+        }
+        let tx = self.file_transfer_push.lock().unwrap().clone().context(uu_i18n::text("文件传输通道尚未就绪"))?;
+        std::thread::spawn(move || {
+            let job = match crate::file_transfer::collect_host_push_files(&paths) {
+                Ok(files) if !files.is_empty() => crate::file_transfer::HostPushJob::Files(files),
+                Ok(_) => crate::file_transfer::HostPushJob::Error(uu_i18n::text("所选路径中没有可发送的普通文件").into()),
+                Err(error) => crate::file_transfer::HostPushJob::Error(error.to_string()),
+            };
+            let _ = tx.send(job);
+        });
+        Ok(())
+    }
+
     pub fn select_display(&self,id:i32)->Result<()> {
         let displays=self.displays.lock().unwrap().clone().context(uu_i18n::text("该会话不支持显示器切换"))?;
         match displays.select(id) {
@@ -815,7 +838,7 @@ impl HostControl {
         let pads=self.worker.as_ref().map(|worker|worker.gamepad_status());
         crate::shared_host::SessionControlSnapshot{input:self.input_permissions(),max_input:self.max_input_permissions(),fps,bitrate_kbps,display,displays,
             keyboard_mouse_active,gamepads:pads.as_ref().map_or(0,|pads|pads.connected),gamepad_error:pads.and_then(|pads|pads.error),
-            quality_error:self.quality_error.lock().unwrap().1.clone()}
+            quality_error:self.quality_error.lock().unwrap().1.clone(),file_transfer_available:self.file_transfer_push.lock().unwrap().is_some()}
     }
     #[cfg(test)]
     pub async fn new(
@@ -877,6 +900,7 @@ impl HostControl {
             clipboard_version: std::sync::atomic::AtomicU8::new(1),
             file_transfer_allowed: AtomicBool::new(false),
             file_transfer_registered: AtomicBool::new(false),
+            file_transfer_push: Mutex::new(None),
             port_forward_allowed: AtomicBool::new(false),
             port_forward_registered: AtomicBool::new(false),
             gamepad_registered: AtomicBool::new(false),
@@ -1004,7 +1028,15 @@ impl HostControl {
                     && host.file_transfer_allowed.load(Ordering::Acquire)
                     && !host.file_transfer_registered.swap(true, Ordering::AcqRel)
                 {
-                    crate::file_transfer::host_channel(channel, crate::file_transfer::default_receive_dir(), tasks);
+                    let (push_tx,push_rx)=mpsc::unbounded_channel();
+                    *host.file_transfer_push.lock().unwrap()=Some(push_tx);
+                    let closed_host=host.clone();
+                    channel.on_close(Box::new(move||{
+                        closed_host.file_transfer_registered.store(false,Ordering::Release);
+                        *closed_host.file_transfer_push.lock().unwrap()=None;
+                        Box::pin(async {})
+                    }));
+                    crate::file_transfer::host_channel(channel, crate::file_transfer::default_receive_dir(), tasks,push_rx);
                     return;
                 }
                 if crate::port_forward::accepts(&channel)

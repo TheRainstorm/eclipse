@@ -529,6 +529,7 @@ struct Manager {
     session_controls: Vec<host_admin::SessionControl>,
     session_center: Option<host_admin::SessionCenter>,
     session_center_requested: bool,
+    file_picker: crate::host_sessions::FilePushPicker,
     session_controls_error: String,
     connection_history: super::connection_history_ui::State,
     trust: Option<TrustSnapshot>,
@@ -589,6 +590,7 @@ impl Manager {
             session_controls: Vec::new(),
             session_center: None,
             session_center_requested: false,
+            file_picker: Default::default(),
             session_controls_error: String::new(),
             connection_history: Default::default(),
             trust: None,
@@ -792,6 +794,9 @@ impl Manager {
                         Ok(Response::AccountReconnectQueued) => self.report_completion(Ok(
                             crate::connection_service_ui::endpoint::reconnect_queued().into(),
                         )),
+                        Ok(Response::Admin { response: host_admin::Response::FilesQueued { selected } }) => {
+                            self.report_completion(Ok(uu_i18n::format!("已请求向控制端发送 {selected} 个所选项目。")));
+                        }
                         Ok(Response::Admin {
                             response: host_admin::Response::Saved { .. },
                         }) => {
@@ -1260,17 +1265,62 @@ impl Manager {
     }
     fn current_connections(&mut self, ui: &mut egui::Ui) {
         if let Some(center) = self.session_center.clone() {
-            let actions=ui.add_enabled_ui(!self.busy,|ui|crate::host_sessions::show(ui,&center)).inner;
-            for request in actions {
-                if let Some(center)=&mut self.session_center {
+            let ctx = ui.ctx().clone();
+            match self.file_picker.poll() {
+                Some(crate::host_sessions::Picked::Selection { session, paths }) => {
+                    self.submit(Job::Rpc(Request::Admin {
+                        request: host_admin::Request::SessionPushFiles { session, paths },
+                    }));
+                }
+                Some(crate::host_sessions::Picked::Error(error)) => {
+                    self.feedback.error(self.section.scope(), error);
+                }
+                None => {}
+            }
+            let actions = ui
+                .add_enabled_ui(!self.busy, |ui| crate::host_sessions::show(ui, &center))
+                .inner;
+            for action in actions {
+                let request = match action {
+                    crate::host_sessions::Action::Request(request) => request,
+                    crate::host_sessions::Action::ChooseFiles { session } => {
+                        self.file_picker.request(session, false, &ctx);
+                        continue;
+                    }
+                    crate::host_sessions::Action::ChooseFolder { session } => {
+                        self.file_picker.request(session, true, &ctx);
+                        continue;
+                    }
+                };
+                if let Some(center) = &mut self.session_center {
                     match &request {
-                        host_admin::Request::SetHostInput{policy}=>center.input.policy=*policy,
-                        host_admin::Request::PauseHostInput{paused}=>{center.input.keyboard_mouse_paused=*paused;center.input.manually_paused=*paused;},
-                        host_admin::Request::SessionPermissions{session,input}=>{
-                            if let Some(control)=center.sessions.iter_mut().find(|s|&s.id==session).and_then(|s|s.control.as_mut()){control.input=*input;}
-                        },
-                        host_admin::Request::AllViewOnly=>for control in center.sessions.iter_mut().filter_map(|s|s.control.as_mut()){control.input=Default::default();},
-                        _=>{},
+                        host_admin::Request::SetHostInput { policy } => {
+                            center.input.policy = *policy
+                        }
+                        host_admin::Request::PauseHostInput { paused } => {
+                            center.input.keyboard_mouse_paused = *paused;
+                            center.input.manually_paused = *paused;
+                        }
+                        host_admin::Request::SessionPermissions { session, input } => {
+                            if let Some(control) = center
+                                .sessions
+                                .iter_mut()
+                                .find(|s| &s.id == session)
+                                .and_then(|s| s.control.as_mut())
+                            {
+                                control.input = *input;
+                            }
+                        }
+                        host_admin::Request::AllViewOnly => {
+                            for control in center
+                                .sessions
+                                .iter_mut()
+                                .filter_map(|s| s.control.as_mut())
+                            {
+                                control.input = Default::default();
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 self.submit(Job::Rpc(Request::Admin { request }));
@@ -1282,12 +1332,13 @@ impl Manager {
             return;
         };
         if snapshot.connections.is_empty() {
-            ui.weak(uu_i18n::text("当前没有连接的会话。设备连接后，可在这里查看和管理会话。"));
+            ui.weak(uu_i18n::text(
+                "当前没有连接的会话。设备连接后，可在这里查看和管理会话。",
+            ));
         } else {
             ui.label(uu_i18n::text("请更新并重启后台服务以使用悬浮会话中心。"));
         }
     }
-
 }
 struct Standalone {
     host_sessions: crate::host_sessions::Floating,

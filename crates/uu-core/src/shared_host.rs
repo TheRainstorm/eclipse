@@ -20,6 +20,8 @@ pub struct SessionControlSnapshot {
     pub gamepads: usize,
     pub gamepad_error: Option<String>,
     pub quality_error: Option<String>,
+    #[serde(default)]
+    pub file_transfer_available: bool,
 }
 
 /// One running host per private configuration, including separate launcher
@@ -233,6 +235,13 @@ impl SessionGate {
         let control = self.active.lock().unwrap().get(session).and_then(|active| active.control.clone())
             .context(uu_i18n::text("该会话尚未建立显示器控制"))?;
         control.select_display(id)
+    }
+    pub fn push_host_files(&self, session: &str, paths: Vec<std::path::PathBuf>) -> Result<usize> {
+        let control = self.active.lock().unwrap().get(session).and_then(|active| active.control.clone())
+            .context(uu_i18n::text("会话已经结束"))?;
+        let selected=paths.len();
+        control.push_host_files(paths)?;
+        Ok(selected)
     }
     pub(crate) fn configure_lock_policy(&self, policy: crate::host_lock::Policy) { self.desktop.configure(policy); }
     pub(crate) fn privacy_permission(&self, id: &str, peer: &str, may_manage: bool) -> Option<bool> {

@@ -356,9 +356,6 @@ struct App {
     exit_requested: bool,
     window_edge_active: bool,
     forward_draft: transfer_ui::ForwardDraft,
-    remote_files_open: bool,
-    remote_path_input: String,
-    remote_last_req: u64,
     port_forward_open: bool,
 }
 
@@ -661,9 +658,6 @@ impl App {
             exit_requested: false,
             window_edge_active: false,
             forward_draft: transfer_ui::ForwardDraft::default(),
-            remote_files_open: false,
-            remote_path_input: String::new(),
-            remote_last_req: 0,
             port_forward_open: false,
         };
         if let Some(target)=&app.stream_target {

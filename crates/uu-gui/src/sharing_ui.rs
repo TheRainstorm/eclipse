@@ -350,6 +350,7 @@ pub(super) struct HostUi {
     active_services: Vec<uu_core::device_book::Service>,
     restart: Option<(uu_core::Config, Book, TrustStore)>,
     restart_context:Option<(uu_core::Config,TrustStore)>,
+    file_picker: crate::host_sessions::FilePushPicker,
 }
 impl HostUi {
     #[cfg(test)]
@@ -432,18 +433,57 @@ impl HostUi {
     }
     pub(super) fn session_center(&mut self, ui: &mut egui::Ui) {
         let Some(access) = self.access.clone() else {
-            ui.weak(uu_i18n::text("开启本机共享后，可在这里管理连接。")); return;
+            ui.weak(uu_i18n::text("开启本机共享后，可在这里管理连接。"));
+            return;
         };
         let service = access.sessions.administration.lock().unwrap().clone();
-        let Some(service) = service else { ui.weak(uu_i18n::text("主机管理尚未就绪。")); return; };
-        match service.execute_local_manager(&access, uu_core::host_admin::Request::SessionCenter) {
-            Ok(uu_core::host_admin::Response::SessionCenter { center }) => {
-                for request in crate::host_sessions::show(ui, &center) {
-                    if let Err(error) = service.execute_local_manager(&access, request) { ui.colored_label(crate::theme::palette(ui.visuals()).warning, error.to_string()); }
+        let Some(service) = service else {
+            ui.weak(uu_i18n::text("主机管理尚未就绪。"));
+            return;
+        };
+        match self.file_picker.poll() {
+            Some(crate::host_sessions::Picked::Selection { session, paths }) => {
+                let request = uu_core::host_admin::Request::SessionPushFiles { session, paths };
+                match service.execute_local_manager(&access, request) {
+                    Ok(uu_core::host_admin::Response::FilesQueued { selected }) => {
+                        self.notice =
+                            uu_i18n::format!("已请求向控制端发送 {selected} 个所选项目。");
+                    }
+                    Ok(_) => self.notice = uu_i18n::text("文件发送请求已提交。").into(),
+                    Err(error) => self.notice = error.to_string(),
                 }
             }
-            Err(error) => { ui.label(error.to_string()); }
-            _ => { ui.weak(uu_i18n::text("主机管理尚未就绪。")); }
+            Some(crate::host_sessions::Picked::Error(error)) => self.notice = error,
+            None => {}
+        }
+        match service.execute_local_manager(&access, uu_core::host_admin::Request::SessionCenter) {
+            Ok(uu_core::host_admin::Response::SessionCenter { center }) => {
+                let ctx = ui.ctx().clone();
+                for action in crate::host_sessions::show(ui, &center) {
+                    match action {
+                        crate::host_sessions::Action::Request(request) => {
+                            if let Err(error) = service.execute_local_manager(&access, request) {
+                                ui.colored_label(
+                                    crate::theme::palette(ui.visuals()).warning,
+                                    error.to_string(),
+                                );
+                            }
+                        }
+                        crate::host_sessions::Action::ChooseFiles { session } => {
+                            self.file_picker.request(session, false, &ctx);
+                        }
+                        crate::host_sessions::Action::ChooseFolder { session } => {
+                            self.file_picker.request(session, true, &ctx);
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                ui.label(error.to_string());
+            }
+            _ => {
+                ui.weak(uu_i18n::text("主机管理尚未就绪。"));
+            }
         }
     }
     pub fn set_session_input(&self, session:&str, input:InputPermissions) -> anyhow::Result<()> {

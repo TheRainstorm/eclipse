@@ -2,6 +2,85 @@
 use eframe::egui;
 #[cfg(test)]
 use uu_core::host_admin::SessionCenter;
+/// Deferred action from the shared session-center UI. Native dialogs must run
+/// on a worker thread, then the host submits the selected paths as one bounded
+/// local manager request.
+#[derive(Debug)]
+pub(crate) enum Action {
+    Request(uu_core::host_admin::Request),
+    ChooseFiles { session: String },
+    ChooseFolder { session: String },
+}
+
+pub(crate) enum Picked {
+    Selection {
+        session: String,
+        paths: Vec<std::path::PathBuf>,
+    },
+    Error(String),
+}
+
+#[derive(Default)]
+pub(crate) struct FilePushPicker {
+    job: Option<(
+        String,
+        std::sync::mpsc::Receiver<Result<Vec<std::path::PathBuf>, String>>,
+    )>,
+}
+
+impl FilePushPicker {
+    pub(crate) fn request(&mut self, session: String, folder: bool, ctx: &egui::Context) {
+        if self.job.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let repaint = ctx.clone();
+        std::thread::spawn(move || {
+            let title = uu_i18n::text(if folder {
+                "选择要发送到控制端的文件夹"
+            } else {
+                "选择要发送到控制端的文件"
+            });
+            let dialog = rfd::FileDialog::new().set_title(title);
+            let result = if folder {
+                dialog
+                    .pick_folder()
+                    .map(|path| vec![path])
+                    .ok_or_else(|| String::new())
+            } else {
+                dialog.pick_files().ok_or_else(|| String::new())
+            };
+            let _ = tx.send(result.map_err(|_| String::new()));
+            repaint.request_repaint();
+        });
+        self.job = Some((session, rx));
+    }
+
+    pub(crate) fn poll(&mut self) -> Option<Picked> {
+        let (session, rx) = self.job.as_ref()?;
+        match rx.try_recv() {
+            Ok(Ok(paths)) if paths.is_empty() => {
+                self.job = None;
+                None
+            }
+            Ok(Ok(paths)) => {
+                let session = session.clone();
+                self.job = None;
+                Some(Picked::Selection { session, paths })
+            }
+            Ok(Err(_)) => {
+                self.job = None;
+                None
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.job = None;
+                Some(Picked::Error(uu_i18n::text("文件选择窗口意外结束").into()))
+            }
+        }
+    }
+}
+
 mod floating;
 #[cfg(test)]
 pub(super) use floating::ball;
@@ -81,6 +160,7 @@ pub(super) fn fixture() -> SessionCenter {
                 gamepads: usize::from(pad),
                 gamepad_error: None,
                 quality_error: None,
+                file_transfer_available: true,
             }),
         })
         .collect(),

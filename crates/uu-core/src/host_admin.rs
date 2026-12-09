@@ -23,6 +23,7 @@ pub enum Request {
     SessionPermissions {session:String,input:InputPermissions},
     SessionQuality {session:String,update:crate::native_quality::Update},
     SessionDisplay {session:String,id:i32},
+    SessionPushFiles {session:String,paths:Vec<std::path::PathBuf>},
     Disconnect {session:String},
 }
 impl Request {
@@ -77,6 +78,7 @@ pub enum Response {
     Snapshot {snapshot:Snapshot},
     SessionControls {sessions:Vec<SessionControl>},
     SessionCenter {center:SessionCenter},
+    FilesQueued {selected:usize},
     Saved {restart:bool},
     Applied,
     Error {message:String},
@@ -257,6 +259,10 @@ impl Service {
             Request::SessionDisplay{session,id}=>{
                 access.sessions.set_session_display(&session,id)?;
                 Ok(Response::Applied)
+            },
+            Request::SessionPushFiles{session,paths}=>{
+                let selected=access.sessions.push_host_files(&session,paths)?;
+                Ok(Response::FilesQueued{selected})
             },
             Request::Disconnect{session}=>{
                 ensure!(access.sessions.sessions().iter().any(|(id,_)|id==&session),"{}", uu_i18n::format!("会话已经结束"));
