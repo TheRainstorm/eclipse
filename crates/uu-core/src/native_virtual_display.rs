@@ -428,7 +428,17 @@ pub(crate) struct Host {
     initial: InitialLease,
 }
 #[derive(Default)]
-struct InitialLease(Mutex<Option<(Spec,SessionDisplayLifetime,std::result::Result<Display,String>)>>);
+struct InitialLease(Mutex<Option<(Spec,SessionDisplayLifetime,std::result::Result<Display,InitialFailure>)>>);
+#[derive(Clone)]
+enum InitialFailure {
+    Refresh(crate::virtual_display::RefreshAlternative),
+    Other(String),
+}
+impl InitialFailure {
+    fn into_error(self) -> anyhow::Error {
+        match self { Self::Refresh(alternative) => alternative.into(), Self::Other(message) => anyhow::Error::msg(message) }
+    }
+}
 impl InitialLease {
     fn prepare(&self,spec:Spec,create:impl FnOnce()->Result<Display>)->Result<Display> {
         self.prepare_with_lifetime(spec,SessionDisplayLifetime::Temporary,create)
@@ -438,13 +448,20 @@ impl InitialLease {
         let mut state=self.0.lock().unwrap();
         if let Some((previous,previous_lifetime,result))=&*state {
             ensure!(*previous==spec && *previous_lifetime==lifetime,"initial virtual display specification cannot change");
-            return result.clone().map_err(anyhow::Error::msg);
+            return result.clone().map_err(InitialFailure::into_error);
         }
         // A failed mutation may have a partially applied OS transaction. Cache
         // its terminal outcome as well, never silently repeat an accepted Create.
-        let result=create().map_err(|error|error_message(&error));
+        let result = create().map_err(|error| {
+            if lifetime == SessionDisplayLifetime::Transient {
+                if let Some(crate::virtual_display::Error::AlternativeRefresh(alternative)) = error.downcast_ref() {
+                    return InitialFailure::Refresh(*alternative);
+                }
+            }
+            InitialFailure::Other(error_message(&error))
+        });
         *state=Some((spec,lifetime,result.clone()));
-        result.map_err(anyhow::Error::msg)
+        result.map_err(InitialFailure::into_error)
     }
 }
 impl Host {
@@ -814,6 +831,21 @@ mod tests {
         assert!(message.contains("generated exact Windows readback failure"));
     }
     use super::*;
+    #[test]
+    fn a_failed_transient_lease_retains_checked_rate_advice_and_does_not_apply_it() {
+        use crate::virtual_display::{Error, RefreshAlternative};
+        let spec = Spec { refresh_millihz: 60_026, ..Spec::default() };
+        let alternative = RefreshAlternative::nearest_integer(spec).unwrap();
+        for lifetime in [SessionDisplayLifetime::Transient, SessionDisplayLifetime::Temporary] {
+            let lease = InitialLease::default();
+            let failure = lease.prepare_with_lifetime(spec, lifetime, || Err(Error::AlternativeRefresh(alternative).into())).unwrap_err();
+            let expected = (lifetime == SessionDisplayLifetime::Transient).then_some(&alternative);
+            assert_eq!(failure.downcast_ref::<RefreshAlternative>(), expected);
+            let repeated = lease.prepare_with_lifetime(spec, lifetime, || panic!("failed allocation must not run again")).unwrap_err();
+            assert_eq!(repeated.downcast_ref::<RefreshAlternative>(), expected);
+        }
+    }
+
     #[test]
     fn initial_lease_is_connection_scoped_idempotent_and_never_repeats_an_accepted_mutation() {
         use std::sync::atomic::AtomicUsize;

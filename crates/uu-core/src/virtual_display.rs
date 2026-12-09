@@ -182,6 +182,35 @@ pub struct Spec {
     pub hdr: bool,
 }
 
+/// The host strictly validated the alternate rate for this resolution and HDR
+/// setting. A new connection must explicitly request and confirm it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RefreshAlternative {
+    pub requested: Spec,
+    pub available: Spec,
+}
+impl RefreshAlternative {
+    pub(crate) fn nearest_integer(requested: Spec) -> Option<Self> {
+        requested.validate().ok()?;
+        let rate = (requested.refresh_millihz + 500) / 1000 * 1000;
+        if rate == requested.refresh_millihz { return None; }
+        let available = Spec { refresh_millihz: rate, ..requested };
+        available.validate().ok()?;
+        Some(Self { requested, available })
+    }
+}
+impl fmt::Display for RefreshAlternative {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let width = self.requested.width;
+        let height = self.requested.height;
+        let requested = format!("{:.3}", self.requested.refresh_millihz as f64 / 1000.0);
+        let available = format!("{:.3}", self.available.refresh_millihz as f64 / 1000.0);
+        f.write_str(&uu_i18n::format!("Windows 无法使用 {width}×{height} 的 {requested} Hz 模式。已验证同一分辨率可使用 {available} Hz。"))
+    }
+}
+impl std::error::Error for RefreshAlternative {}
+
 impl Default for Spec {
     fn default() -> Self {
         Self {
@@ -311,6 +340,10 @@ pub enum Error {
     WrongOwner,
     #[error("{}", uu_i18n::text("此虚拟显示器的 Windows 设备归属与本配置的登记不符，已保留现有设备。"))]
     DeviceOwnershipChanged,
+    #[error("SetDisplayConfig(VALIDATE): Windows error 1610")]
+    InvalidDisplayConfiguration,
+    #[error(transparent)]
+    AlternativeRefresh(#[from] RefreshAlternative),
     #[error("the authenticated connection is closed or has no display owner guard")]
     SessionClosed,
     #[error("the host is stopping and no longer accepts manual virtual displays")]

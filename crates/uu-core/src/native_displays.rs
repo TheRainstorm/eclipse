@@ -498,6 +498,7 @@ struct Pending {
 #[derive(Default)]
 struct InitialState {
     exact: Option<ExpectedMode>,
+    refresh_alternative: Option<crate::virtual_display::RefreshAlternative>,
     confirmed: Option<ExactMode>,
     request:Option<InitialRequest>,
     preferred_source: Option<String>,
@@ -529,6 +530,18 @@ impl Client {
         initial.request=Some(request);
         Ok(())
     }
+    pub fn refresh_alternative(&self) -> Option<crate::virtual_display::RefreshAlternative> {
+        self.state.lock().unwrap().initial.refresh_alternative
+    }
+    pub(crate) fn receive_refresh_alternative(&self, suggestion: Option<crate::virtual_display::RefreshAlternative>) {
+        let mut state = self.state.lock().unwrap();
+        let initial = &mut state.initial;
+        let expected = if initial.exact == Some(ExpectedMode::Temporary) && initial.sent && !initial.finished {
+            initial.request.as_ref().and_then(InitialRequest::virtual_spec)
+                .and_then(|(spec, _)| crate::virtual_display::RefreshAlternative::nearest_integer(spec))
+        } else { None };
+        initial.refresh_alternative = suggestion.filter(|value| Some(*value) == expected);
+    }
     pub fn initial_request(&self)->Option<InitialRequest> {self.state.lock().unwrap().initial.request.clone()}
     pub fn prefer_initial_source(&self, source: &str) {
         let mut state = self.state.lock().unwrap();
@@ -541,6 +554,7 @@ impl Client {
     pub(crate) fn write_initial_offer(&self, sdp:&mut RTCSessionDescription)->Result<()> {
         let mut state=self.state.lock().unwrap();
         let initial=&mut state.initial;
+        initial.refresh_alternative = None;
         initial.write_exact(sdp)?;
         if initial.offer_written {return Ok(());}
         if let Some(request)=&initial.request {

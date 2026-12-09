@@ -1219,7 +1219,7 @@
   "取消连接": "Cancel connection",
   "重新连接": "Reconnect",
   "以 {hz} Hz 继续": "Continue at {hz} Hz",
-  "Windows 无法使用 {width}×{height} 的 {requested} Hz 模式；已验证同一分辨率可使用 {available} Hz。": "Windows could not use {width}×{height} at {requested} Hz. The same resolution is available at {available} Hz.",
+  "Windows 无法使用 {width}×{height} 的 {requested} Hz 模式。已验证同一分辨率可使用 {available} Hz。": "Windows could not use {width}×{height} at {requested} Hz. The same resolution is available at {available} Hz.",
   "Windows 无法验证新虚拟屏的 {width}×{height}、{hz} Hz 显示模式（错误 1610）。": "Windows could not validate {width}×{height} at {hz} Hz on the new virtual display (error 1610).",
   "关闭串流窗口": "Close stream window",
   "点击画面以获取键盘控制": "Click the video to capture keyboard input",

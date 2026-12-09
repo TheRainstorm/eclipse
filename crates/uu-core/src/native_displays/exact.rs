@@ -353,6 +353,41 @@ mod tests {
     }
 
     #[test]
+    fn refresh_advice_is_scoped_to_the_rejected_exact_request_and_cannot_change_it() {
+        use crate::virtual_display::{RefreshAlternative, Spec};
+        let spec = Spec { width: 1920, height: 1200, refresh_millihz: 60_026, hdr: false };
+        let suggestion = RefreshAlternative::nearest_integer(spec).unwrap();
+        assert_eq!(suggestion.available.refresh_millihz, 60_000);
+        let client = Client::default();
+        client.require_exact_virtual().unwrap();
+        client.request_initial(InitialRequest::Virtual { spec }).unwrap();
+        client.receive_refresh_alternative(Some(suggestion));
+        assert!(client.refresh_alternative().is_none());
+        client.write_initial_offer(&mut sdp()).unwrap();
+        for invalid in [
+            RefreshAlternative { requested: Spec { width: 1080, ..spec }, ..suggestion },
+            RefreshAlternative { available: Spec { width: 1280, ..suggestion.available }, ..suggestion },
+            RefreshAlternative { available: Spec { hdr: true, ..suggestion.available }, ..suggestion },
+            RefreshAlternative { available: Spec { refresh_millihz: 30_000, ..spec }, ..suggestion },
+        ] {
+            client.receive_refresh_alternative(Some(invalid));
+            assert!(client.refresh_alternative().is_none());
+        }
+        client.receive_refresh_alternative(Some(suggestion));
+        assert_eq!(client.refresh_alternative(), Some(suggestion));
+        assert_eq!(client.initial_request(), Some(InitialRequest::Virtual { spec }));
+        assert!(client.request_initial(InitialRequest::Virtual { spec: suggestion.available }).is_err());
+        client.receive_refresh_alternative(None); // old host or unrelated error
+        assert!(client.refresh_alternative().is_none());
+
+        let ordinary = Client::default();
+        ordinary.request_initial(InitialRequest::Virtual { spec }).unwrap();
+        ordinary.write_initial_offer(&mut sdp()).unwrap();
+        ordinary.receive_refresh_alternative(Some(suggestion));
+        assert!(ordinary.refresh_alternative().is_none());
+    }
+
+    #[test]
     fn exact_mode_rejects_source_rebinding_integer_rate_and_missing_confirmation() {
         let wanted = sample();
         for actual in [

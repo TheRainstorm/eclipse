@@ -464,7 +464,11 @@ async fn serve_peer(peer: &mut NativePeer, signaling: &mut dyn SessionSignaling,
         tracing::warn!(error=%format!("{error:#}"),answered,"native media session failed");
         if !answered {
             let reason=format!("{error:#}").chars().map(|c|if c.is_control(){' '}else{c}).take(512).collect::<String>();
-            let _=timeout(Duration::from_secs(1),signaling.send(serde_json::json!({"version":1,"preparation_error":reason}))).await;
+            let mut reply = serde_json::json!({"version": 1, "preparation_error": reason});
+            if let Some(alternative) = error.downcast_ref::<crate::virtual_display::RefreshAlternative>() {
+                reply["display_refresh_alternative"] = serde_json::json!(alternative);
+            }
+            let _ = timeout(Duration::from_secs(1), signaling.send(reply)).await;
         }
     }
     peer.diagnostics.exit(if result.is_err() {"media_error"} else {"session_ended"});
@@ -1032,6 +1036,8 @@ async fn receive_session(
     }.context(uu_i18n::text("等待被控端屏幕共享授权或编码器准备超时"))??;
     stats.diagnostics.record(serde_json::json!({"event":"native_answer_wait","elapsed_us":elapsed_us(answer_started)}));
     if let Some(reason)=message.get("preparation_error").and_then(|v|v.as_str()) {
+        let alternative = message.get("display_refresh_alternative").and_then(|value| serde_json::from_value(value.clone()).ok());
+        stats.native_displays.receive_refresh_alternative(alternative);
         bail!("{}", uu_i18n::format!("被控端准备失败：{}",reason.chars().take(512).collect::<String>()));
     }
     let answer:Answer=serde_json::from_value(message).map_err(|_|anyhow::anyhow!("invalid native answer"))?;

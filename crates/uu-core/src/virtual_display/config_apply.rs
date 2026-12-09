@@ -1,5 +1,13 @@
 //! Ownership follows submission, including a driver error after APPLY starts.
 
+/// CCD keeps the original timing fraction. Compare in the same units as the
+/// requested display spec without conflating nearby fractional modes.
+pub(super) fn refresh_millihz(numerator: u32, denominator: u32) -> Option<u32> {
+    let denominator = u64::from(denominator);
+    let value = (u64::from(numerator) * 1000 + denominator / 2).checked_div(denominator)?;
+    u32::try_from(value).ok()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Phase {
     Validate,
@@ -49,6 +57,16 @@ pub(super) fn retained_indices<K: Ord, E>(
 mod tests {
     use super::*;
     use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn queried_fraction_and_equivalent_driver_rate_match_without_rounding_to_hertz() {
+        assert_eq!(refresh_millihz(15_610_000, 260_054), Some(60_026));
+        assert_eq!(refresh_millihz(30_013, 500), Some(60_026));
+        assert_eq!(refresh_millihz(60, 1), Some(60_000));
+        assert_eq!(refresh_millihz(39_192_000, 653_187), Some(60_001));
+        assert_eq!(refresh_millihz(1, 0), None);
+        assert_eq!(refresh_millihz(u32::MAX, 1), None);
+    }
 
     #[test]
     fn retiring_a_pool_does_not_submit_an_intermediate_sibling_layout() {

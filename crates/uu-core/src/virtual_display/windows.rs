@@ -748,6 +748,9 @@ fn scene() -> Result<Scene> {
         supported_adapters,
     })
 }
+fn refresh_millihz(rate: DISPLAYCONFIG_RATIONAL) -> Option<u32> {
+    config_apply::refresh_millihz(rate.Numerator, rate.Denominator)
+}
 fn actual(
     path: &DISPLAYCONFIG_PATH_INFO,
     modes: &[DISPLAYCONFIG_MODE_INFO],
@@ -761,18 +764,12 @@ fn actual(
         .filter(|mode| mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
         .ok_or_else(|| Error::Platform("active source has no validated source mode".into()))?;
     let source = unsafe { mode.Anonymous.sourceMode };
-    let denominator = path.targetInfo.refreshRate.Denominator;
-    if denominator == 0 {
-        return Err(Error::Platform("active target has no refresh rate".into()));
-    }
-    let refresh = (u64::from(path.targetInfo.refreshRate.Numerator) * 1000
-        + u64::from(denominator / 2))
-        / u64::from(denominator);
+    let refresh_millihz = refresh_millihz(path.targetInfo.refreshRate)
+        .ok_or_else(|| Error::Platform("active target has no valid refresh rate".into()))?;
     Ok(Some(Spec {
         width: source.width,
         height: source.height,
-        refresh_millihz: u32::try_from(refresh)
-            .map_err(|_| Error::Platform("refresh rate overflow".into()))?,
+        refresh_millihz,
         hdr: color(path)?.1,
     }))
 }
@@ -927,6 +924,11 @@ fn fingerprints_with_color(topology: &Topology, exclude: Option<&TargetKey>, mod
     }
     Ok(result)
 }
+fn submit_config(topology: &Topology, flag: u32) -> u32 {
+    unsafe { SetDisplayConfig(topology.paths.len() as u32, topology.paths.as_ptr(),
+        topology.modes.len() as u32, topology.modes.as_ptr(),
+        SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VIRTUAL_MODE_AWARE | flag) as u32 }
+}
 fn apply(topology: &Topology, apply_submitted: &mut bool) -> Result<()> {
     use super::config_apply::{self, Phase};
     config_apply::run(apply_submitted, |phase| {
@@ -934,18 +936,11 @@ fn apply(topology: &Topology, apply_submitted: &mut bool) -> Result<()> {
             Phase::Validate => (SDC_VALIDATE, "SetDisplayConfig(VALIDATE)"),
             Phase::Apply => (SDC_APPLY, "SetDisplayConfig(APPLY)"),
         };
-        let code = unsafe {
-            SetDisplayConfig(
-                topology.paths.len() as u32,
-                topology.paths.as_ptr(),
-                topology.modes.len() as u32,
-                topology.modes.as_ptr(),
-                SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VIRTUAL_MODE_AWARE | flag,
-            )
-        };
-        if code != 0 {
-            return Err(error(operation, code as u32));
+        let code = submit_config(topology, flag);
+        if phase == Phase::Validate && code == windows_sys::Win32::Foundation::ERROR_BAD_CONFIGURATION {
+            return Err(Error::InvalidDisplayConfiguration);
         }
+        if code != 0 { return Err(error(operation, code)); }
         Ok(())
     })
 }
@@ -982,6 +977,22 @@ fn plan_owned_mode_at(mut active: Topology, all: &Topology, selected: Option<usi
     let previous=if !extend_right&&!cloned {current.and_then(|p|active.modes.get(source_mode_index(&p) as usize)).map(|m|{let p=unsafe{m.Anonymous.sourceMode.position};Position{x:p.x,y:p.y}})}else{None};
     let position=super::placement::choose(spec,remembered.or(previous),&rectangles)?;
     let position=POINTL{x:position.x,y:position.y};
+    // Reusing an independent live path keeps its exact target signal,
+    // desktop-image record and driver scaling. Only a source move is needed
+    // when its requested size and rate already match.
+    if let Some(current) = current.filter(|p| !cloned && refresh_millihz(p.targetInfo.refreshRate) == Some(spec.refresh_millihz)) {
+        if let Some(mode) = active.modes.get_mut(source_mode_index(&current) as usize) {
+            if mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE && mode.id == current.sourceInfo.id
+                && adapter(mode.adapterId) == adapter(current.sourceInfo.adapterId)
+            {
+                let source = unsafe { &mut mode.Anonymous.sourceMode };
+                if source.width == spec.width && source.height == spec.height {
+                    source.position = position;
+                    return Ok(active);
+                }
+            }
+        }
+    }
     let mut source:DISPLAYCONFIG_MODE_INFO=unsafe{zeroed()};
     source.infoType=DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;source.adapterId=path.sourceInfo.adapterId;source.id=path.sourceInfo.id;
     source.Anonymous.sourceMode=DISPLAYCONFIG_SOURCE_MODE{width:spec.width,height:spec.height,pixelFormat:DISPLAYCONFIG_PIXELFORMAT_32BPP,position};
@@ -998,11 +1009,23 @@ fn plan_owned_mode_at(mut active: Topology, all: &Topology, selected: Option<usi
     Ok(active)
 }
 
-struct DisplaySnapshot { scene:Scene, fingerprints:Fingerprints }
+struct DisplaySnapshot {
+    scene: Scene,
+    fingerprints: Fingerprints,
+    active_keys: Vec<TargetKey>,
+    available: BTreeSet<TargetKey>,
+}
+fn available_keys(topology: &Topology) -> BTreeSet<TargetKey> {
+    topology.paths.iter().filter(|p| p.targetInfo.targetAvailable != 0)
+        .filter_map(|p| target_key(p).ok().map(|v| v.0)).collect()
+}
 fn snapshot()->Result<DisplaySnapshot> {
     let scene=scene()?;
     let fingerprints=mode_fingerprints(&scene.active,None)?;
-    Ok(DisplaySnapshot{scene,fingerprints})
+    let active_keys = scene.active.paths.iter().map(|p| target_key(p).map(|(key, _)| key)).collect::<Result<Vec<_>>>()?;
+    if active_keys.iter().any(|key| !fingerprints.contains_key(key)) { return Err(Error::TargetPending); }
+    let available = available_keys(&scene.all);
+    Ok(DisplaySnapshot{scene,fingerprints,active_keys,available})
 }
 /// CCD mode indices refer to this call's array. Discard orphaned modes from
 /// removed adapters and rebind all three virtual-mode indices, retaining
@@ -1053,7 +1076,26 @@ fn mode_matches(requested: Spec, observed: Spec) -> bool {
         && requested.refresh_millihz.abs_diff(observed.refresh_millihz) <= 1
         && requested.hdr == observed.hdr
 }
-fn configure_owned_set(scope:&str,desired:&[(TargetKey,Spec,Option<Position>)],before:Option<&DisplaySnapshot>,retiring:Option<&TargetKey>)->Result<()> {
+// VALIDATE rejected the exact new mode. An alternate is offered only if the
+// same complete desktop validates with no other difference and no APPLY.
+fn rejected_new_mode(mut proposal: Topology, index: usize, spec: Spec) -> Error {
+    if let Some(alternative) = RefreshAlternative::nearest_integer(spec) {
+        let path = &mut proposal.paths[index];
+        path.targetInfo.refreshRate = DISPLAYCONFIG_RATIONAL {
+            Numerator: alternative.available.refresh_millihz, Denominator: 1000,
+        };
+        if (!spec.hdr || color(path).is_ok_and(|(supported, _)| supported))
+            && submit_config(&proposal, SDC_VALIDATE) == 0
+        {
+            return Error::AlternativeRefresh(alternative);
+        }
+    }
+    let width = spec.width;
+    let height = spec.height;
+    let hz = format!("{:.3}", spec.refresh_millihz as f64 / 1000.0);
+    Error::Platform(uu_i18n::format!("Windows 无法验证新虚拟屏的 {width}×{height}、{hz} Hz 显示模式（错误 1610）。"))
+}
+fn configure_owned_set(scope:&str,desired:&[(TargetKey,Spec,Option<Position>)],before:&DisplaySnapshot,retiring:Option<&TargetKey>)->Result<()> {
     if desired.is_empty()&&retiring.is_none() {return Ok(());}
     let mut owned:BTreeSet<_>=desired.iter().map(|(k,_,_)|k.clone()).collect();
     if let Some(key)=retiring {owned.insert(key.clone());}
@@ -1071,22 +1113,36 @@ fn configure_owned_set(scope:&str,desired:&[(TargetKey,Spec,Option<Position>)],b
         let paths=topology.paths.iter().filter_map(|p|target_key(p).ok().filter(|(k,_)|!owned.contains(k)).map(|_|*p)).collect();
         mode_fingerprints(&Topology{paths,modes:topology.modes.clone()},None)
     };
-    let baseline=before.map_or(&fresh.active,|s|&s.scene.active);
-    let preserved=match before {
-        Some(before)=>before.fingerprints.iter().filter(|(k,_)|!owned.contains(*k)).map(|(k,v)|(k.clone(),v.clone())).collect(),
-        None=>foreign(baseline)?,
-    };
-    if let Some(before)=before {
-        // This is compensation for the just-submitted PnP operation, using
-        // the snapshot from immediately before it. Never replay a saved
-        // desktop or overwrite a concurrently added/removed external device.
-        let available=|topology:&Topology|topology.paths.iter().filter(|p|p.targetInfo.targetAvailable!=0).filter_map(|p|target_key(p).ok().map(|v|v.0)).filter(|k|!owned.contains(k)).collect::<BTreeSet<_>>();
-        if available(&before.scene.all)!=available(&fresh.all) {return Err(Error::Platform("external display identities changed during virtual display connection".into()));}
+    let baseline = &before.scene.active;
+    let preserved: Fingerprints = before.fingerprints.iter().filter(|(k,_)|!owned.contains(*k)).map(|(k,v)|(k.clone(),v.clone())).collect();
+    // Compare external outputs across the hotplug. Use the old snapshot's
+    // bound identities when removing a path whose monitor is already gone.
+    let available = available_keys(&fresh.all);
+    if before.available.difference(&owned).ne(available.difference(&owned)) {return Err(Error::Platform("external display identities changed during virtual display connection".into()));}
+    let mut proposal = baseline.clone();
+    let mut keys = before.active_keys.clone();
+    if let Some(retiring) = retiring {
+        if let Some(index) = keys.iter().position(|k| k == retiring) {
+            keys.remove(index);
+            proposal.paths.remove(index);
+        }
     }
-    let mut proposal=baseline.clone();
-    proposal.paths.retain(|p|target_key(p).is_ok_and(|(k,_)|!owned.contains(&k)));
-    for (key,spec,position) in desired {
-        proposal=plan_owned_mode_at(proposal,&fresh.all,None,key,*spec,true,*position)?;
+    for (key, spec, position) in desired {
+        let mut selected = keys.iter().position(|k| k == key);
+        if let Some(i) = selected {
+            let previous = &proposal.paths[i];
+            let same_route = fresh.all.paths.iter().any(|p| p.targetInfo.targetAvailable != 0
+                && adapter(p.targetInfo.adapterId) == key.adapter && p.targetInfo.id == key.target
+                && adapter(p.sourceInfo.adapterId) == adapter(previous.sourceInfo.adapterId)
+                && p.sourceInfo.id == previous.sourceInfo.id);
+            if !same_route {
+                keys.remove(i);
+                proposal.paths.remove(i);
+                selected = None;
+            }
+        }
+        proposal = plan_owned_mode_at(proposal, &fresh.all, selected, key, *spec, true, *position)?;
+        if selected.is_none() { keys.push(key.clone()); }
     }
     // Windows recreates its own placeholder when the last monitor's PnP
     // device is removed. There is no real path left to submit to CCD.
@@ -1098,7 +1154,18 @@ fn configure_owned_set(scope:&str,desired:&[(TargetKey,Spec,Option<Position>)],b
     }
     let proposal=compact_topology(proposal)?;
     let mut submitted=false;
-    apply(&proposal,&mut submitted)?;
+    if let Err(error) = apply(&proposal, &mut submitted) {
+        if matches!(error, Error::InvalidDisplayConfiguration) && retiring.is_none() {
+            // Only test a change to the newly allocated target in the failed
+            // proposal. All other source and target timings remain identical.
+            let mut added = desired.iter().filter(|(key, _, _)| !before.active_keys.contains(key));
+            if let (Some((key, spec, _)), None) = (added.next(), added.next()) {
+                let index = keys.iter().position(|k| k == key).ok_or(Error::UnknownSlot)?;
+                return Err(rejected_new_mode(proposal, index, *spec));
+            }
+        }
+        return Err(error);
+    }
     // A successful CCD apply can initially publish the new target in its boot
     // mode. Wait for the exact targets before setting color once, then verify
     // their modes on a fresh read. Foreign topology changes fail immediately.
@@ -1374,6 +1441,52 @@ mod tests {
         assert_eq!(target_mode_index(&path),11);
         path.flags=0;set_source_mode_index(&mut path,13).unwrap();
         assert_eq!(source_mode_index(&path),13);
+    }
+    #[test]
+    fn keeping_the_1080p_sibling_preserves_its_exact_target_and_desktop_image_modes() {
+        let mut paths = Vec::new();
+        let mut modes = Vec::new();
+        for (id, width, height, x, y, num, den) in [
+            (1, 3072, 1920, 0, 0, 39192000, 653187),
+            (2, 1920, 1080, 538, -1080, 60, 1),
+        ] {
+            let mut path: DISPLAYCONFIG_PATH_INFO = unsafe { zeroed() };
+            path.flags = DISPLAYCONFIG_PATH_ACTIVE | DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE;
+            path.sourceInfo.adapterId = LUID { LowPart: id, HighPart: 0 };
+            path.targetInfo.adapterId = path.sourceInfo.adapterId;
+            path.targetInfo.id = 256;
+            path.targetInfo.refreshRate = DISPLAYCONFIG_RATIONAL { Numerator: num, Denominator: den };
+            set_source_mode_index(&mut path, modes.len()).unwrap();
+            let mut source: DISPLAYCONFIG_MODE_INFO = unsafe { zeroed() };
+            source.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
+            source.adapterId = path.sourceInfo.adapterId;
+            source.Anonymous.sourceMode = DISPLAYCONFIG_SOURCE_MODE {
+                width, height, position: POINTL { x, y }, pixelFormat: DISPLAYCONFIG_PIXELFORMAT_32BPP,
+            };
+            modes.push(source);
+            let mut target: DISPLAYCONFIG_MODE_INFO = unsafe { zeroed() };
+            target.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_TARGET;
+            target.adapterId = path.targetInfo.adapterId;
+            target.id = path.targetInfo.id;
+            let signal = modes.len() as u32;
+            modes.push(target);
+            let mut desktop: DISPLAYCONFIG_MODE_INFO = unsafe { zeroed() };
+            desktop.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_DESKTOP_IMAGE;
+            desktop.adapterId = path.sourceInfo.adapterId;
+            path.targetInfo.Anonymous.modeInfoIdx = (signal << 16) | modes.len() as u32;
+            modes.push(desktop);
+            paths.push(path);
+        }
+        let original = Topology { paths, modes };
+        let key = TargetKey { adapter: (2, 0), target: 256, monitor_path: "owned".into() };
+        let expected = unsafe { original.paths[1].targetInfo.Anonymous.modeInfoIdx };
+        let spec = Spec { width: 1920, height: 1080, refresh_millihz: 60_000, hdr: false };
+        let retained = plan_owned_mode_at(original.clone(), &original, Some(1), &key, spec, true, Some(Position { x: 538, y: -1080 })).unwrap();
+        assert_eq!(unsafe { retained.paths[1].targetInfo.Anonymous.modeInfoIdx }, expected);
+        assert_eq!(retained.paths[1].targetInfo.refreshRate.Denominator, 1);
+        assert_eq!(retained.paths[0].targetInfo.refreshRate.Denominator, 653187);
+        let changed = plan_owned_mode_at(original.clone(), &original, Some(1), &key, Spec { refresh_millihz: 60_026, ..spec }, true, None).unwrap();
+        assert_eq!(unsafe { changed.paths[1].targetInfo.Anonymous.modeInfoIdx }, DISPLAYCONFIG_PATH_MODE_IDX_INVALID);
     }
     #[test]
     fn auto_enabled_virtual_clone_moves_right_but_editing_an_extended_display_preserves_its_position() {

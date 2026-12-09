@@ -366,7 +366,7 @@ pub(super) fn create_configured(scope:&str,id:LeaseId,saved:&BTreeSet<TargetKey>
     let mut desired=owned_placements(&before.scene.active,&existing)?;
     let (target,claim)=create_named(scope,id,saved,name,spec)?;
     desired.push((target.key.clone(),spec,position));
-    let publish = configure_owned_set(scope, &desired, Some(&before), None).and_then(|()| {
+    let publish = configure_owned_set(scope, &desired, &before, None).and_then(|()| {
         let state = load()?;
         let record = state.records.iter().find(|r| r.scope == scope && r.lease == id.0 && r.ready)
             .ok_or(Error::UnknownSlot)?;
@@ -591,7 +591,7 @@ fn remove_with_context(scope: &str, key: &TargetKey,context:Option<(&DisplaySnap
     // An external uninstall has already finished. Retire its ledger and
     // configuration without resubmitting a desktop on which another capture runs.
     if removed || context.is_some() {
-        configure_owned_set(scope,survivors,Some(baseline),Some(key))?;
+        configure_owned_set(scope,survivors,baseline,Some(key))?;
     }
     state.records.retain(|r| r.token != record.token);
     save(&state)?;
@@ -763,7 +763,7 @@ mod live_tests {
                 // Simulate Windows disabling an existing sibling during PnP.
                 deactivate(&restored.key,&owned_keys(&scope)?)?;
                 desired.push((third.key.clone(),third_spec,None));
-                configure_owned_set(&scope,&desired,Some(&before),None)?;
+                configure_owned_set(&scope,&desired,&before,None)?;
                 if position_of(&query(QDC_ONLY_ACTIVE_PATHS)?,&restored.key)?!=Some(above) {return Err(fail("hotplug did not reconnect the previously enabled screen"));}
                 if inventory(Some(&scope))?.targets.iter().filter(|t|t.active).count()!=3 {return Err(fail("third display left an enabled sibling disconnected"));}
                 remove(&scope,&third.key)?;drop(third_claim);
