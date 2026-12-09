@@ -5491,7 +5491,7 @@ checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
 
 [[package]]
 name = "uu-capture"
-version = "0.25.4"
+version = "0.25.5"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -5516,7 +5516,7 @@ dependencies = [
 
 [[package]]
 name = "uu-cli"
-version = "0.25.4"
+version = "0.25.5"
 dependencies = [
  "anyhow",
  "bytes",
@@ -5543,7 +5543,7 @@ dependencies = [
 
 [[package]]
 name = "uu-clipboard"
-version = "0.25.4"
+version = "0.25.5"
 dependencies = [
  "anyhow",
  "arboard",
@@ -5555,7 +5555,7 @@ dependencies = [
 
 [[package]]
 name = "uu-core"
-version = "0.25.4"
+version = "0.25.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5611,7 +5611,7 @@ dependencies = [
 
 [[package]]
 name = "uu-gui"
-version = "0.25.4"
+version = "0.25.5"
 dependencies = [
  "anyhow",
  "arboard",
@@ -5663,7 +5663,7 @@ dependencies = [
 
 [[package]]
 name = "uu-i18n"
-version = "0.25.4"
+version = "0.25.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -5672,7 +5672,7 @@ dependencies = [
 
 [[package]]
 name = "uu-i18n-macros"
-version = "0.25.4"
+version = "0.25.5"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5682,7 +5682,7 @@ dependencies = [
 
 [[package]]
 name = "uu-input"
-version = "0.25.4"
+version = "0.25.5"
 dependencies = [
  "anyhow",
  "cc",
@@ -5704,7 +5704,7 @@ dependencies = [
 
 [[package]]
 name = "uu-media"
-version = "0.25.4"
+version = "0.25.5"
 dependencies = [
  "anyhow",
  "audiopus_sys",
@@ -5730,7 +5730,7 @@ dependencies = [
 
 [[package]]
 name = "uu-plugin-sdk"
-version = "0.25.4"
+version = "0.25.5"
 dependencies = [
  "animal-island-ui",
  "anyhow",
@@ -5760,7 +5760,7 @@ dependencies = [
 
 [[package]]
 name = "uu-proto"
-version = "0.25.4"
+version = "0.25.5"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5776,7 +5776,7 @@ dependencies = [
 
 [[package]]
 name = "uu-web-protocol"
-version = "0.25.4"
+version = "0.25.5"
 dependencies = [
  "anyhow",
  "getrandom 0.2.17",
