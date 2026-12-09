@@ -742,15 +742,27 @@ fn check_owned_live_transitions(state:&mut State,first:u64,second:u64,ctx:&egui:
         assert!(Arc::ptr_eq(&runtime.app.controller.as_ref().unwrap().stats,&record.3));
         assert_eq!(record.3.native_media_epoch.load(Ordering::Acquire),epochs[index]);
     }
-    let available=saved[0].3.virtual_displays.available.swap(true,Ordering::AcqRel);
-    state.fork_virtual_display(first,Some(Default::default()),false);state.fork_virtual_display(first,Some(Default::default()),true);
+    let unavailable=saved[0].3.virtual_displays.availability().message();
+    state.fork_virtual_display(first,Some(Default::default()),false);
+    state.fork_virtual_display(first,Some(Default::default()),true);
+    if let Some(message)=unavailable {
+        // Synthetic capture has no desktop VDD manager. Check authorization
+        // through the production action, then seed local-only cold intents
+        // to exercise the existing key/close assertions before the next pass.
+        assert_eq!(state.windows[0].views.len(),2);
+        let source=state.windows[0].sessions.iter().find(|s|s.id==first).unwrap();
+        assert_eq!(source.app.displays.notice,message);
+        for persistent in [false,true] {
+            let launch=virtual_launch(&target,Default::default(),persistent).unwrap();
+            state.windows[0].record_launch(&launch,&mut state.next);
+        }
+    }
     let virtual_views:Vec<_>=state.windows[0].views.iter().filter(|v|v.id!=first&&v.id!=second).collect();
     assert_eq!(virtual_views.len(),2);
     assert_ne!(virtual_views[0].launch.target.key(),virtual_views[1].launch.target.key());
     assert!(!virtual_views[0].launch.target.connection.virtual_display().unwrap().persistent);
     assert!(virtual_views[1].launch.target.connection.virtual_display().unwrap().persistent);
     let cold:Vec<_>=virtual_views.iter().map(|v|v.id).collect();state.close(&cold,ctx);
-    saved[0].3.virtual_displays.available.store(available,Ordering::Release);
     for (id,displays,target,stats,catalog,capture,capability) in saved {
         let source=state.windows[0].sessions.iter_mut().find(|s|s.id==id).unwrap();
         source.app.displays=displays;source.app.stream_target=target;
