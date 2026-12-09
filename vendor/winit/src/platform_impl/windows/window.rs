@@ -85,6 +85,14 @@ pub(crate) struct Window {
     thread_executor: event_loop::EventLoopThreadExecutor,
 }
 
+/// Capture the normal placement before fullscreen styles or geometry change.
+fn saved_normal_window(window: HWND) -> Option<SavedWindow> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT;
+    let mut placement: WINDOWPLACEMENT = unsafe { mem::zeroed() };
+    placement.length = mem::size_of::<WINDOWPLACEMENT>() as u32;
+    (unsafe { GetWindowPlacement(window, &mut placement) } != 0).then_some(SavedWindow { placement })
+}
+
 impl Window {
     pub(crate) fn new(
         event_loop: &ActiveEventLoop,
@@ -764,6 +772,9 @@ impl Window {
 
         self.thread_executor.execute_in_thread(move || {
             let _ = &window;
+            if old_fullscreen.is_none() && fullscreen.is_some() {
+                window_state.lock().unwrap().saved_window = saved_normal_window(window);
+            }
             // Change video mode if we're transitioning to or from exclusive
             // fullscreen
             match (&old_fullscreen, &fullscreen) {
@@ -844,15 +855,6 @@ impl Window {
             // Update window bounds
             match &fullscreen {
                 Some(fullscreen) => {
-                    // Save window bounds before entering fullscreen
-                    let placement = unsafe {
-                        let mut placement = mem::zeroed();
-                        GetWindowPlacement(window, &mut placement);
-                        placement
-                    };
-
-                    window_state.lock().unwrap().saved_window = Some(SavedWindow { placement });
-
                     let monitor = match &fullscreen {
                         Fullscreen::Exclusive(video_mode) => video_mode.monitor(),
                         Fullscreen::Borderless(Some(monitor)) => monitor.clone(),
@@ -1583,4 +1585,37 @@ unsafe fn force_window_active(handle: HWND) {
     // mutates the user's key state and also reaches remote-input hooks.
     // The launcher can delegate foreground permission to its child process.
     unsafe { SetForegroundWindow(handle) };
+}
+
+#[cfg(test)]
+mod fullscreen_placement_tests {
+    use super::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyWindow, GetWindowRect, SW_HIDE, WS_POPUP};
+
+    #[test]
+    fn restores_normal_bounds_of_an_owned_hidden_window() {
+        let hwnd = unsafe {
+            CreateWindowExW(0, util::encode_wide("STATIC").as_ptr(), ptr::null(), WS_POPUP,
+                32, 48, 240, 160, 0, 0, 0, ptr::null())
+        };
+        assert_ne!(hwnd, 0);
+        struct OwnedWindow(HWND);
+        impl Drop for OwnedWindow {
+            fn drop(&mut self) { unsafe { DestroyWindow(self.0); } }
+        }
+        let _owned = OwnedWindow(hwnd);
+        let rect = || {
+            let mut rect: RECT = unsafe { mem::zeroed() };
+            assert_ne!(unsafe { GetWindowRect(hwnd, &mut rect) }, 0);
+            (rect.left, rect.top, rect.right, rect.bottom)
+        };
+        let before = rect();
+        let mut snapshot = saved_normal_window(hwnd).expect("GetWindowPlacement");
+        snapshot.placement.showCmd = SW_HIDE as u32;
+        assert_ne!(unsafe { SetWindowPos(hwnd, 0, 64, 96, 300, 200, SWP_NOZORDER | SWP_NOACTIVATE) }, 0);
+        assert_ne!(before, rect());
+        assert_ne!(unsafe { SetWindowPlacement(hwnd, &snapshot.placement) }, 0);
+        assert_eq!(before, rect());
+        assert_eq!(unsafe { IsWindowVisible(hwnd) }, 0);
+    }
 }
