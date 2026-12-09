@@ -31,6 +31,7 @@ pub(crate) const WEB_TEXT_ATTRIBUTE: &str = "x-eclipse-web-text-v1";
 const LEASE: Duration = Duration::from_secs(5);
 const KEYBOARD_MOUSE_IDLE: Duration = Duration::from_millis(500);
 const INPUT_QUEUE_CAPACITY: usize = 128;
+mod drag;
 mod protocol_input;
 pub use protocol_input::InputSession;
 #[derive(Serialize, Deserialize)]
@@ -63,6 +64,9 @@ enum Packet {
     Ping { sequence: u64 },
     Pong { sequence: u64 },
     RequestInput { enabled: bool },
+    RequestDragSurface,
+    DragSurface { surface: Option<uuid::Uuid> },
+    DragAbsolute { surface: uuid::Uuid, x: u16, y: u16 },
     TextInput { value: String },
     InputStatus { available: bool, enabled: bool },
     Input { event: InputCommand },
@@ -112,9 +116,10 @@ impl KeyboardOwner {
 }
 struct WorkerState {
     text_supported: AtomicBool,
-    mapping:Mutex<Option<uu_capture::DesktopMapping>>,
+    mapping:std::sync::RwLock<Option<uu_capture::DesktopMapping>>,
     mapping_applied_epoch:AtomicU64,
     allowed: std::sync::atomic::AtomicU8,
+    mouse_grant_epoch: AtomicU64,
     gamepads: Mutex<Option<Arc<crate::native_gamepad::Worker>>>,
     gamepad_error: Mutex<Option<String>>,
     authority: Arc<crate::input_ownership::Authority>,
@@ -134,8 +139,13 @@ struct WorkerState {
     timing:Arc<crate::native_timing::HostTiming>,
 }
 impl WorkerState {
+    fn set_allowed(&self, mask: u8) {
+        if (self.allowed.swap(mask, Ordering::AcqRel) ^ mask) & 2 != 0 {
+            self.mouse_grant_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+    }
     fn mapping_ready(&self)->bool {
-        self.mapping.lock().unwrap().as_ref().is_none_or(|mapping|mapping.live_revision()==Some(self.mapping_applied_epoch.load(Ordering::Acquire)))
+        self.mapping.read().unwrap().as_ref().is_none_or(|mapping|mapping.live_revision()==Some(self.mapping_applied_epoch.load(Ordering::Acquire)))
     }
     fn release(&self, injector: &mut dyn InputInjector, final_release: bool) -> bool {
         let mut ownership = self.ownership.lock().unwrap();
@@ -163,7 +173,7 @@ impl WorkerState {
     }
 }
 struct InputApplied {queue_us:u32,inject_us:u32,injected:Option<crate::video_e2e::WireClockStamp>}
-struct InputJob {epoch:u64,mapping_epoch:Option<u64>,command:Option<InputCommand>,text:Option<String>,queued:Instant,reply:Option<oneshot::Sender<InputApplied>>}
+struct InputJob {destination: Option<drag::Destination>,epoch:u64,mapping_epoch:Option<u64>,command:Option<InputCommand>,text:Option<String>,queued:Instant,reply:Option<oneshot::Sender<InputApplied>>}
 impl InputJob {
     fn latest_absolute(
         mut self,
@@ -181,7 +191,12 @@ impl InputJob {
         let mut skipped = 0;
         for _ in 1..INPUT_QUEUE_CAPACITY {
             let Ok(next) = rx.try_recv() else { break; };
-            if next.epoch != self.epoch
+            let same_surface = match (&self.destination, &next.destination) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.same_surface(b),
+                _ => false,
+            };
+            if !same_surface || next.epoch != self.epoch
                 || next.mapping_epoch != self.mapping_epoch
                 || next.queued < accept_after
                 || !matches!(next.command, Some(InputCommand::Absolute { .. }))
@@ -221,8 +236,8 @@ impl InputWorker {
     {
         let state = Arc::new(WorkerState {
             text_supported:AtomicBool::new(false),
-            mapping:Mutex::new(None),mapping_applied_epoch:AtomicU64::new(0),
-            allowed:std::sync::atomic::AtomicU8::new(7),
+            mapping:std::sync::RwLock::new(None),mapping_applied_epoch:AtomicU64::new(0),
+            allowed:std::sync::atomic::AtomicU8::new(7), mouse_grant_epoch: AtomicU64::new(0),
             gamepads:Mutex::new(None),gamepad_error:Mutex::new(None),
             authority, ownership: Mutex::new(None),
             available: AtomicBool::new(false),
@@ -301,7 +316,7 @@ impl InputWorker {
                     }
                     // Keep the capture mapping lock through injection. A DXGI
                     // retirement cannot race an event into a stale physical region.
-                    let mapping=actor.mapping.lock().unwrap().clone();
+                    let mapping=actor.mapping.read().unwrap().clone();
                     let mapping_guard=mapping.as_ref().map(|mapping|mapping.lock());
                     let next_rect=match mapping_guard.as_ref() {
                         Some(bounds)=>bounds.0.as_ref().and_then(|r|DesktopRect::new(r.x,r.y,r.width,r.height).ok()),
@@ -361,6 +376,9 @@ impl InputWorker {
                             if required!=0 && actor.allowed.load(Ordering::Acquire)&required==0 {continue;}
                             {
                                 let mut ownership = actor.ownership.lock().unwrap();
+                                if job.destination.is_some() && !ownership.as_ref().is_some_and(|owner| owner.held.holds_mouse_button()) {
+                                    continue;
+                                }
                                 if ownership.is_none() && required != 0 {
                                     *ownership = actor.authority.claim().map(KeyboardOwner::new);
                                 }
@@ -371,6 +389,25 @@ impl InputWorker {
                             }
                             let queue_us=job.queued.elapsed().as_micros().min(u32::MAX as u128) as u32;
                             let started=Instant::now();
+                            // Only the single held-button owner can lock another
+                            // output. Never lock the same shared capture twice.
+                            let target_guard;
+                            let target_binding;
+                            let rect = if let Some(target) = &job.destination {
+                                let Some((source, source_guard)) = mapping.as_ref().zip(mapping_guard.as_ref()) else { continue; };
+                                target_binding = target.worker.mapping.read().unwrap();
+                                if target_binding.as_ref().is_none_or(|selected| !selected.same_binding(&target.mapping)) { continue; }
+                                let bounds = if source.same_binding(&target.mapping) {
+                                    source_guard
+                                } else {
+                                    target_guard = target.mapping.lock();
+                                    &target_guard
+                                };
+                                if bounds.1 != target.revision || !target.live() { continue; }
+                                let Some(bounds) = bounds.0 else { continue; };
+                                let Ok(rect) = DesktopRect::new(bounds.x, bounds.y, bounds.width, bounds.height) else { continue; };
+                                rect
+                            } else { rect };
                             let event = job.command.and_then(|command| command.event(rect));
                             let result = if let Some(text)=job.text {injector.text(&text)} else {match event {
                                 Some(event) => injector.inject(event),
@@ -433,7 +470,7 @@ impl InputWorker {
             && !self.state.authority.priority.keyboard_mouse().paused
     }
     fn wake(&self) {
-        let _=self.tx.try_send(InputJob{epoch:self.state.epoch.load(Ordering::Acquire),mapping_epoch:None,command:None,text:None,queued:Instant::now(),reply:None});
+        let _=self.tx.try_send(InputJob{destination:None,epoch:self.state.epoch.load(Ordering::Acquire),mapping_epoch:None,command:None,text:None,queued:Instant::now(),reply:None});
     }
     fn request(&self, enabled: bool) {
         self.touch();
@@ -480,22 +517,22 @@ impl InputWorker {
             return false;
         }
         self.touch();
-        self.enqueue(Some(command),None,reply)
+        self.enqueue(Some(command),None,None,reply)
     }
     fn push_text(&self,text:&str)->bool {
         if !self.keyboard_mouse_ready()
             || !self.state.text_supported.load(Ordering::Acquire) || self.state.allowed.load(Ordering::Acquire)&1==0
             || text.len()>16*1024 || text.contains('\0') {return false;}
         self.touch();
-        self.enqueue(None,Some(text.into()),None)
+        self.enqueue(None,Some(text.into()),None,None)
     }
-    fn enqueue(&self,command:Option<InputCommand>,text:Option<String>,reply:Option<oneshot::Sender<InputApplied>>)->bool {
+    fn enqueue(&self,command:Option<InputCommand>,text:Option<String>,destination:Option<drag::Destination>,reply:Option<oneshot::Sender<InputApplied>>)->bool {
         self.state.submitted.fetch_add(1,Ordering::Relaxed);
         // Coordinate retirement still serializes with OS injection in the
         // actor. Ingress needs only its revision and can queue while the
         // injector holds the coordinate lock.
         let mapping_epoch = {
-            let mapping = self.state.mapping.lock().unwrap();
+            let mapping = self.state.mapping.read().unwrap();
             match mapping.as_ref() {
                 Some(mapping) => {
                     let Some(revision) = mapping.live_revision() else { return false; };
@@ -504,7 +541,7 @@ impl InputWorker {
                 None => None,
             }
         };
-        match self.tx.try_send(InputJob {epoch:self.state.epoch.load(Ordering::Acquire),mapping_epoch,command,text,queued:Instant::now(),reply}) {
+        match self.tx.try_send(InputJob {destination,epoch:self.state.epoch.load(Ordering::Acquire),mapping_epoch,command,text,queued:Instant::now(),reply}) {
             Ok(())=>true,
             Err(std::sync::mpsc::TrySendError::Full(_))=>{
                 self.state.suspend(uu_i18n::text("输入队列积压，正在释放并恢复").into());
@@ -533,6 +570,8 @@ impl Drop for InputWorker {
 }
 
 pub(crate) struct HostControl {
+    drag_surface: Mutex<Option<drag::Surface>>,
+    drag_requested: AtomicBool,
     virtual_displays:Mutex<Option<Arc<crate::native_virtual_display::Host>>>,
     virtual_displays_registered:AtomicBool,
     cursor:Mutex<Option<crate::native_cursor::Stream>>,
@@ -591,7 +630,7 @@ impl HostControl {
         let owned=owner.as_ref().map(|owner|owner.is_some());
         let held=owner.as_ref().map(|owner|owner.as_ref().is_some_and(|owner|!owner.held.is_empty()));
         let idle=owner.as_ref().and_then(|owner|owner.as_ref().map(|owner|owner.last_activity.elapsed().as_millis().min(u64::MAX as u128) as u64));
-        let mapping_live=state.mapping.try_lock().ok().map(|mapping|mapping.as_ref().is_none_or(|mapping|
+        let mapping_live=state.mapping.try_read().ok().map(|mapping|mapping.as_ref().is_none_or(|mapping|
             mapping.live_revision()==Some(state.mapping_applied_epoch.load(Ordering::Acquire))));
         serde_json::json!({"supported":true,"requested":self.client_input_requested.load(Ordering::Relaxed),
             "enabled":state.enabled.load(Ordering::Relaxed),"available":state.available.load(Ordering::Relaxed),
@@ -678,7 +717,7 @@ impl HostControl {
         self.input_limit.store(input.mask(),Ordering::Release);
         self.input_current.store(input.mask(),Ordering::Release);
         if let Some(worker)=&self.worker {
-            worker.state.allowed.store(input.mask(),Ordering::Release);
+            worker.state.set_allowed(input.mask());
             let enabled=input.any()&&self.client_input_requested.load(Ordering::Acquire);
             worker.request(enabled);
         }
@@ -689,7 +728,7 @@ impl HostControl {
         ensure!(requested & !limit == 0,"{}",uu_i18n::text("该会话没有请求的输入权限"));
         let previous=self.input_current.swap(requested,Ordering::AcqRel);
         if let Some(worker)=&self.worker {
-            worker.state.allowed.store(requested,Ordering::Release);
+            worker.state.set_allowed(requested);
             if previous & !requested != 0 {
                 // Revocation owns the whole active input stream: release held
                 // keys and the virtual gamepad before the next channel grant.
@@ -787,6 +826,7 @@ impl HostControl {
             None
         };
         Arc::new(Self {
+            drag_surface: Mutex::default(), drag_requested: AtomicBool::new(false),
             virtual_displays:Mutex::new(None),virtual_displays_registered:AtomicBool::new(false),
             frame_trace_allowed:AtomicBool::new(false),frame_trace_registered:AtomicBool::new(false),
             video_e2e_registered:AtomicBool::new(false),
@@ -821,7 +861,7 @@ impl HostControl {
         if let Some(interface) = mapping.as_ref().and_then(|mapping| mapping.monitor_interface()) {
             let _ = self.capture_monitor.set(interface.to_owned());
         }
-        if let Some(worker)=&self.worker {*worker.state.mapping.lock().unwrap()=mapping;}
+        if let Some(worker)=&self.worker {*worker.state.mapping.write().unwrap()=mapping;}
     }
     pub(crate) fn stable_capture_monitor(&self) -> Option<&str> {
         if self.stopped.load(Ordering::Acquire)
@@ -1018,6 +1058,9 @@ impl HostControl {
                                     worker.request(host.client_input_requested.load(Ordering::Acquire));
                                 }
                                 let _ = send(&channel, Packet::Pong { sequence }).await;
+                                if host.drag_requested.load(Ordering::Acquire) {
+                                    let _ = send(&channel, Packet::DragSurface { surface: host.drag_surface_id() }).await;
+                                }
                                 let _ = send(&channel, host.status()).await;
                                 let _ = send(&channel, host.admin_status()).await;
                                 if let Some(status)=host.desktop_status(){let _=send(&channel,Packet::DesktopStatus{status}).await;}
@@ -1055,6 +1098,11 @@ impl HostControl {
                                     pending.take();
                                 }
                             },
+                            Some(Packet::RequestDragSurface) => {
+                                host.drag_requested.store(true, Ordering::Release);
+                                let _ = send(&channel, Packet::DragSurface { surface: host.drag_surface_id() }).await;
+                            }
+                            Some(Packet::DragAbsolute { surface, x, y }) => { host.drag_absolute(surface, x, y); }
                             Some(Packet::RequestInput { enabled }) => {
                                 host.client_input_requested.store(enabled,Ordering::Release);
                                 if let Some(worker) = &host.worker {
@@ -1169,6 +1217,7 @@ impl ViewerControl {
         let desktop=stats.desktop_lock.attach(&channel);
         let hdr = stats.remote_hdr.attach();
         let privacy=stats.remote_privacy.attach();
+        *stats.drag_surface.lock().unwrap() = None;
         *stats.native_quality_applied.lock().unwrap()=None;
         stats.control_open.store(0,Ordering::Release);
         stats.server_managed.store(false,Ordering::Release);
@@ -1198,6 +1247,7 @@ impl ViewerControl {
         let notify = ready.clone();
         channel.on_close(Box::new(move || {
             if closed.native_media_epoch.load(Ordering::Acquire)!=media_epoch{return Box::pin(async {});}
+            *closed.drag_surface.lock().unwrap() = None;
             closed.control_open.store(0, Ordering::Release);
             closed.host_admin.disconnect();
             closed.desktop_lock.retire();
@@ -1276,6 +1326,7 @@ impl ViewerControl {
                             .store(deviation, Ordering::Relaxed);
                     }
                 }
+                Some(Packet::DragSurface {surface}) => *incoming.drag_surface.lock().unwrap() = surface.map(|id| (media_epoch, id)),
                 Some(Packet::InputStatus { available, enabled }) => {
                     let previous_available=incoming.native_input_available.swap(available,Ordering::AcqRel);
                     let previous_grant=incoming.capabilities.allows(Capability::Input);
@@ -1371,6 +1422,7 @@ impl ViewerControl {
             },
         )
         .await?;
+        send(&self.channel, Packet::RequestDragSurface).await?;
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut sequence = 0u64;
@@ -1400,7 +1452,15 @@ impl ViewerControl {
                         },
                         NextInput::Reset=>{if self.stats.capabilities.allows(Capability::Input){self.input(InputCommand::ReleaseAll{},None).await?;}},
                         NextInput::Command(envelope)=>{
-                            if envelope.epoch==self.epoch.load(Ordering::Acquire)&&self.requested.load(Ordering::Acquire)&&self.stats.capabilities.allows(Capability::Input){self.input(envelope.command,Some(envelope.created)).await?;}
+                            if envelope.epoch==self.epoch.load(Ordering::Acquire)&&self.requested.load(Ordering::Acquire)&&self.stats.capabilities.allows(Capability::Input) {
+                                if let Some(surface) = envelope.drag_surface {
+                                    if self.stats.drag_surface().is_some() {
+                                        if let InputCommand::Absolute{x,y} = envelope.command {
+                                            send(&self.channel, Packet::DragAbsolute { surface, x, y }).await?;
+                                        }
+                                    }
+                                } else { self.input(envelope.command,Some(envelope.created)).await?; }
+                            }
                         },
                         NextInput::Closed=>{
                             self.requested.store(false,Ordering::Release);self.stats.capabilities.enable(Capability::Input,false);
@@ -1422,6 +1482,7 @@ impl ViewerControl {
 impl Drop for ViewerControl {
     fn drop(&mut self) {
         if self.stats.native_media_epoch.load(Ordering::Acquire)!=self.media_epoch{return;}
+        *self.stats.drag_surface.lock().unwrap() = None;
         self.stats.remote_hdr.retire();
         self.stats.remote_privacy.retire();
         self.stats.capabilities.enable(Capability::Input, false);
@@ -1434,9 +1495,9 @@ impl Drop for ViewerControl {
 #[cfg(test)]
 mod tests {
     use super::*;
-    struct Fixture {
-        events: Arc<Mutex<Vec<uu_input::InputEvent>>>,
-        releases: Arc<AtomicU64>,
+    pub(super) struct Fixture {
+        pub(super) events: Arc<Mutex<Vec<uu_input::InputEvent>>>,
+        pub(super) releases: Arc<AtomicU64>,
     }
     impl InputInjector for Fixture {
         fn inject(
@@ -1451,7 +1512,7 @@ mod tests {
             Ok(())
         }
     }
-    async fn wait(check: impl Fn() -> bool) {
+    pub(super) async fn wait(check: impl Fn() -> bool) {
         timeout(Duration::from_secs(2), async {
             while !check() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1460,7 +1521,7 @@ mod tests {
         .await
         .unwrap();
     }
-    async fn wait_for_grant(worker: &InputWorker) {
+    pub(super) async fn wait_for_grant(worker: &InputWorker) {
         // Requests intentionally do not block while the input actor releases
         // the previous generation. Model the control heartbeat's retry here.
         wait(|| {
@@ -1476,7 +1537,7 @@ mod tests {
         let recorded=events.clone();let released=releases.clone();
         let worker=InputWorker::with_factory(DesktopRect::new(0,0,640,480).unwrap(),move||Ok(Box::new(Fixture{events:recorded,releases:released}))).await.unwrap();
         let mapping=uu_capture::DesktopMapping::new(uu_capture::DesktopRect{x:-200,y:50,width:640,height:480});
-        *worker.state.mapping.lock().unwrap()=Some(mapping.clone());
+        *worker.state.mapping.write().unwrap()=Some(mapping.clone());
         wait_for_grant(&worker).await;
         assert!(worker.push(InputCommand::Key{usage:4,pressed:true}));
         assert!(worker.push(InputCommand::Absolute{x:0,y:0}));
@@ -1586,7 +1647,7 @@ mod tests {
         let worker = InputWorker::with_factory(rect, move || {
             Ok(Box::new(BlockedDrag { first: Some((entered, blocked)), events: recorded }))
         }).await.unwrap();
-        *worker.state.mapping.lock().unwrap() = Some(uu_capture::DesktopMapping::new(
+        *worker.state.mapping.write().unwrap() = Some(uu_capture::DesktopMapping::new(
             uu_capture::DesktopRect { x: 0, y: 0, width: 1920, height: 1080 },
         ));
         wait_for_grant(&worker).await;

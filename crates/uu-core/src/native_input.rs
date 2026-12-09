@@ -76,6 +76,7 @@ pub struct NativeInputReceiver {
     pub(crate) epoch: Arc<AtomicU64>,
 }
 pub(crate) struct Envelope {
+    pub drag_surface: Option<uuid::Uuid>,
     pub epoch: u64,
     pub command: InputCommand,
     pub created:std::time::Instant,
@@ -91,7 +92,7 @@ async fn next_motion(rx: &mut mpsc::Receiver<Envelope>, pending: &mut Option<Env
     // and reset notifications get another select even under continuous motion.
     for _ in 0..255 {
         let Ok(next)=rx.try_recv() else {break;};
-        if current.epoch==next.epoch {
+        if current.epoch==next.epoch && current.drag_surface==next.drag_surface {
             match (current.command,next.command) {
                 (InputCommand::Absolute{..},InputCommand::Absolute{..})=>{current=next;continue;},
                 (InputCommand::Relative{dx,dy},InputCommand::Relative{dx:nx,dy:ny})=>{
@@ -131,7 +132,7 @@ impl NativeInputReceiver {
         loop {
             return Some(match self.next().await {
                 NextInput::Command(envelope)=>{
-                    if envelope.epoch!=self.epoch.load(Ordering::Acquire)||!self.requested.load(Ordering::Acquire)||!envelope.command.validate(){continue;}
+                    if envelope.drag_surface.is_some() || envelope.epoch!=self.epoch.load(Ordering::Acquire)||!self.requested.load(Ordering::Acquire)||!envelope.command.validate(){continue;}
                     if envelope.created.elapsed()>std::time::Duration::from_millis(250){ProtocolCommand::Reset}else{ProtocolCommand::Input(envelope.command)}
                 },
                 NextInput::Quality(id,value)=>ProtocolCommand::Quality(id,value),
@@ -201,7 +202,16 @@ impl NativeInputSender {
         self.displays.try_send((request,id)).map_err(|_|InputQueueError)
     }
     pub fn send(&self, command: InputCommand) -> Result<(), InputQueueError> {
+        self.enqueue(command, None)
+    }
+    /// Continue a held mouse drag on another authenticated native view. Keep
+    /// its position in the same FIFO as the initiating press and final lift.
+    pub fn drag_absolute(&self, surface: uuid::Uuid, x: u16, y: u16) -> Result<(), InputQueueError> {
+        self.enqueue(InputCommand::Absolute { x, y }, Some(surface))
+    }
+    fn enqueue(&self, command: InputCommand, drag_surface: Option<uuid::Uuid>) -> Result<(), InputQueueError> {
         let envelope = Envelope {
+            drag_surface,
             epoch: self.epoch.load(Ordering::Acquire),
             command,
             created:std::time::Instant::now(),
@@ -245,6 +255,24 @@ mod tests {
             InputCommand::Absolute{x:219,y:3},InputCommand::Key{usage:4,pressed:true},
             InputCommand::Absolute{x:221,y:4},InputCommand::Button{button:MouseButton::Left,pressed:false}];
         for event in expected {input_is(&mut receiver,event).await;}
+    }
+    #[tokio::test]
+    async fn drag_surface_changes_are_barriers_and_protocol_adapters_skip_them() {
+        let (sender, mut receiver) = channel(true);
+        let left = uuid::Uuid::new_v4();
+        let right = uuid::Uuid::new_v4();
+        sender.send(InputCommand::Absolute { x: 0, y: 0 }).unwrap();
+        for (surface, x) in [(left, 1), (left, 2), (right, 3), (left, 4)] {
+            sender.drag_absolute(surface, x, 0).unwrap();
+        }
+        for (surface, x) in [(None, 0), (Some(left), 2), (Some(right), 3), (Some(left), 4)] {
+            let NextInput::Command(event) = receiver.next().await else { panic!("expected motion") };
+            assert_eq!(event.drag_surface, surface);
+            assert_eq!(event.command, InputCommand::Absolute { x, y: 0 });
+        }
+        sender.drag_absolute(left, 5, 0).unwrap();
+        sender.send(InputCommand::Button { button: MouseButton::Left, pressed: false }).unwrap();
+        input_is(&mut receiver, InputCommand::Button { button: MouseButton::Left, pressed: false }).await;
     }
     #[tokio::test]
     async fn relative_motion_preserves_displacement_and_does_not_saturate() {
@@ -295,12 +323,12 @@ mod tests {
         let older=std::time::Instant::now()-std::time::Duration::from_secs(1);
         let fresh=std::time::Instant::now();
         for (command,created) in [(InputCommand::Relative{dx:1,dy:0},older),(InputCommand::Relative{dx:2,dy:0},fresh)] {
-            sender.tx.try_send(Envelope{epoch:0,command,created}).unwrap();
+            sender.tx.try_send(Envelope{drag_surface:None,epoch:0,command,created}).unwrap();
         }
         let relative=next_motion(&mut receiver.rx,&mut receiver.pending).await.unwrap();
         assert_eq!(relative.command,InputCommand::Relative{dx:3,dy:0});assert_eq!(relative.created,older);
         for (command,created) in [(InputCommand::Absolute{x:1,y:0},older),(InputCommand::Absolute{x:2,y:0},fresh)] {
-            sender.tx.try_send(Envelope{epoch:0,command,created}).unwrap();
+            sender.tx.try_send(Envelope{drag_surface:None,epoch:0,command,created}).unwrap();
         }
         let absolute=next_motion(&mut receiver.rx,&mut receiver.pending).await.unwrap();
         assert_eq!(absolute.command,InputCommand::Absolute{x:2,y:0});assert_eq!(absolute.created,fresh);
@@ -318,7 +346,7 @@ mod tests {
         assert!(matches!(receiver.next_protocol().await,Some(ProtocolCommand::Reset)));
         sender.send(InputCommand::Key{usage:5,pressed:true}).unwrap();
         assert!(matches!(receiver.next_protocol().await,Some(ProtocolCommand::Input(InputCommand::Key{usage:5,pressed:true}))));
-        sender.tx.try_send(Envelope{epoch:sender.epoch.load(Ordering::Acquire),command:InputCommand::Key{usage:6,pressed:true},created:std::time::Instant::now()-std::time::Duration::from_secs(1)}).unwrap();
+        sender.tx.try_send(Envelope{drag_surface:None,epoch:sender.epoch.load(Ordering::Acquire),command:InputCommand::Key{usage:6,pressed:true},created:std::time::Instant::now()-std::time::Duration::from_secs(1)}).unwrap();
         assert!(matches!(receiver.next_protocol().await,Some(ProtocolCommand::Reset)));
         sender.set_enabled(false);
         let _=receiver.next_protocol().await;let _=receiver.next_protocol().await;

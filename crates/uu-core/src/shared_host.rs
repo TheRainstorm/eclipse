@@ -162,6 +162,22 @@ impl SessionGate {
             active.control = Some(control);
         }
     }
+    /// Resolve a host-issued live media surface within this viewer's concurrent
+    /// sessions. Session leases survive media restarts, surface IDs do not.
+    pub(crate) fn drag_target(
+        &self, source_id: &str, source_control: &crate::native_control::HostControl, surface: uuid::Uuid,
+    ) -> Option<(Arc<crate::native_control::HostControl>, watch::Receiver<bool>, watch::Receiver<bool>)> {
+        let sessions = self.active.lock().unwrap();
+        let live = |session: &&Active| session.record.connected_at.is_some() && !*session.stop.borrow();
+        let source = sessions.get(source_id).filter(live)?;
+        if !std::ptr::eq(source.control.as_ref()?.as_ref(), source_control) { return None; }
+        let target = sessions.values().filter(live).find(|s| {
+            s.peer == source.peer && s.control.as_ref().is_some_and(|c| {
+                !std::ptr::eq(c.as_ref(), source_control) && c.drag_surface_id() == Some(surface)
+            })
+        })?;
+        Some((target.control.clone()?, source.stop.subscribe(), target.stop.subscribe()))
+    }
     pub fn session_control_snapshot(&self, session: &str) -> Option<SessionControlSnapshot> {
         let control = self.active.lock().unwrap().get(session).and_then(|active| active.control.clone());
         control.map(|control| control.control_snapshot())

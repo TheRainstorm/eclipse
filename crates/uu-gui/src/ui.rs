@@ -197,6 +197,7 @@ impl App {
         if !self.fullscreen { self.connection_bar(ctx); }
         let was_open = self.stream_menu.owns_input(self.fullscreen) || self.displays.menu_open;
         let mut controls = self.stream_controls(ctx);
+        super::window::exclude_resize_border(ctx, self.fullscreen, &mut controls);
         let control_pointer = !self.mouse_captured && ctx.input(|i|i.pointer.hover_pos().is_some_and(|p|controls.iter().any(|r|r.contains(p))));
         let picture_blocked = self.displays.menu_open || self.local_dialog_open() || self.window_edge_active || was_open || self.stream_menu.owns_input(self.fullscreen) || control_pointer
             || self.workspace_tabs.as_ref().is_some_and(|tabs|tabs.owns_input(ctx));
@@ -226,14 +227,25 @@ impl App {
                 if self.unpresented.remove(&track) { texture.record_new_image();*self.frame_count.entry(track).or_insert(0) += 1; }
                 let pointer=ctx.input(|i|i.pointer.hover_pos());
                 let hud_pointer=self.paint_hud(ui,rect);
+                if let Some(card) = self.hud_cache.control_rect().filter(|_| self.hud) { controls.push(card); }
                 let controls_active=controls_active||hud_pointer;
-                if events.iter().any(|ev|matches!(ev,egui::Event::PointerButton {pos,pressed:true,..} if draw.contains(*pos))) && self.active_session && self.input_capture.activate_picture(self.input_conditions(ctx),picture_blocked||hud_pointer) {
+                let picture_pressed = events.iter().any(|ev|matches!(ev, egui::Event::PointerButton {pos, pressed:true, ..}
+                    if draw.contains(*pos) && !controls.iter().any(|r| r.contains(*pos))));
+                if picture_pressed && self.active_session && self.input_capture.activate_picture(self.input_conditions(ctx),was_open) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     self.platform.focus_window();
                 }
-                if controls_active {messages.extend(self.pointer.release_all(input_screen));}
                 let conditions=self.input_conditions(ctx);
-                let pointer_allowed=self.input_capture.pointer(conditions,controls_active);
+                let surface = (!was_open && !conditions.local_ui).then(|| self.drag_surface()).flatten();
+                if let Some(surface) = surface {
+                    self.drag_route.picture = Some(super::stream_workspace::DragPicture::new(draw, ctx.pixels_per_point(), &controls, surface));
+                }
+                let origin = surface.filter(|_| conditions.focused && self.drag_route.has_targets()).map(|surface| super::input::DragOrigin {
+                    surface, draw, viewport: ctx.input(|i|i.viewport().inner_rect), pixels_per_point: ctx.pixels_per_point(),
+                });
+                // Hit-test local controls at each event's position. Crossing
+                // a floating control or window edge cannot end a remote drag.
+                let pointer_allowed=self.input_capture.pointer(conditions,was_open);
                 if let Some(trace)=input_trace.as_deref_mut() {
                     use super::input_trace::{Gate,Gates};
                     let mut gates=Gates::default();
@@ -249,8 +261,26 @@ impl App {
                 }
                 if pointer_allowed {
                     if self.preferences.relative_mouse {
-                        if self.mouse_captured {messages.extend(self.pointer.events_relative(events,input_screen));}
-                    } else {messages.extend(self.pointer.events(events,draw,pointer,input_screen));}
+                        self.pointer.cancel_activation();
+                        if self.mouse_captured {messages.extend(self.pointer.events_relative(events));}
+                    } else {
+                        let route = &self.drag_route;
+                        let target_at = |pos| route.target_at(&self.platform, ctx.pixels_per_point(), pos);
+                        if let Some(origin) = origin {
+                            messages.extend(self.pointer.resume_drag(events, origin, &controls, std::time::Instant::now(),
+                                |button| super::stream_workspace::DragRoute::still_pressed(&self.platform, button), target_at));
+                        } else {
+                            self.pointer.cancel_activation();
+                        }
+                        messages.extend(self.pointer.desktop_events(events, draw, pointer, &controls, route.has_targets(), target_at));
+                    }
+                } else if let Some(origin) = origin.filter(|_| !conditions.ready) {
+                    if self.pointer.holding() {
+                        messages.extend(self.pointer.release_all(input_screen).into_iter().map(super::input::PointerAction::Input));
+                    }
+                    self.pointer.wait_for_grant(events, origin, &controls, std::time::Instant::now());
+                } else {
+                    messages.extend(self.pointer.release_all(input_screen).into_iter().map(super::input::PointerAction::Input));
                 }
                 let remote_available=if self.uses_engine_controls(){native_cursor}else{self.remote_cursor_active};
                 let local_cursor=self.preferences.cursor_mode.local_visible(remote_available);
@@ -261,6 +291,7 @@ impl App {
                     self.cursor.paint(ctx,shape,pointer,draw,input_screen,self.platform.cursor_size(ctx));
                 }
             }else{
+                messages.extend(self.pointer.release_all(self.input_screen(self.selected_track)).into_iter().map(super::input::PointerAction::Input));
                 if let Some(trace)=input_trace.as_deref_mut() {trace.skip(self.preferences.relative_mouse,super::input_trace::Gate::NoVideo);}
                 let center=rect.center();
                 let message=Rect::from_center_size(center-egui::vec2(0.0,24.0),egui::vec2((rect.width()-48.0).clamp(1.0,640.0),80.0));
@@ -292,9 +323,21 @@ impl App {
             if chosen.is_none() { self.paint_hud(ui, rect); }
 
         });
-        for message in messages {
-            if let Some(trace)=input_trace.as_deref_mut() {trace.handed(&message);}
-            self.send_input(message, 15);
+        for action in messages {
+            match action {
+                super::input::PointerAction::Input(message) => {
+                    if let Some(trace)=input_trace.as_deref_mut() {trace.handed(&message);}
+                    self.send_input(message, 15);
+                }
+                super::input::PointerAction::Drag(point) => {
+                    if let Some(sender) = self.controller.as_ref().and_then(|h| h.native_input.as_ref()) {
+                        if sender.drag_absolute(point.surface, point.x, point.y).is_err() {
+                            self.recover_input("native_queue_reset");
+                            break;
+                        }
+                    }
+                }
+            }
         }
     }
 }

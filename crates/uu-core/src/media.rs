@@ -71,6 +71,7 @@ pub struct MediaStats {
     pub pairing:crate::device_auth::PairingDisplay,
     pub connection:crate::connection_info::Details,
     pub capabilities:crate::capabilities::Capabilities,
+    pub(crate) drag_surface: std::sync::Mutex<Option<(u64, uuid::Uuid)>>,
     pub native_input_available:std::sync::atomic::AtomicBool,
     /// Host-confirmed source target; zero when only the client's request is known.
     pub configured_fps:AtomicU32,
@@ -173,6 +174,14 @@ pub struct MediaStats {
 enum RecoveryCause {ReceiveDamage,DecodeQueue,DecoderError,FormatChange}
 
 impl MediaStats {
+    /// Current host-authorized desktop surface, including an unfocused view.
+    pub fn drag_surface(&self) -> Option<uuid::Uuid> {
+        let (epoch, surface) = (*self.drag_surface.lock().unwrap())?;
+        (epoch == self.native_media_epoch.load(Ordering::Acquire)
+            && self.control_open.load(Ordering::Acquire) != 0
+            && !self.native_media_retired.load(Ordering::Acquire)).then_some(surface)
+    }
+
     /// Copy the last fresh sample for the current transport, without querying the socket on the UI thread.
     pub fn udp_receive_memory(&self) -> Option<UdpReceiveMemory> {
         #[cfg(target_os = "linux")]

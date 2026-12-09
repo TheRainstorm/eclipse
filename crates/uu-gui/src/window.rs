@@ -313,18 +313,36 @@ pub fn paint_frame(ctx: &egui::Context) {
             egui::Stroke::new(pixel, border_color(ctx.input(|i| i.focused))));
 }
 
+const RESIZE_EDGE: f32 = 6.0;
+
+pub fn exclude_resize_border(ctx: &egui::Context, fullscreen: bool, blocked: &mut Vec<egui::Rect>) {
+    if fullscreen || ctx.input(|i| i.viewport().maximized.unwrap_or(false)) { return; }
+    let r = ctx.screen_rect();
+    let inner = r.shrink(RESIZE_EDGE);
+    blocked.extend([
+        egui::Rect::from_min_max(r.min, egui::pos2(inner.left(), r.bottom())),
+        egui::Rect::from_min_max(egui::pos2(inner.right(), r.top()), r.max),
+        egui::Rect::from_min_max(r.min, egui::pos2(r.right(), inner.top())),
+        egui::Rect::from_min_max(egui::pos2(r.left(), inner.bottom()), r.max),
+    ]);
+}
+
 pub fn resize_border(ctx: &egui::Context, fullscreen: bool) -> bool {
     if fullscreen || ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
         return false;
     }
-    let Some(p) = ctx.input(|i| i.pointer.hover_pos()) else {
+    let press = ctx.input(|i| i.events.iter().find_map(|event| match event {
+        egui::Event::PointerButton {pos, button: egui::PointerButton::Primary, pressed: true, ..} => Some(*pos),
+        _ => None,
+    }));
+    let Some(p) = press.or_else(|| ctx.input(|i|i.pointer.hover_pos())) else {
         return false;
     };
     let r = ctx.screen_rect();
     if !r.contains(p) {
         return false;
     }
-    let edge = 6.0;
+    let edge = RESIZE_EDGE;
     let corner = 16.0;
     let left = p.x < r.left() + edge;
     let right = p.x > r.right() - edge;
@@ -351,7 +369,7 @@ pub fn resize_border(ctx: &egui::Context, fullscreen: bool) -> bool {
     };
     if let Some((direction, cursor)) = direction {
         ctx.set_cursor_icon(cursor);
-        if ctx.input(|i| i.pointer.primary_pressed()) {
+        if press.is_some() {
             ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
         }
         return true;

@@ -127,6 +127,8 @@ impl DesktopMapping {
     }
     pub fn monitor_interface(&self) -> Option<&str> { self.1.as_deref() }
     pub fn get(&self)->Option<DesktopRect> {self.0.bounds.lock().unwrap().0}
+    /// Different views can share one captured output and its retirement lock.
+    pub fn same_binding(&self, other: &Self) -> bool { std::sync::Arc::ptr_eq(&self.0, &other.0) }
     /// Serialize coordinate injection with retirement.
     pub fn lock(&self)->std::sync::MutexGuard<'_,(Option<DesktopRect>,u64)> {self.0.bounds.lock().unwrap()}
     /// Every update represents a new capture binding, even at the same origin.

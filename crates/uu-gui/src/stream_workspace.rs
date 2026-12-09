@@ -13,6 +13,8 @@ use std::{
 };
 mod inventory;
 mod budget;
+mod drag;
+pub(crate) use drag::{DragPicture, DragRoute};
 use budget::Candidate as BudgetCandidate;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1226,6 +1228,7 @@ impl eframe::App for Workspace {
                             }
                             state.input_owner = if focused { current } else { None };
                         }
+                        state.prepare_drag_targets(id, ctx, focused);
                         let State {
                             windows,
                             gl,

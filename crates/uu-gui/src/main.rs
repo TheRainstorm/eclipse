@@ -330,6 +330,7 @@ struct App {
     settings_seq: u64,
     settings_feedback: String,
     pointer: input::RemotePointer,
+    drag_route: stream_workspace::DragRoute,
     mouse_captured: bool,
     remote_cursor_active: bool,
     cursor: cursor::Cursor,
@@ -628,6 +629,7 @@ impl App {
             settings_seq: 0,
             settings_feedback: String::new(),
             pointer: input::RemotePointer::default(),
+            drag_route: Default::default(),
             mouse_captured: false,
             remote_cursor_active: false,
             cursor: cursor::Cursor::default(),
@@ -1230,6 +1232,7 @@ impl App {
     fn deactivate_session(&mut self) {
         self.pause_video_observation();
         self.active_session=false;
+        self.drag_route = Default::default();
         if let Some(handle)=self.controller.as_ref() {handle.frames.set_waker(||{});}
         self.release_session_input();
     }
@@ -1504,6 +1507,7 @@ impl App {
         hide_requested
     }
     fn update_frame(&mut self,ctx:&egui::Context,cpu_usage:Option<f32>) {
+        self.drag_route.picture = None;
         if !cfg!(test) && self.stream_target.is_none() && self.workspace_tabs.is_none() && !self.exit_requested {
             self.software_updates.tick(ctx);
         }
@@ -1554,7 +1558,7 @@ impl App {
         if let Some(fullscreen) = ctx.input(|i| i.viewport().fullscreen) {
             self.fullscreen = fullscreen;
         }
-        self.window_edge_active = !self.mouse_captured && window::resize_border(ctx, self.fullscreen);
+        self.window_edge_active = !self.mouse_captured && !self.pointer.gesture_active() && window::resize_border(ctx, self.fullscreen);
         if self.workspace_tabs.is_none() && !close_to_tray && ctx.input(|i| i.viewport().close_requested()) && (self.controller.is_some() || self.native_host.running() || self.lan.host.running() || self.workspace.host.running()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.exit_requested = true;
