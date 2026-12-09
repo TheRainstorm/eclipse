@@ -10,6 +10,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub mod connections;
 pub mod package;
+pub mod performance;
 pub mod deployment;
 
 pub const MAX_MESSAGE: usize = 256 * 1024;
@@ -31,6 +32,8 @@ pub enum Request {
     CommunityMeshContact,
     CommunityBootstrap { points: Vec<crate::internet::community::mesh::Point> },
     ConnectionHistory { revision: Option<u64> },
+    HostReportIndex,
+    HostReport { id: uuid::Uuid, offset: usize },
     ConfigurationSwitch { token: String, release: bool },
     Approve {
         id: String,
@@ -77,6 +80,7 @@ impl Request {
             Self::Status
             | Self::Endpoints
             | Self::ConnectionHistory { .. }
+            | Self::HostReportIndex | Self::HostReport { .. }
             | Self::Trust { request: TrustRequest::Inspect }
             | Self::Firewall { repair: false }
             | Self::Connections { request: connections::Request::Inspect }
@@ -192,6 +196,8 @@ pub enum Response {
     ConnectionHistory {
         snapshot: Option<crate::connection_history::Snapshot>,
     },
+    HostReportIndex { ids: Vec<uuid::Uuid> },
+    HostReport { page: performance::Page },
     VirtualDisplay {
         response: crate::native_virtual_display::Response,
     },

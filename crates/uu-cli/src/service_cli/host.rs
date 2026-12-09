@@ -66,7 +66,9 @@ pub async fn run(expected_session: u32, event: &str) -> Result<()> {
     // Driver reconfiguration belongs to this protected management host's
     // session gate. Ordinary UAC helpers may only perform a fresh install.
     uu_core::virtual_display::Manager::shared().enable_service_preparation()?;
-    let config = paths.runtime_config()?;
+    let binding = paths.profile_for(&installed)?;
+    let config = binding.as_ref().map_or_else(|| paths.config(), |b| b.config(&paths.root));
+    let running_profile = binding.map(|b| b.info.id);
     config.ensure_dirs().await?;
     let result=async {loop {
         if unsafe { WaitForSingleObject(stop_event.0, 0) } == WAIT_OBJECT_0 {
@@ -132,6 +134,7 @@ pub async fn run(expected_session: u32, event: &str) -> Result<()> {
             prepared.requests,
             prepared.endpoints,
             active_services,
+            running_profile.clone(),
             receiver.clone(),
         ));
         let running = prepared.runner.run(receiver);
@@ -174,6 +177,10 @@ pub async fn run(expected_session: u32, event: &str) -> Result<()> {
 }
 
 type Pending = Arc<Mutex<Vec<PairRequest>>>;
+struct HostReports {
+    profile: Option<String>,
+    transfer: service_admin::performance::Transfer,
+}
 async fn serve(
     mut listener: NamedPipeServer,
     access: Arc<Access>,
@@ -181,9 +188,14 @@ async fn serve(
     mut requests: mpsc::UnboundedReceiver<PairRequest>,
     endpoints: Vec<uu_core::host_runtime::Endpoint>,
     active_services: Arc<Vec<uu_core::device_book::Service>>,
+    running_profile: Option<String>,
     mut stop: watch::Receiver<bool>,
 ) -> Result<()> {
     let pending: Pending = Arc::default();
+    let reports=Arc::new(HostReports {
+        profile:running_profile,
+        transfer:service_admin::performance::Transfer::new(access.sessions.history.clone()),
+    });
     let endpoints = Arc::new(endpoints);
     let mut tasks = tokio::task::JoinSet::new();
     let result = async { loop {
@@ -196,9 +208,9 @@ async fn serve(
             connected=listener.connect()=>{
                 connected?;let next=pipe(false)?;let connected=std::mem::replace(&mut listener,next);
                 if tasks.len()>=4 {drop(connected);continue;}
-                let access=access.clone();let admin=admin.clone();let pending=pending.clone();let endpoints=endpoints.clone();let active_services=active_services.clone();
+                let access=access.clone();let admin=admin.clone();let pending=pending.clone();let endpoints=endpoints.clone();let active_services=active_services.clone();let reports=reports.clone();
                 tasks.spawn(async move {
-                    let _=connection(connected,access,admin,pending,endpoints,active_services).await;
+                    let _=connection(connected,access,admin,pending,endpoints,active_services,reports).await;
                 });
             },
             _=tasks.join_next(),if !tasks.is_empty()=>{},
@@ -215,12 +227,17 @@ async fn connection(
     pending: Pending,
     endpoints: Arc<Vec<uu_core::host_runtime::Endpoint>>,
     active_services: Arc<Vec<uu_core::device_book::Service>>,
+    reports: Arc<HostReports>,
 ) -> Result<()> {
     let request: Request = tokio::time::timeout(Duration::from_secs(5), service_admin::read(&mut stream)).await??;
     let reply_admin = admin.clone();
     let result = tokio::task::spawn_blocking(move || -> Result<(Response, bool)> {
         let profile = Paths::discover()?.active_profile()?.map(|p|p.info);
         let request = request.for_profile(profile.as_ref().map(|p|p.id.as_str()))?;
+        if matches!(request, Request::HostReportIndex | Request::HostReport { .. }) {
+            ensure!(reports.profile.is_some() && reports.profile.as_ref() == profile.as_ref().map(|p|&p.id),
+                "Host performance reports belong to a different configuration");
+        }
         ensure!(!access.sessions.configuration_switching() || !request.is_mutation()
             || matches!(request, Request::ConfigurationSwitch { .. }), "服务正在切换配置，请稍后重试。");
         let snapshot = || -> Result<host_admin::Snapshot> {
@@ -326,6 +343,9 @@ async fn connection(
             Request::ConnectionHistory { revision } => Ok((Response::ConnectionHistory {
                 snapshot: access.sessions.history.changed_since(revision),
             }, false)),
+            Request::HostReportIndex => Ok((Response::HostReportIndex {ids:access.sessions.history.performance_ids()?},false)),
+            Request::HostReport{id,offset} =>
+                Ok((Response::HostReport{page:reports.transfer.page(id,offset)?},false)),
             Request::VirtualDisplay{request}=>{
                 let response=uu_core::native_virtual_display::execute_local_owner(request).unwrap_or_else(|error|uu_core::native_virtual_display::Response::Error{message:uu_core::native_virtual_display::error_message(&error)});
                 Ok((Response::VirtualDisplay{response},false))

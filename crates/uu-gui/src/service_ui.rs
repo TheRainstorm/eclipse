@@ -1018,7 +1018,9 @@ impl Manager {
         match self.section {
             Section::Management => {
                 if self.connection_history.open {
-                    if self.connection_history.show(ui) {self.submit(Job::HistoryRefresh);}
+                    let source=self.expected_profile.as_ref().filter(|_| self.state==SERVICE_RUNNING && self.owns_profile())
+                        .map(|p| crate::connection_history_ui::ReportSource::Service(p.clone()));
+                    if self.connection_history.show(ui,source) {self.submit(Job::HistoryRefresh);}
                     return;
                 }
                 section_card(ui, uu_i18n::text("连接入口"), |ui| {

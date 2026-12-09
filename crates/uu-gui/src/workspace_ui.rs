@@ -201,7 +201,7 @@ pub(super) struct Workspace {
     reports: reports::Recent,
     servers: super::connection_service_ui::Servers,
     service_config: Option<uu_core::Config>,
-    history_path: Option<std::path::PathBuf>,
+    history_store: Option<(std::path::PathBuf,uu_core::stream_performance::Store)>,
     pub store: Option<Store>,
     pub trust: Option<TrustStore>,
     pub feedback: super::ui_feedback::Feedback,
@@ -1540,7 +1540,7 @@ impl Workspace {
             statistics:Default::default(),
             servers: Default::default(),
             service_config: config.cloned(),
-            history_path: config.map(|config| config.at("device-trust/connection-history.json")),
+            history_store: config.map(|c| (c.at("device-trust/connection-history.json"),uu_core::stream_performance::Store::new(c.at("stream-reports")))),
             #[cfg(windows)]
             background_service:Default::default(),
             store,
@@ -2330,8 +2330,9 @@ impl Workspace {
     }
     fn service_control(&mut self, ui:&mut egui::Ui, actions:&mut Vec<Action>) {
         if self.connection_history.open {
-            if let Some(path)=&self.history_path {self.connection_history.local(path.clone(),self.host.access.as_ref().map(|a|&a.sessions.history),ui.ctx());}
-            card(ui,|ui|{self.connection_history.show(ui);});
+            if let Some((path,_))=&self.history_store {self.connection_history.local(path.clone(),self.host.access.as_ref().map(|a|&a.sessions.history),ui.ctx());}
+            let source=self.history_store.as_ref().map(|(_,store)|crate::connection_history_ui::ReportSource::Local(store.clone()));
+            card(ui,|ui|{self.connection_history.show(ui,source);});
             return;
         }
         #[cfg(windows)]

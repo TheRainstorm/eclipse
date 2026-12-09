@@ -80,6 +80,7 @@ impl Direction {
 }
 
 pub(crate) struct Diagnostics {
+    pub(crate) performance: std::sync::OnceLock<crate::native::host_performance::Epoch>,
     id: uuid::Uuid,
     role: &'static str,
     started: Instant,
@@ -123,6 +124,7 @@ impl Diagnostics {
             log.start_transport([config.state_dir.join("diagnostics")]);
         }
         let this = Arc::new(Self {
+            performance: Default::default(),
             id: uuid::Uuid::new_v4(),
             role: if sender { "host" } else { "viewer" },
             started: Instant::now(),
@@ -265,6 +267,9 @@ impl Diagnostics {
     pub fn final_sample(&self, pc: &RTCPeerConnection) {
         self.record(self.snapshot(pc));
     }
+    pub(crate) fn finish_performance(&self) {
+        if let Some(report)=self.performance.get(){report.observe(self.sent.load(Relaxed),None,true);}
+    }
     pub fn monitor(self: &Arc<Self>, pc: &Arc<RTCPeerConnection>) -> Monitor {
         #[cfg(target_os = "linux")]
         if let Some(stats) = self.stats.as_ref().and_then(Weak::upgrade) {
@@ -283,6 +288,7 @@ impl Diagnostics {
                 // poll neither delays packet reads nor keeps teardown waiting.
                 match tokio::time::timeout(Duration::from_millis(750), pc.get_stats()).await {
                     Ok(reports) => {
+                        if let Some(report)=log.performance.get(){report.observe(log.sent.load(Relaxed),Some(&reports),false);}
                         for report in reports.reports.values() {
                             if let StatsReportType::CandidatePair(pair) = report {
                                 if pair.nominated {
@@ -294,7 +300,10 @@ impl Diagnostics {
                             }
                         }
                     }
-                    Err(_) => log.record(json!({"event":"native_transport_stats_timeout"})),
+                    Err(_) => {
+                        if let Some(report)=log.performance.get(){report.observe(log.sent.load(Relaxed),None,false);}
+                        log.record(json!({"event":"native_transport_stats_timeout"}));
+                    }
                 }
             }
         }))

@@ -84,6 +84,10 @@ pub(crate) struct HostTiming {
     input: Mutex<Window<2>>,
 }
 impl HostTiming {
+    pub(crate) fn try_video_snapshot(&self) -> Option<VideoTiming> {
+        let (samples, [capture_us, encode_us, send_wait_us]) = self.video.try_lock().ok()?.average()?;
+        Some(VideoTiming { samples, capture_us, encode_us, send_wait_us })
+    }
     pub fn video(&self, capture: u64, encode: u64, wait: u64) {
         self.video
             .lock()

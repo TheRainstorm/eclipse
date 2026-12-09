@@ -56,7 +56,7 @@ pub struct SessionContext {
     pub session_id: Option<String>,
     pub browser_share: Option<crate::internet::account_client::BrowserShareProfile>,
 }
-struct Active { peer: String, record: crate::connection_history::Record, stop: watch::Sender<bool>, status: crate::native::HostStatus, completed: Option<bool>, explicit_end: bool, exit_lock: Option<bool>, control: Option<Arc<crate::native_control::HostControl>>, input: crate::device_trust::InputPermissions, guest: bool }
+struct Active { peer: String, record: crate::connection_history::Record, stop: watch::Sender<bool>, status: crate::native::HostStatus, completed: Option<bool>, explicit_end: bool, exit_lock: Option<bool>, control: Option<Arc<crate::native_control::HostControl>>, input: crate::device_trust::InputPermissions, guest: bool, performance: Option<Arc<crate::native::host_performance::Session>> }
 #[derive(Default)]
 pub struct SessionGate {
     active: Mutex<HashMap<String, Active>>,
@@ -70,6 +70,25 @@ pub struct SessionGate {
 impl SessionGate {
     pub fn with_history(path: std::path::PathBuf) -> Self {
         Self { history: crate::connection_history::History::open(path), ..Self::default() }
+    }
+    pub(crate) fn with_host_reports(config: &crate::Config, report_root: &std::path::Path) -> Self {
+        let reports = crate::stream_performance::Store::new(report_root.join("stream-reports"));
+        Self {
+            history: crate::connection_history::History::open_with_reports(
+                config.at("device-trust/connection-history.json"), Some(reports)),
+            ..Self::default()
+        }
+    }
+    pub(crate) fn performance(&self, id: &str) -> Option<Arc<crate::native::host_performance::Session>> {
+        self.history.report_store()?;
+        let mut sessions = self.active.lock().unwrap();
+        let active = sessions.get_mut(id)?;
+        let started = active.record.connected_at?;
+        let uuid = uuid::Uuid::parse_str(&active.record.id).ok()?;
+        let recording = active.performance.get_or_insert_with(|| {
+            Arc::new(crate::native::host_performance::Session::new(uuid, active.record.name.clone(), started))
+        });
+        Some(recording.clone())
     }
     /// A device is announced once while any of its screens remain connected.
     /// Each screen retains its own history record and lifetime.
@@ -126,7 +145,7 @@ impl SessionGate {
         let record = self.history.begin(&session, peer, name);
         let guest=self.input.priority.policy().game_room;
         let input = if guest { crate::device_trust::InputPermissions::NONE } else { crate::device_trust::InputPermissions::ALL };
-        active.insert(session.clone(), Active { peer: peer.into(), record, stop, status: crate::native::HostStatus::Starting, completed: None, explicit_end: false, exit_lock: None, control: None, input, guest });
+        active.insert(session.clone(), Active { peer: peer.into(), record, stop, status: crate::native::HostStatus::Starting, completed: None, explicit_end: false, exit_lock: None, control: None, input, guest, performance: None });
         Ok(SessionLease { gate: self.clone(), session, receiver,temporary:None })
     }
     pub fn disconnect(&self) {
@@ -277,12 +296,16 @@ impl SessionLease {
 }
 impl Drop for SessionLease { fn drop(&mut self) {
     let mut sessions = self.gate.active.lock().unwrap();
-    if let Some(mut active) = sessions.remove(&self.session) {
+    let report=if let Some(mut active) = sessions.remove(&self.session) {
         let successful = active.completed.unwrap_or(active.record.connected_at.is_some());
         self.gate.history.end(&mut active.record, successful);
         if sessions.is_empty() { self.gate.desktop.end(active.explicit_end, active.exit_lock, std::time::Instant::now()); }
-    }
+        active.performance.map(|p|(active.peer,p))
+    }else{None};
     drop(sessions);
+    if let Some((peer,recording))=report {
+        if let Some(report)=recording.finish() {self.gate.history.save_report(peer,report);}
+    }
     self.gate.privacy.release(&self.session);
 } }
 #[derive(Clone)]

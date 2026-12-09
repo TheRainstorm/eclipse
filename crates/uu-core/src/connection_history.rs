@@ -9,6 +9,7 @@ use std::{
     thread::JoinHandle,
 };
 use tokio::sync::broadcast;
+use crate::stream_performance::{Report, Store};
 
 pub const LIMIT: usize = 200;
 const MAX_FILE: u64 = 256 * 1024;
@@ -32,6 +33,13 @@ pub struct Record {
     pub ended_at: Option<u64>,
     pub outcome: Outcome,
 }
+impl Record {
+    fn archived_stream(&self) -> bool {
+        self.connected_at.is_some()
+            && matches!(self.outcome, Outcome::Disconnected | Outcome::Failed | Outcome::Interrupted)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Snapshot {
@@ -40,6 +48,27 @@ pub struct Snapshot {
     pub error: Option<String>,
 }
 impl Snapshot {
+    pub fn performance(&self, store: &Store, id: uuid::Uuid) -> anyhow::Result<Report> {
+        use anyhow::Context;
+        let unavailable = uu_i18n::text("这次连接没有可用的性能记录");
+        let peer = self.report_peer(id).context(unavailable)?;
+        store.load_host(peer, id).context(unavailable)
+    }
+
+    fn report_peer(&self, id: uuid::Uuid) -> Option<&str> {
+        let key = id.to_string();
+        self.records.iter()
+            .find(|record| record.id == key && record.archived_stream())
+            .map(|record| record.peer.as_str())
+    }
+
+    pub fn performance_ids(&self, store: &Store) -> anyhow::Result<Vec<uuid::Uuid>> {
+        let indexed = store.host_ids()?.into_iter().collect::<std::collections::HashSet<_>>();
+        Ok(self.records.iter()
+            .filter(|record| record.archived_stream())
+            .filter_map(|record| uuid::Uuid::parse_str(&record.id).ok())
+            .filter(|id| indexed.contains(id)).collect())
+    }
     /// Used only when no host owns this log. A process crash has no witnessed
     /// end time, so an archived in-progress record must not look live.
     pub fn inactive(mut self) -> Self {
@@ -58,12 +87,13 @@ impl Snapshot {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File { version: u32, revision: u64, records: VecDeque<Record> }
-struct State { snapshot: Snapshot, dirty: bool, stopped: bool }
+struct State { snapshot: Snapshot, dirty: bool, stopped: bool, pending: VecDeque<(String,Report)> }
 struct Data { state: Mutex<State>, wake: Condvar }
 struct Inner {
     data: Arc<Data>,
     notices: broadcast::Sender<Record>,
     writer: Mutex<Option<JoinHandle<()>>>,
+    reports: std::sync::OnceLock<Store>,
 }
 impl Drop for Inner {
     fn drop(&mut self) {
@@ -91,8 +121,8 @@ impl History {
     fn memory(snapshot: Snapshot) -> Self {
         let (notices, _) = broadcast::channel(32);
         Self(Arc::new(Inner { data: Arc::new(Data {
-            state: Mutex::new(State { snapshot, dirty: false, stopped: false }), wake: Condvar::new(),
-        }), notices, writer: Mutex::new(None) }))
+            state: Mutex::new(State { snapshot, dirty: false, stopped: false, pending:VecDeque::new() }), wake: Condvar::new(),
+        }), notices, writer: Mutex::new(None), reports:Default::default() }))
     }
     pub fn read(path: &Path) -> anyhow::Result<Snapshot> {
         let mut bytes = Vec::new();
@@ -113,6 +143,9 @@ impl History {
     /// Unreadable history is preserved. Sharing still works with a visible
     /// persistence error and an in-memory log for this host run.
     pub fn open(path: PathBuf) -> Self {
+        Self::open_with_reports(path,None)
+    }
+    pub(crate) fn open_with_reports(path:PathBuf, reports:Option<Store>)->Self {
         let (snapshot, interrupted) = match Self::read(&path) {
             Ok(snapshot) => {
                 let revision = snapshot.revision;
@@ -125,15 +158,27 @@ impl History {
         let history = Self::memory(snapshot);
         history.0.data.state.lock().unwrap().dirty = interrupted;
         let data = history.0.data.clone();
+        let store=reports.clone();
         let writer = std::thread::Builder::new().name("host-history".into()).spawn(move || {
             loop {
-                let snapshot = {
+                let (snapshot,report) = {
                     let mut state = data.state.lock().unwrap();
-                    while !state.dirty && !state.stopped { state = data.wake.wait(state).unwrap(); }
-                    if !state.dirty { break; }
+                    while !state.dirty && state.pending.is_empty() && !state.stopped { state = data.wake.wait(state).unwrap(); }
+                    if !state.dirty && state.pending.is_empty() { break; }
+                    let snapshot=state.dirty.then(||state.snapshot.clone());
                     state.dirty = false;
-                    state.snapshot.clone()
+                    (snapshot,state.pending.pop_front())
                 };
+                if let (Some(store),Some((peer,report)))=(&store,report) {
+                    match store.save(&peer,&report) {
+                        Ok(())=>{
+                            let mut state=data.state.lock().unwrap();
+                            state.snapshot.revision+=1;state.dirty=true;
+                        }
+                        Err(error)=>tracing::warn!(%error,"failed to save host performance report"),
+                    }
+                }
+                let Some(snapshot)=snapshot else{continue;};
                 let result = serde_json::to_vec(&File { version: 1, revision: snapshot.revision, records: snapshot.records })
                     .map_err(anyhow::Error::from)
                     .and_then(|bytes| crate::private_file::write_atomic(&path, &bytes).map_err(Into::into));
@@ -146,10 +191,40 @@ impl History {
             }
         });
         match writer {
-            Ok(writer) => *history.0.writer.lock().unwrap() = Some(writer),
+            Ok(writer) => {
+                *history.0.writer.lock().unwrap() = Some(writer);
+                if let Some(store)=reports {let _=history.0.reports.set(store);}
+            },
             Err(error) => history.0.data.state.lock().unwrap().snapshot.error = Some(error.to_string()),
         }
         history
+    }
+    pub(crate) fn report_store(&self) -> Option<&Store> {
+        self.0.reports.get()
+    }
+    pub(crate) fn performance_peer(&self, id: uuid::Uuid) -> Option<String> {
+        self.0.data.state.lock().unwrap().snapshot.report_peer(id).map(str::to_owned)
+    }
+    pub fn performance(&self, id: uuid::Uuid) -> anyhow::Result<Report> {
+        use anyhow::Context;
+        let store = self.report_store().context(uu_i18n::text("这次连接没有可用的性能记录"))?;
+        self.snapshot().performance(store, id)
+    }
+    pub fn performance_ids(&self) -> anyhow::Result<Vec<uuid::Uuid>> {
+        match self.report_store() {
+            Some(store) => self.snapshot().performance_ids(store),
+            None => Ok(Vec::new()),
+        }
+    }
+    pub(crate) fn save_report(&self, peer: String, report: Report) {
+        let mut state = self.0.data.state.lock().unwrap();
+        if self.report_store().is_none() || state.stopped { return; }
+        if state.pending.len() >= LIMIT {
+            state.pending.pop_front();
+            tracing::warn!("host performance report writer queue full");
+        }
+        state.pending.push_back((peer, report));
+        self.0.data.wake.notify_one();
     }
     pub fn snapshot(&self) -> Snapshot { self.0.data.state.lock().unwrap().snapshot.clone() }
     pub fn changed_since(&self, revision: Option<u64>) -> Option<Snapshot> {

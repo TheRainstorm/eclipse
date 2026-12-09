@@ -36,6 +36,7 @@ pub use uu_media::audio_capture::Source as AudioSource;
 pub use uu_media::encoder::Preference as EncoderPreference;
 pub use uu_proto::media::VideoCodec;
 mod capture_worker;
+pub(crate) mod host_performance;
 use capture_worker::Worker as CaptureWorker;
 mod encoded_capture;
 mod encoder_startup;
@@ -765,14 +766,27 @@ async fn send_video(
         Some(Err(error))=>{controls.stop().await;return Err(error);},
         None=>{controls.stop().await;return Ok(HostReport::default());},
     }
-    if stream.lan_peer().is_none() {
-        if let Err(error)=peer.direct_path().await {controls.stop().await;return Err(error);}
-    }
+    use crate::stream_performance::MediaPath;
+    let media_path = if stream.lan_peer().is_none() {
+        match peer.direct_path().await {
+            Ok(path) => path["direct"].as_bool().map(|direct| if direct { MediaPath::Direct } else { MediaPath::Relay }),
+            Err(error) => { controls.stop().await; return Err(error); }
+        }
+    } else { Some(MediaPath::Direct) };
     if let Some(context) = &config.session {
         if let Some(id) = &context.session_id { context.access.sessions.connected(id); }
     }
     let mut producer = CaptureWorker::start(capture, encoder_settings, refresh, encoder,controls.timing());
     peer.diagnostics.capture_counter(&producer.captured,&producer.progress);
+    let recording = config.session.as_ref()
+        .and_then(|session| session.access.sessions.performance(session.session_id.as_deref()?));
+    if let Some(recording) = recording {
+        let screen = displays.as_ref().and_then(|displays| displays.catalog().selected()
+            .map(|screen| screen.display_name.chars().take(128).collect()));
+        let epoch = host_performance::Epoch::start(recording, controls.timing(), producer.captured.clone(),
+            track.ssrc(), producer.encoder.clone(), producer.quality_state.clone(), media_path, screen);
+        let _ = peer.diagnostics.performance.set(epoch);
+    }
     peer.diagnostics.record(serde_json::json!({"event":"native_media_started","width":width,"height":height,"fps":config.fps,"codec":codec}));
     if dynamic || config.session.is_some() {controls.set_quality(producer.quality.clone());}
     controls.set_quality_state(producer.quality_state.clone());
@@ -889,6 +903,7 @@ async fn send_video(
         }
         Ok::<_, anyhow::Error>(())
     }.await;
+    peer.diagnostics.finish_performance();
     controls.stop().await;
     if let Some(worker)=&mut audio_worker {
         worker.stop().await;report.audio_errors+=worker.errors.load(Ordering::Relaxed);report.audio_queue_drops+=worker.dropped.load(Ordering::Relaxed);
@@ -1350,6 +1365,7 @@ mod tests {
     async fn encrypted_control_is_read_only_and_local_manager_saves() {
         use crate::{device_auth::PairingControl,device_trust::{Permissions,TrustStore},host_admin::{Request,Response,Service},shared_host::{Access,SessionContext,SessionGate}};
         let root=std::env::temp_dir().join(format!("eclipse-admin-stream-{}",uuid::Uuid::new_v4()));
+        let paths=crate::Config{data_dir:root.join("host"),state_dir:root.join("state"),signaling_host:String::new()};
         let trust=TrustStore::open(root.join("host")).unwrap();
         let client=TrustStore::open(root.join("client")).unwrap().card("Generated client");
         let mut details=Permissions::CONTROL.details();details.manage_server=true;
@@ -1357,12 +1373,12 @@ mod tests {
         trust.authorize(client.clone(),permissions,None).unwrap();
         let store=crate::device_book::Store::open(root.join("host")).unwrap();
         let (sender,_)=mpsc::unbounded_channel();
-        let access=Arc::new(Access{store:trust,name:"Generated host".into(),pairing:Arc::new(PairingControl::new(sender)),sessions:Arc::new(SessionGate::default())});
+        let access=Arc::new(Access{store:trust,name:"Generated host".into(),pairing:Arc::new(PairingControl::new(sender)),sessions:Arc::new(SessionGate::with_host_reports(&paths,&paths.data_dir))});
         *access.sessions.administration.lock().unwrap()=Some(Arc::new(Service::new(store.clone(),Default::default(),||Ok(()))));
         let local_access=access.clone();
-        let _lease=access.claim(&client.id()).unwrap();
+        let lease=access.claim(&client.id()).unwrap();
         let (mut config,file)=config();
-        config.session=Some(SessionContext{access,peer:client.id(),permissions,session_id:None,browser_share:None});
+        config.session=Some(SessionContext{access,peer:client.id(),permissions,session_id:Some(lease.id().into()),browser_share:None});
         let (host_stop,rx)=watch::channel(false);let host=tokio::spawn(serve(config,rx));
         let invite=invitation(&file).await;
         let stats=Arc::new(MediaStats::default());let observed=stats.clone();
@@ -1386,11 +1402,38 @@ mod tests {
             let mut settings=server.saved;settings.audio=false;
             ensure!(matches!(service.execute_local_manager(&local_access,Request::Save{revision:server.revision,settings,restart:false})?,Response::Saved{..}),"local save failed");
             ensure!(!store.read()?.sharing.audio,"settings were not saved");
+            // Exercise the existing five-second WebRTC diagnostics pulse. The
+            // end snapshot alone has no RTP payload measurement.
+            tokio::time::sleep(Duration::from_millis(5400)).await;
             Ok::<_,anyhow::Error>(())
         }).await;
         stop.send_replace(true);host_stop.send_replace(true);
         let viewed=viewer.await.unwrap();let hosted=host.await.unwrap();
         result.unwrap().unwrap();viewed.unwrap();hosted.unwrap();
+        let id=uuid::Uuid::parse_str(lease.id()).unwrap();
+        assert!(local_access.sessions.history.performance(id).is_err(),"live reports are private until closed");
+        drop(lease);
+        local_access.sessions.history.close();
+        let history=crate::connection_history::History::read(&paths.at("device-trust/connection-history.json")).unwrap();
+        let store=crate::stream_performance::Store::new(paths.at("stream-reports"));
+        assert_eq!(history.performance_ids(&store).unwrap(),vec![id]);
+        let report=history.performance(&store,id).unwrap();
+        use crate::stream_performance::{Metric,Role};
+        assert_eq!(report.role,Role::Host);
+        assert_eq!(report.id,id);
+        assert_eq!(report.device_name,"Generated client");
+        assert_eq!(report.resolution,Some([320,180]));
+        assert_eq!(report.codec.as_deref(),Some("H264"));
+        assert!(report.encoder.as_deref().is_some_and(|s|!s.is_empty()));
+        assert!(report.samples_seen>=2);
+        assert!(report.summary[Metric::SendBitrateMbps.index()].max>0.,"missing measured RTP video payload rate");
+        assert!(report.summary[Metric::CapturedFps.index()].max>0.);
+        assert!(report.summary[Metric::SentFps.index()].max>0.);
+        assert_eq!(report.summary[Metric::DecodedFps.index()].count,0);
+        assert!(report.decoder.is_none());
+        assert!(store.load_host("another-device",id).is_err());
+        assert!(std::fs::read_dir(paths.at("stream-reports")).unwrap()
+            .all(|p|p.unwrap().path().extension().is_none_or(|ext|ext!="html")));
         std::fs::remove_dir_all(root).unwrap();
     }
     #[tokio::test]

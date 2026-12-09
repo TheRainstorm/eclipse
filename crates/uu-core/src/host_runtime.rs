@@ -130,11 +130,14 @@ fn prepare_inner(
         "{}", uu_i18n::format!("请先在连接服务中启用至少一个入口"));
     let owner = HostOwner::claim(&config.at("device-trust"))?;
     let (requests, receive) = mpsc::unbounded_channel();
+    // The installed host mirrors its data directory to the application profile
+    // every second. Keep session timelines out of that configuration snapshot.
+    let report_root = if persistent { &config.state_dir } else { &config.data_dir };
     let access = Arc::new(Access {
         store: trust,
         name: book.sharing.name.clone(),
         pairing: Arc::new(PairingControl::new(requests)),
-        sessions: Arc::new(SessionGate::with_history(config.at("device-trust/connection-history.json"))),
+        sessions: Arc::new(SessionGate::with_host_reports(&config, report_root)),
     });
     access.sessions.configure_input_policy(book.sharing.host_input);
     let desktop_lock = crate::host_lock::Monitor::start(&access.sessions, book.sharing.lock_after_stream)?;
@@ -520,6 +523,44 @@ mod tests {
             std::fs::remove_dir_all(root).unwrap();
         }
     }
+    #[tokio::test]
+    async fn host_reports_follow_the_protected_service_profile_and_stay_outside_its_periodic_mirror() {
+        use crate::{service_profile::{Binding,DataSnapshot},stream_performance::{Recording,Role}};
+        let dir=tempfile::tempdir().unwrap();
+        let protected=dir.path().join("protected");
+        let binding=Binding::new(dir.path().join("first"),"a".repeat(40),"b".repeat(64)).unwrap();
+        let moved=binding.relocated(dir.path().join("moved")).unwrap();
+        let other=Binding::new(dir.path().join("other"),"a".repeat(40),"b".repeat(64)).unwrap();
+        let prepare=|binding:&Binding| {
+            let config=binding.config(&protected);
+            let trust=TrustStore::open(config.at("device-trust")).unwrap();
+            prepare_service(config,Book::default(),trust,None,||Ok(()),|_|{}).unwrap()
+        };
+        let config=binding.config(&protected);
+        let id=uuid::Uuid::new_v4();
+        {
+            let service=prepare(&binding);
+            let history=&service.access.sessions.history;
+            let mut row=history.begin(&id.to_string(),"controller","generated");
+            history.connected(&mut row,false);
+            history.end(&mut row,true);
+            history.save_report("controller".into(),Recording::with_id(Role::Host,id,"generated".into(),1).finish(25,26));
+            history.close();
+            assert_eq!(history.performance_ids().unwrap(),vec![id]);
+        }
+        assert!(config.state_dir.join("stream-reports").join(format!("{id}.json")).is_file());
+        assert!(!config.at("stream-reports").exists());
+        let mirror=dir.path().join("mirror");
+        DataSnapshot::capture(&config.data_dir).unwrap().publish(&mirror).unwrap();
+        assert!(mirror.join("device-trust/connection-history.json").is_file());
+        assert!(!mirror.join("stream-reports").exists());
+        for binding in [&binding,&moved] {
+            let service=prepare(binding);
+            assert_eq!(service.access.sessions.history.performance(id).unwrap().id,id);
+        }
+        assert!(prepare(&other).access.sessions.history.performance(id).is_err());
+    }
+
     #[test]
     fn reconnect_only_wakes_the_exact_active_account_entrance() {
         let make_account = |name: &str, server| {

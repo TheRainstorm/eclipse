@@ -1,5 +1,7 @@
 //! One history view for foreground sharing and the installed host. The view
 //! retains snapshots only; it never keeps a stopped host's writer alive.
+mod performance;
+pub(crate) use performance::Source as ReportSource;
 use eframe::egui;
 use std::{path::PathBuf, sync::mpsc, time::{Duration, Instant}};
 use uu_core::connection_history::{History, Outcome, Record, Snapshot, Source};
@@ -9,6 +11,7 @@ pub(super) struct State {
     pub snapshot: Option<Snapshot>,
     pub open: bool,
     page: usize,
+    reports: performance::Reports,
     error: Option<String>,
     read: Option<mpsc::Receiver<Result<Snapshot, String>>>,
     next_read: Option<Instant>,
@@ -47,22 +50,24 @@ impl State {
     }
     pub fn button(&mut self, ui:&mut egui::Ui)->bool {
         if ui.add(crate::theme::secondary_button(uu_i18n::text("连接历史"))).clicked() {
-            self.open=true;self.page=0;self.next_read=None;true
+            self.open=true;self.page=0;self.next_read=None;self.reports.invalidate();true
         }else{false}
     }
-    pub fn show(&mut self, ui: &mut egui::Ui) -> bool {
+    pub fn show(&mut self, ui: &mut egui::Ui, source: Option<ReportSource>) -> bool {
         let mut refresh = false;
         ui.horizontal(|ui| {
             if ui.add(crate::theme::secondary_button(uu_i18n::text("返回会话"))).clicked(){self.open=false;}
             ui.strong(uu_i18n::text("连接历史（最近 200 次）"));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui| {
-                if ui.add(crate::theme::secondary_button(uu_i18n::text("刷新")).small()).clicked(){self.next_read=None;refresh=true;}
+                if ui.add(crate::theme::secondary_button(uu_i18n::text("刷新")).small()).clicked(){self.next_read=None;self.reports.invalidate();refresh=true;}
             });
         });
         ui.weak(uu_i18n::text("最近连接在前；同一设备的不同屏幕分别记录。"));
         if let Some(error) = self.error.as_deref().or_else(|| self.snapshot.as_ref().and_then(|s| s.error.as_deref())) {
             ui.colored_label(crate::theme::palette(ui.visuals()).danger,uu_i18n::format!("连接历史暂不可读写：{error}"));
         }
+        self.reports.update(ui.ctx(),source.as_ref(),self.revision());
+        self.reports.status(ui);
         let records:Vec<_>=self.snapshot.iter().flat_map(|s|s.records.iter()).filter(|record|finished(record)).collect();
         let pages=records.len().div_ceil(20).max(1);
         self.page=self.page.min(pages-1);
@@ -71,7 +76,7 @@ impl State {
         else {
             ui.add_space(12.);
             for record in records.iter().skip(self.page*20).take(20) {
-                row(ui,record);ui.separator();
+                row(ui,record,&mut self.reports,source.as_ref());ui.separator();
             }
             ui.horizontal(|ui| {
                 if ui.add_enabled(self.page>0,crate::theme::secondary_button(uu_i18n::text("上一页"))).clicked(){self.page-=1;}
@@ -90,14 +95,14 @@ fn outcome(record: &Record) -> &'static str {
         Outcome::Failed => "异常结束", Outcome::Interrupted => "主机中断",
     })
 }
-fn timestamp(ms: u64) -> String {
+pub(super) fn timestamp(ms: u64) -> String {
     let Ok(value) = time::OffsetDateTime::from_unix_timestamp((ms / 1000).min(i64::MAX as u64) as i64) else { return "—".into(); };
     let offset = time::UtcOffset::current_local_offset().ok();
     let value = value.to_offset(offset.unwrap_or(time::UtcOffset::UTC));
     format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}{}", value.year(), u8::from(value.month()), value.day(),
         value.hour(), value.minute(), value.second(), if offset.is_some() { "" } else { " UTC" })
 }
-fn row(ui: &mut egui::Ui, record: &Record) {
+fn row(ui: &mut egui::Ui, record: &Record, reports: &mut performance::Reports, backend: Option<&ReportSource>) {
     ui.push_id(&record.id, |ui| {
         ui.horizontal(|ui| {ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.weak(timestamp(record.connected_at.unwrap_or(record.requested_at)));
@@ -108,12 +113,15 @@ fn row(ui: &mut egui::Ui, record: &Record) {
         });});
         let source = uu_i18n::text(match record.source { Source::Ip => "IP 连接", Source::Internet => "连接服务", Source::Other => "其它入口" });
         let address = record.address.map(|ip| ip.to_string()).unwrap_or_else(|| "—".into());
-        let response = ui.weak(format!("{source} · {address}"));
-        response.on_hover_ui(|ui| {
-            ui.label(uu_i18n::format!("发起：{}", timestamp(record.requested_at)));
-            if let Some(at) = record.connected_at { ui.label(uu_i18n::format!("建立：{}", timestamp(at))); }
-            if let Some(at) = record.ended_at { ui.label(uu_i18n::format!("结束：{}", timestamp(at))); }
-            if record.outcome == Outcome::Interrupted { ui.weak(uu_i18n::text("主机上次未正常结束，无法确定断开时间。")); }
+        ui.horizontal(|ui| {
+            let response = ui.weak(format!("{source} · {address}"));
+            response.on_hover_ui(|ui| {
+                ui.label(uu_i18n::format!("发起：{}", timestamp(record.requested_at)));
+                if let Some(at) = record.connected_at { ui.label(uu_i18n::format!("建立：{}", timestamp(at))); }
+                if let Some(at) = record.ended_at { ui.label(uu_i18n::format!("结束：{}", timestamp(at))); }
+                if record.outcome == Outcome::Interrupted { ui.weak(uu_i18n::text("主机上次未正常结束，无法确定断开时间。")); }
+            });
+            reports.button(ui,record,backend);
         });
     });
 }
@@ -127,7 +135,7 @@ mod tests {
         let mut state=State{snapshot:Some(Snapshot{revision:1,records,error:None}),..Default::default()};
         let ctx=egui::Context::default();
         let draw=|state:&mut State| {
-            let output=ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1200.,3000.))),..Default::default()},|ctx|{egui::CentralPanel::default().show(ctx,|ui|{state.show(ui);});});
+            let output=ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1200.,3000.))),..Default::default()},|ctx|{egui::CentralPanel::default().show(ctx,|ui|{state.show(ui,None);});});
             output.shapes.into_iter().filter_map(|shape|match shape.shape{egui::Shape::Text(text) if text.galley.text().starts_with("History ")=>Some(text.galley.text().to_owned()),_=>None}).collect::<Vec<_>>()
         };
         let first=draw(&mut state);assert_eq!(first.len(),20);assert_eq!(first[0],"History 3");
