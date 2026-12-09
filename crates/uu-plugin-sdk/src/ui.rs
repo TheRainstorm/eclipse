@@ -51,19 +51,15 @@ pub fn icon(p: &egui::Painter, rect: Rect, kind: Icon, color: C) {
             for x in [4., 9., 14.] { p.circle_filled(pt(x, 9.), 1.3, color); }
         }
         Icon::Wrench => {
-            // Diagonal open-end wrench: handle from bottom-left to jaw at top-right.
-            line((3.5, 14.5), (9.5, 8.5));
-            p.circle_filled(pt(3.5, 14.5), 1.3, color);
-            // Open C-shaped jaw at top-right.
-            line((9.5, 8.5), (9.5, 4.5));
-            line((9.5, 4.5), (12.0, 2.5));
-            line((12.0, 2.5), (14.5, 4.0));
-            line((14.5, 4.0), (12.5, 6.0));
-            line((12.5, 6.0), (14.0, 7.5));
-            line((14.0, 7.5), (16.0, 5.5));
-            line((16.0, 5.5), (15.0, 8.5));
-            line((15.0, 8.5), (11.5, 9.5));
-            line((11.5, 9.5), (9.5, 8.5));
+            // Closed-contour open-end wrench with rounded handle and symmetrical C-jaw.
+            p.add(egui::Shape::closed_line(vec![
+                pt(13.8, 2.2), pt(11.5, 4.5), pt(11.8, 6.2), pt(13.5, 6.5),
+                pt(15.8, 4.2), pt(16.0, 6.5), pt(15.1, 8.9), pt(12.9, 9.7),
+                pt(11.2, 9.2), pt(5.1, 15.3), pt(3.5, 15.8), pt(2.2, 14.5),
+                pt(2.7, 12.9), pt(8.8, 6.8), pt(8.3, 5.1), pt(9.1, 2.9),
+                pt(11.5, 2.0),
+            ], stroke));
+            p.circle_filled(pt(4.0, 14.0), 0.85, color);
         }
         Icon::SelectAll => {
             p.rect_stroke(Rect::from_min_max(pt(2., 2.), pt(16., 16.)), 3., stroke);
