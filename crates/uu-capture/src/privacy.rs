@@ -49,4 +49,11 @@ impl ScreenBlank {
             false
         }
     }
+    /// The local Windows user dismissed this particular curtain instance.
+    pub fn dismissed_locally(&self) -> bool {
+        #[cfg(windows)]
+        { self.window.dismissed() }
+        #[cfg(not(windows))]
+        { false }
+    }
 }

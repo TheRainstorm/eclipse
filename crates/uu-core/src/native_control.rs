@@ -589,6 +589,8 @@ pub(crate) struct HostControl {
     server_managed:AtomicBool,
     admin_busy:AtomicBool,
     privacy_busy:AtomicBool,
+    privacy_order: tokio::sync::Mutex<()>,
+    privacy_announced: AtomicU64,
     displays:Mutex<Option<Arc<crate::native_displays::Host>>>,
     capture_mapping: std::sync::OnceLock<uu_capture::DesktopMapping>,
     #[cfg(windows)]
@@ -663,10 +665,18 @@ impl HostControl {
         context.access.sessions.desktop_status(Some(context.session_id.as_deref()?))
     }
     async fn remote_privacy(self: Arc<Self>, channel: Arc<RTCDataChannel>, command: crate::remote_privacy::Command) {
-        if self.privacy_busy.swap(true,Ordering::AcqRel) { return; }
         struct Busy<'a>(&'a AtomicBool);
         impl Drop for Busy<'_>{ fn drop(&mut self) { self.0.store(false,Ordering::Release); } }
-        let _busy=Busy(&self.privacy_busy);
+        let _busy = if command.id == 0 { None } else {
+            if self.privacy_busy.swap(true,Ordering::AcqRel) { return; }
+            Some(Busy(&self.privacy_busy))
+        };
+        // A heartbeat may skip an announcement and retry, but a user command
+        // waits for the current announcement and is acknowledged in order.
+        let _ordered = if command.id == 0 {
+            let Ok(guard) = self.privacy_order.try_lock() else { return };
+            guard
+        } else { self.privacy_order.lock().await };
         let Some(context) = self.session.lock().unwrap().clone() else {return};
         let result=tokio::task::spawn_blocking(move || {
             let id=context.session_id.as_deref()?;
@@ -677,7 +687,12 @@ impl HostControl {
                 gate.privacy_permission(id, &context.peer, manage)
             })
         }).await;
-        if let Ok(Some(reply))=result {let _=send(&channel,Packet::PrivacyState{reply}).await;}
+        if let Ok(Some(reply))=result {
+            let epoch = reply.status.screen_epoch;
+            if send(&channel,Packet::PrivacyState{reply}).await.is_ok() {
+                self.privacy_announced.store(epoch, Ordering::Release);
+            }
+        }
     }
     async fn lock_desktop(self:Arc<Self>, channel:Arc<RTCDataChannel>, request:u64) {
         if self.admin_busy.swap(true,Ordering::AcqRel) {
@@ -837,6 +852,7 @@ impl HostControl {
             quality_state:Mutex::new(None),
             quality_error:Arc::default(),
             session:Mutex::new(None),server_managed:AtomicBool::new(false),admin_busy:AtomicBool::new(false),privacy_busy:AtomicBool::new(false),
+            privacy_order: Default::default(), privacy_announced: Default::default(),
             displays:Mutex::new(None),
             capture_mapping: Default::default(),
             #[cfg(windows)]
@@ -997,7 +1013,7 @@ impl HostControl {
                 channel.on_open(Box::new(move || {
                     Box::pin(async move {
                         if let Some(channel) = open_channel.upgrade() {
-                            tokio::spawn(opened.clone().remote_privacy(channel.clone(), crate::remote_privacy::Command{id:0, operation:crate::remote_privacy::Operation::Inspect}));
+                            tokio::spawn(opened.clone().remote_privacy(channel.clone(), crate::remote_privacy::Command::ANNOUNCE));
                             if opened.desktop_status().is_some() {
                                 let _ = send(&channel, Packet::DesktopExitLockSupported).await;
                             }
@@ -1061,6 +1077,10 @@ impl HostControl {
                                     worker.request(host.client_input_requested.load(Ordering::Acquire));
                                 }
                                 let _ = send(&channel, Packet::Pong { sequence }).await;
+                                if host.session.lock().unwrap().as_ref().is_some_and(|s| s.session_id.is_some()
+                                    && s.access.sessions.privacy.dismissal_changed(host.privacy_announced.load(Ordering::Acquire))) {
+                                    tokio::spawn(host.clone().remote_privacy(channel.clone(), crate::remote_privacy::Command::ANNOUNCE));
+                                }
                                 if host.drag_requested.load(Ordering::Acquire) {
                                     let _ = send(&channel, Packet::DragSurface { surface: host.drag_surface_id() }).await;
                                 }

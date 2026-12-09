@@ -1,6 +1,9 @@
 //! Observe physical activity time and transient held state without an input log.
-//! Injected events never update this clock; observers do not swallow events.
-use std::{sync::{atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering}, OnceLock}, time::{Duration, Instant}};
+//! Injected events never update this clock. A visible Windows privacy curtain
+//! may arm a single physical Esc gesture for local dismissal.
+use std::{sync::{atomic::{AtomicU32, AtomicU64, Ordering}, OnceLock}, time::{Duration, Instant}};
+#[cfg(any(windows, test))]
+use std::sync::{atomic::AtomicBool, Arc, Mutex};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Snapshot {
@@ -21,12 +24,13 @@ impl Activity {
         Self { available: AtomicU32::new(0), micros: AtomicU64::new(0), revision: AtomicU64::new(0),
             keys: [const { AtomicU64::new(0) }; 4], buttons: AtomicU32::new(0) }
     }
-    fn observe(&self, injected: bool, key: Option<(u32, bool)>, button: Option<(u32, bool)>) {
-        if injected { return; }
+    fn observe(&self, injected: bool, key: Option<(u32, bool)>, button: Option<(u32, bool)>) -> bool {
+        if injected { return false; }
+        let mut fresh_press = false;
         if let Some((key, down)) = key.filter(|(key, _)| *key < 256) {
             let bits = &self.keys[key as usize / 64];
             let mask = 1u64 << (key % 64);
-            if down { bits.fetch_or(mask, Ordering::Relaxed); } else { bits.fetch_and(!mask, Ordering::Relaxed); }
+            if down { fresh_press = bits.fetch_or(mask, Ordering::Relaxed) & mask == 0; } else { bits.fetch_and(!mask, Ordering::Relaxed); }
         }
         if let Some((mask, down)) = button {
             if down { self.buttons.fetch_or(mask, Ordering::Relaxed); } else { self.buttons.fetch_and(!mask, Ordering::Relaxed); }
@@ -34,6 +38,7 @@ impl Activity {
         let micros = origin().elapsed().as_micros().min(u64::MAX as u128) as u64;
         self.micros.store(micros.max(1), Ordering::Release);
         self.revision.fetch_add(1, Ordering::Release);
+        fresh_press
     }
     fn clear_held(&self) {
         for keys in &self.keys { keys.store(0, Ordering::Relaxed); }
@@ -52,8 +57,54 @@ static ORIGIN: OnceLock<Instant> = OnceLock::new();
 static ACTIVITY: Activity = Activity::new();
 pub fn snapshot() -> Snapshot { ACTIVITY.snapshot() }
 
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct EscapeGate {
+    armed: Mutex<Option<(Arc<AtomicBool>, u32)>>,
+    swallowing: AtomicBool,
+    down_before_observation: AtomicBool,
+    released: std::sync::Condvar,
+}
+#[cfg(any(windows, test))]
+impl EscapeGate {
+    fn arm(&self, dismissed: Arc<AtomicBool>, thread: u32) -> bool {
+        let mut slot = self.armed.lock().unwrap();
+        if slot.is_some() { return false; }
+        *slot = Some((dismissed, thread));
+        true
+    }
+    fn disarm(&self, dismissed: &Arc<AtomicBool>) {
+        let mut slot = self.armed.lock().unwrap();
+        if slot.as_ref().is_some_and(|(active, _)| Arc::ptr_eq(active, dismissed)) { slot.take(); }
+    }
+    fn release(&self) -> bool {
+        if !self.swallowing.swap(false, Ordering::AcqRel) { return false; }
+        let _slot = self.armed.lock().unwrap();
+        self.released.notify_all();
+        true
+    }
+    /// Return the curtain worker to wake on the first down. Repeats and the
+    /// matching up are consumed even after that worker has closed its window.
+    fn keyboard(&self, key: u32, injected: bool, down: bool, fresh: bool) -> (bool, Option<u32>) {
+        if key != 0x1b || injected { return (false, None); }
+        if !down {
+            self.down_before_observation.store(false, Ordering::Release);
+            return (self.release(), None);
+        }
+        if self.swallowing.load(Ordering::Acquire) { return (true, None); }
+        if fresh && !self.down_before_observation.load(Ordering::Acquire) {
+            if let Some((dismissed, thread)) = self.armed.lock().unwrap().take() {
+                self.swallowing.store(true, Ordering::Release);
+                dismissed.store(true, Ordering::Release);
+                return (true, Some(thread));
+            }
+        }
+        (false, None)
+    }
+}
+
 #[cfg(windows)]
-pub use windows::{start, Monitor};
+pub use windows::{start, Monitor, CurtainEscape};
 #[cfg(not(windows))]
 pub struct Monitor;
 #[cfg(not(windows))]
@@ -64,9 +115,42 @@ pub fn start() -> std::io::Result<Monitor> {
 #[cfg(windows)]
 mod windows {
     use super::*;
-    use std::{io, ptr, sync::{Arc, Mutex, Weak, mpsc}, thread::JoinHandle};
+    use std::{io, ptr, sync::{Weak, mpsc}, thread::JoinHandle};
     use windows_sys::Win32::{Foundation::*, System::{LibraryLoader::*, Threading::GetCurrentThreadId},
-        UI::WindowsAndMessaging::*};
+        UI::{Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE}, WindowsAndMessaging::*}};
+
+    fn escape() -> &'static EscapeGate {
+        static GATE: OnceLock<EscapeGate> = OnceLock::new();
+        GATE.get_or_init(Default::default)
+    }
+    pub struct CurtainEscape { dismissed: Arc<AtomicBool>, monitor: Option<Monitor> }
+    impl CurtainEscape {
+        /// Arm from the visible curtain's own message-pump thread.
+        pub fn arm(monitor: Monitor, dismissed: Arc<AtomicBool>) -> io::Result<Self> {
+            if unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE)) } >= 0 {
+                escape().down_before_observation.store(false, Ordering::Release);
+            }
+            if !snapshot().available || !escape().arm(dismissed.clone(), unsafe { GetCurrentThreadId() }) {
+                return Err(io::Error::other("physical Escape is unavailable for the privacy curtain"));
+            }
+            Ok(Self { dismissed, monitor: Some(monitor) })
+        }
+    }
+    impl Drop for CurtainEscape {
+        fn drop(&mut self) {
+            escape().disarm(&self.dismissed);
+            // An SDK host may have no other local-input monitor. Keep the hook
+            // alive for the matching release without delaying curtain teardown.
+            if escape().swallowing.load(Ordering::Acquire) {
+                let monitor = self.monitor.take();
+                let _ = std::thread::Builder::new().name("privacy Escape release".into()).spawn(move || {
+                    let gate = escape();
+                    drop(gate.released.wait_while(gate.armed.lock().unwrap(), |_| gate.swallowing.load(Ordering::Acquire)));
+                    drop(monitor);
+                });
+            }
+        }
+    }
 
     struct Owner { stop: Arc<AtomicBool>, thread_id: u32, thread: Mutex<Option<JoinHandle<()>>> }
     pub struct Monitor { _owner: Arc<Owner> }
@@ -81,7 +165,11 @@ mod windows {
         if code >= 0 {
             let event = &*(data as *const KBDLLHOOKSTRUCT);
             let down = matches!(message as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-            ACTIVITY.observe(event.flags & LLKHF_INJECTED != 0, Some((event.vkCode, down)), None);
+            let injected = event.flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED) != 0;
+            let fresh = ACTIVITY.observe(injected, Some((event.vkCode, down)), None);
+            let (consume, wake) = escape().keyboard(event.vkCode, injected, down, fresh);
+            if let Some(thread) = wake { PostThreadMessageW(thread, WM_NULL, 0, 0); }
+            if consume { return 1; }
         }
         CallNextHookEx(ptr::null_mut(), code, message, data)
     }
@@ -112,6 +200,9 @@ mod windows {
                 if keys.is_null() { return Err(io::Error::new(io::ErrorKind::Other,format!("install physical keyboard hook: {}",io::Error::last_os_error()))); }
                 let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), module, 0);
                 if mouse.is_null() { let error=io::Error::last_os_error();UnhookWindowsHookEx(keys); return Err(io::Error::new(io::ErrorKind::Other,format!("install physical mouse hook: {error}"))); }
+                // A hold that began before the hooks were attached must first
+                // be released. Its autorepeat cannot dismiss a new curtain.
+                escape().down_before_observation.store(GetAsyncKeyState(i32::from(VK_ESCAPE)) < 0, Ordering::Release);
                 ACTIVITY.available.fetch_add(1, Ordering::AcqRel);
                 Ok(Self(keys, mouse))
             }
@@ -122,6 +213,7 @@ mod windows {
             ACTIVITY.available.fetch_sub(1, Ordering::AcqRel);
             UnhookWindowsHookEx(self.0); UnhookWindowsHookEx(self.1);
             ACTIVITY.clear_held();
+            escape().release();
         } }
     }
     pub fn start() -> io::Result<Monitor> {
@@ -172,6 +264,32 @@ mod windows {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn curtain_consumes_only_one_physical_escape_gesture_and_keeps_its_release() {
+        let gate = EscapeGate::default();
+        let (first, next) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let key = |code, injected, down, fresh| gate.keyboard(code, injected, down, fresh);
+        assert_eq!(key(27, false, true, true), (false, None));
+        assert!(gate.arm(first.clone(), 7));
+        assert!(!gate.arm(next.clone(), 8));
+        assert_eq!(key(27, false, true, false), (false, None)); // held before activation
+        assert_eq!(key(27, false, false, false), (false, None));
+        assert_eq!(key(65, false, true, true), (false, None));
+        assert_eq!(key(27, true, true, false), (false, None));
+        assert!(!first.load(Ordering::Acquire));
+        assert_eq!(key(27, false, true, true), (true, Some(7)));
+        assert!(first.load(Ordering::Acquire));
+        assert!(gate.arm(next.clone(), 8));
+        gate.disarm(&first); // an old worker cannot disarm its successor
+        assert_eq!(key(27, true, false, false), (false, None));
+        assert_eq!(key(27, false, true, false), (true, None));
+        assert!(!next.load(Ordering::Acquire));
+        assert_eq!(key(27, false, false, false), (true, None));
+        assert_eq!(key(27, false, true, true), (true, Some(8)));
+        gate.disarm(&next);
+        assert_eq!(key(27, false, false, false), (true, None));
+        assert_eq!(key(27, false, true, true), (false, None));
+    }
     #[test]
     fn injected_events_do_not_extend_local_priority_and_held_state_balances() {
         let state = Activity::new();

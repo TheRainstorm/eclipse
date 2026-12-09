@@ -42,20 +42,26 @@ pub(super) struct Surface {
     thread: Option<JoinHandle<()>>,
     id: u32,
     active: Arc<AtomicBool>,
+    dismissed: Arc<AtomicBool>,
 }
 
 impl Surface {
     pub(super) fn active(&self) -> bool {
-        self.active.load(Ordering::Acquire)
+        self.active.load(Ordering::Acquire) && !self.dismissed()
+    }
+    pub(super) fn dismissed(&self) -> bool {
+        self.dismissed.load(Ordering::Acquire)
     }
 }
 
 impl Drop for Surface {
     fn drop(&mut self) {
-        self.active.store(false, Ordering::Release);
+        let was_active = self.active.swap(false, Ordering::AcqRel);
         // The periodic desktop check also wakes the worker if its queue has
         // already closed. Windows destroys thread-owned windows on process exit.
-        let _ = unsafe { PostThreadMessageW(self.id, WM_QUIT, WPARAM(0), LPARAM(0)) };
+        if was_active {
+            let _ = unsafe { PostThreadMessageW(self.id, WM_NULL, WPARAM(0), LPARAM(0)) };
+        }
         if let Some(worker) = self.thread.take() {
             let _ = worker.join();
         }
@@ -70,24 +76,29 @@ pub(super) fn acquire() -> Result<Arc<Surface>> {
     }
     let active = Arc::new(AtomicBool::new(false));
     let running = active.clone();
+    let dismissed = Arc::new(AtomicBool::new(false));
+    let escaped = dismissed.clone();
     let (ready, receive) = mpsc::sync_channel(1);
     let thread = thread::Builder::new().name("local display privacy".into()).spawn(move || {
         let run = || -> Result<()> {
             ensure!(supported(), "local display blanking requires a composited interactive Windows 10 2004 or newer desktop");
             let _pixels = PhysicalCoordinates::enter()?;
+            let observer = uu_input::local_activity::start()?;
             let mut bounds = Bounds::desktop()?;
             let window = Window::create(bounds)?;
+            let _escape = uu_input::local_activity::CurtainEscape::arm(observer, escaped.clone())?;
             unsafe { ensure!(SetTimer(Some(window.0),1,250,None)!=0, "cannot monitor privacy window"); }
             running.store(true, Ordering::Release);
             ready.send(Ok(unsafe {GetCurrentThreadId()})).map_err(|_| anyhow::anyhow!("privacy owner closed"))?;
             let mut message = MSG::default();
-            while running.load(Ordering::Acquire) {
+            while running.load(Ordering::Acquire) && !escaped.load(Ordering::Acquire) {
                 let result = unsafe { GetMessageW(&mut message, None, 0, 0) }.0;
-                if result == 0 { break; }
+                if result == 0 || !running.load(Ordering::Acquire) || escaped.load(Ordering::Acquire) { break; }
                 ensure!(result > 0, "privacy window message pump failed");
                 unsafe { DispatchMessageW(&message); }
                 if matches!(message.message, WM_TIMER | WM_DISPLAYCHANGE | WM_DPICHANGED) {
                     ensure!(!input_desktop_changed()?, "the input desktop changed");
+                    ensure!(uu_input::local_activity::snapshot().available, "physical input observation ended");
                     let next = Bounds::desktop()?;
                     if next != bounds || window.obscured() {
                         window.show(next)?;
@@ -117,6 +128,7 @@ pub(super) fn acquire() -> Result<Arc<Surface>> {
         thread: Some(thread),
         id,
         active,
+        dismissed,
     });
     *current = Arc::downgrade(&surface);
     Ok(surface)

@@ -62,6 +62,11 @@ pub struct Status {
     pub mute_owned: bool,
     pub screen_active: bool,
     pub mute_active: bool,
+    /// Changes when a local user dismisses the curtain, independent of mute.
+    #[serde(default)]
+    pub screen_epoch: u64,
+    #[serde(default)]
+    pub screen_dismissed: bool,
 }
 impl Status {
     pub fn owned(self, kind: Kind) -> bool {
@@ -89,6 +94,15 @@ pub(crate) enum Operation {
 pub(crate) struct Command {
     pub id: u64,
     pub operation: Operation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_epoch: Option<u64>,
+}
+impl Command {
+    pub(crate) const ANNOUNCE: Self = Self {
+        id: 0,
+        operation: Operation::Inspect,
+        screen_epoch: None,
+    };
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Reply {
@@ -109,6 +123,7 @@ struct State {
     preferences: Option<Preferences>,
     queued: std::collections::VecDeque<(Kind, bool)>,
     media_ready: bool,
+    suppress_screen_default: bool,
     check_initial_permission: bool,
     status: Option<Status>,
     next: u64,
@@ -142,6 +157,9 @@ impl State {
             let Some((kind, enabled)) = self.queued.pop_front() else {
                 break;
             };
+            if kind == Kind::Screen && enabled && self.suppress_screen_default {
+                continue;
+            }
             if enabled != status.owned(kind) && status.permits(kind, enabled) {
                 if let Err(error) = self.request(Operation::Set(kind, enabled)) {
                     self.error = Some(error.to_string());
@@ -168,6 +186,10 @@ impl State {
             .try_send(Command {
                 id: self.next,
                 operation,
+                screen_epoch: self
+                    .status
+                    .filter(|_| matches!(operation, Operation::Set(Kind::Screen, true)))
+                    .map(|s| s.screen_epoch),
             })?;
         let now = Instant::now();
         self.pending = Some((self.next, now));
@@ -185,6 +207,7 @@ impl Client {
             next: s.next,
             preferences: s.preferences,
             media_ready: s.media_ready,
+            suppress_screen_default: s.suppress_screen_default,
             check_initial_permission: s.media_ready,
             queued: s
                 .preferences
@@ -201,6 +224,7 @@ impl Client {
         *s = State {
             next: s.next,
             preferences: s.preferences,
+            suppress_screen_default: s.suppress_screen_default,
             ..Default::default()
         };
     }
@@ -209,7 +233,26 @@ impl Client {
         if s.tx.is_none() || (reply.id != 0 && !s.pending.is_some_and(|(id, _)| id == reply.id)) {
             return;
         }
-        s.status = Some(reply.status);
+        let mut status = reply.status;
+        // A status push can overtake a request that was acknowledged just
+        // before the physical keypress. Retire that request, keep the newer curtain.
+        if let Some(newer) = s
+            .status
+            .filter(|current| current.screen_epoch > status.screen_epoch)
+        {
+            status.screen_epoch = newer.screen_epoch;
+            status.screen_dismissed = newer.screen_dismissed;
+            status.screen_owned = newer.screen_owned;
+            status.screen_active = newer.screen_active;
+        }
+        // Transport reconnection may allocate a new host session id. The same
+        // open viewer still honors the host user's dismissal across that change.
+        if status.screen_dismissed {
+            s.suppress_screen_default = true;
+        } else if status.screen_owned && status.screen_active {
+            s.suppress_screen_default = false;
+        }
+        s.status = Some(status);
         if reply.id != 0 {
             s.pending = None;
         }
@@ -271,6 +314,9 @@ impl Client {
             "当前会话无权修改远端隐私设置"
         );
         s.request(Operation::Set(kind, enabled))?;
+        if kind == Kind::Screen {
+            s.suppress_screen_default = false;
+        }
         s.queued.retain(|(queued, _)| *queued != kind);
         if let Some(preferences) = s.preferences.as_mut() {
             preferences.set(kind, enabled);
@@ -324,8 +370,33 @@ use uu_media::audio_capture::SpeakerMute;
 struct Guards {
     screen: Owners<ScreenBlank>,
     speaker: Owners<SpeakerMute>,
+    local: Dismissals,
+}
+#[derive(Default)]
+struct Dismissals {
+    epoch: u64,
+    sessions: HashSet<String>,
+}
+impl Dismissals {
+    fn reconcile<T>(&mut self, screen: &mut Owners<T>, dismissed: impl FnOnce(&T) -> bool) {
+        if screen.guard.as_ref().is_some_and(dismissed) {
+            self.sessions.extend(screen.ids.drain());
+            self.epoch = self.epoch.saturating_add(1);
+            screen.guard.take();
+        }
+    }
+    fn accepts(&self, session: &str, observed: Option<u64>) -> bool {
+        observed.map_or_else(
+            || !self.sessions.contains(session),
+            |epoch| epoch == self.epoch,
+        )
+    }
 }
 impl Guards {
+    fn reconcile(&mut self) {
+        self.local
+            .reconcile(&mut self.screen, ScreenBlank::dismissed_locally);
+    }
     fn status(&self, id: &str, can_change: bool) -> Status {
         let mute_supported = SpeakerMute::supported();
         Status {
@@ -337,12 +408,25 @@ impl Guards {
             mute_owned: self.speaker.ids.contains(id),
             screen_active: self.screen.guard.as_ref().is_some_and(ScreenBlank::active),
             mute_active: self.speaker.guard.as_ref().is_some_and(SpeakerMute::active),
+            screen_epoch: self.local.epoch,
+            screen_dismissed: self.local.sessions.contains(id),
         }
     }
 }
 #[derive(Default)]
 pub(crate) struct Host(Mutex<Guards>);
 impl Host {
+    /// The heartbeat only schedules a worker when a viewer has missed a local
+    /// dismissal. Avoid probing DWM or permissions on every input-channel ping.
+    pub(crate) fn dismissal_changed(&self, announced: u64) -> bool {
+        self.0.try_lock().is_ok_and(|s| {
+            s.local.epoch != announced
+                || s.screen
+                    .guard
+                    .as_ref()
+                    .is_some_and(ScreenBlank::dismissed_locally)
+        })
+    }
     pub(crate) fn command(
         &self,
         id: &str,
@@ -353,15 +437,27 @@ impl Host {
         // Look up the live session while holding the same lock that serializes
         // cleanup. A late task cannot recreate a lease after its owner retires.
         let can_change = permission()?;
+        state.reconcile();
         let result = match command.operation {
             Operation::Inspect => Ok(()),
             Operation::Set(_, true) if !can_change => {
                 Err(anyhow::anyhow!("当前会话无权修改远端隐私设置"))
             }
+            Operation::Set(Kind::Screen, true)
+                if !state.local.accepts(id, command.screen_epoch) =>
+            {
+                Ok(())
+            }
             Operation::Set(Kind::Screen, on) => {
-                state
-                    .screen
-                    .apply(id, on, ScreenBlank::acquire, ScreenBlank::active)
+                // A keypress racing this check cancels this very request in
+                // reconcile below. Never replace a freshly dismissed guard.
+                let result = state.screen.apply(id, on, ScreenBlank::acquire, |guard| {
+                    guard.active() || guard.dismissed_locally()
+                });
+                if result.is_ok() {
+                    state.local.sessions.remove(id);
+                }
+                result
             }
             Operation::Set(Kind::Speaker, on) => {
                 state
@@ -369,6 +465,7 @@ impl Host {
                     .apply(id, on, SpeakerMute::acquire, SpeakerMute::active)
             }
         };
+        state.reconcile();
         Some(Reply {
             id: command.id,
             status: state.status(id, can_change),
@@ -379,6 +476,8 @@ impl Host {
     }
     pub(crate) fn release(&self, id: &str) {
         let mut s = self.0.lock().unwrap();
+        s.reconcile();
+        s.local.sessions.remove(id);
         s.screen.release(id);
         s.speaker.release(id);
     }
@@ -386,6 +485,100 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn physical_dismissal_clears_all_current_screen_owners_and_rejects_stale_enable() {
+        let mut screen = Owners {
+            ids: HashSet::from(["first".into(), "second".into()]),
+            guard: Some(true),
+        };
+        let mut local = Dismissals::default();
+        local.reconcile(&mut screen, |pressed| *pressed);
+        assert!(screen.ids.is_empty() && screen.guard.is_none());
+        assert_eq!(local.epoch, 1);
+        for id in ["first", "second"] {
+            assert!(!local.accepts(id, None));
+            assert!(!local.accepts(id, Some(0)));
+            assert!(local.accepts(id, Some(local.epoch)));
+        }
+        assert!(!local.accepts("pending-first-request", Some(0)));
+        local.reconcile(&mut screen, |_| true);
+        assert_eq!(local.epoch, 1);
+    }
+    #[test]
+    fn dismissal_survives_late_ack_and_media_renewal_until_explicit_enable() {
+        let client = Client::default();
+        let mut tx = client.attach();
+        client.configure(Preferences {
+            blank_screen: true,
+            mute_speakers: true,
+        });
+        client.media_ready();
+        let capable = Status {
+            can_change: true,
+            screen_supported: true,
+            mute_owned: true,
+            mute_active: true,
+            mute_supported: true,
+            mute_preserves_stream: true,
+            ..Default::default()
+        };
+        let announce = |id, status| {
+            client.receive(Reply {
+                id,
+                status,
+                error: None,
+            })
+        };
+        announce(0, capable);
+        let enable = tx.try_recv().unwrap();
+        assert_eq!(enable.screen_epoch, Some(0));
+        let dismissed = Status {
+            screen_epoch: 1,
+            screen_dismissed: true,
+            ..capable
+        };
+        announce(0, dismissed);
+        announce(
+            enable.id,
+            Status {
+                screen_owned: true,
+                screen_active: true,
+                ..capable
+            },
+        );
+        let actual = client.snapshot().status.unwrap();
+        assert!(
+            !actual.screen_owned
+                && !actual.screen_active
+                && actual.mute_owned
+                && actual.mute_active
+        );
+        assert!(tx.try_recv().is_err() && !client.snapshot().busy);
+        client.retire();
+        let mut renewed = client.attach();
+        client.media_ready();
+        announce(
+            0,
+            Status {
+                screen_dismissed: false,
+                ..dismissed
+            },
+        );
+        assert!(renewed.try_recv().is_err());
+        client.set(Kind::Screen, true).unwrap();
+        let explicit = renewed.try_recv().unwrap();
+        assert_eq!(explicit.screen_epoch, Some(1));
+        announce(
+            explicit.id,
+            Status {
+                screen_epoch: 1,
+                screen_owned: true,
+                screen_active: true,
+                ..capable
+            },
+        );
+        assert!(client.snapshot().status.unwrap().screen_owned);
+    }
     #[test]
     fn client_waits_for_confirmation_and_discards_old_generation_replies() {
         let client = Client::default();
@@ -604,6 +797,7 @@ mod tests {
         let set = Command {
             id: 1,
             operation: Operation::Set(Kind::Screen, true),
+            screen_epoch: None,
         };
         assert!(host.command("retired", set, || None).is_none());
         let reply = host.command("viewer", set, || Some(false)).unwrap();
