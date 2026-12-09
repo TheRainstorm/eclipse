@@ -958,7 +958,9 @@ class Session {
     if (this.privacyManual.length >= 8) return null;
     this.privacyOverrides.add(kind);
     const id = this.privacyNext++;
-    this.privacyManual.push({ id, kind, enabled });
+    // Bind a queued click to the curtain state the viewer actually saw.
+    const screenEpoch = kind === "screen" && enabled ? s.screen_epoch : undefined;
+    this.privacyManual.push({ id, kind, enabled, screenEpoch });
     this.pumpPrivacy();
     return id;
   }
@@ -973,7 +975,7 @@ class Session {
     const s = this.privacyStatus;
     const manual = this.privacyManual.shift();
     if (manual) {
-      this.requestPrivacy(manual.id, { Set: [manual.kind, manual.enabled] });
+      this.requestPrivacy(manual.id, { Set: [manual.kind, manual.enabled] }, manual.screenEpoch);
       return;
     }
     if (!s.can_change || !this.permissions.control) return;
@@ -988,17 +990,17 @@ class Session {
     ]) {
       if (desired && !owned && supported && !this.privacyOverrides.has(kind)) {
         this.privacyOverrides.add(kind);
-        this.requestPrivacy(this.privacyNext++, { Set: [kind, true] });
+        this.requestPrivacy(this.privacyNext++, { Set: [kind, true] }, kind === "screen" ? s.screen_epoch : undefined);
         return;
       }
     }
   }
-  requestPrivacy(id, operation) {
+  requestPrivacy(id, operation, screenEpoch) {
     this.privacyPending = id;
     try {
       this.control.send({
         type: "privacy_request",
-        command: { id, operation },
+        command: { id, operation, screen_epoch: screenEpoch },
       });
     } catch (_) {
       this.privacyPending = null;
@@ -1014,7 +1016,16 @@ class Session {
   }
   onPrivacy(reply) {
     if (!reply?.status) return;
+    const current = this.privacyStatus;
+    if ((current?.screen_epoch ?? 0) > (reply.status.screen_epoch ?? 0)) {
+      // An older ack still completes its request, but cannot restore the
+      // screen state displaced by the physical user's Escape.
+      reply.status = { ...reply.status, screen_owned: current.screen_owned,
+        screen_active: current.screen_active, screen_epoch: current.screen_epoch,
+        screen_dismissed: current.screen_dismissed };
+    }
     this.privacyStatus = reply.status;
+    if (reply.status.screen_dismissed) this.privacyOverrides.add("screen");
     if (this.privacyPending === reply.id) {
       clearTimeout(this.privacyTimer);
       this.privacyPending = null;
