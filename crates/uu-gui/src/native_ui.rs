@@ -59,6 +59,8 @@ impl Default for NativeUi {
     fn default()->Self{Self{#[cfg(all(target_os="linux", feature="vaapi"))] hdr_output:None,open:false,path:String::new(),notice:String::new(),request_control:true,fallback:None,feedback:Default::default(),rate_preference:None,assistance:None}}
 }
 impl NativeUi {
+    pub(super) fn is_assistance(&self) -> bool { self.assistance.is_some() }
+
     pub(super) fn live_rate(&mut self,requested:Option<uu_core::native_quality::RateMode>,initial:Option<uu_core::native_quality::RateMode>,response:uu_core::native_quality::RateResponse,current:Option<uu_core::native_quality::RateMode>)->uu_core::native_quality::RateMode {
         let previous=self.rate_preference.replace(requested).unwrap_or(initial);
         if previous!=requested {requested.unwrap_or(response.default)}else{current.unwrap_or(response.applied)}
@@ -331,6 +333,13 @@ impl App {
             self.native_ui.assistance = None;
         }
         let stats=self.client_stats("native");
+        if let Some(target) = &self.mirror_target {
+            if let Err(error) = target.require(&stats.native_displays) {
+                self.status = error.to_string();
+                self.displays.notice = self.status.clone();
+                return;
+            }
+        }
         let requested=!self.view_only && self.displays.ready();
         let initial=self.stream_target.as_ref().and_then(|target|self.displays.initial_request(&target.connection));
         if let Some(initial)=initial {

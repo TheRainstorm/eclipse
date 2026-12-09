@@ -3,7 +3,7 @@
 //! operations run on a worker and require the current manage_server grant.
 use crate::{
     shared_host::SessionContext,
-    virtual_display::{Display, LeaseId, Manager, Owner, Slot, Spec, Status},
+    virtual_display::{Display, LeaseId, Manager, Owner, SessionDisplayLifetime, Slot, Spec, Status},
 };
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -428,22 +428,22 @@ pub(crate) struct Host {
     initial: InitialLease,
 }
 #[derive(Default)]
-struct InitialLease(Mutex<Option<(Spec,bool,std::result::Result<Display,String>)>>);
+struct InitialLease(Mutex<Option<(Spec,SessionDisplayLifetime,std::result::Result<Display,String>)>>);
 impl InitialLease {
     fn prepare(&self,spec:Spec,create:impl FnOnce()->Result<Display>)->Result<Display> {
-        self.prepare_with_lifetime(spec,false,create)
+        self.prepare_with_lifetime(spec,SessionDisplayLifetime::Temporary,create)
     }
-    fn prepare_with_lifetime(&self,spec:Spec,persistent:bool,create:impl FnOnce()->Result<Display>)->Result<Display> {
+    fn prepare_with_lifetime(&self,spec:Spec,lifetime:SessionDisplayLifetime,create:impl FnOnce()->Result<Display>)->Result<Display> {
         spec.validate()?;
         let mut state=self.0.lock().unwrap();
-        if let Some((previous,lifetime,result))=&*state {
-            ensure!(*previous==spec && *lifetime==persistent,"initial virtual display specification cannot change");
+        if let Some((previous,previous_lifetime,result))=&*state {
+            ensure!(*previous==spec && *previous_lifetime==lifetime,"initial virtual display specification cannot change");
             return result.clone().map_err(anyhow::Error::msg);
         }
         // A failed mutation may have a partially applied OS transaction. Cache
         // its terminal outcome as well, never silently repeat an accepted Create.
         let result=create().map_err(|error|error_message(&error));
-        *state=Some((spec,persistent,result.clone()));
+        *state=Some((spec,lifetime,result.clone()));
         result.map_err(anyhow::Error::msg)
     }
 }
@@ -451,13 +451,13 @@ impl Host {
     /// Called on a blocking worker after authentication and before capture.
     /// The outer connection lifetime owns cleanup, including failed startup.
     pub fn prepare_initial(&self,spec:Spec)->Result<Display> {
-        self.prepare_initial_with_lifetime(spec,false)
+        self.prepare_initial_with_lifetime(spec,SessionDisplayLifetime::Temporary)
     }
-    pub fn prepare_initial_with_lifetime(&self,spec:Spec,persistent:bool)->Result<Display> {
+    pub fn prepare_initial_with_lifetime(&self,spec:Spec,lifetime:SessionDisplayLifetime)->Result<Display> {
         self.authorize()?;
-        self.initial.prepare_with_lifetime(spec,persistent,|| {
+        self.initial.prepare_with_lifetime(spec,lifetime,|| {
             self.authorize()?;
-            let display=self.manager.create_for_session(self.owner,spec,persistent,self.context.session_id.as_deref())?;
+            let display=self.manager.create_for_session_lifetime(self.owner,spec,lifetime,self.context.session_id.as_deref())?;
             if let Err(error)=self.authorize() {
                 self.manager.remove_session(self.owner,display.id)?;
                 return Err(error);

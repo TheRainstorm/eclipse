@@ -1,6 +1,8 @@
 //! Native resize gestures for our undecorated window.
 use eframe::egui::{self, viewport::ResizeDirection as D, CursorIcon as C};
 
+pub(crate) mod mirror;
+
 use uu_core::client_settings::LocalDisplay;
 use winit::monitor::MonitorHandle;
 
@@ -139,97 +141,127 @@ fn consistent_source_mode<T: Eq>(
 }
 
 #[cfg(windows)]
-fn windows_monitor_mode(handle: isize) -> Option<LocalDisplay> {
-    use std::{
-        mem::{size_of, zeroed},
-        ptr::null_mut,
-    };
+mod ccd {
+    use std::mem::{size_of, zeroed};
     use windows_sys::Win32::{
         Devices::Display::*,
         Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS},
         Graphics::Gdi::{GetMonitorInfoW, MONITORINFOEXW},
     };
 
-    // Compare the exact GDI source associated with the window's HMONITOR,
-    // including on desktops where several active targets clone one source.
-    let mut monitor: MONITORINFOEXW = unsafe { zeroed() };
-    monitor.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-    if unsafe { GetMonitorInfoW(handle as _, &mut monitor.monitorInfo) } == 0 {
-        return None;
+    pub(super) fn monitor_info(handle: isize) -> Option<MONITORINFOEXW> {
+        let mut info: MONITORINFOEXW = unsafe { zeroed() };
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        (unsafe { GetMonitorInfoW(handle as _, &mut info.monitorInfo) } != 0).then_some(info)
     }
-    // This query deliberately uses the non-virtual-mode-aware layout: the
-    // whole modeInfoIdx is the source index, not the pair of 16-bit indices.
-    for _ in 0..3 {
-        let (mut path_count, mut mode_count) = (0, 0);
-        if unsafe {
-            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
-        } != ERROR_SUCCESS
-        {
-            return None;
+
+    pub(super) fn source_name(source: DISPLAYCONFIG_PATH_SOURCE_INFO) -> Option<Vec<u16>> {
+        let mut name: DISPLAYCONFIG_SOURCE_DEVICE_NAME = unsafe { zeroed() };
+        name.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        name.header.size = size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
+        name.header.adapterId = source.adapterId;
+        name.header.id = source.id;
+        (unsafe { DisplayConfigGetDeviceInfo(&mut name.header) } == 0)
+            .then(|| wide(&name.viewGdiDeviceName).to_vec())
+    }
+
+    pub(super) fn wide(value: &[u16]) -> &[u16] {
+        &value[..value.iter().position(|&c| c == 0).unwrap_or(value.len())]
+    }
+
+    pub(super) struct Configuration {
+        pub(super) paths: Vec<DISPLAYCONFIG_PATH_INFO>,
+        modes: Vec<DISPLAYCONFIG_MODE_INFO>,
+    }
+
+    impl Configuration {
+        pub(super) fn active() -> Option<Self> {
+            // With the non-virtual-mode-aware layout the entire modeInfoIdx
+            // selects the source mode. Retry if paths changed during the read.
+            for _ in 0..3 {
+                let (mut path_count, mut mode_count) = (0, 0);
+                if unsafe {
+                    GetDisplayConfigBufferSizes(
+                        QDC_ONLY_ACTIVE_PATHS,
+                        &mut path_count,
+                        &mut mode_count,
+                    )
+                } != ERROR_SUCCESS
+                    || !(1..=4096).contains(&path_count)
+                    || !(1..=16384).contains(&mode_count)
+                {
+                    return None;
+                }
+                let mut paths =
+                    vec![unsafe { zeroed::<DISPLAYCONFIG_PATH_INFO>() }; path_count as usize];
+                let mut modes =
+                    vec![unsafe { zeroed::<DISPLAYCONFIG_MODE_INFO>() }; mode_count as usize];
+                let status = unsafe {
+                    QueryDisplayConfig(
+                        QDC_ONLY_ACTIVE_PATHS,
+                        &mut path_count,
+                        paths.as_mut_ptr(),
+                        &mut mode_count,
+                        modes.as_mut_ptr(),
+                        std::ptr::null_mut(),
+                    )
+                };
+                if status == ERROR_INSUFFICIENT_BUFFER {
+                    continue;
+                }
+                if status != ERROR_SUCCESS
+                    || path_count as usize > paths.len()
+                    || mode_count as usize > modes.len()
+                {
+                    return None;
+                }
+                paths.truncate(path_count as usize);
+                modes.truncate(mode_count as usize);
+                return Some(Self { paths, modes });
+            }
+            None
         }
-        if !(1..=4096).contains(&path_count) || !(1..=16384).contains(&mode_count) {
-            return None;
+
+        pub(super) fn mode(
+            &self,
+            source: DISPLAYCONFIG_PATH_SOURCE_INFO,
+        ) -> Option<DISPLAYCONFIG_SOURCE_MODE> {
+            let mode = self
+                .modes
+                .get(unsafe { source.Anonymous.modeInfoIdx } as usize)?;
+            (mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
+                && mode.id == source.id
+                && mode.adapterId.HighPart == source.adapterId.HighPart
+                && mode.adapterId.LowPart == source.adapterId.LowPart)
+                .then(|| unsafe { mode.Anonymous.sourceMode })
         }
-        let mut paths = vec![unsafe { zeroed::<DISPLAYCONFIG_PATH_INFO>() }; path_count as usize];
-        let mut modes = vec![unsafe { zeroed::<DISPLAYCONFIG_MODE_INFO>() }; mode_count as usize];
-        let status = unsafe {
-            QueryDisplayConfig(
-                QDC_ONLY_ACTIVE_PATHS,
-                &mut path_count,
-                paths.as_mut_ptr(),
-                &mut mode_count,
-                modes.as_mut_ptr(),
-                null_mut(),
-            )
-        };
-        if status == ERROR_INSUFFICIENT_BUFFER {
+    }
+}
+
+#[cfg(windows)]
+fn windows_monitor_mode(handle: isize) -> Option<LocalDisplay> {
+    let monitor = ccd::monitor_info(handle)?;
+    let config = ccd::Configuration::active()?;
+    let mut matches = Vec::new();
+    for path in &config.paths {
+        let source = path.sourceInfo;
+        if ccd::source_name(source)? != ccd::wide(&monitor.szDevice) {
             continue;
         }
-        if status != ERROR_SUCCESS {
-            return None;
-        }
-        let mut matches = Vec::new();
-        for path in paths.get(..path_count as usize)? {
-            let source = path.sourceInfo;
-            let mut name: DISPLAYCONFIG_SOURCE_DEVICE_NAME = unsafe { zeroed() };
-            name.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
-            name.header.size = size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
-            name.header.adapterId = source.adapterId;
-            name.header.id = source.id;
-            if unsafe { DisplayConfigGetDeviceInfo(&mut name.header) } != 0 {
-                return None;
-            }
-            if name.viewGdiDeviceName.split(|c| *c == 0).next()
-                != monitor.szDevice.split(|c| *c == 0).next()
-            {
-                continue;
-            }
-            let mode = modes
-                .get(..mode_count as usize)?
-                .get(unsafe { source.Anonymous.modeInfoIdx } as usize)?;
-            if mode.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
-                || mode.id != source.id
-                || mode.adapterId.HighPart != source.adapterId.HighPart
-                || mode.adapterId.LowPart != source.adapterId.LowPart
-            {
-                return None;
-            }
-            let geometry = unsafe { mode.Anonymous.sourceMode };
-            let refresh = path.targetInfo.refreshRate;
-            matches.push((
-                (
-                    source.adapterId.HighPart,
-                    source.adapterId.LowPart,
-                    source.id,
-                ),
-                [geometry.width, geometry.height],
-                refresh.Numerator,
-                refresh.Denominator,
-            ));
-        }
-        return consistent_source_mode(matches);
+        let geometry = config.mode(source)?;
+        let refresh = path.targetInfo.refreshRate;
+        matches.push((
+            (
+                source.adapterId.HighPart,
+                source.adapterId.LowPart,
+                source.id,
+            ),
+            [geometry.width, geometry.height],
+            refresh.Numerator,
+            refresh.Denominator,
+        ));
     }
-    None
+    consistent_source_mode(matches)
 }
 
 #[cfg(test)]

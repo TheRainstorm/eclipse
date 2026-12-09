@@ -297,6 +297,7 @@ struct App {
     render_samples: u32,
     selected_track: u32,
     displays: displays::Displays,
+    mirror_target: Option<stream_workspace::MirrorTarget>,
     kseq: u32,
     pressed_vks: input_capture::RemoteKeys,
     mod_state: [bool; 4],
@@ -596,6 +597,7 @@ impl App {
             render_samples: 0,
             selected_track: 0,
             displays: displays::Displays::default(),
+            mirror_target: None,
             kseq: 1,
             pressed_vks: input_capture::RemoteKeys::default(),
             mod_state: [false; 4],
@@ -1827,16 +1829,21 @@ fn main() -> eframe::Result {
     if let Some(settings)=settings::Settings::path().and_then(|p|settings::Settings::load(&p).ok()) {uu_i18n::set_language(settings.language);}
     #[cfg(windows)]
     if let Some(result)=service_ui::dispatch() {return result;}
-    let stream_target = match sessions::StreamTarget::parse(std::env::args().skip(1)) {
+    let (stream_target, open_mode) = match sessions::StreamTarget::parse_launch(std::env::args().skip(1)) {
         Ok(target) => target,
         Err(error) => { eprintln!("{error}"); return Ok(()); }
     };
+    if !cfg!(windows) && open_mode == sessions::OpenMode::CloneLocalDisplays {
+        eprintln!("{}", uu_i18n::text("当前平台不支持自动匹配本地显示器"));
+        return Ok(());
+    }
     let plugin_payload=if matches!(stream_target.as_ref().map(|t|&t.connection),Some(sessions::ConnectionTarget::Plugin{..})) {
         match sessions::read_plugin_payload(std::io::stdin().lock()) {Ok(value)=>Some(value),Err(error)=>{eprintln!("{error}");return Ok(());}}
     }else{None};
     let stream_workspace=if let Some(target)=stream_target.clone() {
         let result=(||->anyhow::Result<_> {
-            let launch=stream_workspace::Launch::new(target,plugin_payload.as_ref().map(|s|s.as_str()))?;
+            let mut launch=stream_workspace::Launch::new(target,plugin_payload.as_ref().map(|s|s.as_str()))?;
+            launch.clone_local_displays = open_mode == sessions::OpenMode::CloneLocalDisplays;
             let config=uu_core::Config::from_env()?;
             let bytes=zeroize::Zeroizing::new(serde_json::to_vec(&launch)?);
             Ok((launch,uu_core::local_workspace::join(&workspace_generation::directory(&config),&bytes)?))

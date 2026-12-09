@@ -1,6 +1,6 @@
 //! Devices are the primary object. Sharing settings and connection services
 //! have their own pages and never ask for a per-device shared key file.
-use super::theme;
+use super::{sessions::OpenMode, theme};
 mod device_management;
 mod device_menus;
 mod device_details;
@@ -56,6 +56,7 @@ pub(super) struct HomeRoute {
 pub(super) enum Action {
     DevicesHidden(bool),
     Open(String, LaunchConfig),
+    CloneLocalDisplays(String),
     OpenPrepared(crate::sessions::StreamTarget),
     OpenConnectionServices,
     PairingPrompt,
@@ -1064,7 +1065,9 @@ mod tests {
         h.frame(vec![]);
         assert!(h.texts.iter().any(|(s, _)| s == "对方协助 ID"));
         assert!(h.texts.iter().any(|(s, _)| s == "8T6EDV5G10"));
-        assert!(h.workspace.prepare_device_launch(&profile.id, &LaunchConfig::Selected).unwrap().is_none());
+        assert!(h.workspace.prepare_device_launch(&profile.id, &LaunchConfig::Selected, OpenMode::CloneLocalDisplays).is_err());
+        assert!(h.workspace.assistance_prompt.is_none());
+        assert!(h.workspace.prepare_device_launch(&profile.id, &LaunchConfig::Selected, OpenMode::Single).unwrap().is_none());
         assert!(h.workspace.assistance_prompt.is_some());
     }
 
@@ -1094,7 +1097,7 @@ mod tests {
             panic!("saved target should use the ordinary device-list action");
         };
         let (id, launch_config) = (id.clone(), launch_config.clone());
-        assert!(h.workspace.prepare_device_launch(&id, &launch_config).unwrap().is_none());
+        assert!(h.workspace.prepare_device_launch(&id, &launch_config, OpenMode::Single).unwrap().is_none());
         for _ in 0..3 { h.frame(vec![]); }
         assert!(h.texts.iter().any(|(s,_)| s == "请输入对方当前的临时密码。"), "{:?}", h.texts);
         assert!(!h.texts.iter().any(|(s,_)| s == "对方的协助 ID"));
@@ -1118,7 +1121,7 @@ mod tests {
         let saved = std::fs::read_to_string(cfg.at("device-trust").join("connections.yaml")).unwrap();
         assert!(!saved.contains(&password) && !saved.contains("assist_ticket"));
 
-        assert!(h.workspace.prepare_device_launch(&id, &launch_config).unwrap().is_none());
+        assert!(h.workspace.prepare_device_launch(&id, &launch_config, OpenMode::Single).unwrap().is_none());
         assert!(h.click("开始远程协助").is_empty(), "opening again must not reuse the password");
 
         let mut moved = service;
@@ -1796,10 +1799,12 @@ impl Workspace {
         self.editor = Some(editor);
     }
 
-    fn prepare_device_launch(&mut self, id: &str, config: &LaunchConfig) -> anyhow::Result<Option<uu_core::device_book::Launch>> {
+    fn prepare_device_launch(&mut self, id: &str, config: &LaunchConfig, mode: OpenMode) -> anyhow::Result<Option<uu_core::device_book::Launch>> {
         self.assistance_prompt = None;
         let store = self.store.as_ref().ok_or_else(|| anyhow::anyhow!("{}", uu_i18n::text("设备配置不可用")))?;
         let launch = store.launch_with_config(id, config)?;
+        anyhow::ensure!(mode != OpenMode::CloneLocalDisplays || crate::sessions::supports_clone(&launch.route.destination),
+            uu_i18n::text("克隆远端多屏幕需要原生设备连接"));
         if launch.route.destination.is_assistance() {
             self.assistance_prompt = Some(assistance::Prompt::new(launch, config.clone())?);
             return Ok(None);
@@ -2994,7 +2999,8 @@ impl super::App {
                         ));
                     }
                 }
-                Action::Open(id, config) => self.open_device_profile(&id, &config),
+                Action::Open(id, config) => self.open_device_profile(&id, &config, OpenMode::Single),
+                Action::CloneLocalDisplays(id) => self.open_device_profile(&id, &LaunchConfig::Selected, OpenMode::CloneLocalDisplays),
                 Action::OpenPrepared(target) => {
                     if let Err(error) = std::env::current_exe().and_then(|exe| self.sessions.open(&exe, &target, self.platform.origin())) {
                         if let (Some(config), crate::sessions::ConnectionTarget::NativeInternet(path)) =
@@ -3070,9 +3076,9 @@ impl super::App {
             }
         }
     }
-    fn open_device_profile(&mut self, id: &str, config: &LaunchConfig) {
+    fn open_device_profile(&mut self, id: &str, config: &LaunchConfig, mode: OpenMode) {
         let result = (|| -> anyhow::Result<()> {
-            let Some(launch) = self.workspace.prepare_device_launch(id, config)? else { return Ok(()) };
+            let Some(launch) = self.workspace.prepare_device_launch(id, config, mode)? else { return Ok(()) };
             let store = self
                 .workspace
                 .store
@@ -3091,7 +3097,7 @@ impl super::App {
                 view_only: false,
             };
             self.sessions
-                .open(&std::env::current_exe()?, &target, self.platform.origin())?;
+                .open_with_mode(&std::env::current_exe()?, &target, self.platform.origin(), mode)?;
             Ok(())
         })();
         if let Err(e) = result {

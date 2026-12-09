@@ -158,7 +158,7 @@ impl Manager {
             target: target.key,
             display: display.clone(),
             explicit_temporary: !saved.persistent,
-            automatic: false,
+            origin: EntryOrigin::Configured,
         });
         Ok(Some(display))
     }

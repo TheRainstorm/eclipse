@@ -140,10 +140,22 @@ pub(super) fn local_mode_unavailable() -> &'static str {
 pub(super) fn source_menu(tabs:&Tabs,group:&Group,ui:&mut egui::Ui,actions:&mut Vec<Action>) {
     display_sources(tabs,group,ui,actions,true);
 }
+pub(super) fn clone_displays_hint() -> &'static str {
+    uu_i18n::text("每块本地屏幕打开一路全屏串流。优先匹配分辨率和刷新率，缺少匹配时创建临时屏。")
+}
+
 pub(super) fn display_sources(tabs:&Tabs,group:&Group,ui:&mut egui::Ui,actions:&mut Vec<Action>,open_modes:bool) {
     use crate::stream_workspace::SourceKind;
     crate::theme::compact_menu_style(ui);
     if open_modes {ui.set_min_width((ui.ctx().screen_rect().width()-32.).clamp(220.,440.));}
+    if group.can_clone_displays {
+        if crate::theme::menu_action(ui, true, uu_i18n::text("克隆远端多屏幕"))
+            .on_hover_text(clone_displays_hint()).clicked() {
+            actions.push(Action::CloneLocalDisplays(group.command_session()));
+            ui.close_menu();
+        }
+        ui.separator();
+    }
     let sources=tabs.sources.iter().find(|(id,_)|*id==group.id).map(|(_,s)|s.as_slice()).unwrap_or_default();
     for (managed,label) in [(false,"已有显示器"),(true,"Eclipse 显示器")] {
         let rows:Vec<_>=sources.iter().filter(|s|s.active&&(s.kind!=SourceKind::Existing)==managed).collect();
@@ -335,7 +347,7 @@ mod tests {
         let ctx=egui::Context::default();crate::setup_style(&ctx);
         let lease=uu_core::virtual_display::LeaseId(uuid::Uuid::new_v4());
         let group=Group{last_session:1,members:vec![1],views:vec![],id:1,name:"Current device".into(),screens:vec![],selected:None,
-            can_open_displays:true,can_create_display:true,can_detach:false,fixed_view:true,can_merge:false};
+            can_open_displays:true,can_clone_displays:false,can_create_display:true,can_detach:false,fixed_view:true,can_merge:false};
         let tabs=Tabs{audio_groups:Default::default(),sources:vec![(1,vec![
             SourceChoice{id:10,label:"Current owned display".into(),kind:SourceKind::Existing,active:true,owned:true,current_view:Some(1),managed:None,removable:false},
             SourceChoice{id:11,label:"Unused manual display".into(),kind:SourceKind::Persistent,active:true,owned:false,current_view:None,managed:Some(lease),removable:true},
@@ -391,7 +403,7 @@ mod tests {
             groups:(1..=4).map(|id|Group {last_session:id,members:vec![],views:vec![],
                 id,name:format!("Generated computer {id} with a long title"),
                 screens:vec![(1,"Main display".into()),(2,"Temporary virtual display".into())],
-                selected:Some(1),can_open_displays:true,can_create_display:true,can_detach:true,fixed_view:false,can_merge:false,
+                selected:Some(1),can_open_displays:true,can_clone_displays:false,can_create_display:true,can_detach:true,fixed_view:false,can_merge:false,
             }).collect(),
             active:1,actions:Default::default(),local_ui:Default::default(),
         };
@@ -431,7 +443,7 @@ mod tests {
         let source="Display 12 (VDD by MTT DISPLAY16)";
         let mut tabs=Tabs {audio_groups:Default::default(),sources:vec![],modal:Default::default(),presets:Default::default(),
             groups:vec![Group{last_session:1,members:vec![],views:vec![],id:1,name:name.into(),screens:vec![(12,source.into())],selected:Some(12),
-                can_open_displays:false,can_create_display:true,can_detach:false,fixed_view:true,can_merge:true}],
+                can_open_displays:false,can_clone_displays:false,can_create_display:true,can_detach:false,fixed_view:true,can_merge:true}],
             active:1,actions:Default::default(),local_ui:Default::default(),
         };
         let rects=frame(&ctx,&tabs,0.,1100.,180.,vec![]);

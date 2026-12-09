@@ -203,6 +203,12 @@ impl Workspace {
         if theme::menu_action(ui, connectable, uu_i18n::text("连接此设备")).clicked() {
             actions.push(Action::Open(profile.id.clone(), LaunchConfig::Selected)); *close = true;
         }
+        if cfg!(windows) && profile.route().is_ok_and(|route| crate::sessions::supports_clone(&route.destination))
+            && theme::menu_action(ui, connectable, uu_i18n::text("克隆远端多屏幕"))
+                .on_hover_text(crate::stream_tabs_ui::clone_displays_hint()).clicked() {
+            actions.push(Action::CloneLocalDisplays(profile.id.clone()));
+            *close = true;
+        }
         let arrow = if placement == Some(Side::Left) { "‹" } else { "›" };
         let routes = theme::menu_action_hint(ui, has_routes, uu_i18n::text("连接方式"), arrow);
         ui.separator();

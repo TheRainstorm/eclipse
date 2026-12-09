@@ -30,6 +30,9 @@ fn sort_monitors(monitors: &mut [CaptureMonitor]) {
     });
 }
 pub mod hdr;
+mod exact;
+pub use exact::ExactMode;
+pub(crate) use exact::{monitor_id, ExpectedMode};
 mod names;
 const INITIAL_REQUEST:&str="x-eclipse-initial-display-client";
 const INITIAL_REPLY:&str="x-eclipse-initial-display-host";
@@ -182,6 +185,7 @@ pub(crate) fn preferred_initial_source(sdp: &RTCSessionDescription) -> Result<Op
 #[derive(Default)]
 struct Selection {
     names_metadata:names::Names,
+    exact_modes: Option<(std::time::Instant,Vec<ExactMode>,Option<ExactMode>)>,
     names: Vec<String>,
     selected: Option<String>,
     catalog: RemoteScreens,
@@ -340,7 +344,7 @@ impl Host {
             // Driver setup briefly activates its whole reserved pool. None of
             // those intermediate outputs belong in other sessions' catalogs.
             // Cache only observations made under the manager's mutation lock.
-            let _=crate::virtual_display::Manager::shared().try_read_display_configuration(|| {
+            let _=crate::virtual_display::Manager::shared().try_read_display_configuration(|reusable| {
                 type Cached=Option<(std::time::Instant,Vec<CaptureMonitor>)>;
                 static CACHE:std::sync::OnceLock<Mutex<Cached>>=std::sync::OnceLock::new();
                 let mut cache=CACHE.get_or_init(Default::default).lock().unwrap();
@@ -348,7 +352,8 @@ impl Host {
                     match crate::native::monitors() {Ok(monitors)=>*cache=Some((std::time::Instant::now(),monitors)),Err(_)=>return,}
                 }
                 let monitors=cache.as_ref().unwrap().1.clone();drop(cache);
-                let _=host.refresh_monitors(monitors);
+                if host.refresh_monitors(monitors.clone()).is_ok() {host.observe_exact_modes(&monitors, reusable);}
+                else {host.state.lock().unwrap().exact_modes=None;}
             });
         });
     }
@@ -480,6 +485,7 @@ pub struct Response {
 }
 #[derive(Default)]
 struct Pending {
+    exact_modes: Option<(std::time::Instant,Vec<ExactMode>,Option<ExactMode>)>,
     names_metadata:names::Names,
     request: Option<u64>,
     responses: VecDeque<Response>,
@@ -491,6 +497,8 @@ struct Pending {
 }
 #[derive(Default)]
 struct InitialState {
+    exact: Option<ExpectedMode>,
+    confirmed: Option<ExactMode>,
     request:Option<InitialRequest>,
     preferred_source: Option<String>,
     offer_written:bool,
@@ -533,9 +541,12 @@ impl Client {
     pub(crate) fn write_initial_offer(&self, sdp:&mut RTCSessionDescription)->Result<()> {
         let mut state=self.state.lock().unwrap();
         let initial=&mut state.initial;
+        initial.write_exact(sdp)?;
         if initial.offer_written {return Ok(());}
         if let Some(request)=&initial.request {
-            request.add(sdp)?;
+            // An older host must never interpret a transient clone as a legacy
+            // virtual Create, which may reactivate an existing saved definition.
+            if initial.exact != Some(ExpectedMode::Temporary) { request.add(sdp)?; }
             initial.sent=true;
         } else if let Some(source) = &initial.preferred_source {
             add_initial(sdp, PREFERRED_SOURCE, source)?;
@@ -548,6 +559,11 @@ impl Client {
         let reply=InitialReply::read(sdp)?;
         let mut state=self.state.lock().unwrap();
         let initial=&mut state.initial;
+        if let Err(error) = initial.read_exact(sdp, reply.as_ref()) {
+            initial.finished = true;
+            initial.result = Some(Err(error.to_string()));
+            return Err(error);
+        }
         initial.supported=supported;
         if initial.finished || !initial.sent {
             ensure!(reply.is_none(),"unsolicited initial display reply");
@@ -832,7 +848,7 @@ mod tests {
             y: 0,
             width: 640,
             height: 480,
-            refresh_hz:Some(165),
+            refresh_hz:Some(165),exact_mode:None,
         }
     }
     #[test]

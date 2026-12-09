@@ -58,6 +58,8 @@ pub struct CaptureMonitor {
     pub height: u32,
     pub primary: bool,
     pub refresh_hz:Option<u32>,
+    /// Opaque CCD monitor identity and observed refresh in mHz, independent of the encoder.
+    pub exact_mode: Option<(String,u32)>,
 }
 
 impl CaptureMonitor {
@@ -79,14 +81,14 @@ pub fn monitors() -> Result<Vec<CaptureMonitor>> {
     #[cfg(windows)]
     return Ok(uu_capture::windows::diagnostic_monitors()?.into_iter().map(|m|CaptureMonitor {
         name:m.name,x:m.physical_bounds[0],y:m.physical_bounds[1],width:m.physical_bounds[2] as u32,height:m.physical_bounds[3] as u32,
-        primary:m.primary,refresh_hz:m.refresh_hz,friendly_name:m.friendly_name,hdr_enabled:m.hdr_enabled,
+        primary:m.primary,exact_mode:m.exact_mode.map(|(interface,rate)|(crate::native_displays::monitor_id(&interface),rate)),refresh_hz:m.refresh_hz,friendly_name:m.friendly_name,hdr_enabled:m.hdr_enabled,
     }).collect());
     #[cfg(target_os = "linux")]
     let sources = if uu_capture::uses_wayland() {uu_capture::wayland::monitors()?}
         else {uu_capture::x11::monitors(None)?};
     #[cfg(target_os = "linux")]
     return Ok(sources.into_iter().map(|m| CaptureMonitor {
-        name: m.name, x: m.x, y: m.y, width: m.width, height: m.height, primary: m.primary,refresh_hz:None,friendly_name:None,hdr_enabled:None,
+        name: m.name, x: m.x, y: m.y, width: m.width, height: m.height, primary: m.primary,exact_mode:None,refresh_hz:None,friendly_name:None,hdr_enabled:None,
     }).collect());
     #[cfg(not(any(windows, target_os = "linux")))]
     bail!("native desktop capture is unavailable on this platform")
@@ -541,7 +543,13 @@ async fn send_video(
     let frame_trace=crate::frame_trace::offered(&offer.sdp);
     let video_e2e=crate::video_e2e::offered(&offer.sdp);
     let web_text = crate::native_quality::get::<bool>(&offer.sdp, crate::native_control::WEB_TEXT_ATTRIBUTE)?.unwrap_or(false);
-    let initial_request=crate::native_displays::InitialRequest::read(&offer.sdp)?;
+    let mut initial_request=crate::native_displays::InitialRequest::read(&offer.sdp)?;
+    let exact = crate::native_displays::ExpectedMode::read(&offer.sdp, &mut initial_request)?;
+    ensure!(exact.is_none() || (cfg!(windows) && displays.is_some() && share.is_none() && config.session.as_ref().is_some_and(|s|s.session_id.is_some())),
+        "{}", uu_i18n::text("被控端当前共享范围不支持精确显示器模式"));
+    ensure!(exact.is_none() || initial_request.is_some() || displays.as_ref().is_some_and(|host| !host.first_offer()),
+        "{}", uu_i18n::text("精确显示模式与初选请求冲突"));
+    let clone_temporary = matches!(&exact,Some(crate::native_displays::ExpectedMode::Temporary));
     let preferred_initial = if initial_request.is_none() && displays.is_some() {
         crate::native_displays::preferred_initial_source(&offer.sdp)?
     } else {
@@ -588,7 +596,9 @@ async fn send_video(
                 }
                 crate::native_displays::InitialRequest::Virtual{spec}|crate::native_displays::InitialRequest::VirtualPersistent{spec}=>{
                     let host=virtuals.context("initial virtual displays require management permission and an updated host")?;
-                    let display=host.prepare_initial_with_lifetime(*spec,request.virtual_spec().unwrap().1)?;
+                    use crate::virtual_display::SessionDisplayLifetime as Lifetime;
+                    let lifetime = if clone_temporary {Lifetime::Transient} else if request.virtual_spec().unwrap().1 {Lifetime::Persistent} else {Lifetime::Temporary};
+                    let display=host.prepare_initial_with_lifetime(*spec,lifetime)?;
                     (host.select_source(false, |_| displays.prepare_initial_source(&display.source))?,Some(display))
                 },
             };
@@ -674,6 +684,12 @@ async fn send_video(
     let mut audio_sender=if let Some(red)=audio_mode {Some(peer.audio_sender(red).await?)}else{None};
     let (width,height)=capture.resolution();
     validate_video(width,height,config.fps)?;
+    let exact_reply = if let Some(expected) = exact {
+        let mapping = capture.desktop_mapping().context(uu_i18n::text("无法验证所采显示器的身份"))?;
+        let catalog = displays.as_ref().context(uu_i18n::text("缺少已授权显示器目录"))?.catalog();
+        let initial = initial_reply.clone();
+        Some(tokio::task::spawn_blocking(move || expected.confirm_capture(&catalog,&mapping,initial.as_ref())).await??)
+    } else {None};
     let controls=tokio::select! {
         controls=crate::native_control::HostControl::with_injector(config.allow_input,capture.desktop_rect(),config.clipboard.clone(),capture.input_injector(),authority)=>controls,
         _=cancelled(&mut stop)=>return Ok(HostReport::default()),
@@ -707,6 +723,7 @@ async fn send_video(
     if initial_supported {crate::native_displays::advertise_initial(&mut description)?;}
     if mode_renewal {crate::native_displays::advertise_mode_renewal(&mut description)?;}
     if let Some(reply)=&initial_reply {reply.add(&mut description)?;}
+    if let Some(mode) = exact_reply {mode.add(&mut description)?;}
     if cursor_available {crate::native_cursor::advertise(&mut description)?;}
     if frame_trace && controls.timing().trace.enabled() {crate::frame_trace::advertise(&mut description);}
     if video_e2e {crate::video_e2e::advertise(&mut description);}
@@ -985,7 +1002,9 @@ async fn receive_session(
     if !peer.hdr_codecs.is_empty() {
         crate::native_color::Request{codecs:peer.hdr_codecs.clone()}.add(&mut description)?;
     }
-    let virtual_setup=crate::native_displays::InitialRequest::read(&description)?.is_some_and(|r|r.virtual_spec().is_some());
+    let mut initial = crate::native_displays::InitialRequest::read(&description)?;
+    crate::native_displays::ExpectedMode::read(&description, &mut initial)?;
+    let virtual_setup=initial.is_some_and(|r|r.virtual_spec().is_some());
     stream.send(serde_json::to_value(Offer {
         version: 1,
         sdp: description,

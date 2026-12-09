@@ -24,6 +24,7 @@ fn launch(path: PathBuf, name: &str) -> Launch {
             view_only: true,
         },
         payload: None,
+        clone_local_displays:false,
     }
 }
 #[test]
@@ -53,8 +54,8 @@ fn connection_identity_groups_profiles_independently_of_the_launch_snapshot() {
 fn generated_screen(id:i32)->uu_core::screen_control::RemoteScreen {
     uu_core::screen_control::RemoteScreen{id,display_name:format!("Generated source {id}"),refresh_hz:60,kind:0,width:320,height:192,dpi_scale:None,primary:id==0,video_track_index:if id==0{0}else{-1}}
 }
-fn owned_state()->State {
-    State {sources:vec![],inquiries:Default::default(),input_owner:None,gamepad:Default::default(),windows:vec![Window::new(1,vec![],None)],gl:None,vsync:false,next:2,actions:Default::default(),local_desktop:false,restore_window:None,budget:Default::default()}
+pub(super) fn owned_state()->State {
+    State {mirrors:vec![],mirror_probes:vec![],sources:vec![],inquiries:Default::default(),input_owner:None,gamepad:Default::default(),windows:vec![Window::new(1,vec![],None)],gl:None,vsync:false,next:2,actions:Default::default(),local_desktop:false,restore_window:None,budget:Default::default()}
 }
 fn owned_target(name:&str)->StreamTarget {
     StreamTarget {connection:ConnectionTarget::NativeDevice(format!("generated-{name}")),alias:name.into(),view_only:true}
@@ -597,7 +598,7 @@ fn independent_display_launch_and_ipc_reject_plugins_invalid_sources_and_nested_
         let target=StreamTarget{connection,alias:"Generated".into(),view_only:true};
         assert!(Launch::new(target.clone(),None).is_err());
         // IPC must validate deserialized targets, not just command-line parses.
-        let bytes=serde_json::to_vec(&Launch{target,payload:None}).unwrap();
+        let bytes=serde_json::to_vec(&Launch{target,payload:None,clone_local_displays:false}).unwrap();
         let decoded:Launch=serde_json::from_slice(&bytes).unwrap();
         assert!(decoded.plugin_payload().is_err());
     }
@@ -606,7 +607,7 @@ fn independent_display_launch_and_ipc_reject_plugins_invalid_sources_and_nested_
 fn aggregated_device_commands_keep_individual_view_ownership() {
     let group=Group{last_session:1,id:1,name:"Generated device".into(),screens:vec![(0,"Physical".into()),(16,"Virtual".into())],selected:Some(16),
         members:vec![1,2],views:vec![View{screen:0,session:1,fixed:false,active:false,can_create:true,can_detach:true,can_merge:false},View{screen:16,session:2,fixed:true,active:true,can_create:false,can_detach:false,can_merge:true}],
-        can_open_displays:true,can_create_display:true,can_detach:false,fixed_view:false,can_merge:true};
+        can_open_displays:true,can_clone_displays:false,can_create_display:true,can_detach:false,fixed_view:false,can_merge:true};
     assert!(group.contains(2));assert_eq!(group.command_session(),2);assert_eq!(group.creation_session(),1);
     assert_eq!(group.screen_action(0),Action::Select(1,None));assert_eq!(group.screen_action(16),Action::Select(2,None));
     let virtual_menu=group.view_group(16).unwrap();assert_eq!(virtual_menu.command_session(),2);assert!(virtual_menu.can_merge);
@@ -637,7 +638,7 @@ fn aggregated_device_commands_keep_individual_view_ownership() {
 #[test]
 fn computer_navigation_uses_its_last_view_and_falls_back_when_it_was_closed() {
     let group=Group{last_session:12,id:11,name:"Remembered computer".into(),screens:vec![],selected:None,
-        members:vec![11,12],views:vec![],can_open_displays:false,can_create_display:false,can_detach:true,fixed_view:false,can_merge:false};
+        members:vec![11,12],views:vec![],can_open_displays:false,can_clone_displays:false,can_create_display:false,can_detach:true,fixed_view:false,can_merge:false};
     let mut other=group.clone();other.id=22;other.last_session=22;other.members=vec![22];
     let mut tabs=Tabs{audio_groups:Default::default(),sources:vec![],modal:Default::default(),presets:Default::default(),groups:vec![group,other],active:22,actions:Default::default(),local_ui:Default::default()};
     assert_eq!(tabs.groups[0].activate(),Action::Select(12,None),"hostname selection shares the same rule");
@@ -650,7 +651,7 @@ fn computer_navigation_uses_its_last_view_and_falls_back_when_it_was_closed() {
 
 #[test]
 fn independent_display_ipc_creates_separate_pending_windows_and_reuses_a_stable_source() {
-    let mut state=State{sources:vec![],inquiries:Default::default(),input_owner:None,gamepad:Default::default(),windows:vec![Window::new(1,Vec::new(),None)],gl:None,vsync:false,next:2,actions:Default::default(),local_desktop:false,restore_window:None,budget:Default::default()};
+    let mut state=State{mirrors:vec![],mirror_probes:vec![],sources:vec![],inquiries:Default::default(),input_owner:None,gamepad:Default::default(),windows:vec![Window::new(1,Vec::new(),None)],gl:None,vsync:false,next:2,actions:Default::default(),local_desktop:false,restore_window:None,budget:Default::default()};
     let target=StreamTarget{connection:ConnectionTarget::NativeDevice("01234567-89ab-4cde-8fab-0123456789ab".into()),alias:"Generated computer".into(),view_only:true};
     assert!(state.attach(display_launch(&target,&generated_screen(1)).unwrap()));
     assert!(state.attach(display_launch(&target,&generated_screen(2)).unwrap()));
@@ -667,7 +668,7 @@ fn independent_display_ipc_creates_separate_pending_windows_and_reuses_a_stable_
 
 #[test]
 fn merge_uses_live_pending_windows_and_ignores_retired_or_closing_containers() {
-    let mut state=State{sources:vec![],inquiries:Default::default(),input_owner:None,gamepad:Default::default(),windows:vec![Window::new(2,Vec::new(),None)],gl:None,vsync:false,next:3,actions:Default::default(),local_desktop:false,restore_window:None,budget:Default::default()};
+    let mut state=State{mirrors:vec![],mirror_probes:vec![],sources:vec![],inquiries:Default::default(),input_owner:None,gamepad:Default::default(),windows:vec![Window::new(2,Vec::new(),None)],gl:None,vsync:false,next:3,actions:Default::default(),local_desktop:false,restore_window:None,budget:Default::default()};
     assert_eq!(state.oldest_other_window(2),None);assert_eq!(state.windows.len(),1);assert_eq!(state.next,3);
     let third=state.next;state.next+=1;
     state.windows.push(Window::new(third,vec![launch("generated-only.json".into(),"Pending")],None));
@@ -827,8 +828,8 @@ fn check_close_returns_to_live_stream_before_cleanup(state:&mut State,session:u6
 fn fullscreen_navigation_follows_tab_order_and_wraps_without_crossing_windows() {
     use uu_core::hotkeys::Action as Command;
     let actions=Rc::new(RefCell::new(Vec::new()));
-    let mut tabs=Tabs{audio_groups:Default::default(),sources:vec![],modal:Default::default(),presets:Default::default(),groups:vec![Group{last_session:22,members:vec![],views:vec![],id:22,name:"B".into(),screens:vec![(7,"Second".into()),(2,"First".into()),(9,"Third".into())],selected:Some(7),can_open_displays:true,can_create_display:false,can_detach:true,fixed_view:false,can_merge:false},
-        Group{last_session:11,members:vec![],views:vec![],id:11,name:"A".into(),screens:vec![],selected:None,can_open_displays:false,can_create_display:false,can_detach:true,fixed_view:false,can_merge:false}],active:22,actions:actions.clone(),local_ui:Default::default()};
+    let mut tabs=Tabs{audio_groups:Default::default(),sources:vec![],modal:Default::default(),presets:Default::default(),groups:vec![Group{last_session:22,members:vec![],views:vec![],id:22,name:"B".into(),screens:vec![(7,"Second".into()),(2,"First".into()),(9,"Third".into())],selected:Some(7),can_open_displays:true,can_clone_displays:false,can_create_display:false,can_detach:true,fixed_view:false,can_merge:false},
+        Group{last_session:11,members:vec![],views:vec![],id:11,name:"A".into(),screens:vec![],selected:None,can_open_displays:false,can_clone_displays:false,can_create_display:false,can_detach:true,fixed_view:false,can_merge:false}],active:22,actions:actions.clone(),local_ui:Default::default()};
     for command in [Command::NextDisplay,Command::PreviousDisplay,Command::NextComputer,Command::PreviousComputer] {tabs.navigate(command);}
     assert_eq!(*actions.borrow(),[Action::Select(22,Some(2)),Action::Select(22,Some(9)),Action::Select(11,None),Action::Select(11,None)]);
     actions.borrow_mut().clear();tabs.active=11;
@@ -851,6 +852,7 @@ fn device_and_monitor_widgets_route_clicks_and_drags_to_their_session() {
                 screens: vec![(1, "Monitor A".into())],
                 selected: Some(1),
                 can_open_displays: true,
+                can_clone_displays: false,
                 can_create_display: false,
                 can_detach: true,
                 fixed_view:false,can_merge:false,
@@ -861,6 +863,7 @@ fn device_and_monitor_widgets_route_clicks_and_drags_to_their_session() {
                 screens: vec![(2, "Monitor B".into())],
                 selected: Some(2),
                 can_open_displays: true,
+                can_clone_displays: false,
                 can_create_display: false,
                 can_detach: true,
                 fixed_view:false,can_merge:false,
@@ -948,7 +951,7 @@ fn device_context_menu_merges_or_closes_the_group_without_detach_commands() {
     let context=egui::Context::default();
     crate::setup_style(&context);
     let actions=Rc::new(RefCell::new(Vec::new()));
-    let tabs=Tabs{audio_groups:Default::default(),sources:vec![],modal:Default::default(),presets:Default::default(),groups:vec![Group{last_session:22,members:vec![],views:vec![],id:22,name:"Generated B".into(),screens:vec![(2,"Monitor B".into())],selected:Some(2),can_open_displays:true,can_create_display:false,can_detach:true,fixed_view:false,can_merge:true}],active:22,actions:actions.clone(),local_ui:Default::default()};
+    let tabs=Tabs{audio_groups:Default::default(),sources:vec![],modal:Default::default(),presets:Default::default(),groups:vec![Group{last_session:22,members:vec![],views:vec![],id:22,name:"Generated B".into(),screens:vec![(2,"Monitor B".into())],selected:Some(2),can_open_displays:true,can_clone_displays:false,can_create_display:false,can_detach:true,fixed_view:false,can_merge:true}],active:22,actions:actions.clone(),local_ui:Default::default()};
     let viewport=egui::ViewportId::from_hash_of("generated-child");
     let render=|events|context.run(egui::RawInput{viewport_id:viewport,viewports:[(viewport,egui::ViewportInfo::default())].into_iter().collect(),events,screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1300.,300.))),focused:true,..Default::default()},|ctx|{egui::TopBottomPanel::top("groups").show(ctx,|ui|tabs.show(ui));});
     fn text(shape:&egui::epaint::Shape,label:&str)->Option<egui::Pos2>{match shape{egui::epaint::Shape::Text(text) if text.galley.job.text==label=>Some(text.pos+text.galley.rect.center().to_vec2()),egui::epaint::Shape::Vec(shapes)=>shapes.iter().find_map(|shape|text(shape,label)),_=>None}}
@@ -973,7 +976,7 @@ fn device_context_menu_merges_or_closes_the_group_without_detach_commands() {
 fn fixed_source_context_menu_returns_to_home_and_source_click_only_selects_its_session() {
     let context=egui::Context::default();crate::setup_style(&context);
     let actions=Rc::new(RefCell::new(Vec::new()));
-    let tabs=Tabs{audio_groups:Default::default(),sources:vec![],modal:Default::default(),presets:Default::default(),groups:vec![Group{last_session:22,members:vec![],views:vec![],id:22,name:"Generated fixed view".into(),screens:vec![(2,"Bound monitor".into())],selected:Some(2),can_open_displays:false,can_create_display:false,can_detach:false,fixed_view:true,can_merge:true}],active:22,actions:actions.clone(),local_ui:Default::default()};
+    let tabs=Tabs{audio_groups:Default::default(),sources:vec![],modal:Default::default(),presets:Default::default(),groups:vec![Group{last_session:22,members:vec![],views:vec![],id:22,name:"Generated fixed view".into(),screens:vec![(2,"Bound monitor".into())],selected:Some(2),can_open_displays:false,can_clone_displays:false,can_create_display:false,can_detach:false,fixed_view:true,can_merge:true}],active:22,actions:actions.clone(),local_ui:Default::default()};
     let viewport=egui::ViewportId::from_hash_of("fixed-generated-child");
     let render=|events|context.run(egui::RawInput{viewport_id:viewport,viewports:[(viewport,egui::ViewportInfo::default())].into_iter().collect(),events,focused:true,screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1300.,300.))),..Default::default()},|ctx|{egui::TopBottomPanel::top("groups").show(ctx,|ui|tabs.show(ui));});
     let region=|find:fn(&crate::stream_tabs_ui::StripRects)->egui::Rect|TAB_RECTS.with(|rects|find(rects.borrow().get(&viewport).unwrap()).center());
@@ -998,7 +1001,7 @@ fn display_pills_open_their_own_source_and_keep_connection_ownership() {
     let context=egui::Context::default();crate::setup_style(&context);
     let actions=Rc::new(RefCell::new(Vec::new()));
     let views=vec![View{screen:7,session:31,fixed:true,active:false,can_create:false,can_detach:true,can_merge:false},View{screen:16,session:22,fixed:true,active:true,can_create:true,can_detach:true,can_merge:false}];
-    let tabs=Tabs{audio_groups:Default::default(),sources:vec![(31,vec![SourceChoice{id:100,label:"Spare physical".into(),kind:SourceKind::Existing,active:true,owned:false,current_view:None,managed:None,removable:false},SourceChoice{id:101,label:"Owned unopened".into(),kind:SourceKind::Existing,active:true,owned:true,current_view:None,managed:None,removable:false}])],modal:Default::default(),presets:Default::default(),groups:vec![Group{last_session:22,members:vec![31,22],views,id:31,name:"Generated computer".into(),screens:vec![(7,"Physical".into()),(16,"Temporary".into())],selected:Some(16),can_open_displays:true,can_create_display:true,can_detach:true,fixed_view:true,can_merge:false}],active:22,actions:actions.clone(),local_ui:Default::default()};
+    let tabs=Tabs{audio_groups:Default::default(),sources:vec![(31,vec![SourceChoice{id:100,label:"Spare physical".into(),kind:SourceKind::Existing,active:true,owned:false,current_view:None,managed:None,removable:false},SourceChoice{id:101,label:"Owned unopened".into(),kind:SourceKind::Existing,active:true,owned:true,current_view:None,managed:None,removable:false}])],modal:Default::default(),presets:Default::default(),groups:vec![Group{last_session:22,members:vec![31,22],views,id:31,name:"Generated computer".into(),screens:vec![(7,"Physical".into()),(16,"Temporary".into())],selected:Some(16),can_open_displays:true,can_clone_displays:false,can_create_display:true,can_detach:true,fixed_view:true,can_merge:false}],active:22,actions:actions.clone(),local_ui:Default::default()};
     let render=|events|context.run(egui::RawInput{events,focused:true,screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1300.,700.))),..Default::default()},|ctx|{egui::TopBottomPanel::top("groups").show(ctx,|ui|tabs.show(ui));});
     let region=|find:fn(&crate::stream_tabs_ui::StripRects)->egui::Rect|TAB_RECTS.with(|r|find(r.borrow().get(&egui::ViewportId::ROOT).unwrap()).center());
     let button=|pos,button,pressed|egui::Event::PointerButton{pos,button,pressed,modifiers:Default::default()};

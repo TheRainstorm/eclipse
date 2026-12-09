@@ -71,7 +71,23 @@ impl DisplayTarget {
         Ok(screen.id)
     }
 }
+pub(super) fn supports_clone(destination: &uu_core::device_book::Destination) -> bool {
+    use uu_core::device_book::Destination;
+    matches!(destination, Destination::Ip { .. } | Destination::Vps { .. } | Destination::Community { .. })
+}
+
 impl ConnectionTarget {
+    pub(super) fn supports_mirror(&self) -> bool {
+        match self.base() {
+            Self::NativeDevice(_) | Self::NativeInvitation(_) => true,
+            Self::NativeProfile { snapshot, .. } => uu_core::device_book::Launch::read(snapshot)
+                .is_ok_and(|launch| supports_clone(&launch.route.destination)),
+            Self::NativeInternet(path) => super::internet_ui::read_profile(path).is_ok_and(|settings|
+                matches!(settings.provider, uu_core::internet::Provider::SelfHosted) && settings.assist_ticket.is_none()),
+            _ => false,
+        }
+    }
+
     pub(super) fn launch_client(&self) -> Option<uu_core::client_settings::ClientSettings> {
         match self.base() {
             Self::NativeProfile { snapshot, .. } => uu_core::device_book::Launch::read(snapshot).ok()?.client,
@@ -143,6 +159,12 @@ impl ConnectionTarget {
         }
     }
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum OpenMode {
+    #[default]
+    Single,
+    CloneLocalDisplays,
+}
 #[derive(Clone, Debug, PartialEq,serde::Serialize,serde::Deserialize)]
 pub struct StreamTarget {
     pub connection: ConnectionTarget,
@@ -156,7 +178,13 @@ impl StreamTarget {
     pub fn is_native(&self) -> bool {
         !matches!(self.connection.base(),ConnectionTarget::Plugin{..})
     }
-    pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Self>, String> {
+    #[cfg(test)]
+    fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Self>, String> {
+        Self::parse_launch(args).map(|(target, _)| target)
+    }
+
+    pub(super) fn parse_launch(args: impl IntoIterator<Item = String>) -> Result<(Option<Self>, OpenMode), String> {
+        let mut mode = OpenMode::Single;
         let mut args = args.into_iter();
         let (mut connection, mut alias, mut view_only) = (None, None, false);
         let (mut display_id,mut display_source)=(None,None);
@@ -207,6 +235,7 @@ impl StreamTarget {
                     let value=args.next().ok_or("missing temporary display launch")?;
                     virtual_display=Some(serde_json::from_str::<VirtualDisplayTarget>(&value).map_err(|_|"invalid temporary display launch")?);
                 }
+                "--clone-local-displays" if mode == OpenMode::Single => mode = OpenMode::CloneLocalDisplays,
                 "--view-only" => view_only = true,
                 _ => return Err(uu_i18n::format!("未知参数：{arg}")),
             }
@@ -223,6 +252,9 @@ impl StreamTarget {
                     connection
                 };
                 connection.validate()?;
+                if mode == OpenMode::CloneLocalDisplays && (connection.is_auxiliary_view() || !connection.supports_mirror()) {
+                    return Err(uu_i18n::text("克隆远端多屏幕需要原生设备连接").into());
+                }
                 view_only|=matches!(connection.base(),ConnectionTarget::NativeLoopback);
                 let default = match connection.base() {
                     ConnectionTarget::Plugin {identity,..} => identity.clone(),
@@ -230,14 +262,14 @@ impl StreamTarget {
                     ConnectionTarget::NativeInvitation(_) | ConnectionTarget::NativeDevice(_) | ConnectionTarget::NativeInternet(_) | ConnectionTarget::NativeProfile{..} => uu_i18n::text("原生设备").into(),
                     ConnectionTarget::NativeDisplay{..}|ConnectionTarget::NativeVirtual{..}=>unreachable!("base connection is unwrapped"),
                 };
-                Ok(Some(Self {
+                Ok((Some(Self {
                     connection,
                     alias: alias.unwrap_or(default),
                     view_only,
-                }))
+                }), mode))
             }
-            None if alias.is_some() || view_only || display_id.is_some() || display_source.is_some() || virtual_display.is_some() => Err(uu_i18n::text("串流参数需要设备或原生邀请").into()),
-            None => Ok(None),
+            None if mode != OpenMode::Single || alias.is_some() || view_only || display_id.is_some() || display_source.is_some() || virtual_display.is_some() => Err(uu_i18n::text("串流参数需要设备或原生邀请").into()),
+            None => Ok((None, mode)),
         }
     }
     fn command(&self, exe: &Path, origin: Option<(i32, i32)>) -> Command {
@@ -296,12 +328,15 @@ impl Sessions {
         target: &StreamTarget,
         origin: Option<(i32, i32)>,
     ) -> std::io::Result<bool> {
-        self.open_inner(exe,target,origin,None)
+        self.open_with_mode(exe, target, origin, OpenMode::Single)
+    }
+    pub(super) fn open_with_mode(&mut self, exe: &Path, target: &StreamTarget, origin: Option<(i32,i32)>, mode: OpenMode) -> std::io::Result<bool> {
+        self.open_inner(exe, target, origin, None, mode)
     }
     pub fn open_plugin(&mut self,exe:&Path,target:&StreamTarget,payload:&str,origin:Option<(i32,i32)>)->std::io::Result<bool> {
-        self.open_inner(exe,target,origin,Some(payload))
+        self.open_inner(exe,target,origin,Some(payload),OpenMode::Single)
     }
-    fn open_inner(&mut self,exe:&Path,target:&StreamTarget,origin:Option<(i32,i32)>,payload:Option<&str>)->std::io::Result<bool> {
+    fn open_inner(&mut self,exe:&Path,target:&StreamTarget,origin:Option<(i32,i32)>,payload:Option<&str>,mode:OpenMode)->std::io::Result<bool> {
         self.reap();
         target.connection.validate().map_err(|error|std::io::Error::new(std::io::ErrorKind::InvalidInput,error))?;
         if matches!(target.connection,ConnectionTarget::Plugin{..}) != payload.is_some() || payload.is_some_and(|s|s.is_empty()||s.len()>MAX_PLUGIN_PAYLOAD) {
@@ -310,7 +345,9 @@ impl Sessions {
         let key = target.key();
         // Even an existing target goes through IPC: only the workspace knows
         // which tab and detached native window currently contain that session.
-        let mut child = target.command(exe, origin).spawn()?;
+        let mut command = target.command(exe, origin);
+        if mode == OpenMode::CloneLocalDisplays { command.arg("--clone-local-displays"); }
+        let mut child = command.spawn()?;
         if let Some(payload)=payload {
             use std::io::Write;
             let result=child.stdin.take().ok_or_else(||std::io::Error::new(std::io::ErrorKind::BrokenPipe,"missing plugin launch pipe"))
@@ -335,6 +372,25 @@ impl Sessions {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clone_intent_roundtrips_as_an_action_and_preserves_literal_aliases() {
+        let parse = |args: &[&str]| StreamTarget::parse_launch(args.iter().map(|s| s.to_string()));
+        let (target, mode) = parse(&["--native-device","01234567-89ab-4cde-8fab-0123456789ab","--stream-alias","--clone-local-displays"]).unwrap();
+        assert_eq!(mode, OpenMode::Single);
+        let target = target.unwrap();
+        assert_eq!(target.alias, "--clone-local-displays");
+        let mut command = target.command(Path::new("eclipse"), None);
+        command.arg("--clone-local-displays");
+        let args = command.get_args().map(|s| s.to_string_lossy().into_owned());
+        assert_eq!(StreamTarget::parse_launch(args).unwrap(), (Some(target), OpenMode::CloneLocalDisplays));
+        for args in [
+            vec!["--clone-local-displays"],
+            vec!["--self-stream", "--clone-local-displays"],
+            vec!["--plugin", "example", "device", "--clone-local-displays"],
+            vec!["--native-internet", "x", "--display-id", "0", "--clone-local-displays"],
+            vec!["--native-internet", "x", "--clone-local-displays", "--clone-local-displays"],
+        ] { assert!(parse(&args).is_err()); }
+    }
     #[test]
     fn temporary_display_identity_and_arguments_preserve_launch_intent() {
         let virtual_display=VirtualDisplayTarget::new(uu_core::virtual_display::Spec{width:2560,height:1440,refresh_millihz:120_000,hdr:false});

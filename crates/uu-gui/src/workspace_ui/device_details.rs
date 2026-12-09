@@ -86,6 +86,11 @@ impl Workspace {
                     value: profile.name.clone(), focus: true, error: String::new() });
             }
             if primary(ui,uu_i18n::text("连接此设备")).clicked(){actions.push(Action::Open(profile.id.clone(), super::LaunchConfig::Selected));}
+            if cfg!(windows) && profile.route().is_ok_and(|route| crate::sessions::supports_clone(&route.destination))
+                && ui.add(theme::secondary_button(uu_i18n::text("克隆远端多屏幕")))
+                    .on_hover_text(crate::stream_tabs_ui::clone_displays_hint()).clicked() {
+                actions.push(Action::CloneLocalDisplays(profile.id.clone()));
+            }
         });
         if let Some(mut edit) = self.device_name_edit.take() {
             let mut save = false;

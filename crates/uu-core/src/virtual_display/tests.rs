@@ -956,9 +956,19 @@ fn capacity_fixture(count: u32) -> (Arc<Manager>, Arc<Fake>) {
 fn passive_catalog_reads_skip_an_owned_display_mutation_without_observing_its_pool() {
     let (manager,_)=capacity_fixture(0);
     let guard=manager.lock().unwrap();
-    assert!(manager.try_read_display_configuration(||panic!("an intermediate pool must not be enumerated")).is_none());
-    drop(guard);
-    assert_eq!(manager.try_read_display_configuration(||3),Some(3));
+    assert!(manager.try_read_display_configuration(|_|panic!("an intermediate pool must not be enumerated")).is_none());
+    std::thread::scope(|scope| {
+        let (started, ready) = std::sync::mpsc::sync_channel(0);
+        let manager = &manager;
+        let strict = scope.spawn(move || {
+            started.send(()).unwrap();
+            manager.read_display_configuration(None, |reusable| reusable("physical-monitor"))
+        });
+        ready.recv().unwrap();
+        drop(guard);
+        assert!(strict.join().unwrap().unwrap());
+    });
+    assert_eq!(manager.try_read_display_configuration(|_|3),Some(3));
 }
 #[test]
 fn new_display_names_cover_both_lifetimes_and_reserve_disconnected_saved_names() {
@@ -1832,6 +1842,36 @@ fn fixed_catalog_limit_counts_disabled_definitions_without_publishing_devices() 
     assert!(backend.activated.lock().unwrap().is_empty());
     let id=manager.list().unwrap()[3].id;manager.remove(id).unwrap();manager.add_display().unwrap();
     assert_eq!(manager.list().unwrap().len(),16);std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn transient_monitor_set_never_enables_saved_definitions_and_only_releases_its_own_device() {
+    let (_,backend)=fixture();backend.on_demand.store(true,Ordering::Release);backend.targets.lock().unwrap().clear();
+    let manager=another_manager(&backend);let path=saved_policy(&manager);
+    manager.set_keep_after_stream(true).unwrap();
+    let original=manager.create_manual(Spec::default(),true).unwrap();
+    let make_disabled=Uuid::new_v4();let _guard=manager.session_guard(make_disabled);
+    let disabled=manager.create_for_session(make_disabled,Spec::default(),false,None).unwrap();
+    manager.release_session(make_disabled).unwrap();
+    let baseline=manager.saved_records().unwrap();
+    let owner=Uuid::new_v4();let _guard=manager.session_guard(owner);
+    let temporary=manager.create_for_session_lifetime(owner,Spec::default(),SessionDisplayLifetime::Transient,None).unwrap();
+    assert_ne!(temporary.id,disabled.id);
+    assert!(temporary.active && !temporary.persistent);
+    let interface = |id| crate::native_displays::monitor_id(&manager.lock().unwrap()[&id].target.monitor_path);
+    let created = interface(temporary.id);
+    let other = interface(original.id);
+    assert!(manager.read_display_configuration(Some(temporary.id), |eligible| eligible(&created) && !eligible(&other)).unwrap());
+    assert!(manager.read_display_configuration(None, |eligible| eligible(&other) && !eligible(&created)).unwrap());
+    assert!(manager.saved_records().unwrap()==baseline);
+    manager.release_session(owner).unwrap();
+    assert!(manager.saved_records().unwrap()==baseline);
+    let displays=manager.list().unwrap();
+    assert!(displays.iter().any(|d|d.id==original.id&&d.active));
+    assert!(displays.iter().any(|d|d.id==disabled.id&&!d.active&&!d.enabled));
+    assert!(!displays.iter().any(|d|d.id==temporary.id));
+    manager.remove(original.id).unwrap();
+    std::fs::remove_dir_all(path).unwrap();
 }
 
 #[test]

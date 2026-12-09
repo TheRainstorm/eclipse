@@ -230,6 +230,9 @@ impl Platform {
             self.focus_window();
         }
     }
+    pub(crate) fn show_without_initial_focus(&self) {
+        self.show_pending.set(false);
+    }
     pub fn focus_events(&self) -> Vec<serde_json::Value> {
         #[cfg(windows)] {
             let mut events: Vec<_> = self.focus_events.borrow_mut().drain(..).collect();

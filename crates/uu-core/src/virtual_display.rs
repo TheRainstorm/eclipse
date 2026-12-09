@@ -470,12 +470,24 @@ trait Backend: Send + Sync {
     fn prepare(&self, key: &TargetKey) -> Result<()>;
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionDisplayLifetime {
+    /// A temporary display definition can be enabled again by a later stream.
+    Temporary,
+    Persistent,
+    /// A new display used only for this connection, with no saved definition.
+    Transient,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EntryOrigin { Configured, Headless, Transient }
+
 struct Entry {
     _claim: Box<dyn Claim>,
     target: TargetKey,
     display: Display,
     explicit_temporary: bool,
-    automatic: bool,
+    origin: EntryOrigin,
 }
 
 /// One process-wide owner for manual and authenticated-session display leases.
@@ -606,9 +618,27 @@ impl Manager {
     /// Passive catalogs keep their last committed snapshot during display
     /// changes. Hold the same ownership lock through observation/publication;
     /// the callback must not reenter this manager.
-    pub(crate) fn try_read_display_configuration<T>(&self, read: impl FnOnce() -> T) -> Option<T> {
-        let _ownership = self.entries.try_lock().ok()?;
-        Some(read())
+    pub(crate) fn try_read_display_configuration<T>(&self, read: impl FnOnce(&dyn Fn(&str) -> bool) -> T) -> Option<T> {
+        let entries = self.entries.try_lock().ok()?;
+        Some(read(&|monitor_id| Self::reusable_output(&entries, monitor_id)))
+    }
+    /// Strict capture confirmation runs on a blocking worker. Wait for any
+    /// simultaneous display creation and observe only its committed topology.
+    pub(crate) fn read_display_configuration<T>(&self, transient: Option<LeaseId>, read: impl FnOnce(&dyn Fn(&str) -> bool) -> T) -> Result<T> {
+        let entries = self.lock()?;
+        Ok(read(&|monitor_id| match transient {
+            Some(id) => entries.get(&id).is_some_and(|entry| {
+                entry.origin == EntryOrigin::Transient && !entry.display.cleanup_pending
+                    && crate::native_displays::monitor_id(&entry.target.monitor_path) == monitor_id
+            }),
+            None => Self::reusable_output(&entries, monitor_id),
+        }))
+    }
+    fn reusable_output(entries: &BTreeMap<LeaseId, Entry>, monitor_id: &str) -> bool {
+        !entries.values().any(|entry| {
+            (!entry.display.persistent || entry.display.cleanup_pending)
+                && crate::native_displays::monitor_id(&entry.target.monitor_path) == monitor_id
+        })
     }
     fn next_display_name(&self,entries:&BTreeMap<LeaseId,Entry>)->Result<String> {
         const NAMES:[&str;16]=["Athena","Apollo","Artemis","Zeus","Hera","Poseidon","Demeter","Ares",
@@ -774,7 +804,10 @@ impl Manager {
         self.set_limit(limit)
     }
     pub fn create_for_session(&self,owner:Uuid,spec:Spec,persistent:bool,context:Option<&str>)->Result<Display> {
-        self.create_target(Owner::Session(owner),spec,context,None,Some(persistent))
+        self.create_for_session_lifetime(owner,spec,if persistent {SessionDisplayLifetime::Persistent} else {SessionDisplayLifetime::Temporary},context)
+    }
+    pub(crate) fn create_for_session_lifetime(&self,owner:Uuid,spec:Spec,lifetime:SessionDisplayLifetime,context:Option<&str>)->Result<Display> {
+        self.create_target(Owner::Session(owner),spec,context,None,Some(lifetime))
     }
     pub fn create_with_context(
         &self,
@@ -797,7 +830,7 @@ impl Manager {
         };
         self.create_target_locked(&mut entries, Owner::Manual, saved.spec, None, Some(&saved), None).map(Some)
     }
-    fn create_target(&self,owner:Owner,spec:Spec,initial_session:Option<&str>,saved:Option<&policy::SavedDisplay>,retention:Option<bool>)->Result<Display> {
+    fn create_target(&self,owner:Owner,spec:Spec,initial_session:Option<&str>,saved:Option<&policy::SavedDisplay>,retention:Option<SessionDisplayLifetime>)->Result<Display> {
         spec.validate()?;
         self.ensure_catalog()?;
         let mut entries = self.lock()?;
@@ -810,7 +843,7 @@ impl Manager {
         spec: Spec,
         initial_session: Option<&str>,
         saved: Option<&policy::SavedDisplay>,
-        retention: Option<bool>,
+        retention: Option<SessionDisplayLifetime>,
     ) -> Result<Display> {
         if owner == Owner::Manual && self.manual_closing.load(Ordering::Acquire) {
             return Err(Error::HostClosing);
@@ -821,12 +854,13 @@ impl Manager {
         // A temporary connection enables an idle matching definition again.
         // Its normal disconnect preserves that definition, so repeated use of
         // the stream + button must not fill the sixteen-row catalog.
-        let reusable=if saved.is_none()&&self.backend.on_demand()&&matches!(owner,Owner::Session(_))&&retention==Some(false) {
+        let reusable=if saved.is_none()&&self.backend.on_demand()&&matches!(owner,Owner::Session(_))&&retention==Some(SessionDisplayLifetime::Temporary) {
             self.saved_records()?.into_iter().find(|r|!r.enabled&&!r.persistent&&r.spec==spec&&!entries.contains_key(&LeaseId(r.id)))
         }else{None};
         let saved=saved.or(reusable.as_ref());
+        let transient = retention == Some(SessionDisplayLifetime::Transient);
         let limit=self.limit.load(Ordering::Acquire);
-        if saved.is_none() && self.saved_records()?.len()>=usize::from(MAX_DISPLAY_LIMIT) {return Err(Error::LimitReached{limit:MAX_DISPLAY_LIMIT});}
+        if !transient && saved.is_none() && self.saved_records()?.len()>=usize::from(MAX_DISPLAY_LIMIT) {return Err(Error::LimitReached{limit:MAX_DISPLAY_LIMIT});}
         if saved.is_none_or(|s|!s.enabled) && self.allocated_count(entries)? >=usize::from(limit) {return Err(Error::LimitReached{limit});}
         let id = LeaseId(saved.map_or_else(Uuid::new_v4,|s|s.id));
         if let Some(saved) = saved.filter(|saved| saved.enabled) {
@@ -914,7 +948,7 @@ impl Manager {
             source: target.source.clone(),
             active: false,
             detached: false,
-            persistent:saved.is_some_and(|s|s.persistent)||retention==Some(true),
+            persistent:saved.is_some_and(|s|s.persistent)||retention==Some(SessionDisplayLifetime::Persistent),
             enabled:true,restore_layout:saved.is_none_or(|s|s.restore_layout),
             cleanup_pending: false,
             last_error: None,
@@ -924,7 +958,7 @@ impl Manager {
             Ok(observed) => {
                 display.observe(Some(&observed));
                 let catalog_bound=self.policy.lock().map_err(|_|Error::Platform("saved display policy is poisoned".into()))?.directory().is_some();
-                if catalog_bound || display.persistent {
+                if !transient && (catalog_bound || display.persistent) {
                     let position = self.backend.position(&target.key).unwrap_or_else(|error| {
                         tracing::warn!(%error, "display position was not recorded");
                         None
@@ -935,7 +969,7 @@ impl Manager {
                             display.cleanup_pending=true;
                             let message=format!("{error}; rollback: {cleanup}");
                             display.last_error=Some(message.clone());
-                            entries.insert(id,Entry{_claim:claim,target:target.key,display,explicit_temporary:false,automatic:false});
+                            entries.insert(id,Entry{_claim:claim,target:target.key,display,explicit_temporary:false,origin:EntryOrigin::Configured});
                             return Err(Error::CleanupPending{id,message});
                         }
                         return Err(error);
@@ -947,8 +981,8 @@ impl Manager {
                         _claim: claim,
                         target: target.key,
                         display: display.clone(),
-                        explicit_temporary:retention==Some(false)||saved.is_some_and(|s|!s.persistent),
-                        automatic: false,
+                        explicit_temporary:transient||retention==Some(SessionDisplayLifetime::Temporary)||saved.is_some_and(|s|!s.persistent),
+                        origin: if transient {EntryOrigin::Transient} else {EntryOrigin::Configured},
                     },
                 );
                 Ok(display)
@@ -971,7 +1005,7 @@ impl Manager {
                                 target: target.key,
                                 display,
                                 explicit_temporary:false,
-                                automatic: false,
+                                origin: if transient {EntryOrigin::Transient} else {EntryOrigin::Configured},
                             },
                         );
                         Err(Error::CleanupPending { id, message })
@@ -1045,7 +1079,7 @@ impl Manager {
         if owner.is_some_and(|owner| owner != entry.display.owner) {
             return Err(Error::WrongOwner);
         }
-        if !entry.automatic {
+        if entry.origin == EntryOrigin::Configured {
             let position=self.backend.position(&entry.target)?;
             // Commit intent before unplugging. An IO failure leaves working
             // hardware intact; retries never depend on a second metadata write.
@@ -1084,7 +1118,7 @@ impl Manager {
         entries: &mut BTreeMap<LeaseId, Entry>,
         session: Uuid,
     ) -> Result<Option<String>> {
-        if let Some(entry) = entries.values().find(|entry| entry.automatic) {
+        if let Some(entry) = entries.values().find(|entry| entry.origin == EntryOrigin::Headless) {
             return Ok((!entry.display.cleanup_pending).then(|| entry.display.source.clone()));
         }
         let id = LeaseId(Uuid::new_v4());
@@ -1116,7 +1150,7 @@ impl Manager {
             target: target.key,
             display,
             explicit_temporary: true,
-            automatic: true,
+            origin: EntryOrigin::Headless,
         });
         tracing::info!(%source, "temporary display created for headless desktop");
         Ok(Some(source))

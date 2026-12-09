@@ -86,6 +86,10 @@ impl State {
         let anchors:Vec<_>=self.windows.iter().flat_map(|window|window.sessions.iter().filter_map(|session|{
             let target=session.app.stream_target.clone()?;
             let handle=session.app.controller.as_ref()?;
+            if self.mirror_probes.iter().any(|probe|probe.anchor==session.id)
+                || window.views.iter().find(|v|v.id==session.id).is_some_and(|view|view.launch.clone_local_displays || view.mirror.is_some()) {
+                return None;
+            }
             if session.app.exit_requested||session.app.controller.closing()||!target.is_native()||target.connection.is_auxiliary_view()
                 ||!handle.stats.capabilities.allows(uu_core::capabilities::Capability::Displays)
                 ||session.app.remote_screens().screens.is_empty() {return None;}

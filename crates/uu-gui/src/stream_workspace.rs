@@ -14,6 +14,8 @@ use std::{
 mod inventory;
 mod budget;
 mod drag;
+mod mirror;
+pub(crate) use mirror::MirrorTarget;
 pub(crate) use drag::{DragPicture, DragRoute};
 use budget::Candidate as BudgetCandidate;
 
@@ -22,6 +24,8 @@ use budget::Candidate as BudgetCandidate;
 pub struct Launch {
     pub target: StreamTarget,
     pub payload: Option<zeroize::Zeroizing<String>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clone_local_displays: bool,
 }
 impl Launch {
     pub fn new(
@@ -44,6 +48,7 @@ impl Launch {
         Ok(Self {
             target,
             payload: payload.map(|s| zeroize::Zeroizing::new(s.into())),
+            clone_local_displays: false,
         })
     }
     fn plugin_payload(&self) -> anyhow::Result<Option<zeroize::Zeroizing<String>>> {
@@ -79,6 +84,7 @@ pub enum Action {
     Merge(u64),
     OpenDisplay { session: u64, screen: i32 },
     OpenAllDisplays(u64),
+    CloneLocalDisplays(u64),
     CreateDisplayWithSpec { session:u64, spec:uu_core::virtual_display::Spec },
     CreatePersistentDisplayWithSpec { session:u64, spec:uu_core::virtual_display::Spec },
     ManageDisplays(u64),
@@ -113,6 +119,7 @@ pub struct Group {
     pub(super) screens: Vec<(i32, String)>,
     pub(super) selected: Option<i32>,
     pub(super) can_open_displays: bool,
+    pub(super) can_clone_displays: bool,
     pub(super) can_create_display:bool,
     pub(super) can_detach:bool,
     pub(super) fixed_view:bool,
@@ -283,6 +290,7 @@ struct OwnedView {
     discover_initial:bool,
     // Unopened automatic suggestions may retire; requested views own their tab.
     discovered:bool,
+    mirror:Option<mirror::Assignment>,
 }
 #[derive(Clone,Copy,PartialEq,Eq,PartialOrd,Ord)]
 pub(super) enum SourceKind { Existing, Persistent, Temporary }
@@ -339,6 +347,7 @@ fn virtual_launch(target:&StreamTarget,spec:uu_core::virtual_display::Spec,persi
     },None)
 }
 struct Window {
+    placement:Option<mirror::Placement>,
     audio_groups:Rc<RefCell<std::collections::HashMap<ConnectionTarget,Rc<crate::audio_controls::Group>>>>,
     views:Vec<OwnedView>,
     sources:Vec<(ConnectionTarget,Vec<SourceChoice>)>,
@@ -370,7 +379,7 @@ impl Window {
         let source=launch.target.connection.display().cloned();
         let label=source.as_ref().map(|s|s.source.clone()).filter(|s|!s.is_empty()).unwrap_or_else(||
             uu_i18n::text(if launch.target.connection.virtual_display().is_some(){"正在创建虚拟显示器…"}else{"正在连接显示器…"}).into());
-        self.views.push(OwnedView { id,launch:launch.clone(),source,label,discovered:false,
+        self.views.push(OwnedView { id,launch:launch.clone(),source,label,discovered:false,mirror:None,
             discover_initial:launch.target.is_native()&&!launch.target.connection.is_fixed_display_view() });
         id
     }
@@ -417,6 +426,7 @@ impl Window {
     }
     fn new(id: u64, pending: Vec<Launch>, position: Option<egui::Pos2>) -> Self {
         Self {
+            placement:None,
             audio_groups:Default::default(),
             views:Vec::new(), sources:Vec::new(), discovered_sources:Default::default(), merge_available:false,
             close_confirmation:false,modal:Default::default(),
@@ -457,11 +467,15 @@ impl Window {
                 h.stats.virtual_displays.available.load(std::sync::atomic::Ordering::Acquire)&&h.stats.native_displays.initial_supported()));
             let can_open=session.is_some_and(|s|!s.app.controller.closing()&&s.app.controller.as_ref().is_some_and(|h|
                 h.stats.capabilities.allows(uu_core::capabilities::Capability::Displays)));
+            let can_clone=cfg!(windows) && can_open && view.launch.target.is_native()
+                && !matches!(&identity,ConnectionTarget::NativeLoopback)
+                && session.is_some_and(|s|!s.app.native_ui.is_assistance()
+                    && s.app.controller.as_ref().is_some_and(|h|h.stats.native_displays.has_exact_modes()));
             let at=groups.iter().position(|(key,_)|*key==identity).unwrap_or_else(|| {
                 let last_session=recent.get(&identity).map_or(view.id,|v|v.0);
                 groups.push((identity,Group { id:view.id,last_session,name:view.launch.target.alias.clone(),
                     members:Vec::new(),views:Vec::new(),screens:Vec::new(),selected:None,
-                    can_open_displays:false,can_create_display:false,can_detach:false,fixed_view:true,can_merge:self.merge_available }));
+                    can_open_displays:false,can_clone_displays:false,can_create_display:false,can_detach:false,fixed_view:true,can_merge:self.merge_available }));
                 groups.len()-1
             });
             let group=&mut groups[at].1;
@@ -472,6 +486,7 @@ impl Window {
             group.screens.push((screen,view.label.clone()));
             group.views.push(View { screen,session:view.id,fixed:true,active,can_create,can_detach,can_merge:self.merge_available });
             group.can_open_displays|=can_open;
+            group.can_clone_displays|=can_clone;
             group.can_create_display|=can_create;
             group.can_detach|=can_detach;
             if active { group.selected=Some(screen);group.last_session=view.id; }
@@ -533,7 +548,11 @@ impl Window {
         groups.retain(|key,_|self.views.iter().any(|v|base_key(&v.launch.target)==*key));
         for view in &self.sessions {
             if let Some(target)=&view.app.stream_target {
-                groups.entry(base_key(target)).or_insert_with(||Rc::new(crate::audio_controls::Group::new(crate::audio_controls::Playback{muted:view.app.preferences.muted,volume:view.app.preferences.volume})));
+                groups.entry(base_key(target)).or_insert_with(||{
+                    let secondary=self.views.iter().find(|v|v.id==view.id).and_then(|v|v.mirror.as_ref()).is_some_and(|a|!a.primary);
+                    Rc::new(crate::audio_controls::Group::new(crate::audio_controls::Playback{
+                        muted:secondary || view.app.preferences.muted,volume:view.app.preferences.volume}))
+                });
             }
         }
         for (key,group) in groups.iter() {
@@ -656,6 +675,9 @@ impl Window {
                 self.origin,
                 true,
             )));
+            if self.placement.as_ref().is_some_and(|placement| !placement.primary) {
+                self.platform.as_ref().unwrap().show_without_initial_focus();
+            }
             eframe::request_vsync(ctx, vsync);
         }
         // Sessions can join an existing surface as well as a newly created
@@ -711,6 +733,8 @@ impl Window {
                 plugin_payload,
                 deferred,
             );
+            app.mirror_target = self.views.iter().find(|view|view.id==id)
+                .and_then(|view|view.mirror.as_ref()).map(|assignment|assignment.target.clone());
             app.fullscreen=ctx.input(|input|input.viewport().fullscreen.unwrap_or(false));
             app.window_sizing = self.sizing.clone();
             app.shortcuts=self.shortcuts.clone();
@@ -718,7 +742,7 @@ impl Window {
             app.restore_maximized = self.restore_maximized.clone();
             app.audio_parked=true;
             // Fullscreen belongs to the window. Attaching a second tab never changes it.
-            if self.sessions.is_empty() && app.preferences.start_fullscreen && !app.fullscreen {
+            if self.sessions.is_empty() && self.placement.is_none() && !launch.clone_local_displays && app.preferences.start_fullscreen && !app.fullscreen {
                 app.toggle_fullscreen(ctx);
             }
             if !selected {app.deactivate_session();}
@@ -744,6 +768,7 @@ impl Window {
             }
         }
         if let Some(index) = active {
+            self.apply_mirror_placement(ctx);
             let app = &mut self.sessions[index].app;
             app.context.bind(ctx);
             if self.vsync_session != Some(self.active) {
@@ -786,6 +811,8 @@ impl Window {
 }
 
 struct State {
+    mirrors:Vec<mirror::Request>,
+    mirror_probes:Vec<mirror::Cleanup>,
     sources:Vec<SourceRecord>,
     inquiries:std::collections::HashMap<u64,(std::time::Instant,Option<u64>)>,
     input_owner: Option<u64>,
@@ -813,10 +840,12 @@ impl Workspace {
         }
         let context = cc.egui_ctx.clone();
         owner.set_waker(move || context.request_repaint_of(egui::ViewportId::ROOT));
-        let mut window = Window::new(1, vec![launch], None);
+        let mut window = Window::new(1, Vec::new(), None);
         window.origin = origin;
         STATE.with(|state| {
-            *state.borrow_mut() = Some(State {
+            let mut initial = State {
+                mirrors:Vec::new(),
+                mirror_probes:Vec::new(),
                 sources:Vec::new(),
                 inquiries:Default::default(),
                 windows: vec![window],
@@ -829,7 +858,9 @@ impl Workspace {
                 local_desktop: false,
                 restore_window: None,
                 budget:Default::default(),
-            })
+            };
+            if launch.clone_local_displays {initial.begin_mirror(launch, None);} else {initial.windows[0].pending.push(launch);}
+            *state.borrow_mut() = Some(initial);
         });
         Self { owner,usage:crate::stream_statistics::Tracker::new(uu_core::Config::from_env().ok().map(|config|config.at("stream-statistics.json"))) }
     }
@@ -1037,6 +1068,7 @@ impl State {
     }
     fn attach(&mut self,launch:Launch)->bool {
         if launch.plugin_payload().is_err() {return false;}
+        if launch.clone_local_displays {return self.begin_mirror(launch,None);}
         let key=launch.target.key();let device=base_key(&launch.target);let requested=launch.target.connection.display();
         for window in self.windows.iter_mut().filter(|w|!w.closing) {
             if let Some(view)=window.views.iter().find(|v|v.launch.target.key()==key ||
@@ -1074,6 +1106,12 @@ impl State {
     fn apply(&mut self,action:Action,ctx:&egui::Context) {
         #[cfg(test)] eprintln!("generated workspace action={action:?}");
         match action {
+            Action::CloneLocalDisplays(id) => {
+                if let Some(mut launch)=self.windows.iter().flat_map(|w|&w.views).find(|v|v.id==id).map(|v|v.launch.clone()) {
+                    launch.clone_local_displays=true;
+                    self.begin_mirror(launch,Some(id));
+                }
+            }
             Action::Select(id,screen)=>{
                 if screen.is_some_and(|s|self.cache_display(id,s,ctx)) {return;}
                 if let Some(window)=self.windows.iter_mut().find(|w|w.views.iter().any(|v|v.id==id)) {
@@ -1188,6 +1226,8 @@ impl eframe::App for Workspace {
             for action in actions {
                 state.apply(action, ctx);
             }
+            if !hidden && !state.local_desktop {state.advance_mirrors(ctx);}
+            state.retire_mirror_probes(ctx);
             state.sync_owned_views();
             for window in &mut state.windows {window.poll_closing(ctx);}
             state
@@ -1205,6 +1245,9 @@ impl eframe::App for Workspace {
                     .with_visible(!window.closing&&!state.local_desktop&&!crate::boss_key::hidden())
                     .with_decorations(false)
                     .with_icon(crate::brand::window_icon());
+                if window.platform.is_none() && window.placement.as_ref().is_some_and(|placement|!placement.primary) {
+                    builder=builder.with_active(false);
+                }
                 if let Some(position) = window.position.take() {
                     builder = builder.with_position(position);
                 }

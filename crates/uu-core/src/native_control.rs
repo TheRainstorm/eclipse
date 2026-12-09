@@ -64,6 +64,8 @@ enum Packet {
     Ping { sequence: u64 },
     Pong { sequence: u64 },
     RequestInput { enabled: bool },
+    RequestExactModes,
+    ExactModes { modes: Option<Vec<crate::native_displays::ExactMode>>, current: Option<crate::native_displays::ExactMode> },
     RequestDragSurface,
     DragSurface { surface: Option<uuid::Uuid> },
     DragAbsolute { surface: uuid::Uuid, x: u16, y: u16 },
@@ -572,6 +574,7 @@ impl Drop for InputWorker {
 pub(crate) struct HostControl {
     drag_surface: Mutex<Option<drag::Surface>>,
     drag_requested: AtomicBool,
+    exact_modes_requested: AtomicBool,
     virtual_displays:Mutex<Option<Arc<crate::native_virtual_display::Host>>>,
     virtual_displays_registered:AtomicBool,
     cursor:Mutex<Option<crate::native_cursor::Stream>>,
@@ -587,7 +590,7 @@ pub(crate) struct HostControl {
     admin_busy:AtomicBool,
     privacy_busy:AtomicBool,
     displays:Mutex<Option<Arc<crate::native_displays::Host>>>,
-    capture_monitor: std::sync::OnceLock<String>,
+    capture_mapping: std::sync::OnceLock<uu_capture::DesktopMapping>,
     #[cfg(windows)]
     hdr_operation: tokio::sync::Mutex<()>,
     pending_display:Mutex<Option<u64>>,
@@ -826,7 +829,7 @@ impl HostControl {
             None
         };
         Arc::new(Self {
-            drag_surface: Mutex::default(), drag_requested: AtomicBool::new(false),
+            drag_surface: Mutex::default(), drag_requested: AtomicBool::new(false), exact_modes_requested: AtomicBool::new(false),
             virtual_displays:Mutex::new(None),virtual_displays_registered:AtomicBool::new(false),
             frame_trace_allowed:AtomicBool::new(false),frame_trace_registered:AtomicBool::new(false),
             video_e2e_registered:AtomicBool::new(false),
@@ -835,7 +838,7 @@ impl HostControl {
             quality_error:Arc::default(),
             session:Mutex::new(None),server_managed:AtomicBool::new(false),admin_busy:AtomicBool::new(false),privacy_busy:AtomicBool::new(false),
             displays:Mutex::new(None),
-            capture_monitor: Default::default(),
+            capture_mapping: Default::default(),
             #[cfg(windows)]
             hdr_operation: Default::default(),
             pending_display:Mutex::new(None),
@@ -858,8 +861,8 @@ impl HostControl {
         })
     }
     pub fn follow_desktop_mapping(&self,mapping:Option<uu_capture::DesktopMapping>) {
-        if let Some(interface) = mapping.as_ref().and_then(|mapping| mapping.monitor_interface()) {
-            let _ = self.capture_monitor.set(interface.to_owned());
+        if let Some(binding) = mapping.as_ref().filter(|binding| binding.monitor_interface().is_some()) {
+            let _ = self.capture_mapping.set(binding.clone());
         }
         if let Some(worker)=&self.worker {*worker.state.mapping.write().unwrap()=mapping;}
     }
@@ -869,7 +872,7 @@ impl HostControl {
         {
             return None;
         }
-        self.capture_monitor.get().map(String::as_str)
+        self.capture_mapping.get()?.monitor_interface()
     }
     #[cfg(windows)]
     fn hdr_capture_monitor(&self) -> Option<&str> {
@@ -1068,7 +1071,18 @@ impl HostControl {
                                 let _ = send(&channel,Packet::Telemetry{version:1,stages:host.timing.snapshot()}).await;
                                 if host.timing.video_e2e.enabled() {let _=send(&channel,Packet::InputTimingSupport{version:1}).await;}
                                 let displays=host.displays.lock().unwrap().clone();
-                                if let Some(displays)=displays {displays.poll_catalog();let _=send(&channel,Packet::Displays{catalog:displays.catalog()}).await;}
+                                if let Some(displays)=displays {
+                                    displays.poll_catalog();
+                                    let _=send(&channel,Packet::Displays{catalog:displays.catalog()}).await;
+                                    if host.exact_modes_requested.load(Ordering::Acquire) {
+                                        let capture = host.stable_capture_monitor().and_then(|interface| {
+                                            let rect = host.capture_mapping.get()?.get()?;
+                                            Some((interface, rect.width, rect.height))
+                                        });
+                                        let (modes,current) = displays.exact_modes(capture);
+                                        let _=send(&channel,Packet::ExactModes{modes,current}).await;
+                                    }
+                                }
 
                             }
                             Some(Packet::SelectDisplay{request,id})=>{
@@ -1098,6 +1112,11 @@ impl HostControl {
                                     pending.take();
                                 }
                             },
+                            Some(Packet::RequestExactModes) => {
+                                if cfg!(windows) && host.session.lock().unwrap().as_ref().is_some_and(|s| s.session_id.is_some() && s.browser_share.is_none()) {
+                                    host.exact_modes_requested.store(true, Ordering::Release);
+                                }
+                            }
                             Some(Packet::RequestDragSurface) => {
                                 host.drag_requested.store(true, Ordering::Release);
                                 let _ = send(&channel, Packet::DragSurface { surface: host.drag_surface_id() }).await;
@@ -1217,6 +1236,7 @@ impl ViewerControl {
         let desktop=stats.desktop_lock.attach(&channel);
         let hdr = stats.remote_hdr.attach();
         let privacy=stats.remote_privacy.attach();
+        stats.native_displays.receive_exact_modes(None,None);
         *stats.drag_surface.lock().unwrap() = None;
         *stats.native_quality_applied.lock().unwrap()=None;
         stats.control_open.store(0,Ordering::Release);
@@ -1247,6 +1267,7 @@ impl ViewerControl {
         let notify = ready.clone();
         channel.on_close(Box::new(move || {
             if closed.native_media_epoch.load(Ordering::Acquire)!=media_epoch{return Box::pin(async {});}
+            closed.native_displays.receive_exact_modes(None,None);
             *closed.drag_surface.lock().unwrap() = None;
             closed.control_open.store(0, Ordering::Release);
             closed.host_admin.disconnect();
@@ -1326,6 +1347,7 @@ impl ViewerControl {
                             .store(deviation, Ordering::Relaxed);
                     }
                 }
+                Some(Packet::ExactModes {modes,current}) => incoming.native_displays.receive_exact_modes(modes,current),
                 Some(Packet::DragSurface {surface}) => *incoming.drag_surface.lock().unwrap() = surface.map(|id| (media_epoch, id)),
                 Some(Packet::InputStatus { available, enabled }) => {
                     let previous_available=incoming.native_input_available.swap(available,Ordering::AcqRel);
@@ -1423,6 +1445,7 @@ impl ViewerControl {
         )
         .await?;
         send(&self.channel, Packet::RequestDragSurface).await?;
+        send(&self.channel, Packet::RequestExactModes).await?;
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut sequence = 0u64;
@@ -1482,6 +1505,7 @@ impl ViewerControl {
 impl Drop for ViewerControl {
     fn drop(&mut self) {
         if self.stats.native_media_epoch.load(Ordering::Acquire)!=self.media_epoch{return;}
+        self.stats.native_displays.receive_exact_modes(None,None);
         *self.stats.drag_surface.lock().unwrap() = None;
         self.stats.remote_hdr.retire();
         self.stats.remote_privacy.retire();
