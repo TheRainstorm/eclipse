@@ -1,13 +1,13 @@
 {
   "version": 1,
   "created_at": "2026-10-27T21:14:34Z",
-  "updated_at": "2026-12-09T04:50:36Z",
+  "updated_at": "2026-12-09T06:24:31Z",
   "files": {
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "85ff02e72bf8c396ee081c59a435db7ede3e44c85e62428f0150bf727f929085",
-      "size": 197741,
-      "normalized_sha256": "85ff02e72bf8c396ee081c59a435db7ede3e44c85e62428f0150bf727f929085"
+      "sha256": "36268cfad5e1b3ac793fc8892c32464da869ff432fa762d3354213f56d3b94ae",
+      "size": 198092,
+      "normalized_sha256": "36268cfad5e1b3ac793fc8892c32464da869ff432fa762d3354213f56d3b94ae"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -1181,9 +1181,9 @@
     },
     "crates/uu-core/src/virtual_display.rs": {
       "role": "index",
-      "sha256": "b31de3064167bcf5eaee7bfa5fcfe9520c42c091c306b2380f6c83fbae6ecf48",
-      "size": 59927,
-      "normalized_sha256": "b31de3064167bcf5eaee7bfa5fcfe9520c42c091c306b2380f6c83fbae6ecf48"
+      "sha256": "9b573beff5fedd4816a9c3745f883acdf6477ddcfda5f89aa600bcee6b3bab31",
+      "size": 60138,
+      "normalized_sha256": "9b573beff5fedd4816a9c3745f883acdf6477ddcfda5f89aa600bcee6b3bab31"
     },
     "crates/uu-core/src/virtual_display/capacity_config.rs": {
       "role": "index",
@@ -1221,11 +1221,17 @@
       "size": 6031,
       "normalized_sha256": "9e4a142e092fa0c62ddef0eaddc93a64f057cbb9eaf01e969f07e7dbbce1af60"
     },
+    "crates/uu-core/src/virtual_display/demand_ownership.rs": {
+      "role": "index",
+      "sha256": "f86a19d6ef4b1390ab7482a251c19e722d72e4d080f8fb0be293c7b52f027123",
+      "size": 4899,
+      "normalized_sha256": "f86a19d6ef4b1390ab7482a251c19e722d72e4d080f8fb0be293c7b52f027123"
+    },
     "crates/uu-core/src/virtual_display/demand_windows.rs": {
       "role": "index",
-      "sha256": "ee35de18b6ddc319aca06f81b64698812d70d53bd6825189f6cb0f5dd2ba4b2b",
-      "size": 43847,
-      "normalized_sha256": "ee35de18b6ddc319aca06f81b64698812d70d53bd6825189f6cb0f5dd2ba4b2b"
+      "sha256": "9f2c8f622fc6a7da6af3302bfca3fb39b6a914bd35d9d708a466d08c30285c69",
+      "size": 46198,
+      "normalized_sha256": "9f2c8f622fc6a7da6af3302bfca3fb39b6a914bd35d9d708a466d08c30285c69"
     },
     "crates/uu-core/src/virtual_display/driver_download_windows.rs": {
       "role": "index",
@@ -1247,9 +1253,9 @@
     },
     "crates/uu-core/src/virtual_display/install_windows.rs": {
       "role": "index",
-      "sha256": "f78cbd6686dbe94f88219036ce8cb9a44be68ca46c9914001101f173d9e771e9",
-      "size": 70954,
-      "normalized_sha256": "f78cbd6686dbe94f88219036ce8cb9a44be68ca46c9914001101f173d9e771e9"
+      "sha256": "bdc01c49cb94a2339183ce2aeaa3da4018889dec3d12fdca27f0f28d0b244298",
+      "size": 71838,
+      "normalized_sha256": "bdc01c49cb94a2339183ce2aeaa3da4018889dec3d12fdca27f0f28d0b244298"
     },
     "crates/uu-core/src/virtual_display/ownership_windows.rs": {
       "role": "index",
@@ -1265,9 +1271,9 @@
     },
     "crates/uu-core/src/virtual_display/policy.rs": {
       "role": "index",
-      "sha256": "648dde4388693f3e83b832b16719b79cf352a9659c13b3d6246f22091d17641a",
-      "size": 25737,
-      "normalized_sha256": "648dde4388693f3e83b832b16719b79cf352a9659c13b3d6246f22091d17641a"
+      "sha256": "24914b7a5b09949deea4159efb38aacda4836e8f44ce32abad69c741b0c3b6e0",
+      "size": 26311,
+      "normalized_sha256": "24914b7a5b09949deea4159efb38aacda4836e8f44ce32abad69c741b0c3b6e0"
     },
     "crates/uu-core/src/virtual_display/preparation.rs": {
       "role": "index",
@@ -1289,9 +1295,9 @@
     },
     "crates/uu-core/src/virtual_display/windows.rs": {
       "role": "index",
-      "sha256": "14fbd82f817bfd8348cee4803ceb3de9c3da3437978370b973ab1e6f07e46629",
-      "size": 67151,
-      "normalized_sha256": "14fbd82f817bfd8348cee4803ceb3de9c3da3437978370b973ab1e6f07e46629"
+      "sha256": "394a6c37531542ae44a7fc946d777c91a17165dba42e09e981844ae50c6a5c9d",
+      "size": 67809,
+      "normalized_sha256": "394a6c37531542ae44a7fc946d777c91a17165dba42e09e981844ae50c6a5c9d"
     },
     "crates/uu-gui/src/bing_wallpaper.rs": {
       "role": "index",
