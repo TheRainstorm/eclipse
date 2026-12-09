@@ -18,9 +18,11 @@ pub(crate) struct Floating {
     open: bool,
     expanded: bool,
     focus: bool,
+    reanchor: bool,
     // Only a newly created viewport consumes a requested position. Subsequent
     // parent repaints never replay it over a mouse move or window resize.
     pending_origin: Option<Pos2>,
+    pending_scale: Option<f32>,
     ball_origin: Option<Pos2>,
     panel_size: Option<Vec2>,
     return_anchor: Vec2,
@@ -30,6 +32,7 @@ impl Floating {
     pub fn open(&mut self) {
         self.open = true;
         self.focus = true;
+        self.reanchor = true;
     }
     pub fn show(
         &mut self,
@@ -40,16 +43,35 @@ impl Floating {
         if !self.open {
             return;
         }
-        if self.ball_origin.is_none() && self.pending_origin.is_none() {
-            if let Some(window) = eframe::viewport_window(ctx) {
-                if let Some(work) = desktop::outer(&window)
-                    .and_then(|rect| desktop::work_at(&window, rect.center(), ctx.zoom_factor()))
-                {
-                    let at = egui::pos2(
-                        work.rect.right() - (BALL + 20.) * work.scale,
-                        work.rect.top() + work.rect.height() * 0.3,
-                    );
-                    self.pending_origin = Some(work.fit(at, Vec2::splat(BALL)).min);
+        if let Some(window) = eframe::viewport_window(ctx) {
+            let zoom = ctx.zoom_factor();
+            let pointer_work = desktop::pointer().and_then(|pt| desktop::work_at(&window, pt, zoom));
+            if std::mem::take(&mut self.reanchor) {
+                if let (Some(target), Some(prev)) = (pointer_work, self.ball_origin) {
+                    let prev_work = desktop::work_at(&window, prev, zoom);
+                    if prev_work.is_none_or(|w| w.rect != target.rect) {
+                        self.ball_origin = None;
+                        self.pending_origin = None;
+                    }
+                }
+            }
+            if self.ball_origin.is_none() && self.pending_origin.is_none() {
+                // Prefer the monitor under the pointer (the screen where the user
+                // clicked tray/button); ignore hidden or minimized root positions.
+                let window_visible =
+                    window.is_visible() != Some(false) && window.is_minimized() != Some(true);
+                let work = pointer_work
+                    .or_else(|| {
+                        window_visible
+                            .then(|| desktop::outer(&window).map(|rect| rect.center()))
+                            .flatten()
+                            .and_then(|pt| desktop::work_at(&window, pt, zoom))
+                    })
+                    .or_else(|| desktop::fallback_work(&window, zoom));
+                if let Some(work) = work {
+                    let size = if self.expanded { self.panel_size.unwrap_or(PANEL) } else { Vec2::splat(BALL) };
+                    self.pending_origin = Some(initial_origin(work, size));
+                    self.pending_scale = Some(work.scale);
                 }
             }
         }
@@ -80,7 +102,8 @@ impl Floating {
         if let Some(origin) = self.pending_origin {
             // A hint for creation; the actual child HWND is placed in physical
             // pixels below once its destination DPI and work area are known.
-            builder = builder.with_position(origin / ctx.pixels_per_point());
+            let scale = self.pending_scale.unwrap_or_else(|| ctx.pixels_per_point());
+            builder = builder.with_position(origin / scale);
         }
         if std::mem::take(&mut self.focus) {
             ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Minimized(false));
@@ -99,6 +122,7 @@ impl Floating {
                     }
                 }
                 self.pending_origin = None;
+                self.pending_scale = None;
             }
             let before = self.expanded;
             if self.expanded {
@@ -183,6 +207,7 @@ impl Floating {
                         );
                         self.return_anchor = anchor_fraction(fitted, panel);
                         self.pending_origin = Some(panel.min);
+                        self.pending_scale = Some(work.scale);
                     }
                 } else if before && !self.expanded {
                     self.panel_size = Some(outer.size() / work.scale);
@@ -233,6 +258,10 @@ impl Floating {
     fn close(&mut self) {
         self.open = false;
         self.expanded = false;
+        self.reanchor = false;
+        self.ball_origin = None;
+        self.pending_origin = None;
+        self.pending_scale = None;
         self.gesture = Gesture::default();
     }
 }
@@ -322,6 +351,14 @@ pub(crate) fn ball(ui: &mut egui::Ui, summary: Summary) -> egui::Response {
 fn anchor_fraction(ball: Rect, panel: Rect) -> Vec2 {
     ((ball.min - panel.min) / (panel.size() - ball.size()).max(Vec2::splat(1.)))
         .clamp(Vec2::ZERO, Vec2::splat(1.))
+}
+
+fn initial_origin(work: WorkArea, size_points: Vec2) -> Pos2 {
+    let at = egui::pos2(
+        work.rect.right() - (size_points.x + 20.) * work.scale,
+        work.rect.top() + work.rect.height() * 0.3,
+    );
+    work.fit(at, size_points).min
 }
 
 #[derive(Default)]
@@ -489,5 +526,31 @@ mod tests {
                 assert!(returned.min.distance(ball.min) < 0.01);
             }
         }
+    }
+
+    #[test]
+    fn initial_origin_places_floating_ball_inside_target_monitor_work_area() {
+        let primary = WorkArea { rect: Rect::from_min_size(Pos2::ZERO, egui::vec2(2560., 1400.)), scale: 1.5 };
+        let secondary = WorkArea { rect: Rect::from_min_size(egui::pos2(-1920., 0.), egui::vec2(1920., 1040.)), scale: 1.0 };
+        for work in [primary, secondary] {
+            let origin = initial_origin(work, Vec2::splat(BALL));
+            let ball_rect = Rect::from_min_size(origin, Vec2::splat(BALL * work.scale));
+            assert!(work.rect.contains_rect(ball_rect));
+            let panel_origin = initial_origin(work, PANEL);
+            let panel_rect = Rect::from_min_size(panel_origin, PANEL * work.scale);
+            assert!(work.rect.contains_rect(panel_rect));
+        }
+    }
+
+    #[test]
+    fn close_clears_cached_origin_so_next_open_reanchors() {
+        let mut floating = Floating::default();
+        floating.ball_origin = Some(egui::pos2(2400., 400.));
+        floating.open();
+        assert!(floating.reanchor);
+        floating.close();
+        assert!(floating.ball_origin.is_none());
+        assert!(floating.pending_origin.is_none());
+        assert!(!floating.open);
     }
 }

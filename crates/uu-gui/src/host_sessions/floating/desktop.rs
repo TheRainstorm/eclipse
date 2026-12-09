@@ -27,24 +27,17 @@ pub(super) fn outer(window: &Window) -> Option<Rect> {
     ))
 }
 
-pub(super) fn work_at(window: &Window, point: Pos2, zoom: f32) -> Option<WorkArea> {
-    // Winit deliberately withholds desktop positions on Wayland.
-    window.outer_position().ok()?;
-    let (monitor, bounds) = window
-        .available_monitors()
-        .map(|monitor| {
-            let pos = monitor.position();
-            let size = monitor.size();
-            let bounds = Rect::from_min_size(
-                egui::pos2(pos.x as f32, pos.y as f32),
-                egui::vec2(size.width as f32, size.height as f32),
-            );
-            (monitor, bounds)
-        })
-        .min_by(|(_, a), (_, b)| {
-            a.distance_to_pos(point)
-                .total_cmp(&b.distance_to_pos(point))
-        })?;
+fn monitor_work(
+    monitor: winit::monitor::MonitorHandle,
+    zoom: f32,
+    #[cfg(target_os = "linux")] x11_work: Option<Rect>,
+) -> WorkArea {
+    let pos = monitor.position();
+    let size = monitor.size();
+    let bounds = Rect::from_min_size(
+        egui::pos2(pos.x as f32, pos.y as f32),
+        egui::vec2(size.width as f32, size.height as f32),
+    );
     #[cfg(windows)]
     let bounds = {
         use std::mem::{size_of, zeroed};
@@ -63,14 +56,58 @@ pub(super) fn work_at(window: &Window, point: Pos2, zoom: f32) -> Option<WorkAre
         }
     };
     #[cfg(target_os = "linux")]
-    let bounds = x11::work()
+    let bounds = x11_work
         .map(|desktop| desktop.intersect(bounds))
         .filter(Rect::is_positive)
         .unwrap_or(bounds);
-    Some(WorkArea {
+    WorkArea {
         rect: bounds,
         scale: monitor.scale_factor() as f32 * zoom,
-    })
+    }
+}
+
+pub(super) fn work_at(window: &Window, point: Pos2, zoom: f32) -> Option<WorkArea> {
+    // Winit deliberately withholds desktop positions on Wayland.
+    window.outer_position().ok()?;
+    let (monitor, _) = window
+        .available_monitors()
+        .map(|monitor| {
+            let pos = monitor.position();
+            let size = monitor.size();
+            let bounds = Rect::from_min_size(
+                egui::pos2(pos.x as f32, pos.y as f32),
+                egui::vec2(size.width as f32, size.height as f32),
+            );
+            (monitor, bounds)
+        })
+        .min_by(|(_, a), (_, b)| {
+            a.distance_to_pos(point)
+                .total_cmp(&b.distance_to_pos(point))
+        })?;
+    #[cfg(target_os = "linux")]
+    let x11_work = x11::work();
+    Some(monitor_work(
+        monitor,
+        zoom,
+        #[cfg(target_os = "linux")]
+        x11_work,
+    ))
+}
+
+pub(super) fn fallback_work(window: &Window, zoom: f32) -> Option<WorkArea> {
+    window.outer_position().ok()?;
+    let monitor = window
+        .current_monitor()
+        .or_else(|| window.primary_monitor())
+        .or_else(|| window.available_monitors().next())?;
+    #[cfg(target_os = "linux")]
+    let x11_work = x11::work();
+    Some(monitor_work(
+        monitor,
+        zoom,
+        #[cfg(target_os = "linux")]
+        x11_work,
+    ))
 }
 
 pub(super) fn pointer() -> Option<Pos2> {
