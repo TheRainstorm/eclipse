@@ -60,6 +60,7 @@ impl Workspace {
                 if let Some(config) = &self.service_config {
                     card(ui, |ui| self.reports.show(ui, config, &self.book, Some(&profile.id)));
                 }
+                card(ui, |ui| self.device_port_forwarding(ui, &profile));
                 ui.collapsing(uu_i18n::text("设备身份与配对详情"),|ui| {
                     if let Some(peer)=&profile.peer {
                         muted(ui,uu_i18n::text("设备公钥指纹"));
@@ -89,6 +90,12 @@ impl Workspace {
                     value: profile.name.clone(), focus: true, error: String::new() });
             }
             if primary(ui,uu_i18n::text("连接此设备")).clicked(){actions.push(Action::Open(profile.id.clone(), super::LaunchConfig::Selected));}
+            if ui.add(theme::secondary_button(uu_i18n::text("发送文件…")))
+                .on_hover_text(uu_i18n::text("连接到此设备并通过 P2P 高速通道发送文件（串流窗口也支持直接拖入文件）"))
+                .clicked()
+            {
+                actions.push(Action::Open(profile.id.clone(), super::LaunchConfig::Selected));
+            }
             if cfg!(windows) && profile.route().is_ok_and(|route| crate::sessions::supports_clone(&route.destination))
                 && ui.add(theme::secondary_button(uu_i18n::text("克隆远端多屏幕")))
                     .on_hover_text(crate::stream_tabs_ui::clone_displays_hint()).clicked() {
@@ -187,6 +194,123 @@ impl Workspace {
                     });
                 }
             });
+        }
+    }
+
+    fn device_port_forwarding(&mut self, ui: &mut egui::Ui, profile: &Profile) {
+        ui.horizontal(|ui| {
+            ui.strong(uu_i18n::text("端口转发规则"));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                muted(ui, uu_i18n::text("本地 127.0.0.1 → 远端设备"));
+            });
+        });
+        ui.add_space(6.0);
+        if profile.forward_rules.is_empty() {
+            ui.weak(uu_i18n::text("尚未配置端口转发规则。添加规则并勾选「自动开启」后，连接此设备时会自动建立加密隧道。"));
+        } else {
+            for rule in &profile.forward_rules {
+                ui.push_id(&rule.id, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(rule.display_name());
+                        muted(
+                            ui,
+                            format!("127.0.0.1:{} → 远端:{}", rule.local_port, rule.remote_port),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(
+                                    self.store.is_some(),
+                                    theme::secondary_button(uu_i18n::text("删除")).small(),
+                                )
+                                .clicked()
+                            {
+                                if let Some(store) = &self.store {
+                                    if let Err(err) = store.remove_forward_rule(&profile.id, &rule.id) {
+                                        self.feedback.error(
+                                            self.device_scope(),
+                                            format!("无法删除端口转发规则：{err:#}"),
+                                        );
+                                    } else {
+                                        self.refresh();
+                                    }
+                                }
+                            }
+                            let mut auto = rule.auto_start;
+                            if ui
+                                .add_enabled_ui(self.store.is_some(), |ui| {
+                                    theme::switch(ui, &mut auto, uu_i18n::text("自动开启"))
+                                })
+                                .inner
+                                .changed()
+                            {
+                                if let Some(store) = &self.store {
+                                    if let Err(err) =
+                                        store.set_forward_rule_auto_start(&profile.id, &rule.id, auto)
+                                    {
+                                        self.feedback.error(
+                                            self.device_scope(),
+                                            format!("无法更新自动开启设置：{err:#}"),
+                                        );
+                                    } else {
+                                        self.refresh();
+                                    }
+                                }
+                            }
+                        });
+                    });
+                });
+            }
+        }
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.add_sized(
+                [130.0, 28.0],
+                theme::Input::new(&mut self.forward_draft.name).hint_text(uu_i18n::text("规则名称（如 Web）")),
+            );
+            ui.add_sized(
+                [88.0, 28.0],
+                theme::Input::new(&mut self.forward_draft.local_port).hint_text(uu_i18n::text("本地端口")),
+            );
+            ui.label("→");
+            ui.add_sized(
+                [88.0, 28.0],
+                theme::Input::new(&mut self.forward_draft.remote_port).hint_text(uu_i18n::text("远端端口")),
+            );
+            theme::switch(ui, &mut self.forward_draft.auto_start, uu_i18n::text("自动开启"));
+            if ui
+                .add_enabled(
+                    self.store.is_some(),
+                    theme::primary_button(uu_i18n::text("添加规则")).small(),
+                )
+                .clicked()
+            {
+                match self.forward_draft.build_rule() {
+                    Ok(rule) => {
+                        if let Some(store) = &self.store {
+                            match store.save_forward_rule(&profile.id, rule) {
+                                Ok(()) => {
+                                    self.forward_draft.clear();
+                                    self.refresh();
+                                }
+                                Err(err) => {
+                                    self.forward_draft.error = err.to_string();
+                                }
+                            }
+                        }
+                    }
+                    Err(msg) => {
+                        self.forward_draft.error = msg;
+                    }
+                }
+            }
+        });
+        if !self.forward_draft.error.is_empty() {
+            ui.colored_label(
+                theme::palette(ui.visuals()).danger,
+                &self.forward_draft.error,
+            );
         }
     }
 }

@@ -177,6 +177,8 @@ impl Worker {
     fn stop_local(&self) {
         self.stats.audio.stop();
         self.stats.clipboard.stopped.store(true, Ordering::Release);
+        self.stats.file_transfer.stop();
+        self.stats.port_forward.stop();
     }
     async fn network(&mut self) -> Result<()> {
         let _ = self

@@ -322,6 +322,8 @@ pub struct Profile {
     pub preview:Option<Preview>,
     #[serde(default)]
     pub redirect: Option<String>,
+    #[serde(default)]
+    pub forward_rules: Vec<crate::port_forward::ForwardRule>,
 }
 impl Profile {
     pub fn new(name: &str, destination: Destination) -> Self {
@@ -334,6 +336,7 @@ impl Profile {
             client_configs:Vec::new(),selected_client:None,display_clients:Vec::new(),last_connected:None,preview:None,
             routes: vec![route],
             redirect: None,
+            forward_rules: Vec::new(),
         }
     }
     pub fn route(&self) -> Result<&Route> {
@@ -574,6 +577,7 @@ impl Launch {
             selected_route: self.route.id.clone(),
             client_configs:Vec::new(),selected_client:None,display_clients:Vec::new(),last_connected:None,preview:None,
             redirect: None,
+            forward_rules: Vec::new(),
         };
         let book = Book {
             devices: vec![profile],
@@ -1218,6 +1222,43 @@ impl Store {
             let profile=book.devices.iter_mut().find(|p|p.id==id).unwrap();
             if let Some(existing)=profile.display_clients.iter_mut().find(|config|config.target==value.target) {*existing=value;}
             else {profile.display_clients.push(value);}
+            Ok(())
+        })
+    }
+    pub fn save_forward_rule(&self, device: &str, rule: crate::port_forward::ForwardRule) -> Result<()> {
+        rule.validate()?;
+        self.edit(|book| {
+            let id = book.device(device)?.id.clone();
+            let profile = book.devices.iter_mut().find(|p| p.id == id).unwrap();
+            ensure!(profile.forward_rules.len() < 64 || profile.forward_rules.iter().any(|r| r.id == rule.id), "端口转发规则数量已达上限");
+            ensure!(
+                !profile.forward_rules.iter().any(|r| r.id != rule.id && r.local_port == rule.local_port),
+                "本地监听端口 {} 已被其它规则占用",
+                rule.local_port
+            );
+            if let Some(existing) = profile.forward_rules.iter_mut().find(|r| r.id == rule.id) {
+                *existing = rule;
+            } else {
+                profile.forward_rules.push(rule);
+            }
+            Ok(())
+        })
+    }
+    pub fn remove_forward_rule(&self, device: &str, rule_id: &str) -> Result<()> {
+        self.edit(|book| {
+            let id = book.device(device)?.id.clone();
+            let profile = book.devices.iter_mut().find(|p| p.id == id).unwrap();
+            profile.forward_rules.retain(|r| r.id != rule_id);
+            Ok(())
+        })
+    }
+    pub fn set_forward_rule_auto_start(&self, device: &str, rule_id: &str, auto_start: bool) -> Result<()> {
+        self.edit(|book| {
+            let id = book.device(device)?.id.clone();
+            let profile = book.devices.iter_mut().find(|p| p.id == id).unwrap();
+            if let Some(rule) = profile.forward_rules.iter_mut().find(|r| r.id == rule_id) {
+                rule.auto_start = auto_start;
+            }
             Ok(())
         })
     }

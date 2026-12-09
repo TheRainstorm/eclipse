@@ -33,6 +33,13 @@ pub async fn view(
     let profiles = Store::open(config.at("device-trust"))?;
     let book = profiles.read()?;
     let name = book.sharing.name.clone();
+    if let Ok(profile) = book.device(&launch.profile) {
+        if !profile.forward_rules.is_empty() {
+            stats
+                .port_forward
+                .set_auto_start_rules(profile.forward_rules.clone());
+        }
+    }
     // The first connection may have pinned an identity after this window's
     // snapshot was created. Remember that pin for its subsequent reconnects.
     let expected = launch.expected_peer.clone().or_else(|| {

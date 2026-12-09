@@ -681,7 +681,7 @@ async fn send_video(
     config.bitrate_kbps=encoder_settings.bitrate_kbps;
     let mut permissions=config.session.as_ref().map_or(crate::device_trust::Permissions::CONTROL,|s|s.permissions);
     if config.session.as_ref().is_some_and(|session|session.session_id.as_ref().is_some_and(|id|session.access.sessions.guest(id))) {
-        let mut details=permissions.details();details.clipboard=false;
+        let mut details=permissions.details();details.clipboard=false;details.file_transfer=false;details.port_forward=false;
         permissions=permissions.with_details(details);
     }
     if !permissions.details().clipboard {config.clipboard=None;}
@@ -1128,6 +1128,29 @@ async fn receive_session(
     let label=if clipboard_images{crate::native_clipboard::LABEL_V2}else{crate::native_clipboard::LABEL};
     let clipboard=peer.pc.create_data_channel(label,None).await?;
     crate::native_clipboard::viewer(clipboard,stats.clone(),peer.tasks.clone());
+    let _file_transfer_channel = match crate::file_transfer::viewer_channel(
+        &peer.pc,
+        stats.file_transfer.clone(),
+        stream.lan_peer(),
+        peer.tasks.clone(),
+    ).await {
+        Ok(ch) => Some(ch),
+        Err(error) => {
+            tracing::warn!(%error, "file transfer channel unavailable");
+            None
+        }
+    };
+    let _port_forward_channel = match crate::port_forward::viewer_channel(
+        &peer.pc,
+        stats.port_forward.clone(),
+        peer.tasks.clone(),
+    ).await {
+        Ok(ch) => Some(ch),
+        Err(error) => {
+            tracing::warn!(%error, "port forward channel unavailable");
+            None
+        }
+    };
     peer.connected().await?;
     if stream.lan_peer().is_none() {stats.diagnostics.record(peer.direct_path().await?);}
     stats.native_progress.set(Stage::WaitingVideo);

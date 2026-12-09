@@ -197,6 +197,10 @@ impl App {
         if !self.fullscreen { self.connection_bar(ctx); }
         let was_open = self.stream_menu.owns_input(self.fullscreen) || self.displays.menu_open;
         let mut controls = self.stream_controls(ctx);
+        self.handle_stream_file_drop(ctx);
+        if let Some(card) = self.paint_transfer_hud(ctx) {
+            controls.push(card);
+        }
         super::window::exclude_resize_border(ctx, self.fullscreen, &mut controls);
         let control_pointer = !self.mouse_captured && ctx.input(|i|i.pointer.hover_pos().is_some_and(|p|controls.iter().any(|r|r.contains(p))));
         let picture_blocked = self.displays.menu_open || self.local_dialog_open() || self.window_edge_active || was_open || self.stream_menu.owns_input(self.fullscreen) || control_pointer

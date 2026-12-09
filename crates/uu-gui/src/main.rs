@@ -57,6 +57,7 @@ mod stream_workspace;
 mod workspace_generation;
 mod stream_tabs_ui;
 mod stream_menu;
+mod transfer_ui;
 mod ui;
 mod brand;
 mod software_update;
@@ -354,6 +355,7 @@ struct App {
     boss_hidden:bool,
     exit_requested: bool,
     window_edge_active: bool,
+    forward_draft: transfer_ui::ForwardDraft,
 }
 
 /// Preserve saved legacy indices. Native recommendations are calculated by the
@@ -654,6 +656,7 @@ impl App {
             boss_hidden:false,
             exit_requested: false,
             window_edge_active: false,
+            forward_draft: transfer_ui::ForwardDraft::default(),
         };
         if let Some(target)=&app.stream_target {
             app.view_only |= target.view_only || matches!(target.connection.base(),sessions::ConnectionTarget::NativeLoopback);

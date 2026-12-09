@@ -129,3 +129,5 @@ pub mod plugin_backend;
 
 pub mod stream_ports;
 pub mod firewall;
+pub mod file_transfer;
+pub mod port_forward;

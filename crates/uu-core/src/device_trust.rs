@@ -118,6 +118,8 @@ pub struct PermissionDetails {
     pub gamepad:bool,
     pub clipboard:bool,
     pub manage_server:bool,
+    pub file_transfer:bool,
+    pub port_forward:bool,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -162,6 +164,8 @@ impl Permissions {
             gamepad: self.control,
             clipboard: self.control,
             manage_server: self.control,
+            file_transfer: self.control,
+            port_forward: self.control,
         })
     }
     pub fn input_permissions(self) -> InputPermissions {

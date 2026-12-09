@@ -605,6 +605,10 @@ pub(crate) struct HostControl {
     clipboard: Option<Arc<crate::clipboard::Clipboard>>,
     clipboard_registered: AtomicBool,
     clipboard_version: std::sync::atomic::AtomicU8,
+    file_transfer_allowed: AtomicBool,
+    file_transfer_registered: AtomicBool,
+    port_forward_allowed: AtomicBool,
+    port_forward_registered: AtomicBool,
     gamepad_registered: AtomicBool,
     gamepad_typed: AtomicBool,
     input_limit: std::sync::atomic::AtomicU8,
@@ -731,6 +735,9 @@ impl HostControl {
         let _=send(&channel,Packet::AdminResponse{request,response}).await;
     }
     pub fn set_permissions(&self,permissions:crate::device_trust::Permissions) {
+        let details = permissions.details();
+        self.file_transfer_allowed.store(details.file_transfer, Ordering::Release);
+        self.port_forward_allowed.store(details.port_forward, Ordering::Release);
         let input = if self.worker.is_some() { permissions.input_permissions() } else { crate::device_trust::InputPermissions::NONE };
         self.input_limit.store(input.mask(),Ordering::Release);
         self.input_current.store(input.mask(),Ordering::Release);
@@ -868,6 +875,10 @@ impl HostControl {
             clipboard_registered: AtomicBool::new(false),
             cursor:Mutex::new(None),cursor_registered:AtomicBool::new(false),
             clipboard_version: std::sync::atomic::AtomicU8::new(1),
+            file_transfer_allowed: AtomicBool::new(false),
+            file_transfer_registered: AtomicBool::new(false),
+            port_forward_allowed: AtomicBool::new(false),
+            port_forward_registered: AtomicBool::new(false),
             gamepad_registered: AtomicBool::new(false),
             gamepad_typed: AtomicBool::new(false),
             input_limit: std::sync::atomic::AtomicU8::new(0),
@@ -987,6 +998,20 @@ impl HostControl {
                     && !host.clipboard_registered.swap(true, Ordering::AcqRel)
                 {
                     crate::native_clipboard::host(channel, host.clipboard.clone(),tasks);
+                    return;
+                }
+                if crate::file_transfer::accepts(&channel)
+                    && host.file_transfer_allowed.load(Ordering::Acquire)
+                    && !host.file_transfer_registered.swap(true, Ordering::AcqRel)
+                {
+                    crate::file_transfer::host_channel(channel, crate::file_transfer::default_receive_dir(), tasks);
+                    return;
+                }
+                if crate::port_forward::accepts(&channel)
+                    && host.port_forward_allowed.load(Ordering::Acquire)
+                    && !host.port_forward_registered.swap(true, Ordering::AcqRel)
+                {
+                    crate::port_forward::host_channel(channel, tasks);
                     return;
                 }
                 if channel.label() != "eclipse-control-v1"

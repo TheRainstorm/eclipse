@@ -1044,6 +1044,14 @@ impl super::App {
                                         }
                                     });
                                     }
+                                    if self.uses_engine_controls() {
+                                        side_submenu(ui, &mut blocked, Icon::Folder, uu_i18n::text("文件传输"), |ui| {
+                                            self.file_transfer_menu(ui);
+                                        });
+                                        side_submenu(ui, &mut blocked, Icon::Link, uu_i18n::text("端口转发"), |ui| {
+                                            self.port_forward_menu(ui);
+                                        });
+                                    }
                                     if menu_row(ui,uu_i18n::text("连接详情"),Some(Icon::Link),false,false,"",false).clicked(){self.open_connection_details();}
                                     if menu_row(ui,uu_i18n::text("串流设置"),Some(Icon::Settings),false,false,"",false).clicked(){self.open_stream_settings();}
                                     side_submenu(ui, &mut blocked, Icon::Grid, uu_i18n::text("更多"), |ui| self.more_menu(ui));
