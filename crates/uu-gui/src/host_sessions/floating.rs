@@ -9,7 +9,7 @@ const PANEL: Vec2 = egui::vec2(420., 480.);
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Summary {
-    pub connections: usize,
+    pub devices: usize,
     pub paused: bool,
 }
 
@@ -115,7 +115,7 @@ impl Floating {
                             .inner_margin(12.),
                     )
                     .show(ctx, |ui| {
-                        self.header(ui, summary.connections);
+                        self.header(ui, summary.devices);
                         ui.add_space(8.);
                         egui::ScrollArea::vertical().show(ui, |ui| contents(ui));
                     });
@@ -206,12 +206,12 @@ impl Floating {
         });
         ctx.request_repaint_after(std::time::Duration::from_millis(750));
     }
-    fn header(&mut self, ui: &mut egui::Ui, connections: usize) {
+    fn header(&mut self, ui: &mut egui::Ui, devices: usize) {
         ui.horizontal(|ui| {
             let title = ui.add_sized(
                 egui::vec2((ui.available_width() - 76.).max(1.), 30.),
                 egui::Label::new(
-                    egui::RichText::new(uu_i18n::format!("会话中心 · {} 个连接", connections))
+                    egui::RichText::new(uu_i18n::format!("会话中心 · {} 台设备", devices))
                         .strong(),
                 )
                 .truncate()
@@ -258,11 +258,11 @@ pub(crate) fn ball(ui: &mut egui::Ui, summary: Summary) -> egui::Response {
     };
     ui.painter()
         .rect_stroke(body, 14., egui::Stroke::new(1., stroke));
-    if summary.connections > 0 || summary.paused {
-        let count = if summary.connections > 99 {
+    if summary.devices > 0 || summary.paused {
+        let count = if summary.devices > 99 {
             "99+".to_owned()
         } else {
-            summary.connections.to_string()
+            summary.devices.to_string()
         };
         let text = ui.painter().layout_no_wrap(
             count,

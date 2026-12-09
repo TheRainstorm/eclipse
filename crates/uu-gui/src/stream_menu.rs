@@ -1148,12 +1148,13 @@ mod tests {
                     self.app.workspace_dialogs(ctx);
                 } else if self.surface=="host-floating" {
                     if self.frames==0 {self.app.host_sessions.open();}
-                    self.app.host_sessions.show(ctx,crate::host_sessions::Summary{connections:2,paused:false},|ui| {
-                        let _=crate::host_sessions::show(ui,&crate::host_sessions::fixture());
+                    let center=crate::host_sessions::fixture();
+                    self.app.host_sessions.show(ctx,crate::host_sessions::Summary::from(&center),|ui| {
+                        let _=crate::host_sessions::show(ui,&center);
                     });
                 } else if self.surface=="host-ball" {
                     egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx,|ui| {
-                        let _=crate::host_sessions::ball(ui,crate::host_sessions::Summary{connections:2,paused:false});
+                        let _=crate::host_sessions::ball(ui,crate::host_sessions::Summary{devices:2,paused:false});
                     });
                 } else if self.surface=="host-sessions" {
                     egui::CentralPanel::default().frame(egui::Frame::none().fill(crate::theme::palette(&ctx.style().visuals).base).inner_margin(12.)).show(ctx,|ui| {

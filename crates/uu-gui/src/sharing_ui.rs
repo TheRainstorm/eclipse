@@ -423,8 +423,12 @@ impl HostUi {
         }).collect()
     }
     pub(super) fn session_summary(&self) -> crate::host_sessions::Summary {
-        crate::host_sessions::Summary {connections:self.sessions().len(),
-            paused:self.access.as_ref().is_some_and(|access|access.sessions.input_state().keyboard_mouse_paused)}
+        let Some(access)=&self.access else {return Default::default();};
+        let sessions=access.sessions.sessions();
+        crate::host_sessions::Summary {
+            devices:crate::host_sessions::device_count(sessions.iter().map(|(id,peer)|(id.as_str(),peer.as_str()))),
+            paused:access.sessions.input_state().keyboard_mouse_paused,
+        }
     }
     pub(super) fn session_center(&mut self, ui: &mut egui::Ui) {
         let Some(access) = self.access.clone() else {

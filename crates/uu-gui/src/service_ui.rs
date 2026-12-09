@@ -68,9 +68,7 @@ impl Entry {
     pub fn session_summary(&self, host: &super::sharing_ui::HostUi) -> crate::host_sessions::Summary {
         if host.running() { return host.session_summary(); }
         self.manager.as_ref().filter(|m|m.state==SERVICE_RUNNING&&m.owns_profile())
-            .and_then(|m|m.session_center.as_ref()).map(|center|crate::host_sessions::Summary {
-                connections:center.sessions.len(),paused:center.input.keyboard_mouse_paused,
-            }).unwrap_or_default()
+            .and_then(|m|m.session_center.as_ref()).map(crate::host_sessions::Summary::from).unwrap_or_default()
     }
     pub fn open_servers(&mut self) {
         self.select_section(Section::Connections);
