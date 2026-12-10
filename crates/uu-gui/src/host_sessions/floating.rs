@@ -35,6 +35,30 @@ impl Floating {
         self.focus = true;
         self.reanchor = true;
     }
+    fn place_open_panel(&mut self, work: Option<WorkArea>) {
+        if !std::mem::take(&mut self.reanchor) {
+            return;
+        }
+        self.pending_origin = None;
+        self.pending_scale = None;
+        let Some(work) = work else { return; }; // Leave placement to the compositor.
+        let size = self.panel_size.unwrap_or(PANEL).min(work.rect.size() / work.scale);
+        let ball = self.ball_origin.filter(|origin| work.rect.contains(*origin));
+        self.ball_origin = ball;
+        let (origin, anchor) = match ball {
+            Some(origin) => {
+                let ball = work.fit(origin, Vec2::splat(BALL));
+                let panel = work.fit(egui::pos2(ball.right() - size.x * work.scale, ball.top()), size);
+                (panel.min, anchor_fraction(ball, panel))
+            }
+            None => (initial_origin(work, size), egui::vec2(1., 0.)),
+        };
+        self.return_anchor = anchor;
+        self.panel_size = Some(size);
+        self.pending_origin = Some(origin);
+        self.pending_scale = Some(work.scale);
+    }
+
     pub fn show(
         &mut self,
         ctx: &egui::Context,
@@ -44,36 +68,19 @@ impl Floating {
         if !self.open {
             return;
         }
-        if let Some(window) = eframe::viewport_window(ctx) {
-            let zoom = ctx.zoom_factor();
-            let pointer_work = desktop::pointer().and_then(|pt| desktop::work_at(&window, pt, zoom));
-            if std::mem::take(&mut self.reanchor) {
-                if let (Some(target), Some(prev)) = (pointer_work, self.ball_origin) {
-                    let prev_work = desktop::work_at(&window, prev, zoom);
-                    if prev_work.is_none_or(|w| w.rect != target.rect) {
-                        self.ball_origin = None;
-                        self.pending_origin = None;
-                    }
-                }
-            }
-            if self.ball_origin.is_none() && self.pending_origin.is_none() {
-                // Prefer the monitor under the pointer (the screen where the user
-                // clicked tray/button); ignore hidden or minimized root positions.
-                let window_visible =
-                    window.is_visible() != Some(false) && window.is_minimized() != Some(true);
-                let work = pointer_work
+        if self.reanchor {
+            if let Some(window) = eframe::viewport_window(ctx) {
+                let zoom = ctx.zoom_factor();
+                // The native pointer identifies the requested monitor even
+                // when the launcher is hidden or has no tray.
+                let target = desktop::pointer().and_then(|pt| desktop::work_at(&window, pt, zoom))
                     .or_else(|| {
-                        window_visible
-                            .then(|| desktop::outer(&window).map(|rect| rect.center()))
-                            .flatten()
-                            .and_then(|pt| desktop::work_at(&window, pt, zoom))
+                        let visible = window.is_visible() != Some(false) && window.is_minimized() != Some(true);
+                        visible.then(|| desktop::outer(&window)).flatten()
+                            .and_then(|rect| desktop::work_at(&window, rect.center(), zoom))
                     })
                     .or_else(|| desktop::fallback_work(&window, zoom));
-                if let Some(work) = work {
-                    let size = if self.expanded { self.panel_size.unwrap_or(PANEL) } else { Vec2::splat(BALL) };
-                    self.pending_origin = Some(initial_origin(work, size));
-                    self.pending_scale = Some(work.scale);
-                }
+                self.place_open_panel(target);
             }
         }
         let id = egui::ViewportId::from_hash_of(if self.expanded {
@@ -179,7 +186,7 @@ impl Floating {
             }
             // The expanded panel belongs to the native window manager until it
             // closes or folds back. Only the trigger needs ongoing edge clamping.
-            let track_position = (!before && !self.gesture.dragging) || (before && !self.expanded);
+            let track_position = self.open && ((!before && !self.gesture.dragging) || (before && !self.expanded));
             if let Some((window, outer, work)) =
                 window.as_deref().filter(|_| track_position).and_then(|w| {
                     let outer = desktop::outer(w)?;
@@ -217,9 +224,10 @@ impl Floating {
                         work.fit(outer.min + room * self.return_anchor, Vec2::splat(BALL))
                             .min,
                     );
+                    self.pending_scale = Some(work.scale);
                 }
             }
-            if !self.expanded && (before || !self.open) {
+            if self.open && !self.expanded && before {
                 self.pending_origin = self.ball_origin;
             }
             if before != self.expanded {
@@ -527,6 +535,31 @@ mod tests {
                 assert!(returned.min.distance(ball.min) < 0.01);
             }
         }
+    }
+
+    #[test]
+    fn explicit_open_anchors_the_panel_once_and_discards_a_ball_on_another_monitor() {
+        let work = WorkArea {
+            rect: Rect::from_min_size(egui::pos2(-1920., 0.), egui::vec2(1920., 1030.)),
+            scale: 1.25,
+        };
+        let mut floating = Floating::default();
+        floating.ball_origin = Some(egui::pos2(1500., 20.));
+        floating.open();
+        floating.place_open_panel(Some(work));
+        let origin = floating.pending_origin.take().expect("first open places the panel");
+        assert!(work.rect.contains(origin));
+        assert!(floating.ball_origin.is_none());
+
+        floating.place_open_panel(Some(work));
+        assert!(floating.pending_origin.is_none(), "repainting must not reposition a dragged panel");
+
+        let ball = egui::pos2(-100., 50.);
+        floating.ball_origin = Some(ball);
+        floating.open();
+        floating.place_open_panel(Some(work));
+        assert_eq!(floating.ball_origin, Some(ball));
+        assert_eq!(floating.pending_origin.unwrap().y, ball.y);
     }
 
     #[test]

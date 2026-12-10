@@ -946,7 +946,13 @@ impl App {
             shortcuts::Action::BossKey=>{
                 if !boss_key::toggle(){self.status=uu_i18n::text("无法启用全局老板键，请检查系统快捷键是否可用或被占用").into();}
             },
-            shortcuts::Action::SessionCenter=>{},
+            shortcuts::Action::SessionCenter=>{
+                if self.stream_target.is_none() {
+                    self.host_sessions.open();
+                } else if !uu_core::Config::from_env().is_ok_and(|config| single_instance::request_session_center(&config)) {
+                    self.status=uu_i18n::text("请先打开同一配置的 Eclipse 启动器，再使用会话中心快捷键").into();
+                }
+            },
             shortcuts::Action::Capture=>{
                 self.input_capture.toggle();
                 if let Some(h)=self.controller.as_ref() { h.stats.diagnostics.record(serde_json::json!({"event":"input_focus","active":self.input_capture.requested()})); }
@@ -1020,7 +1026,22 @@ impl App {
                     eprintln!("ui shortcut {key:?} pressed={pressed} repeat={repeat} ctrl={} alt={}", modifiers.ctrl, modifiers.alt);
                 }
                 if shortcuts_ui::consume_key(ctx,*key,*pressed) {continue;}
-                if self.stream_target.is_none() || shortcuts_ui::recording(ctx) { continue; }
+                if shortcuts_ui::recording(ctx) { continue; }
+                if self.stream_target.is_none() {
+                    #[cfg(not(windows))]
+                    if *pressed && !*repeat && !ctx.wants_keyboard_input() {
+                        let command = vk_for(*key).and_then(|vk| self.preferences.hotkeys.find(
+                            vk, uu_core::hotkeys::Modifiers {
+                                ctrl: modifiers.ctrl, alt: modifiers.alt,
+                                shift: modifiers.shift, meta: modifiers.mac_cmd,
+                            }, false, false, false,
+                        ));
+                        if command == Some(shortcuts::Action::SessionCenter) {
+                            self.local_shortcut(shortcuts::Action::SessionCenter, ctx);
+                        }
+                    }
+                    continue;
+                }
                 let shortcut=self.shortcuts.borrow_mut().key(*key, *pressed, *repeat, *modifiers, true, self.nested_passthrough);
                 match shortcut {
                     shortcuts::KeyAction::Consumed => continue,
@@ -1418,7 +1439,9 @@ impl eframe::App for App {
 impl App {
     fn launcher_close(&mut self,ctx:&egui::Context)->bool {
         if self.stream_target.is_some() || self.workspace_tabs.is_some() {return false;}
-        if !self.exit_requested && platform::take_global_session_center() {
+        let global_sessions = platform::take_global_session_center();
+        let requested_sessions = single_instance::take_session_center();
+        if !self.exit_requested && (global_sessions || requested_sessions) {
             self.host_sessions.open();
             ctx.request_repaint();
         }

@@ -2877,5 +2877,15 @@
   "选择本地文件发送到远端系统的下载目录；也可直接将文件拖入串流窗口。": "Choose local files to send to the remote system Downloads folder, or drag files into the stream window.",
   "选择要发送到远端的文件": "Choose files to send to the remote device",
   "所选路径总长度过大，请分批发送": "The selected paths are too long. Send them in smaller batches.",
-  "单个发送路径过长": "A send path is too long"
+  "单个发送路径过长": "A send path is too long",
+  "会话中心": "Session center",
+  "显示悬浮会话中心": "Open floating session center",
+  "{}（系统热键不可用）": "{} (system hotkey unavailable)",
+  " · 本机服务未运行": " · Local host service is not running",
+  "请先打开同一配置的 Eclipse 启动器，再使用会话中心快捷键": "Open the Eclipse launcher for this profile before using the session center shortcut",
+  "“显示悬浮会话中心”由启动器注册为应用级命令；串流中触发时仍由本机处理，不会发送到远端。": "The launcher owns the floating session center shortcut. It stays local during streaming.",
+  "发送…": "Send…",
+  "发送文件…": "Send files…",
+  "发送文件夹…": "Send folder…",
+  "向此设备的可用会话发送文件或文件夹；同一设备只显示一个发送入口。": "Send files or a folder through an available session for this device."
 }

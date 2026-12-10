@@ -163,6 +163,12 @@ impl App {
                             .preferences
                             .hotkeys
                             .label(uu_core::hotkeys::Action::SessionCenter);
+                        #[cfg(windows)]
+                        let shortcut = if !self.preferences.hotkeys.chords(uu_core::hotkeys::Action::SessionCenter).is_empty()
+                            && !super::platform::session_center_global_registered()
+                        {
+                            uu_i18n::format!("{}（系统热键不可用）", shortcut)
+                        } else { shortcut };
                         if icon_button_tinted(
                             ui,
                             Icon::Person,
