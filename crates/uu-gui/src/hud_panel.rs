@@ -613,6 +613,9 @@ pub struct HoverCard {
 }
 impl HoverCard {
     pub fn keyboard_owned(&self)->bool {self.selected}
+    pub fn update_keyboard_owner(&mut self, focused: bool, events: &[egui::Event]) {
+        self.selected = crate::input_capture::local_selection(self.selected, self.bounds, focused, events);
+    }
     pub fn take_clear_requested(&mut self)->bool {std::mem::take(&mut self.state.clear_requested)}
     /// Hiding the HUD cancels transient interaction, while an explicit pin and
     /// the selected diagnostic window remain user intent for the next showing.
@@ -632,6 +635,7 @@ impl HoverCard {
         appearance:HudAppearance,
     ) -> bool {
         let previous=self.last_pointer;
+        ui.ctx().input(|i| self.update_keyboard_owner(i.focused, &i.events));
         let (now, pointer, focused, moved, interacting) = ui
             .ctx()
             .input(|i| {
@@ -662,7 +666,6 @@ impl HoverCard {
         let over_source=focused&&pointer.is_some_and(|p|source.rect.contains(p));
         let over_card = focused&&pointer.is_some_and(|p| self.bounds.is_some_and(|r| r.contains(p)));
         if focused&&ui.ctx().input(|i|i.key_pressed(egui::Key::Escape)) {self.selected=false;self.state.pinned=false;}
-        if focused&&ui.ctx().input(|i|i.pointer.any_pressed()) {self.selected=over_card;}
         // A pending hover needs continuous presence. Only an already visible
         // card gets the bridge grace period; otherwise it can open after exit
         // and flash briefly before the dismissal timer expires.

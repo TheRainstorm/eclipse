@@ -18,6 +18,9 @@ impl Cache {
     pub(super) fn latest(&self)->&Metrics {&self.metrics}
     pub(super) fn control_rect(&self) -> Option<Rect> { self.hover.bounds }
     pub(super) fn keyboard_owned(&self)->bool {self.hover.keyboard_owned()}
+    pub(super) fn update_keyboard_owner(&mut self, focused: bool, events: &[egui::Event]) {
+        self.hover.update_keyboard_owner(focused, events);
+    }
     pub(super) fn hide(&mut self) {self.hover.hide();}
     pub(super) fn invalidate(&mut self) {self.key=None;self.updated=None;self.hover=Default::default();}
     fn clear_history(&mut self,now:Instant,generation:[u64;2]) {

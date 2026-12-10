@@ -126,11 +126,35 @@ impl TerminalAction {
     fn clipboard_text<'a>(self, snapshot: &'a TransferSnapshot) -> Option<&'a str> {
         match (self, &snapshot.status) {
             (Self::CopyPath, TransferStatus::Completed { saved_path }) => Some(saved_path),
-            (Self::CopyFileName, _) => Some(&snapshot.file_name),
+            (Self::CopyFileName, TransferStatus::Completed { saved_path }) => saved_path
+                .rsplit(['/', '\\']).next().filter(|name| !name.is_empty()),
             (Self::CopyError, TransferStatus::Failed { reason })
             | (Self::CopyReason, TransferStatus::Cancelled { reason }) => Some(reason),
             _ => None,
         }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct HudInput {
+    bounds: Option<egui::Rect>,
+    selected: bool,
+}
+
+impl HudInput {
+    fn set_bounds(&mut self, bounds: Option<egui::Rect>) {
+        self.bounds = bounds;
+        if bounds.is_none() {
+            self.selected = false;
+        }
+    }
+
+    pub(super) fn update(&mut self, focused: bool, events: &[egui::Event]) {
+        self.selected = super::input_capture::local_selection(self.selected, self.bounds, focused, events);
+    }
+
+    pub(super) fn keyboard_owned(&self) -> bool {
+        self.selected
     }
 }
 
@@ -256,12 +280,13 @@ impl App {
 
     /// Paint compact floating file-transfer progress cards in the bottom-right corner of the stream window.
     pub(super) fn paint_transfer_hud(&mut self, ctx: &egui::Context) -> Option<egui::Rect> {
-        let handle = self.controller.as_ref()?;
-        if !handle.stats.file_transfer.has_visible_transfers() {
+        let Some(handle) = self.controller.as_ref() else {
+            self.transfer_hud.set_bounds(None);
             return None;
-        }
+        };
         let snapshots = handle.stats.file_transfer.snapshot();
         if snapshots.is_empty() {
+            self.transfer_hud.set_bounds(None);
             return None;
         }
         let has_active = snapshots.iter().any(|s| !s.status.is_terminal());
@@ -280,7 +305,7 @@ impl App {
                     .rounding(10.0)
                     .inner_margin(egui::Margin::same(12.0))
                     .show(ui, |ui| {
-                        ui.set_width(350.0);
+                        ui.set_width((ctx.screen_rect().width() - 44.0).clamp(96.0, 350.0));
                         ui.horizontal(|ui| {
                             ui.strong(RichText::new(uu_i18n::text("文件传输")).color(Color32::WHITE));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -413,7 +438,9 @@ impl App {
                         }
                     });
             });
-        Some(resp.response.rect)
+        let bounds = resp.response.rect;
+        self.transfer_hud.set_bounds(Some(bounds));
+        Some(bounds)
     }
 
     /// Lightweight "工具" (wrench) submenu body: only pure menu rows (never embeds TextEdit inside popup).
@@ -722,6 +749,38 @@ mod tests {
             TerminalAction::CopyFileName.clipboard_text(&upload),
             Some("sample.bin")
         );
+    }
+
+    #[test]
+    fn copying_file_name_uses_the_saved_basename_of_a_folder_entry() {
+        let mut transfer = snapshot(TransferDirection::Download, TransferStatus::Completed {
+            saved_path: "/generated/received/folder/sample (1).bin".into(),
+        });
+        transfer.file_name = "folder/sample.bin".into();
+        assert_eq!(TerminalAction::CopyFileName.clipboard_text(&transfer), Some("sample (1).bin"));
+    }
+
+    #[test]
+    fn transfer_hud_only_takes_the_keyboard_on_press_and_releases_on_dismiss() {
+        let mut hud = HudInput::default();
+        let inside = egui::pos2(25., 20.);
+        let outside = egui::pos2(500., 500.);
+        let press = |pos| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default(),
+        };
+        hud.set_bounds(Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(120., 80.))));
+        hud.update(true, &[egui::Event::PointerMoved(inside)]);
+        assert!(!hud.keyboard_owned());
+        hud.update(true, &[press(inside), egui::Event::PointerMoved(outside)]);
+        assert!(hud.keyboard_owned());
+        hud.update(true, &[press(outside)]);
+        assert!(!hud.keyboard_owned());
+        hud.update(true, &[press(inside)]);
+        hud.update(false, &[]);
+        assert!(!hud.keyboard_owned());
+        hud.update(true, &[press(inside)]);
+        hud.set_bounds(None);
+        assert!(!hud.keyboard_owned());
     }
 
     #[test]

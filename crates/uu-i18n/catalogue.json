@@ -2887,5 +2887,11 @@
   "发送…": "Send…",
   "发送文件…": "Send files…",
   "发送文件夹…": "Send folder…",
-  "向此设备的可用会话发送文件或文件夹；同一设备只显示一个发送入口。": "Send files or a folder through an available session for this device."
+  "向此设备的可用会话发送文件或文件夹；同一设备只显示一个发送入口。": "Send files or a folder through an available session for this device.",
+  "复制路径": "Copy path",
+  "复制文件名": "Copy file name",
+  "打开位置": "Open location",
+  "复制错误": "Copy error",
+  "复制原因": "Copy reason",
+  "清除已结束": "Clear finished"
 }

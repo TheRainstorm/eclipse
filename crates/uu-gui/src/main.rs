@@ -357,6 +357,7 @@ struct App {
     window_edge_active: bool,
     forward_draft: transfer_ui::ForwardDraft,
     port_forward_open: bool,
+    transfer_hud: transfer_ui::HudInput,
 }
 
 /// Preserve saved legacy indices. Native recommendations are calculated by the
@@ -659,6 +660,7 @@ impl App {
             window_edge_active: false,
             forward_draft: transfer_ui::ForwardDraft::default(),
             port_forward_open: false,
+            transfer_hud: Default::default(),
         };
         if let Some(target)=&app.stream_target {
             app.view_only |= target.view_only || matches!(target.connection.base(),sessions::ConnectionTarget::NativeLoopback);
@@ -960,10 +962,13 @@ impl App {
         }
         self.update_keyboard_capture(ctx);
     }
+    fn hud_keyboard_owned(&self) -> bool {
+        (self.hud && self.hud_cache.keyboard_owned()) || self.transfer_hud.keyboard_owned()
+    }
     fn input_conditions(&self,ctx:&egui::Context)->input_capture::Conditions {
         input_capture::Conditions {
             ready:self.input_ready(), focused:self.active_session && !boss_key::hidden() && ctx.input(|i|i.focused), view_only:self.view_only,
-            local_ui:(self.hud && self.hud_cache.keyboard_owned()) || self.stream_menu.owns_input(self.fullscreen) || self.displays.menu_open || self.local_dialog_open()
+            local_ui:self.hud_keyboard_owned() || self.stream_menu.owns_input(self.fullscreen) || self.displays.menu_open || self.local_dialog_open()
                 || self.workspace_tabs.as_ref().is_some_and(|tabs|tabs.owns_input(ctx)),
         }
     }
@@ -983,7 +988,7 @@ impl App {
         if self.input_capture.stopped(conditions){self.release_all_keys();}
         // Client commands remain local while viewing, in menus, or after
         // releasing remote input. They do not depend on a host control grant.
-        let shortcuts=self.stream_target.is_some() && !self.controller.closing() && ctx.input(|i|i.focused) && !shortcuts_ui::recording(ctx) && !(self.hud && self.hud_cache.keyboard_owned());
+        let shortcuts=self.stream_target.is_some() && !self.controller.closing() && ctx.input(|i|i.focused) && !shortcuts_ui::recording(ctx) && !self.hud_keyboard_owned();
         self.shortcuts.borrow_mut().configure(&self.preferences.hotkeys,ctx.input(|i|i.modifiers));
         let window=self.platform.window_keyboard(remote,shortcuts,self.nested_passthrough,&self.preferences.hotkeys);
         let active=self.platform.capture_keyboard(self.input_capture.system(conditions,self.fullscreen,self.preferences.capture_keyboard));
@@ -1042,6 +1047,9 @@ impl App {
                     }
                     continue;
                 }
+                // Still process physical releases to retire any earlier
+                // shortcut ownership, but don't start commands during selection.
+                if self.hud_keyboard_owned() && *pressed { continue; }
                 let shortcut=self.shortcuts.borrow_mut().key(*key, *pressed, *repeat, *modifiers, true, self.nested_passthrough);
                 match shortcut {
                     shortcuts::KeyAction::Consumed => continue,
@@ -1285,6 +1293,7 @@ impl App {
         for texture in self.textures.values(){texture.set_continuity_active(false,0);}
     }
     fn release_session_input(&mut self) {
+        self.transfer_hud = Default::default();
         self.release_all_keys();
         for message in self.pointer.release_all(self.input_screen(self.selected_track)){self.send_input(message,15);}
         self.release_pointer_capture(&self.context.clone());
@@ -1693,6 +1702,14 @@ impl App {
         }
         self.autostart_shared_host(ctx);
         let (events, focused) = ctx.input(|i| (i.events.clone(), i.focused));
+        let overlay_focus = focused && self.active_session && !self.mouse_captured;
+        self.hud_cache.update_keyboard_owner(overlay_focus, &events);
+        self.transfer_hud.update(
+            overlay_focus && self.controller.as_ref().is_some_and(|handle| {
+                handle.stats.file_transfer.has_visible_transfers()
+            }),
+            &events,
+        );
         if self.focused != focused {
             if let Some(h) = self.controller.as_ref() {
                 h.stats.diagnostics.record(serde_json::json!({
