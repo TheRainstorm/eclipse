@@ -1,13 +1,13 @@
 {
   "version": 1,
   "created_at": "2026-10-27T21:14:34Z",
-  "updated_at": "2026-12-09T19:52:33Z",
+  "updated_at": "2026-12-10T02:26:17Z",
   "files": {
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "4f8e916eceb991b6a5ddd06b75a42235b2ab3753facf5adf608c46c6033018bb",
-      "size": 203716,
-      "normalized_sha256": "4f8e916eceb991b6a5ddd06b75a42235b2ab3753facf5adf608c46c6033018bb"
+      "sha256": "9db40d734b1df0505d0bd5253de91ba824863ceb76acb7d47567972891900b50",
+      "size": 203723,
+      "normalized_sha256": "9db40d734b1df0505d0bd5253de91ba824863ceb76acb7d47567972891900b50"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -431,9 +431,9 @@
     },
     "crates/uu-core/src/file_transfer.rs": {
       "role": "index",
-      "sha256": "47cb8f0a2633973b8ab583faea211eb3b93e02b8312970d8879eb12046f99fb2",
-      "size": 117336,
-      "normalized_sha256": "47cb8f0a2633973b8ab583faea211eb3b93e02b8312970d8879eb12046f99fb2"
+      "sha256": "b18702d53d69e5fa3a4ba95c3beb7d0306643135ffacf893c46d9351e6bdbb0b",
+      "size": 120458,
+      "normalized_sha256": "b18702d53d69e5fa3a4ba95c3beb7d0306643135ffacf893c46d9351e6bdbb0b"
     },
     "crates/uu-core/src/firewall/windows.rs": {
       "role": "index",
