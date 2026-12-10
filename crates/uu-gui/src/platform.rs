@@ -506,7 +506,8 @@ mod windows {
         let key = Key::virtual_key(0x4b);
         assert_eq!(hook.keys.event_key(key, true, route, &modifiers, false), Decision::Shortcut(Action::SessionCenter));
         assert_eq!(hook.keys.event_key(key, true, route, &modifiers, true), Decision::Consume);
-        assert_eq!(hook.keys.event_key(key, false, route, &Modifiers::default(), false), Decision::Consume);
+        let released = Modifiers::from_key_state(|_| false);
+        assert_eq!(hook.keys.event_key(key, false, route, &released, false), Decision::Consume);
         assert_eq!(hook.keys.event_key(Key::virtual_key(0x4a), true, route, &modifiers, false), Decision::virtual_remote(0x4a, true));
     }
     fn set_global_hotkeys(bindings:&uu_core::hotkeys::Bindings,session_center:bool) {
