@@ -1,0 +1,66 @@
+# 本地 MCP 控制
+
+`eclipse-cli mcp` 提供一个仅通过标准输入输出通信的 MCP 服务，让 AI agent 查询和操作当前用户正在运行的串流窗口。它不开放任意 shell 命令，也不监听公网端口。
+
+## 启动
+
+先保持 Eclipse 串流窗口运行，再让 MCP 客户端启动：
+
+```json
+{
+  "mcpServers": {
+    "eclipse": {
+      "command": "eclipse-cli",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Windows 完整包内通常是 `eclipse-cli.exe`；请把 MCP 客户端配置中的命令改成实际完整路径。服务从当前用户配置目录发现 `stream-workspace-v3-*` 端点，并使用该端点原有的同用户私有文件、随机令牌和 HMAC 认证。
+
+## 工具
+
+| 工具 | 用途 |
+|---|---|
+| `eclipse_list_sessions` | 列出活动串流会话、文件传输是否可用及是否已建立直连 |
+| `eclipse_list_transfers` | 查看指定会话的文件传输列表、进度、速度、方向和终态 |
+| `eclipse_send_file` | 从控制端发送一个绝对路径的本地普通文件 |
+| `eclipse_dismiss_finished` | 一次性清除所有完成、失败或取消的 HUD 记录，活动任务不受影响 |
+| `eclipse_wait_transfer` | 等待指定传输到达终态并返回最终快照 |
+
+存在多个活动串流时，除 `eclipse_list_sessions` 外的工具需要传入 `session`。只有一个活动会话时可以省略。
+
+示例工具调用参数：
+
+```json
+{
+  "name": "eclipse_send_file",
+  "arguments": {
+    "session": 2,
+    "path": "C:\\Users\\example\\Desktop\\report.pdf"
+  }
+}
+```
+
+随后可以调用 `eclipse_wait_transfer`：
+
+```json
+{
+  "name": "eclipse_wait_transfer",
+  "arguments": {
+    "session": 2,
+    "transfer_id": 3,
+    "timeout_ms": 60000
+  }
+}
+```
+
+返回值包含实际传输模式和速度。`mode` 为 `DirectP2p` 时使用加密直连 TCP；`DataChannel` 是受控回退，通常明显较慢。
+
+## 边界
+
+- MCP 服务只控制同一用户的本地 Eclipse 会话，不替代设备配对、主机授权或屏幕选择。
+- `eclipse_send_file` 只接受绝对路径的普通文件；目录和任意命令不在当前工具范围内。
+- MCP 的 stdout 只输出协议消息，诊断信息写入 stderr。
+- 服务退出不会关闭已有的 Eclipse 串流窗口。

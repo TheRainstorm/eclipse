@@ -13,6 +13,7 @@ Eclipse 的使用指南、实现说明与性能研究按主题分组。开始使
 | 管理显示器和共享权限 | [多屏与窗口](guides/multiple-displays.md) · [虚拟显示器](guides/virtual-displays.md) · [会话中心](guides/host-session-control.md) |
 | 调整画质或理解延迟 | [客户端与服务端设置](guides/client-and-server-settings.md) · [HUD](guides/hud.md) · [延迟统计口径](performance/native-latency.md) |
 | 启用随包插件 | [插件指南](guides/plugins.md) |
+| 让 AI agent 操作串流 | [本地 MCP 控制](guides/mcp.md) |
 | 参与开发或研究实现 | [架构与所有权](architecture/architecture.md) · [构建与验证](development/README.md) · [性能与测量](performance/README.md) |
 
 ## 分类导航
