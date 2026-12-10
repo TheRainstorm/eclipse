@@ -2262,7 +2262,7 @@ pub(crate) async fn viewer_channel(
             let cancelled = client
                 .cancel_flag(transfer_id)
                 .is_some_and(|flag| flag.load(Ordering::Acquire));
-            if direct_attempt {
+            if direct_attempt && result.is_err() {
                 direct_conn = None;
                 client.direct_active.store(false, Ordering::Release);
             }
