@@ -24,8 +24,10 @@ use webrtc::peer_connection::RTCPeerConnection;
 pub(crate) const LABEL: &str = "eclipse-transfer-v1";
 /// 512 KiB chunks over direct TCP+AES-GCM easily saturate 1 Gbps (100+ MB/s) with minimal syscall overhead.
 pub const DIRECT_CHUNK_SIZE: usize = 512 * 1024;
-/// 64 KiB chunks for WebRTC DataChannel fallback (SCTP-friendly).
-pub const DC_CHUNK_SIZE: usize = 64 * 1024;
+/// SCTP DataChannel messages are capped at 65,535 bytes by the bundled
+/// WebRTC stack. Leave room for the 17-byte chunk header so a full payload
+/// frame never exceeds the receive buffer.
+pub const DC_CHUNK_SIZE: usize = 60 * 1024;
 /// Sliding window for WebRTC DataChannel flow control.
 const DC_WINDOW_BYTES: u64 = 2 * 1024 * 1024;
 /// Batch ACK interval in bytes.
@@ -2121,7 +2123,28 @@ pub(crate) async fn viewer_channel(
                 continue;
             };
 
-            let (transfer_id, result) = match job {
+            // Keep enough information to retry this exact transfer over the
+            // ordered DataChannel if the optional direct TCP path fails.
+            let retry_job = match &job {
+                PendingJob::Upload {
+                    transfer_id,
+                    local_path,
+                } => Some(PendingJob::Upload {
+                    transfer_id: *transfer_id,
+                    local_path: local_path.clone(),
+                }),
+                PendingJob::Download {
+                    transfer_id,
+                    remote_path,
+                    relative_path,
+                } => Some(PendingJob::Download {
+                    transfer_id: *transfer_id,
+                    remote_path: remote_path.clone(),
+                    relative_path: relative_path.clone(),
+                }),
+            };
+            let direct_attempt = direct_conn.is_some();
+            let (transfer_id, mut result) = match job {
                 PendingJob::Upload {
                     transfer_id,
                     local_path,
@@ -2188,23 +2211,66 @@ pub(crate) async fn viewer_channel(
                 }
             };
 
-            if let Err(e) = result {
-                let cancelled = client
-                    .cancel_flag(transfer_id)
-                    .is_some_and(|f| f.load(Ordering::Acquire));
+            let cancelled = client
+                .cancel_flag(transfer_id)
+                .is_some_and(|flag| flag.load(Ordering::Acquire));
+            if direct_attempt {
+                direct_conn = None;
+                client.direct_active.store(false, Ordering::Release);
+            }
+            if result.is_err() && direct_attempt && !cancelled {
+                let direct_error = result.err().unwrap();
+                if let Some(retry) = retry_job {
+                    result = match retry {
+                        PendingJob::Upload {
+                            transfer_id,
+                            local_path,
+                        } => {
+                            send_file_over_datachannel(
+                                &client,
+                                transfer_id,
+                                &local_path,
+                                &dc,
+                                &mut dc_rx_rx,
+                                &mut buffered_ctrl,
+                            )
+                            .await
+                        }
+                        PendingJob::Download {
+                            transfer_id,
+                            remote_path,
+                            relative_path,
+                        } => {
+                            let local_dir = default_receive_dir();
+                            pull_file_over_datachannel(
+                                &client,
+                                transfer_id,
+                                &remote_path,
+                                relative_path.as_deref(),
+                                &local_dir,
+                                &dc,
+                                &mut dc_rx_rx,
+                                &mut buffered_ctrl,
+                            )
+                            .await
+                        }
+                    }
+                    .map_err(|fallback| {
+                        anyhow!("直连通道失败：{direct_error}；DataChannel 回退失败：{fallback}")
+                    });
+                } else {
+                    result = Err(direct_error);
+                }
+            }
+            if let Err(error) = result {
                 if !cancelled {
                     client.update_status(
                         transfer_id,
                         TransferStatus::Failed {
-                            reason: e.to_string(),
+                            reason: error.to_string(),
                         },
                         None,
                     );
-                }
-                // If direct stream failed, drop it so subsequent transfers can fall back to DataChannel.
-                if direct_conn.is_some() && !cancelled {
-                    direct_conn = None;
-                    client.direct_active.store(false, Ordering::Release);
                 }
             }
         }
@@ -3112,6 +3178,17 @@ mod tests {
         assert!(sanitize_file_name("..").is_err());
         assert!(sanitize_file_name("...").is_err());
         assert!(sanitize_file_name("").is_err());
+    }
+
+    #[test]
+    fn datachannel_chunk_frame_fits_the_sctp_receive_buffer() {
+        let payload = vec![0u8; DC_CHUNK_SIZE];
+        let frame = encode_chunk(1, 0, &payload);
+        assert!(
+            frame.len() <= u16::MAX as usize,
+            "DataChannel frame {} exceeds the 65535-byte SCTP receive buffer",
+            frame.len()
+        );
     }
 
     #[test]
