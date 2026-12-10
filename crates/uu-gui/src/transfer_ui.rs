@@ -185,6 +185,13 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.strong(RichText::new(uu_i18n::text("文件传输")).color(Color32::WHITE));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let finished = snapshots.iter().filter(|snap| snap.status.is_terminal()).count();
+                                if finished > 0
+                                    && ui.add(theme::ghost_button(uu_i18n::text("清除已结束")).small()).clicked()
+                                {
+                                    handle.stats.file_transfer.dismiss_finished();
+                                    ctx.request_repaint();
+                                }
                                 let mode_label = if handle.stats.file_transfer.direct_active() {
                                     TransportMode::DirectP2p.label()
                                 } else {

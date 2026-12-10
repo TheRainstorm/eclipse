@@ -39,6 +39,17 @@ const MAX_WIRE_FRAME: usize = 2 * 1024 * 1024;
 /// Timeout for attempting direct P2P TCP connection before falling back to DataChannel.
 const DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
 
+macro_rules! transfer_trace {
+    ($($arg:tt)*) => {
+        if let Some(path) = std::env::var_os("ECLIPSE_TRANSFER_TRACE") {
+            use std::io::Write as _;
+            if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                let _ = writeln!(file, $($arg)*);
+            }
+        }
+    };
+}
+
 // Compact binary frame tags (1-byte tag avoids JSON/base64 bloat for chunks).
 const TAG_CONTROL_JSON: u8 = 0x01;
 const TAG_CHUNK: u8 = 0x02;
@@ -1146,6 +1157,15 @@ impl Client {
         guard.retain(|e| e.transfer_id != transfer_id || !e.status.is_terminal());
     }
 
+    /// Remove every completed, cancelled or failed transfer in one action.
+    /// Active jobs remain visible and continue normally.
+    pub fn dismiss_finished(&self) {
+        self.transfers
+            .lock()
+            .unwrap()
+            .retain(|entry| !entry.status.is_terminal());
+    }
+
     pub fn snapshot(&self) -> Vec<TransferSnapshot> {
         self.transfers
             .lock()
@@ -1966,6 +1986,7 @@ pub(crate) async fn viewer_channel(
         }
         client.available.store(true, Ordering::Release);
         client.queue_notify.notify_waiters();
+        transfer_trace!("viewer file-transfer channel open");
 
         // Wait briefly for DirectReady from host so the first transfer can immediately use Direct P2P.
         let mut direct_info: Option<(u16, [u8; 32], [u8; 16])> = None;
@@ -1983,6 +2004,11 @@ pub(crate) async fn viewer_channel(
                         base64::engine::general_purpose::STANDARD.decode(key_b64),
                         base64::engine::general_purpose::STANDARD.decode(token_b64),
                     ) {
+                        transfer_trace!(
+                            "direct offer received port={port} key_len={} token_len={}",
+                            k.len(),
+                            t.len()
+                        );
                         if k.len() == 32 && t.len() == 16 {
                             let mut key = [0u8; 32];
                             let mut token = [0u8; 16];
@@ -1992,6 +2018,7 @@ pub(crate) async fn viewer_channel(
                         }
                     }
                 } else {
+                    transfer_trace!("first file-transfer control was not DirectReady");
                     buffered_ctrl.push_back(msg);
                 }
             }
@@ -2005,6 +2032,9 @@ pub(crate) async fn viewer_channel(
             EncryptedStream,
         )> = None;
 
+        if direct_info.is_none() {
+            transfer_trace!("no direct offer within initial wait");
+        }
         if let Some((port, key, token)) = direct_info {
             let mut candidate_ips: Vec<IpAddr> = Vec::new();
             if let Some(ip) = lan_peer {
@@ -2020,13 +2050,19 @@ pub(crate) async fn viewer_channel(
                     }
                 }
             }
+            transfer_trace!("direct candidates={candidate_ips:?} port={port}");
             for ip in candidate_ips {
                 let addr = SocketAddr::new(ip, port);
-                if let Ok(conn) = connect_direct_client(addr, key, token).await {
-                    tracing::info!(%addr, "direct P2P high-speed file transfer stream established");
-                    client.direct_active.store(true, Ordering::Release);
-                    direct_conn = Some(conn);
-                    break;
+                transfer_trace!("direct connect attempt {addr}");
+                match connect_direct_client(addr, key, token).await {
+                    Ok(conn) => {
+                        transfer_trace!("direct connect established {addr}");
+                        tracing::info!(%addr, "direct P2P high-speed file transfer stream established");
+                        client.direct_active.store(true, Ordering::Release);
+                        direct_conn = Some(conn);
+                        break;
+                    }
+                    Err(error) => transfer_trace!("direct connect failed {addr}: {error:#}"),
                 }
             }
         }
@@ -2088,6 +2124,11 @@ pub(crate) async fn viewer_channel(
                                                 base64::engine::general_purpose::STANDARD.decode(key_b64),
                                                 base64::engine::general_purpose::STANDARD.decode(token_b64),
                                             ) {
+                                                transfer_trace!(
+                                                    "late direct offer port={port} key_len={} token_len={}",
+                                                    k.len(),
+                                                    t.len()
+                                                );
                                                 if k.len() == 32 && t.len() == 16 {
                                                     let mut key = [0u8; 32];
                                                     let mut token = [0u8; 16];
@@ -2102,11 +2143,18 @@ pub(crate) async fn viewer_channel(
                                                             }
                                                         }
                                                     }
+                                                    transfer_trace!("late direct candidates={ips:?} port={port}");
                                                     for ip in ips {
-                                                        if let Ok(conn) = connect_direct_client(SocketAddr::new(ip, port), key, token).await {
-                                                            client.direct_active.store(true, Ordering::Release);
-                                                            direct_conn = Some(conn);
-                                                            break;
+                                                        let addr=SocketAddr::new(ip, port);
+                                                        transfer_trace!("late direct connect attempt {addr}");
+                                                        match connect_direct_client(addr, key, token).await {
+                                                            Ok(conn) => {
+                                                                transfer_trace!("late direct connect established {addr}");
+                                                                client.direct_active.store(true, Ordering::Release);
+                                                                direct_conn = Some(conn);
+                                                                break;
+                                                            }
+                                                            Err(error) => transfer_trace!("late direct connect failed {addr}: {error:#}"),
                                                         }
                                                     }
                                                 }
@@ -2220,6 +2268,7 @@ pub(crate) async fn viewer_channel(
             }
             if result.is_err() && direct_attempt && !cancelled {
                 let direct_error = result.err().unwrap();
+                transfer_trace!("direct transfer failed; retrying DataChannel: {direct_error:#}");
                 if let Some(retry) = retry_job {
                     result = match retry {
                         PendingJob::Upload {
@@ -3247,6 +3296,64 @@ mod tests {
         assert_eq!(snapshots[0].direction, TransferDirection::Download);
         assert_eq!(snapshots[0].file_name, "a.txt");
         assert!(matches!(snapshots[0].status, TransferStatus::Queued));
+    }
+
+    #[test]
+    fn dismiss_finished_keeps_only_active_transfers() {
+        let client = Client::new();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        client.transfers.lock().unwrap().extend([
+            TransferEntry {
+                transfer_id: 1,
+                direction: TransferDirection::Upload,
+                file_name: "active.bin".into(),
+                local_path: PathBuf::from("active.bin"),
+                total_bytes: 10,
+                transferred_bytes: 0,
+                started_at: None,
+                last_sample_at: None,
+                last_sample_bytes: 0,
+                speed_bytes_per_sec: 0.0,
+                mode: TransportMode::Pending,
+                status: TransferStatus::Queued,
+                cancelled: cancelled.clone(),
+            },
+            TransferEntry {
+                transfer_id: 2,
+                direction: TransferDirection::Upload,
+                file_name: "done.bin".into(),
+                local_path: PathBuf::from("done.bin"),
+                total_bytes: 10,
+                transferred_bytes: 10,
+                started_at: None,
+                last_sample_at: None,
+                last_sample_bytes: 0,
+                speed_bytes_per_sec: 0.0,
+                mode: TransportMode::DataChannel,
+                status: TransferStatus::Completed { saved_path: "done.bin".into() },
+                cancelled: cancelled.clone(),
+            },
+            TransferEntry {
+                transfer_id: 3,
+                direction: TransferDirection::Upload,
+                file_name: "failed.bin".into(),
+                local_path: PathBuf::from("failed.bin"),
+                total_bytes: 10,
+                transferred_bytes: 0,
+                started_at: None,
+                last_sample_at: None,
+                last_sample_bytes: 0,
+                speed_bytes_per_sec: 0.0,
+                mode: TransportMode::Pending,
+                status: TransferStatus::Failed { reason: "generated".into() },
+                cancelled,
+            },
+        ]);
+        client.dismiss_finished();
+        let remaining = client.snapshot();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].transfer_id, 1);
+        assert!(matches!(remaining[0].status, TransferStatus::Queued));
     }
 
     #[test]
