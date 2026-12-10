@@ -3052,6 +3052,88 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn datachannel_upload_transfers_multiple_max_sized_chunks() {
+        use crate::native_media::NativePeer;
+
+        let ip = "127.0.0.1".parse().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let receive_dir = dir.path().join("received");
+        std::fs::create_dir_all(&receive_dir).unwrap();
+        let source = dir.path().join("generated-datachannel.bin");
+        let payload: Vec<u8> = (0..(DC_CHUNK_SIZE * 2 + 123))
+            .map(|index| (index % 251) as u8)
+            .collect();
+        std::fs::write(&source, &payload).unwrap();
+
+        let mut host = NativePeer::new(ip, None, true).await.unwrap();
+        let mut viewer = NativePeer::new(ip, None, false).await.unwrap();
+        let (_push_tx, push_rx) = mpsc::unbounded_channel();
+        let mut push_rx = Some(push_rx);
+        let host_dir = receive_dir.clone();
+        let tasks = host.tasks.clone();
+        host.pc.on_data_channel(Box::new(move |channel| {
+            let host_dir = host_dir.clone();
+            let tasks = tasks.clone();
+            let push_rx = push_rx.take().expect("one generated file transfer channel");
+            Box::pin(async move {
+                host_channel(channel, host_dir, tasks, push_rx);
+            })
+        }));
+
+        let channel = viewer.pc.create_data_channel(LABEL, None).await.unwrap();
+        let (incoming, mut incoming_rx) = mpsc::channel(256);
+        channel.on_message(Box::new(move |message| {
+            let incoming = incoming.clone();
+            Box::pin(async move {
+                let _ = incoming.send(message.data.to_vec()).await;
+            })
+        }));
+
+        host.remote(viewer.description(true).await.unwrap(), ip)
+            .await
+            .unwrap();
+        viewer
+            .remote(host.description(false).await.unwrap(), ip)
+            .await
+            .unwrap();
+        tokio::try_join!(host.connected(), viewer.connected()).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while channel.ready_state() != RTCDataChannelState::Open {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("DataChannel did not open");
+
+        let client = Client::new();
+        let transfer_id = client.send_file(source).unwrap();
+        let mut buffered = VecDeque::new();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            send_file_over_datachannel(
+                &client,
+                transfer_id,
+                &dir.path().join("generated-datachannel.bin"),
+                &channel,
+                &mut incoming_rx,
+                &mut buffered,
+            ),
+        )
+        .await
+        .expect("DataChannel upload timed out")
+        .expect("DataChannel upload failed");
+
+        let target = receive_dir.join("generated-datachannel.bin");
+        assert_eq!(std::fs::read(target).unwrap(), payload);
+        assert!(matches!(
+            client.snapshot()[0].status,
+            TransferStatus::Completed { .. }
+        ));
+        host.close().await;
+        viewer.close().await;
+    }
+
     #[tokio::test]
     async fn direct_p2p_pull_remote_to_local_transfers_with_sha256() {
         let dir = tempfile::tempdir().unwrap();
