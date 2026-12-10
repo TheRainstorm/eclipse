@@ -1,7 +1,9 @@
 //! Stream-window file transfer, progress HUD, and port-forwarding dialog.
 use super::{theme, App};
 use eframe::egui::{self, Align2, Color32, RichText, Vec2};
-use uu_core::file_transfer::{TransferDirection, TransferStatus, TransportMode};
+use uu_core::file_transfer::{
+    TransferDirection, TransferSnapshot, TransferStatus, TransportMode,
+};
 use uu_core::port_forward::ForwardRule;
 use uu_plugin_sdk::ui::Icon;
 
@@ -76,6 +78,103 @@ pub(super) fn format_eta(secs: f64) -> String {
     } else {
         format!("{s}s")
     }
+}
+
+fn reveal_path(path: &str) {
+    let path = std::path::Path::new(path);
+    #[cfg(windows)]
+    {
+        let mut command = std::process::Command::new("explorer.exe");
+        if path.is_dir() {
+            command.arg(path);
+        } else {
+            command.arg(format!("/select,{}", path.display()));
+        }
+        let _ = command.spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let target = if path.is_dir() {
+            path
+        } else {
+            path.parent().unwrap_or(path)
+        };
+        let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TerminalAction {
+    CopyPath,
+    CopyFileName,
+    Reveal,
+    CopyError,
+    CopyReason,
+}
+
+impl TerminalAction {
+    fn label(self) -> &'static str {
+        match self {
+            Self::CopyPath => uu_i18n::text("复制路径"),
+            Self::CopyFileName => uu_i18n::text("复制文件名"),
+            Self::Reveal => uu_i18n::text("打开位置"),
+            Self::CopyError => uu_i18n::text("复制错误"),
+            Self::CopyReason => uu_i18n::text("复制原因"),
+        }
+    }
+
+    fn clipboard_text<'a>(self, snapshot: &'a TransferSnapshot) -> Option<&'a str> {
+        match (self, &snapshot.status) {
+            (Self::CopyPath, TransferStatus::Completed { saved_path }) => Some(saved_path),
+            (Self::CopyFileName, _) => Some(&snapshot.file_name),
+            (Self::CopyError, TransferStatus::Failed { reason })
+            | (Self::CopyReason, TransferStatus::Cancelled { reason }) => Some(reason),
+            _ => None,
+        }
+    }
+}
+
+fn terminal_actions(
+    direction: TransferDirection,
+    status: &TransferStatus,
+) -> Vec<TerminalAction> {
+    match status {
+        TransferStatus::Completed { .. } => {
+            let mut actions = vec![TerminalAction::CopyPath, TerminalAction::CopyFileName];
+            if direction == TransferDirection::Download {
+                actions.push(TerminalAction::Reveal);
+            }
+            actions
+        }
+        TransferStatus::Failed { .. } => vec![TerminalAction::CopyError],
+        TransferStatus::Cancelled { .. } => vec![TerminalAction::CopyReason],
+        TransferStatus::Queued | TransferStatus::Transferring | TransferStatus::Verifying => {
+            Vec::new()
+        }
+    }
+}
+
+fn terminal_actions_ui(ui: &mut egui::Ui, snapshot: &TransferSnapshot) {
+    let actions = terminal_actions(snapshot.direction, &snapshot.status);
+    if actions.is_empty() {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        for action in actions {
+            if ui
+                .add(theme::ghost_button(action.label()).small())
+                .clicked()
+            {
+                if action == TerminalAction::Reveal {
+                    if let TransferStatus::Completed { saved_path } = &snapshot.status {
+                        reveal_path(saved_path);
+                    }
+                } else if let Some(text) = action.clipboard_text(snapshot) {
+                    ui.ctx().copy_text(text.to_owned());
+                }
+            }
+        }
+    });
 }
 
 impl App {
@@ -220,7 +319,8 @@ impl App {
                                             .color(Color32::WHITE)
                                             .strong(),
                                     )
-                                    .truncate(),
+                                    .truncate()
+                                    .selectable(true),
                                 );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -262,19 +362,13 @@ impl App {
                                         line
                                     }
                                     TransferStatus::Verifying => "正在校验 SHA-256…".to_owned(),
-                                    TransferStatus::Completed { saved_path } => {
-                                        format!(
-                                            "已完成 ({}) → {}",
-                                            format_speed(snap.speed_bytes_per_sec),
-                                            saved_path
-                                        )
-                                    }
-                                    TransferStatus::Cancelled { reason } => {
-                                        format!("已取消：{reason}")
-                                    }
-                                    TransferStatus::Failed { reason } => {
-                                        format!("失败：{reason}")
-                                    }
+                                    TransferStatus::Completed { .. } => format!(
+                                        "已完成 · {} · {}",
+                                        format_bytes(snap.total_bytes),
+                                        format_speed(snap.speed_bytes_per_sec)
+                                    ),
+                                    TransferStatus::Cancelled { .. } => "已取消".into(),
+                                    TransferStatus::Failed { .. } => "失败".into(),
                                 };
                                 ui.add(
                                     egui::Label::new(
@@ -282,9 +376,40 @@ impl App {
                                             .small()
                                             .color(Color32::from_gray(205)),
                                     )
-                                    .wrap(),
+                                    .wrap()
+                                    .selectable(true),
                                 );
                             });
+                            match &snap.status {
+                                TransferStatus::Completed { saved_path } => {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(saved_path)
+                                                .small()
+                                                .monospace()
+                                                .color(Color32::from_gray(188)),
+                                        )
+                                        .wrap()
+                                        .selectable(true),
+                                    );
+                                }
+                                TransferStatus::Failed { reason }
+                                | TransferStatus::Cancelled { reason } => {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(reason)
+                                                .small()
+                                                .color(palette.danger),
+                                        )
+                                        .wrap()
+                                        .selectable(true),
+                                    );
+                                }
+                                TransferStatus::Queued
+                                | TransferStatus::Transferring
+                                | TransferStatus::Verifying => {}
+                            }
+                            terminal_actions_ui(ui, snap);
                         }
                     });
             });
@@ -536,5 +661,111 @@ impl App {
             open = false;
         }
         self.port_forward_open = open;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot(direction: TransferDirection, status: TransferStatus) -> TransferSnapshot {
+        TransferSnapshot {
+            transfer_id: 7,
+            direction,
+            file_name: "sample.bin".into(),
+            local_path: std::path::PathBuf::from("/tmp/sample.bin"),
+            total_bytes: 1536,
+            transferred_bytes: 1536,
+            speed_bytes_per_sec: 1024.0,
+            eta_secs: None,
+            mode: TransportMode::DirectP2p,
+            status,
+        }
+    }
+
+    #[test]
+    fn terminal_actions_expose_copy_and_reveal_only_where_the_path_is_local() {
+        let download = snapshot(
+            TransferDirection::Download,
+            TransferStatus::Completed {
+                saved_path: "/tmp/received/sample.bin".into(),
+            },
+        );
+        assert_eq!(
+            terminal_actions(download.direction, &download.status),
+            [
+                TerminalAction::CopyPath,
+                TerminalAction::CopyFileName,
+                TerminalAction::Reveal,
+            ]
+        );
+        assert_eq!(
+            TerminalAction::CopyPath.clipboard_text(&download),
+            Some("/tmp/received/sample.bin")
+        );
+        assert_eq!(
+            TerminalAction::CopyFileName.clipboard_text(&download),
+            Some("sample.bin")
+        );
+
+        let upload = snapshot(
+            TransferDirection::Upload,
+            TransferStatus::Completed {
+                saved_path: r"C:\\Users\\user\\Downloads\\sample.bin".into(),
+            },
+        );
+        assert_eq!(
+            terminal_actions(upload.direction, &upload.status),
+            [TerminalAction::CopyPath, TerminalAction::CopyFileName]
+        );
+        assert_eq!(
+            TerminalAction::CopyFileName.clipboard_text(&upload),
+            Some("sample.bin")
+        );
+    }
+
+    #[test]
+    fn failures_and_cancellations_expose_copyable_reason_text() {
+        let failed = snapshot(
+            TransferDirection::Upload,
+            TransferStatus::Failed {
+                reason: "connection reset".into(),
+            },
+        );
+        assert_eq!(
+            terminal_actions(failed.direction, &failed.status),
+            [TerminalAction::CopyError]
+        );
+        assert_eq!(
+            TerminalAction::CopyError.clipboard_text(&failed),
+            Some("connection reset")
+        );
+
+        let cancelled = snapshot(
+            TransferDirection::Download,
+            TransferStatus::Cancelled {
+                reason: "cancelled by user".into(),
+            },
+        );
+        assert_eq!(
+            terminal_actions(cancelled.direction, &cancelled.status),
+            [TerminalAction::CopyReason]
+        );
+        assert_eq!(
+            TerminalAction::CopyReason.clipboard_text(&cancelled),
+            Some("cancelled by user")
+        );
+    }
+
+    #[test]
+    fn active_transfers_do_not_show_terminal_clipboard_actions() {
+        for status in [
+            TransferStatus::Queued,
+            TransferStatus::Transferring,
+            TransferStatus::Verifying,
+        ] {
+            let snapshot = snapshot(TransferDirection::Download, status);
+            assert!(terminal_actions(snapshot.direction, &snapshot.status).is_empty());
+        }
     }
 }
