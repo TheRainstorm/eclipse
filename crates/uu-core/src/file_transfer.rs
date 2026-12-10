@@ -10,7 +10,7 @@ use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 use tokio::fs::{self, File, OpenOptions};
@@ -38,17 +38,7 @@ const SOCKET_BUF_BYTES: usize = 4 * 1024 * 1024;
 const MAX_WIRE_FRAME: usize = 2 * 1024 * 1024;
 /// Timeout for attempting direct P2P TCP connection before falling back to DataChannel.
 const DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
-
-macro_rules! transfer_trace {
-    ($($arg:tt)*) => {
-        if let Some(path) = std::env::var_os("ECLIPSE_TRANSFER_TRACE") {
-            use std::io::Write as _;
-            if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-                let _ = writeln!(file, $($arg)*);
-            }
-        }
-    };
-}
+const TRANSFER_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 // Compact binary frame tags (1-byte tag avoids JSON/base64 bloat for chunks).
 const TAG_CONTROL_JSON: u8 = 0x01;
@@ -150,6 +140,8 @@ pub enum ControlMessage {
         port: u16,
         key_b64: String,
         token_b64: String,
+        #[serde(default)]
+        resumable_uploads: bool,
     },
     Offer {
         transfer_id: u64,
@@ -855,6 +847,14 @@ enum PendingJob {
     },
 }
 
+impl PendingJob {
+    fn id(&self) -> u64 {
+        match self {
+            Self::Upload { transfer_id, .. } | Self::Download { transfer_id, .. } => *transfer_id,
+        }
+    }
+}
+
 struct TransferEntry {
     transfer_id: u64,
     direction: TransferDirection,
@@ -1191,6 +1191,9 @@ impl Client {
     fn update_status(&self, transfer_id: u64, status: TransferStatus, mode: Option<TransportMode>) {
         let mut guard = self.transfers.lock().unwrap();
         if let Some(entry) = guard.iter_mut().find(|e| e.transfer_id == transfer_id) {
+            if entry.status.is_terminal() {
+                return;
+            }
             if let Some(m) = mode {
                 entry.mode = m;
             }
@@ -1209,7 +1212,7 @@ impl Client {
 
     fn update_progress(&self, transfer_id: u64, bytes: u64, mode: TransportMode) {
         let mut guard = self.transfers.lock().unwrap();
-        if let Some(entry) = guard.iter_mut().find(|e| e.transfer_id == transfer_id) {
+        if let Some(entry) = guard.iter_mut().find(|e| e.transfer_id == transfer_id && !e.status.is_terminal()) {
             entry.update_progress(bytes, mode);
         }
     }
@@ -1233,6 +1236,28 @@ struct ActiveReceive {
     last_acked: u64,
     expected_sha256: String,
     hasher: Sha256,
+    _part_guard: tokio::sync::OwnedMutexGuard<()>,
+}
+
+// Direct TCP may still have buffered writes when the same upload arrives
+// over SCTP. Keep one writer through flush/rename before resuming its part.
+async fn lock_upload_part(path: &Path) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+    static PARTS: OnceLock<Mutex<HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>>> =
+        OnceLock::new();
+    let lock = {
+        let mut parts = PARTS.get_or_init(Default::default).lock().unwrap();
+        parts.retain(|_, lock| lock.strong_count() != 0);
+        if let Some(lock) = parts.get(path).and_then(Weak::upgrade) {
+            lock
+        } else {
+            let lock = Arc::new(tokio::sync::Mutex::new(()));
+            parts.insert(path.to_path_buf(), Arc::downgrade(&lock));
+            lock
+        }
+    };
+    tokio::time::timeout(TRANSFER_IO_TIMEOUT, lock.lock_owned())
+        .await
+        .context("等待上一条上传通道释放断点文件超时")
 }
 
 async fn build_dir_listing(receive_dir: &Path, path: &str) -> ControlMessage {
@@ -1386,6 +1411,17 @@ async fn handle_host_frame(
                     return Ok(());
                 }
             };
+            if !sha256.is_empty()
+                && (sha256.len() != 64 || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            {
+                let _ = reply_tx
+                    .send(encode_control(&ControlMessage::Cancel {
+                        transfer_id,
+                        reason: "无效的 SHA-256 摘要".into(),
+                    })?)
+                    .await;
+                return Ok(());
+            }
             fs::create_dir_all(receive_dir).await?;
             let part_tag = if !sha256.is_empty() {
                 sha256.chars().take(16).collect::<String>()
@@ -1393,6 +1429,21 @@ async fn handle_host_frame(
                 format!("{file_size}-{mtime}")
             };
             let part_path = receive_dir.join(format!(".{sanitized_name}.{part_tag}.part"));
+            if let Some(mut previous) = active.remove(&transfer_id) {
+                previous.file.flush().await?;
+            }
+            let part_guard = match lock_upload_part(&part_path).await {
+                Ok(guard) => guard,
+                Err(error) => {
+                    let _ = reply_tx
+                        .send(encode_control(&ControlMessage::Cancel {
+                            transfer_id,
+                            reason: error.to_string(),
+                        })?)
+                        .await;
+                    return Ok(());
+                }
+            };
             let mut resume_offset = 0u64;
             let mut hasher = Sha256::new();
             if fs::try_exists(&part_path).await.unwrap_or(false) {
@@ -1435,6 +1486,7 @@ async fn handle_host_frame(
                     last_acked: resume_offset,
                     expected_sha256: sha256,
                     hasher,
+                    _part_guard: part_guard,
                 },
             );
             let _ = reply_tx
@@ -1450,17 +1502,16 @@ async fn handle_host_frame(
             data,
         } => {
             if let Some(rx) = active.get_mut(&transfer_id) {
-                if offset != rx.written {
+                if offset != rx.written || data.len() as u64 > rx.expected_size - rx.written {
                     let _ = reply_tx
                         .send(encode_control(&ControlMessage::Cancel {
                             transfer_id,
-                            reason: format!(
-                                "分块偏移不连续：期望 {}，收到 {}",
-                                rx.written, offset
-                            ),
+                            reason: "分块偏移不连续或超出文件大小".into(),
                         })?)
                         .await;
-                    active.remove(&transfer_id);
+                    if let Some(mut rx) = active.remove(&transfer_id) {
+                        rx.file.flush().await?;
+                    }
                     return Ok(());
                 }
                 rx.file.write_all(data).await?;
@@ -1683,7 +1734,9 @@ async fn handle_host_frame(
             if let Some(tx) = active_pulls.remove(&transfer_id) {
                 let _ = tx.send(Err(anyhow!("{reason}")));
             }
-            active.remove(&transfer_id);
+            if let Some(mut rx) = active.remove(&transfer_id) {
+                rx.file.flush().await?;
+            }
         }
         WireFrame::Control(ControlMessage::Complete { transfer_id, .. }) => {
             pull_cancels.remove(&transfer_id);
@@ -1741,6 +1794,7 @@ pub(crate) fn host_channel(
                             key_b64: base64::engine::general_purpose::STANDARD.encode(session_key),
                             token_b64: base64::engine::general_purpose::STANDARD
                                 .encode(session_token),
+                            resumable_uploads: true,
                         };
                         if let Ok(frame) = encode_control(&ready) {
                             let _ = channel.send(&Bytes::from(frame)).await;
@@ -1763,15 +1817,17 @@ pub(crate) fn host_channel(
         let direct_receive_dir = receive_dir.clone();
         let direct_handle = direct_listener.map(|listener| {
             tokio::spawn(async move {
+                let claimed = Arc::new(AtomicBool::new(false));
                 loop {
                     let Ok((stream, peer_addr)) = listener.accept().await else {
                         break;
                     };
                     configure_high_speed_tcp(&stream);
                     let dir = direct_receive_dir.clone();
+                    let claimed = claimed.clone();
                     tokio::spawn(async move {
                         if let Err(e) =
-                            run_direct_host_connection(stream, session_key, session_token, dir)
+                            run_direct_host_connection(stream, session_key, session_token, dir, claimed)
                                 .await
                         {
                             tracing::debug!(%peer_addr, error = %e, "direct file transfer connection ended");
@@ -1851,6 +1907,7 @@ async fn run_direct_host_connection(
     session_key: [u8; 32],
     expected_token: [u8; 16],
     receive_dir: PathBuf,
+    claimed: Arc<AtomicBool>,
 ) -> Result<()> {
     let (mut reader, mut writer) = stream.into_split();
     let mut token_buf = [0u8; 16];
@@ -1861,6 +1918,9 @@ async fn run_direct_host_connection(
         bool::from(token_buf.ct_eq(&expected_token)),
         "invalid direct file transfer token"
     );
+    // Frame sequences start at zero. This key owns one authenticated TCP
+    // stream, reused for subsequent jobs without resetting those sequences.
+    ensure!(!claimed.swap(true, Ordering::AcqRel), "direct stream already claimed");
     // Acknowledge handshake.
     writer.write_all(b"OK").await?;
 
@@ -1880,23 +1940,40 @@ async fn run_direct_host_connection(
     let mut active_pulls: HashMap<u64, tokio::sync::oneshot::Sender<Result<u64>>> = HashMap::new();
     let mut pull_cancels: HashMap<u64, Arc<AtomicBool>> = HashMap::new();
     let mut scratch = Vec::with_capacity(DIRECT_CHUNK_SIZE + 64);
-    while let Some(plain_len) = rx_crypto.read_frame(&mut reader, &mut scratch).await? {
-        handle_host_frame(
-            &scratch[..plain_len],
-            &receive_dir,
-            &mut active,
-            &mut active_pulls,
-            &mut pull_cancels,
-            &reply_tx,
-            false,
-            DIRECT_CHUNK_SIZE,
-        )
-        .await?;
-    }
+    let result: Result<()> = async {
+        loop {
+            let read = rx_crypto.read_frame(&mut reader, &mut scratch);
+            let len = if active.is_empty() {
+                read.await?
+            } else {
+                tokio::time::timeout(TRANSFER_IO_TIMEOUT, read)
+                    .await
+                    .context("直连上传等待数据超时")??
+            };
+            let Some(len) = len else { break; };
+            handle_host_frame(
+                &scratch[..len], &receive_dir, &mut active, &mut active_pulls,
+                &mut pull_cancels, &reply_tx, false, DIRECT_CHUNK_SIZE,
+            ).await?;
+        }
+        Ok(())
+    }.await;
 
+    // Release partial files before waiting for the writer. Tokio file writes
+    // may still be buffered even after write_all completes.
+    for (_, mut upload) in active.drain() {
+        if let Err(error) = upload.file.flush().await {
+            tracing::warn!(%error, "failed to flush interrupted upload");
+        }
+    }
+    for flag in pull_cancels.values() {
+        flag.store(true, Ordering::Release);
+    }
+    drop(active_pulls);
     drop(reply_tx);
+    writer_task.abort();
     let _ = writer_task.await;
-    Ok(())
+    result
 }
 
 /// Compute SHA-256 of a local file asynchronously without blocking the executor.
@@ -1986,86 +2063,22 @@ pub(crate) async fn viewer_channel(
         }
         client.available.store(true, Ordering::Release);
         client.queue_notify.notify_waiters();
-        transfer_trace!("viewer file-transfer channel open");
+        tracing::debug!("viewer file-transfer channel open");
 
-        // Wait briefly for DirectReady from host so the first transfer can immediately use Direct P2P.
-        let mut direct_info: Option<(u16, [u8; 32], [u8; 16])> = None;
-        let mut buffered_ctrl: VecDeque<ControlMessage> = VecDeque::new();
-        if let Ok(Some(raw)) = tokio::time::timeout(Duration::from_millis(600), dc_rx_rx.recv()).await
-        {
-            if let Ok(WireFrame::Control(msg)) = decode_frame(&raw) {
-                if let ControlMessage::DirectReady {
-                    port,
-                    key_b64,
-                    token_b64,
-                } = msg
-                {
-                    if let (Ok(k), Ok(t)) = (
-                        base64::engine::general_purpose::STANDARD.decode(key_b64),
-                        base64::engine::general_purpose::STANDARD.decode(token_b64),
-                    ) {
-                        transfer_trace!(
-                            "direct offer received port={port} key_len={} token_len={}",
-                            k.len(),
-                            t.len()
-                        );
-                        if k.len() == 32 && t.len() == 16 {
-                            let mut key = [0u8; 32];
-                            let mut token = [0u8; 16];
-                            key.copy_from_slice(&k);
-                            token.copy_from_slice(&t);
-                            direct_info = Some((port, key, token));
-                        }
+        // Wait briefly for a direct offer before falling back to SCTP.
+        let mut buffered_ctrl = VecDeque::new();
+        let mut direct = None;
+        if let Ok(Some(raw)) = tokio::time::timeout(Duration::from_millis(600), dc_rx_rx.recv()).await {
+            if let Ok(WireFrame::Control(control)) = decode_frame(&raw) {
+                match control {
+                    offer @ ControlMessage::DirectReady { .. } => {
+                        direct = connect_direct_offer(offer, lan_peer, &pc_weak).await;
                     }
-                } else {
-                    transfer_trace!("first file-transfer control was not DirectReady");
-                    buffered_ctrl.push_back(msg);
+                    other => buffered_ctrl.push_back(other),
                 }
             }
         }
-
-        // Try establishing Direct P2P TCP stream if host offered one.
-        let mut direct_conn: Option<(
-            tokio::net::tcp::OwnedReadHalf,
-            tokio::net::tcp::OwnedWriteHalf,
-            EncryptedStream,
-            EncryptedStream,
-        )> = None;
-
-        if direct_info.is_none() {
-            transfer_trace!("no direct offer within initial wait");
-        }
-        if let Some((port, key, token)) = direct_info {
-            let mut candidate_ips: Vec<IpAddr> = Vec::new();
-            if let Some(ip) = lan_peer {
-                candidate_ips.push(ip);
-            }
-            if let Some(pc_ref) = pc_weak.upgrade() {
-                if let Some(path) = crate::connection_info::selected_path(&pc_ref).await {
-                    if !path.relayed() {
-                        let ip = path.remote.address.ip();
-                        if !candidate_ips.contains(&ip) {
-                            candidate_ips.push(ip);
-                        }
-                    }
-                }
-            }
-            transfer_trace!("direct candidates={candidate_ips:?} port={port}");
-            for ip in candidate_ips {
-                let addr = SocketAddr::new(ip, port);
-                transfer_trace!("direct connect attempt {addr}");
-                match connect_direct_client(addr, key, token).await {
-                    Ok(conn) => {
-                        transfer_trace!("direct connect established {addr}");
-                        tracing::info!(%addr, "direct P2P high-speed file transfer stream established");
-                        client.direct_active.store(true, Ordering::Release);
-                        direct_conn = Some(conn);
-                        break;
-                    }
-                    Err(error) => transfer_trace!("direct connect failed {addr}: {error:#}"),
-                }
-            }
-        }
+        client.direct_active.store(direct.is_some(), Ordering::Release);
 
         // Main loop: process directory listing requests and queued Upload/Download jobs.
         loop {
@@ -2117,48 +2130,9 @@ pub(crate) async fn viewer_channel(
                                             apply_host_push_control(&client, control);
                                             continue;
                                         }
-                                        ControlMessage::DirectReady { port, key_b64, token_b64 }
-                                            if direct_conn.is_none() =>
-                                        {
-                                            if let (Ok(k), Ok(t)) = (
-                                                base64::engine::general_purpose::STANDARD.decode(key_b64),
-                                                base64::engine::general_purpose::STANDARD.decode(token_b64),
-                                            ) {
-                                                transfer_trace!(
-                                                    "late direct offer port={port} key_len={} token_len={}",
-                                                    k.len(),
-                                                    t.len()
-                                                );
-                                                if k.len() == 32 && t.len() == 16 {
-                                                    let mut key = [0u8; 32];
-                                                    let mut token = [0u8; 16];
-                                                    key.copy_from_slice(&k);
-                                                    token.copy_from_slice(&t);
-                                                    let mut ips = Vec::new();
-                                                    if let Some(ip) = lan_peer { ips.push(ip); }
-                                                    if let Some(pc_ref) = pc_weak.upgrade() {
-                                                        if let Some(p) = crate::connection_info::selected_path(&pc_ref).await {
-                                                            if !p.relayed() && !ips.contains(&p.remote.address.ip()) {
-                                                                ips.push(p.remote.address.ip());
-                                                            }
-                                                        }
-                                                    }
-                                                    transfer_trace!("late direct candidates={ips:?} port={port}");
-                                                    for ip in ips {
-                                                        let addr=SocketAddr::new(ip, port);
-                                                        transfer_trace!("late direct connect attempt {addr}");
-                                                        match connect_direct_client(addr, key, token).await {
-                                                            Ok(conn) => {
-                                                                transfer_trace!("late direct connect established {addr}");
-                                                                client.direct_active.store(true, Ordering::Release);
-                                                                direct_conn = Some(conn);
-                                                                break;
-                                                            }
-                                                            Err(error) => transfer_trace!("late direct connect failed {addr}: {error:#}"),
-                                                        }
-                                                    }
-                                                }
-                                            }
+                                        offer @ ControlMessage::DirectReady { .. } if direct.is_none() => {
+                                            direct = connect_direct_offer(offer, lan_peer, &pc_weak).await;
+                                            client.direct_active.store(direct.is_some(), Ordering::Release);
                                         }
                                         _ => {}
                                     }
@@ -2171,156 +2145,71 @@ pub(crate) async fn viewer_channel(
                 continue;
             };
 
-            // Keep enough information to retry this exact transfer over the
-            // ordered DataChannel if the optional direct TCP path fails.
-            let retry_job = match &job {
-                PendingJob::Upload {
-                    transfer_id,
-                    local_path,
-                } => Some(PendingJob::Upload {
-                    transfer_id: *transfer_id,
-                    local_path: local_path.clone(),
-                }),
-                PendingJob::Download {
-                    transfer_id,
-                    remote_path,
-                    relative_path,
-                } => Some(PendingJob::Download {
-                    transfer_id: *transfer_id,
-                    remote_path: remote_path.clone(),
-                    relative_path: relative_path.clone(),
-                }),
-            };
-            let direct_attempt = direct_conn.is_some();
-            let (transfer_id, mut result) = match job {
-                PendingJob::Upload {
-                    transfer_id,
-                    local_path,
-                } => {
-                    let res = if let Some((reader, writer, rx_crypto, tx_crypto)) = &mut direct_conn
-                    {
-                        send_file_over_direct(
-                            &client,
-                            transfer_id,
-                            &local_path,
-                            reader,
-                            writer,
-                            rx_crypto,
-                            tx_crypto,
-                        )
-                        .await
-                    } else {
-                        send_file_over_datachannel(
-                            &client,
-                            transfer_id,
-                            &local_path,
-                            &dc,
-                            &mut dc_rx_rx,
-                            &mut buffered_ctrl,
-                        )
-                        .await
-                    };
-                    (transfer_id, res)
-                }
-                PendingJob::Download {
-                    transfer_id,
-                    remote_path,
-                    relative_path,
-                } => {
-                    let local_dir = default_receive_dir();
-                    let res = if let Some((reader, writer, rx_crypto, tx_crypto)) = &mut direct_conn
-                    {
+            let transfer_id = job.id();
+            let Some(cancel) = client.cancel_flag(transfer_id) else { continue; };
+            if cancel.load(Ordering::Acquire) {
+                continue;
+            }
+            let direct_result = if let Some(conn) = &mut direct {
+                let (reader, writer, rx, tx) = &mut conn.stream;
+                let result = match &job {
+                    PendingJob::Upload { local_path, .. } => {
+                        send_file_over_direct(&client, transfer_id, local_path, reader, writer, rx, tx).await
+                    }
+                    PendingJob::Download { remote_path, relative_path, .. } => {
                         pull_file_over_direct(
-                            &client,
-                            transfer_id,
-                            &remote_path,
-                            relative_path.as_deref(),
-                            &local_dir,
-                            reader,
-                            writer,
-                            rx_crypto,
-                            tx_crypto,
-                        )
-                        .await
-                    } else {
-                        pull_file_over_datachannel(
-                            &client,
-                            transfer_id,
-                            &remote_path,
-                            relative_path.as_deref(),
-                            &local_dir,
-                            &dc,
-                            &mut dc_rx_rx,
-                            &mut buffered_ctrl,
-                        )
-                        .await
-                    };
-                    (transfer_id, res)
+                            &client, transfer_id, remote_path, relative_path.as_deref(),
+                            &default_receive_dir(), reader, writer, rx, tx,
+                        ).await
+                    }
+                };
+                match result {
+                    Ok(()) => continue,
+                    Err(error) => Some((error, conn.resumable_uploads)),
                 }
+            } else {
+                None
             };
-
-            let cancelled = client
-                .cancel_flag(transfer_id)
-                .is_some_and(|flag| flag.load(Ordering::Acquire));
-            if direct_attempt && result.is_err() {
-                direct_conn = None;
+            if direct_result.is_some() {
+                direct = None;
                 client.direct_active.store(false, Ordering::Release);
             }
-            if result.is_err() && direct_attempt && !cancelled {
-                let direct_error = result.err().unwrap();
-                transfer_trace!("direct transfer failed; retrying DataChannel: {direct_error:#}");
-                if let Some(retry) = retry_job {
-                    result = match retry {
-                        PendingJob::Upload {
-                            transfer_id,
-                            local_path,
-                        } => {
-                            send_file_over_datachannel(
-                                &client,
-                                transfer_id,
-                                &local_path,
-                                &dc,
-                                &mut dc_rx_rx,
-                                &mut buffered_ctrl,
-                            )
-                            .await
-                        }
-                        PendingJob::Download {
-                            transfer_id,
-                            remote_path,
-                            relative_path,
-                        } => {
-                            let local_dir = default_receive_dir();
-                            pull_file_over_datachannel(
-                                &client,
-                                transfer_id,
-                                &remote_path,
-                                relative_path.as_deref(),
-                                &local_dir,
-                                &dc,
-                                &mut dc_rx_rx,
-                                &mut buffered_ctrl,
-                            )
-                            .await
-                        }
+            let result = match direct_result {
+                Some((error, _)) if !error.is::<DirectLinkFailure>() => Err(error),
+                fallback => {
+                    if cancel.load(Ordering::Acquire) || client.stopped.load(Ordering::Acquire) {
+                        continue;
                     }
-                    .map_err(|fallback| {
-                        anyhow!("直连通道失败：{direct_error}；DataChannel 回退失败：{fallback}")
-                    });
-                } else {
-                    result = Err(direct_error);
+                    let resume_upload = fallback.as_ref().is_some_and(|(_, resume)| *resume);
+                    if let Some((error, _)) = &fallback {
+                        tracing::debug!(%error, transfer_id, "retrying transfer over DataChannel");
+                    }
+                    let result = match job {
+                        PendingJob::Upload { local_path, .. } => {
+                            send_file_over_datachannel(
+                                &client, transfer_id, &local_path, &dc, &mut dc_rx_rx,
+                                &mut buffered_ctrl, resume_upload,
+                            ).await
+                        }
+                        PendingJob::Download { remote_path, relative_path, .. } => {
+                            pull_file_over_datachannel(
+                                &client, transfer_id, &remote_path, relative_path.as_deref(),
+                                &default_receive_dir(), &dc, &mut dc_rx_rx,
+                            ).await
+                        }
+                    };
+                    result.map_err(|fallback_error| match fallback {
+                        Some((direct_error, _)) => anyhow!("直连通道失败：{direct_error}；DataChannel 回退失败：{fallback_error}"),
+                        None => fallback_error,
+                    })
                 }
-            }
+            };
             if let Err(error) = result {
-                if !cancelled {
-                    client.update_status(
-                        transfer_id,
-                        TransferStatus::Failed {
-                            reason: error.to_string(),
-                        },
-                        None,
-                    );
-                }
+                client.update_status(
+                    transfer_id,
+                    TransferStatus::Failed { reason: error.to_string() },
+                    None,
+                );
             }
         }
     });
@@ -2328,16 +2217,81 @@ pub(crate) async fn viewer_channel(
     Ok(channel)
 }
 
-async fn connect_direct_client(
-    addr: SocketAddr,
-    key: [u8; 32],
-    token: [u8; 16],
-) -> Result<(
+type DirectStream = (
     tokio::net::tcp::OwnedReadHalf,
     tokio::net::tcp::OwnedWriteHalf,
     EncryptedStream,
     EncryptedStream,
-)> {
+);
+
+struct DirectConnection {
+    stream: DirectStream,
+    resumable_uploads: bool,
+}
+
+async fn connect_direct_offer(
+    offer: ControlMessage,
+    lan_peer: Option<IpAddr>,
+    pc: &Weak<RTCPeerConnection>,
+) -> Option<DirectConnection> {
+    let ControlMessage::DirectReady { port, key_b64, token_b64, resumable_uploads } = offer else {
+        return None;
+    };
+    let base64 = base64::engine::general_purpose::STANDARD;
+    let key = base64.decode(key_b64).ok()?.try_into().ok()?;
+    let token = base64.decode(token_b64).ok()?.try_into().ok()?;
+    let mut ips: Vec<_> = lan_peer.into_iter().collect();
+    if let Some(pc) = pc.upgrade() {
+        if let Some(path) = crate::connection_info::selected_path(&pc).await.filter(|path| !path.relayed()) {
+            let ip = path.remote.address.ip();
+            if !ips.contains(&ip) {
+                ips.push(ip);
+            }
+        }
+    }
+    for ip in ips {
+        let addr = SocketAddr::new(ip, port);
+        match connect_direct_client(addr, key, token).await {
+            Ok(stream) => {
+                tracing::debug!("direct file transfer stream established");
+                return Some(DirectConnection { stream, resumable_uploads });
+            }
+            Err(error) => tracing::debug!(%error, "direct file transfer connection failed"),
+        }
+    }
+    None
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct DirectLinkFailure(String);
+
+async fn direct_io<T>(operation: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    match tokio::time::timeout(TRANSFER_IO_TIMEOUT, operation).await {
+        Ok(result) => result.map_err(|error| {
+            match error.downcast_ref::<std::io::Error>() {
+                Some(_) => DirectLinkFailure(error.to_string()).into(),
+                None => error,
+            }
+        }),
+        Err(_) => Err(DirectLinkFailure("等待直连通道超时".into()).into()),
+    }
+}
+
+async fn direct_read(
+    crypto: &mut EncryptedStream,
+    reader: &mut tokio::net::tcp::OwnedReadHalf,
+    scratch: &mut Vec<u8>,
+) -> Result<usize> {
+    direct_io(crypto.read_frame(reader, scratch)).await?
+        .ok_or_else(|| DirectLinkFailure("直连文件传输通道已关闭".into()).into())
+}
+
+async fn connect_direct_client(
+    addr: SocketAddr,
+    key: [u8; 32],
+    token: [u8; 16],
+) -> Result<DirectStream> {
     let stream = tokio::time::timeout(DIRECT_CONNECT_TIMEOUT, TcpStream::connect(addr))
         .await
         .context("direct connect timeout")??;
@@ -2363,9 +2317,7 @@ async fn send_file_over_direct(
     rx_crypto: &mut EncryptedStream,
     tx_crypto: &mut EncryptedStream,
 ) -> Result<()> {
-    let cancel_flag = client
-        .cancel_flag(transfer_id)
-        .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+    let Some(cancel_flag) = client.cancel_flag(transfer_id) else { return Ok(()); };
     if cancel_flag.load(Ordering::Acquire) {
         return Ok(());
     }
@@ -2396,13 +2348,11 @@ async fn send_file_over_direct(
         sha256: String::new(),
         mtime,
     })?;
-    tx_crypto.write_frame(writer, &offer).await?;
+    direct_io(tx_crypto.write_frame(writer, &offer)).await?;
 
     let mut scratch = Vec::with_capacity(4096);
     let resume_offset = loop {
-        let Some(len) = rx_crypto.read_frame(reader, &mut scratch).await? else {
-            bail!("直连通道在等待确认时关闭");
-        };
+        let len = direct_read(rx_crypto, reader, &mut scratch).await?;
         match decode_frame(&scratch[..len])? {
             WireFrame::Control(ControlMessage::Accept {
                 transfer_id: id,
@@ -2416,6 +2366,7 @@ async fn send_file_over_direct(
         }
     };
 
+    ensure!(resume_offset <= file_size, "无效的上传断点");
     let mut file = File::open(path).await?;
     let mut hasher = Sha256::new();
     // Single reusable buffer: [4B wire_len][1B TAG_CHUNK][8B transfer_id][8B offset][chunk data][16B AEAD tag].
@@ -2444,8 +2395,7 @@ async fn send_file_over_direct(
                 transfer_id,
                 reason: "发送方已取消".into(),
             })?;
-            let _ = tx_crypto.write_frame(writer, &cancel_frame).await;
-            return Ok(());
+            return direct_io(tx_crypto.write_frame(writer, &cancel_frame)).await;
         }
         let n = file
             .read(&mut frame_buf[header_off..header_off + DIRECT_CHUNK_SIZE])
@@ -2457,13 +2407,18 @@ async fn send_file_over_direct(
         frame_buf[4] = TAG_CHUNK;
         frame_buf[5..13].copy_from_slice(&transfer_id.to_be_bytes());
         frame_buf[13..21].copy_from_slice(&offset.to_be_bytes());
-        tx_crypto
-            .write_frame_in_place(writer, &mut frame_buf, 17 + n)
-            .await?;
+        direct_io(tx_crypto.write_frame_in_place(writer, &mut frame_buf, 17 + n)).await?;
         offset += n as u64;
         client.update_progress(transfer_id, offset, TransportMode::DirectP2p);
     }
 
+    if cancel_flag.load(Ordering::Acquire) {
+        let cancel = encode_control(&ControlMessage::Cancel {
+            transfer_id,
+            reason: "发送方已取消".into(),
+        })?;
+        return direct_io(tx_crypto.write_frame(writer, &cancel)).await;
+    }
     let sha256 = hex::encode(hasher.finalize());
     client.update_status(
         transfer_id,
@@ -2474,13 +2429,14 @@ async fn send_file_over_direct(
         transfer_id,
         sha256,
     })?;
-    tx_crypto.write_frame(writer, &finish).await?;
+    // Once Finish is attempted, the host may already have committed the file.
+    // Without a completion receipt the outcome is unknown, not safe to replay.
+    const UNCONFIRMED: &str = "远端可能已保存文件，但直连未收到完成回执；请先检查远端";
+    direct_io(tx_crypto.write_frame(writer, &finish)).await.map_err(|error| anyhow!("{UNCONFIRMED}：{error}"))?;
 
     loop {
-        let Some(len) = rx_crypto.read_frame(reader, &mut scratch).await? else {
-            bail!("直连通道在等待校验完成时关闭");
-        };
-        match decode_frame(&scratch[..len])? {
+        let len = direct_read(rx_crypto, reader, &mut scratch).await.map_err(|error| anyhow!("{UNCONFIRMED}：{error}"))?;
+        match decode_frame(&scratch[..len]).context(UNCONFIRMED)? {
             WireFrame::Control(ControlMessage::Complete {
                 transfer_id: id,
                 saved_path,
@@ -2502,6 +2458,13 @@ async fn send_file_over_direct(
     }
 }
 
+async fn recv_transfer_frame(incoming: &mut mpsc::Receiver<Vec<u8>>) -> Result<Vec<u8>> {
+    tokio::time::timeout(TRANSFER_IO_TIMEOUT, incoming.recv())
+        .await
+        .context("等待 DataChannel 文件传输响应超时")?
+        .context("DataChannel 已关闭")
+}
+
 async fn send_file_over_datachannel(
     client: &Client,
     transfer_id: u64,
@@ -2509,10 +2472,9 @@ async fn send_file_over_datachannel(
     dc: &Arc<RTCDataChannel>,
     dc_rx: &mut mpsc::Receiver<Vec<u8>>,
     buffered_ctrl: &mut VecDeque<ControlMessage>,
+    resume_direct_offer: bool,
 ) -> Result<()> {
-    let cancel_flag = client
-        .cancel_flag(transfer_id)
-        .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+    let Some(cancel_flag) = client.cancel_flag(transfer_id) else { return Ok(()); };
     if cancel_flag.load(Ordering::Acquire) {
         return Ok(());
     }
@@ -2533,7 +2495,9 @@ async fn send_file_over_datachannel(
         transfer_id,
         file_name,
         file_size,
-        sha256: sha256.clone(),
+        // A negotiated direct retry must address the same part file.
+        // With older hosts keep the separate hash-addressed SCTP part.
+        sha256: if resume_direct_offer { String::new() } else { sha256.clone() },
         mtime,
     })?;
     dc.send(&Bytes::from(offer)).await?;
@@ -2542,9 +2506,7 @@ async fn send_file_over_datachannel(
         let msg = if let Some(m) = buffered_ctrl.pop_front() {
             m
         } else {
-            let Some(raw) = dc_rx.recv().await else {
-                bail!("DataChannel 已关闭");
-            };
+            let raw = recv_transfer_frame(dc_rx).await?;
             match decode_frame(&raw)? {
                 WireFrame::Control(m) => m,
                 _ => continue,
@@ -2565,6 +2527,7 @@ async fn send_file_over_datachannel(
         }
     };
 
+    ensure!(resume_offset <= file_size, "无效的上传断点");
     let mut file = File::open(path).await?;
     file.seek(std::io::SeekFrom::Start(resume_offset)).await?;
     let mut offset = resume_offset;
@@ -2583,6 +2546,7 @@ async fn send_file_over_datachannel(
         }
 
         // Sliding window + SCTP buffered_amount backpressure.
+        let deadline = tokio::time::Instant::now() + TRANSFER_IO_TIMEOUT;
         while offset.saturating_sub(acked) >= DC_WINDOW_BYTES
             || dc.buffered_amount().await >= DC_WINDOW_BYTES as usize
         {
@@ -2592,7 +2556,9 @@ async fn send_file_over_datachannel(
                     if let Ok(WireFrame::Control(ctrl)) = decode_frame(&raw) {
                         match ctrl {
                             ControlMessage::Ack { transfer_id: id, acknowledged_offset } if id == transfer_id => {
-                                acked = acked.max(acknowledged_offset);
+                                if acknowledged_offset <= offset {
+                                    acked = acked.max(acknowledged_offset);
+                                }
                             }
                             ControlMessage::Cancel { transfer_id: id, reason } if id == transfer_id => {
                                 bail!("远端取消：{reason}");
@@ -2603,10 +2569,16 @@ async fn send_file_over_datachannel(
                         }
                     }
                 }
+                _ = tokio::time::sleep_until(deadline) => bail!("等待 DataChannel 上传确认超时"),
                 _ = tokio::time::sleep(Duration::from_millis(5)) => {}
             }
             if cancel_flag.load(Ordering::Acquire) {
-                break;
+                let cancel = encode_control(&ControlMessage::Cancel {
+                    transfer_id,
+                    reason: "发送方已取消".into(),
+                })?;
+                let _ = dc.send(&Bytes::from(cancel)).await;
+                return Ok(());
             }
         }
 
@@ -2614,8 +2586,11 @@ async fn send_file_over_datachannel(
         while let Ok(raw) = dc_rx.try_recv() {
             if let Ok(WireFrame::Control(control)) = decode_frame(&raw) {
                 match control {
-                    ControlMessage::Ack { transfer_id: id, acknowledged_offset } if id == transfer_id =>
+                    ControlMessage::Ack { transfer_id: id, acknowledged_offset }
+                        if id == transfer_id && acknowledged_offset <= offset =>
                         acked = acked.max(acknowledged_offset),
+                    ControlMessage::Cancel { transfer_id: id, reason } if id == transfer_id =>
+                        bail!("远端取消：{reason}"),
                     control => { apply_host_push_control(client, control); }
                 }
             }
@@ -2631,6 +2606,15 @@ async fn send_file_over_datachannel(
         client.update_progress(transfer_id, offset, TransportMode::DataChannel);
     }
 
+    if cancel_flag.load(Ordering::Acquire) {
+        let cancel = encode_control(&ControlMessage::Cancel {
+            transfer_id,
+            reason: "发送方已取消".into(),
+        })?;
+        let _ = dc.send(&Bytes::from(cancel)).await;
+        return Ok(());
+    }
+
     client.update_status(
         transfer_id,
         TransferStatus::Verifying,
@@ -2643,9 +2627,7 @@ async fn send_file_over_datachannel(
     dc.send(&Bytes::from(finish)).await?;
 
     loop {
-        let Some(raw) = dc_rx.recv().await else {
-            bail!("DataChannel 在等待校验完成时关闭");
-        };
+        let raw = recv_transfer_frame(dc_rx).await?;
         if let Ok(WireFrame::Control(ctrl)) = decode_frame(&raw) {
             match ctrl {
                 ControlMessage::Complete {
@@ -2702,7 +2684,7 @@ pub async fn benchmark_direct_transfer(
     let server_task = tokio::spawn(async move {
         let (stream, _) = listener.accept().await?;
         configure_high_speed_tcp(&stream);
-        run_direct_host_connection(stream, key, token, recv_dir).await
+        run_direct_host_connection(stream, key, token, recv_dir, Arc::default()).await
     });
 
     let client = Arc::new(Client::new());
@@ -2791,9 +2773,7 @@ async fn pull_file_over_direct(
     rx_crypto: &mut EncryptedStream,
     tx_crypto: &mut EncryptedStream,
 ) -> Result<()> {
-    let cancel_flag = client
-        .cancel_flag(transfer_id)
-        .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+    let Some(cancel_flag) = client.cancel_flag(transfer_id) else { return Ok(()); };
     if cancel_flag.load(Ordering::Acquire) {
         return Ok(());
     }
@@ -2807,13 +2787,11 @@ async fn pull_file_over_direct(
         transfer_id,
         remote_path: remote_path.to_owned(),
     })?;
-    tx_crypto.write_frame(writer, &req).await?;
+    direct_io(tx_crypto.write_frame(writer, &req)).await?;
 
     let mut scratch = Vec::with_capacity(DIRECT_CHUNK_SIZE + 64);
     let (file_name, file_size, mtime) = loop {
-        let Some(len) = rx_crypto.read_frame(reader, &mut scratch).await? else {
-            bail!("直连通道在等待远端文件信息时关闭");
-        };
+        let len = direct_read(rx_crypto, reader, &mut scratch).await?;
         match decode_frame(&scratch[..len])? {
             WireFrame::Control(ControlMessage::Offer {
                 transfer_id: id,
@@ -2842,7 +2820,7 @@ async fn pull_file_over_direct(
         transfer_id,
         resume_offset,
     })?;
-    tx_crypto.write_frame(writer, &accept).await?;
+    direct_io(tx_crypto.write_frame(writer, &accept)).await?;
 
     loop {
         if cancel_flag.load(Ordering::Acquire) {
@@ -2850,12 +2828,9 @@ async fn pull_file_over_direct(
                 transfer_id,
                 reason: "下载已取消".into(),
             })?;
-            let _ = tx_crypto.write_frame(writer, &cancel).await;
-            return Ok(());
+            return direct_io(tx_crypto.write_frame(writer, &cancel)).await;
         }
-        let Some(len) = rx_crypto.read_frame(reader, &mut scratch).await? else {
-            bail!("直连下载连接意外中断");
-        };
+        let len = direct_read(rx_crypto, reader, &mut scratch).await?;
         match decode_frame(&scratch[..len])? {
             WireFrame::Chunk {
                 transfer_id: id,
@@ -2891,12 +2866,16 @@ async fn pull_file_over_direct(
                     transfer_id,
                     saved_path: saved_path.clone(),
                 })?;
-                let _ = tx_crypto.write_frame(writer, &complete).await;
                 client.update_status(
                     transfer_id,
                     TransferStatus::Completed { saved_path },
                     Some(TransportMode::DirectP2p),
                 );
+                // A local rename is already final. A failed receipt retires
+                // the TCP stream, but must never replay this download.
+                if let Err(error) = direct_io(tx_crypto.write_frame(writer, &complete)).await {
+                    bail!("本地已保存文件，直连回执发送失败：{error}");
+                }
                 return Ok(());
             }
             WireFrame::Control(ControlMessage::Cancel {
@@ -2919,11 +2898,8 @@ async fn pull_file_over_datachannel(
     local_dir: &Path,
     dc: &Arc<RTCDataChannel>,
     dc_rx: &mut mpsc::Receiver<Vec<u8>>,
-    _buffered_ctrl: &mut VecDeque<ControlMessage>,
 ) -> Result<()> {
-    let cancel_flag = client
-        .cancel_flag(transfer_id)
-        .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+    let Some(cancel_flag) = client.cancel_flag(transfer_id) else { return Ok(()); };
     if cancel_flag.load(Ordering::Acquire) {
         return Ok(());
     }
@@ -2940,9 +2916,7 @@ async fn pull_file_over_datachannel(
     dc.send(&Bytes::from(req)).await?;
 
     let (file_name, file_size, mtime) = loop {
-        let Some(raw) = dc_rx.recv().await else {
-            bail!("DataChannel 在等待远端文件信息时关闭");
-        };
+        let raw = recv_transfer_frame(dc_rx).await?;
         match decode_frame(&raw)? {
             WireFrame::Control(ControlMessage::Offer {
                 transfer_id: id,
@@ -2991,9 +2965,7 @@ async fn pull_file_over_datachannel(
             let _ = dc.send(&Bytes::from(cancel)).await;
             return Ok(());
         }
-        let Some(raw) = dc_rx.recv().await else {
-            bail!("DataChannel 下载连接意外中断");
-        };
+        let raw = recv_transfer_frame(dc_rx).await?;
         match decode_frame(&raw)? {
             WireFrame::Chunk {
                 transfer_id: id,
@@ -3103,6 +3075,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn datachannel_upload_transfers_multiple_max_sized_chunks() {
+        datachannel_upload(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn datachannel_upload_resumes_the_part_from_an_interrupted_direct_stream() {
+        datachannel_upload(true).await;
+    }
+
+    async fn datachannel_upload(resume: bool) {
         use crate::native_media::NativePeer;
 
         let ip = "127.0.0.1".parse().unwrap();
@@ -3132,9 +3113,17 @@ mod tests {
 
         let channel = viewer.pc.create_data_channel(LABEL, None).await.unwrap();
         let (incoming, mut incoming_rx) = mpsc::channel(256);
+        let resume_offset = Arc::new(AtomicU64::new(u64::MAX));
+        let observed = resume_offset.clone();
         channel.on_message(Box::new(move |message| {
             let incoming = incoming.clone();
+            let observed = observed.clone();
             Box::pin(async move {
+                if let Ok(WireFrame::Control(ControlMessage::Accept { resume_offset, .. })) =
+                    decode_frame(&message.data)
+                {
+                    observed.store(resume_offset, Ordering::Release);
+                }
                 let _ = incoming.send(message.data.to_vec()).await;
             })
         }));
@@ -3156,17 +3145,50 @@ mod tests {
         .expect("DataChannel did not open");
 
         let client = Client::new();
-        let transfer_id = client.send_file(source).unwrap();
+        let transfer_id = client.send_file(source.clone()).unwrap();
+        let mut expected_offset = 0;
+        if resume {
+            let raw = tokio::time::timeout(Duration::from_secs(3), incoming_rx.recv())
+                .await.unwrap().unwrap();
+            let WireFrame::Control(offer) = decode_frame(&raw).unwrap() else {
+                panic!("expected direct offer");
+            };
+            let conn = connect_direct_offer(offer, Some(ip), &Arc::downgrade(&viewer.pc))
+                .await.unwrap();
+            assert!(conn.resumable_uploads);
+            let (mut reader, mut writer, mut rx, mut tx) = conn.stream;
+            let (file_size, mtime, _) = compute_file_sha256(&source).await.unwrap();
+            let offer = encode_control(&ControlMessage::Offer {
+                transfer_id,
+                file_name: "generated-datachannel.bin".into(),
+                file_size,
+                mtime,
+                sha256: String::new(),
+            }).unwrap();
+            tx.write_frame(&mut writer, &offer).await.unwrap();
+            let mut scratch = Vec::new();
+            let n = direct_read(&mut rx, &mut reader, &mut scratch).await.unwrap();
+            assert!(matches!(decode_frame(&scratch[..n]).unwrap(), WireFrame::Control(
+                ControlMessage::Accept { resume_offset: 0, .. }
+            )));
+            let prefix = &payload[..DC_CHUNK_SIZE + 7];
+            tx.write_frame(&mut writer, &encode_chunk(transfer_id, 0, prefix)).await.unwrap();
+            // Close TCP and immediately send the fallback Offer. The host
+            // must wait for the direct receiver to flush before resuming.
+            writer.shutdown().await.unwrap();
+            expected_offset = prefix.len() as u64;
+        }
         let mut buffered = VecDeque::new();
         tokio::time::timeout(
             Duration::from_secs(5),
             send_file_over_datachannel(
                 &client,
                 transfer_id,
-                &dir.path().join("generated-datachannel.bin"),
+                &source,
                 &channel,
                 &mut incoming_rx,
                 &mut buffered,
+                resume,
             ),
         )
         .await
@@ -3174,13 +3196,60 @@ mod tests {
         .expect("DataChannel upload failed");
 
         let target = receive_dir.join("generated-datachannel.bin");
+        assert_eq!(resume_offset.load(Ordering::Acquire), expected_offset);
         assert_eq!(std::fs::read(target).unwrap(), payload);
+        assert_eq!(std::fs::read_dir(receive_dir).unwrap().count(), 1);
         assert!(matches!(
             client.snapshot()[0].status,
             TransferStatus::Completed { .. }
         ));
         host.close().await;
         viewer.close().await;
+    }
+
+    #[tokio::test]
+    async fn direct_upload_does_not_retry_after_sending_finish_without_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("generated.bin");
+        std::fs::write(&local, b"generated").unwrap();
+        let client = Client::new();
+        let id = client.send_file(local.clone()).unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let key = [1; 32];
+        let token = [2; 16];
+        let host = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut auth = [0; 16];
+            stream.read_exact(&mut auth).await.unwrap();
+            assert_eq!(auth, token);
+            stream.write_all(b"OK").await.unwrap();
+            let mut rx = EncryptedStream::new(&key, false).unwrap();
+            let mut tx = EncryptedStream::new(&key, false).unwrap();
+            let mut scratch = Vec::new();
+            let n = rx.read_frame(&mut stream, &mut scratch).await.unwrap().unwrap();
+            assert!(matches!(decode_frame(&scratch[..n]).unwrap(), WireFrame::Control(
+                ControlMessage::Offer { transfer_id, .. }
+            ) if transfer_id == id));
+            let accept = encode_control(&ControlMessage::Accept { transfer_id: id, resume_offset: 0 }).unwrap();
+            tx.write_frame(&mut stream, &accept).await.unwrap();
+            loop {
+                let n = rx.read_frame(&mut stream, &mut scratch).await.unwrap().unwrap();
+                if matches!(decode_frame(&scratch[..n]).unwrap(), WireFrame::Control(
+                    ControlMessage::Finish { transfer_id, .. }
+                ) if transfer_id == id) {
+                    break;
+                }
+            }
+            // The host can rename after Finish even if its receipt is lost.
+        });
+        let (mut reader, mut writer, mut rx, mut tx) =
+            connect_direct_client(address, key, token).await.unwrap();
+        let error = send_file_over_direct(&client, id, &local, &mut reader, &mut writer, &mut rx, &mut tx)
+            .await.unwrap_err();
+        host.await.unwrap();
+        assert!(!error.is::<DirectLinkFailure>(), "{error:#}");
+        assert!(error.to_string().contains("未收到完成回执"), "{error:#}");
     }
 
     #[tokio::test]
@@ -3202,7 +3271,7 @@ mod tests {
         let remote_dir_clone = remote_dir.clone();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            run_direct_host_connection(stream, key, token, remote_dir_clone)
+            run_direct_host_connection(stream, key, token, remote_dir_clone, Arc::default())
                 .await
                 .unwrap();
         });
@@ -3461,7 +3530,7 @@ mod tests {
         let recv_dir_clone = recv_dir.clone();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            run_direct_host_connection(stream, key, token, recv_dir_clone)
+            run_direct_host_connection(stream, key, token, recv_dir_clone, Arc::default())
                 .await
                 .unwrap();
         });
