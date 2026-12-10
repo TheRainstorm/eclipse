@@ -92,6 +92,15 @@ fn devices(center: &SessionCenter) -> Vec<Device<'_>> {
     groups
 }
 
+fn send_session<'a>(device: &Device<'a>) -> Option<&'a SessionControl> {
+    device.sessions.iter().copied().find(|session| {
+        session
+            .control
+            .as_ref()
+            .is_some_and(|control| control.file_transfer_available)
+    })
+}
+
 fn screen_key(session: &SessionControl) -> Option<(&str, Option<i32>)> {
     let screen = selected_screen(session)?;
     // A source name survives enumeration changes between sessions.
@@ -291,9 +300,65 @@ pub(crate) fn show(ui: &mut egui::Ui, center: &SessionCenter) -> Vec<Action> {
                 let mut open = ui
                     .data(|d| d.get_temp::<bool>(key))
                     .unwrap_or(groups.len() == 1 || group.sessions.len() > 1);
-                if disclosure(ui, Icon::Desktop, name, &summary, true, open).clicked() {
-                    open = !open;
-                }
+                let transfer_session = send_session(group);
+                ui.horizontal(|ui| {
+                    let menu_width = if transfer_session.is_some() { 72.0 } else { 0.0 };
+                    let gap = if transfer_session.is_some() {
+                        ui.spacing().item_spacing.x
+                    } else {
+                        0.0
+                    };
+                    let header_width = (ui.available_width() - menu_width - gap).max(1.0);
+                    let clicked = ui
+                        .allocate_ui_with_layout(
+                            egui::vec2(header_width, 51.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_width(header_width);
+                                disclosure(ui, Icon::Desktop, name, &summary, true, open)
+                            },
+                        )
+                        .inner
+                        .clicked();
+                    if clicked {
+                        open = !open;
+                    }
+                    if let Some(session) = transfer_session {
+                        let response = ui.menu_button(
+                            RichText::new(uu_i18n::text("发送…")).size(13.0),
+                            |ui| {
+                                crate::theme::compact_menu_style(ui);
+                                if crate::theme::menu_action(
+                                    ui,
+                                    true,
+                                    uu_i18n::text("发送文件…"),
+                                )
+                                .clicked()
+                                {
+                                    actions.push(Action::ChooseFiles {
+                                        session: session.id.clone(),
+                                    });
+                                    ui.close_menu();
+                                }
+                                if crate::theme::menu_action(
+                                    ui,
+                                    true,
+                                    uu_i18n::text("发送文件夹…"),
+                                )
+                                .clicked()
+                                {
+                                    actions.push(Action::ChooseFolder {
+                                        session: session.id.clone(),
+                                    });
+                                    ui.close_menu();
+                                }
+                            },
+                        );
+                        response.response.on_hover_text(uu_i18n::text(
+                            "向此设备的可用会话发送文件或文件夹；同一设备只显示一个发送入口。",
+                        ));
+                    }
+                });
                 // Persist even the initial default so adding or removing another
                 // device does not collapse the card the host is currently editing.
                 ui.data_mut(|d| d.insert_temp(key, open));
@@ -439,18 +504,6 @@ fn screen_row(
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if icon_button(ui, Icon::Exit, uu_i18n::text("断开此会话")).clicked() {
                 actions.push(Action::Request(Request::Disconnect { session: session.id.clone() }));
-            }
-            if session.control.as_ref().is_some_and(|control| control.file_transfer_available) {
-                if ui.add(crate::theme::secondary_button(uu_i18n::text("文件夹…")).small())
-                    .on_hover_text(uu_i18n::text("在远端使用系统文件管理器选择文件夹并发送")).clicked()
-                {
-                    actions.push(Action::ChooseFolder { session: session.id.clone() });
-                }
-                if ui.add(crate::theme::secondary_button(uu_i18n::text("发送文件…")).small())
-                    .on_hover_text(uu_i18n::text("在远端使用系统文件管理器选择文件并发送")).clicked()
-                {
-                    actions.push(Action::ChooseFiles { session: session.id.clone() });
-                }
             }
         });
     });
@@ -670,12 +723,130 @@ mod tests {
         assert!(
             matches!(actions.as_slice(),[Action::Request(Request::SessionPermissions{session,input})] if session=="demo-a2" && input.keyboard && !input.mouse)
         );
-        let (_, actions) = frame(Some(rect_of(&rows, uu_i18n::text("发送文件…")).center()));
-        assert!(matches!(actions.as_slice(),[Action::ChooseFiles{session}] if session=="demo-a2"),"{actions:?}");
         let (_, actions) = frame(Some(egui::pos2(width - 31., controls.center().y)));
         assert!(
             matches!(actions.as_slice(),[Action::Request(Request::Disconnect{session})] if session=="demo-a2"),
             "{actions:?}"
         );
+    }
+
+    #[test]
+    fn one_device_level_send_menu_targets_an_available_session() {
+        let mut center = super::super::fixture();
+        center
+            .sessions
+            .retain(|session| session.peer == "controller-a");
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let frame = |pos: Option<egui::Pos2>| {
+            let events = pos
+                .map(|pos| {
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers: Default::default(),
+                        },
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: false,
+                            modifiers: Default::default(),
+                        },
+                    ]
+                })
+                .unwrap_or_default();
+            let mut actions = vec![];
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(320., 800.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        actions = show(ui, &center);
+                    });
+                },
+            );
+            let text = output
+                .shapes
+                .into_iter()
+                .filter_map(|shape| match shape.shape {
+                    egui::Shape::Text(t) => Some((
+                        t.galley.text().to_owned(),
+                        egui::Rect::from_min_size(t.pos, t.galley.size()),
+                    )),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            (text, actions)
+        };
+        let rect_of = |rows: &[(String, egui::Rect)], label: &str| {
+            rows.iter()
+                .find_map(|(s, r)| (s == label).then_some(*r))
+                .unwrap()
+        };
+        let _ = frame(None);
+        let (rows, actions) = frame(None);
+        assert!(actions.is_empty());
+        assert_eq!(
+            rows.iter()
+                .filter(|(text, _)| text == uu_i18n::text("发送…"))
+                .count(),
+            1,
+            "one send entry belongs to the device, not each screen: {rows:?}"
+        );
+        assert!(!rows.iter().any(|(text, _)| text == uu_i18n::text("发送文件…")));
+        assert!(!rows.iter().any(|(text, _)| text == uu_i18n::text("发送文件夹…")));
+
+        let _ = frame(Some(rect_of(&rows, uu_i18n::text("发送…")).center()));
+        let (rows, _) = frame(None);
+        assert!(rows.iter().any(|(text, _)| text == uu_i18n::text("发送文件…")));
+        assert!(rows.iter().any(|(text, _)| text == uu_i18n::text("发送文件夹…")));
+        let (_, actions) = frame(Some(
+            rect_of(&rows, uu_i18n::text("发送文件…")).center(),
+        ));
+        assert!(
+            matches!(actions.as_slice(), [Action::ChooseFiles { session }] if session == "demo-a1"),
+            "{actions:?}"
+        );
+    }
+
+    #[test]
+    fn send_entry_is_hidden_without_a_session_transfer_channel() {
+        let mut center = super::super::fixture();
+        for session in &mut center.sessions {
+            session
+                .control
+                .as_mut()
+                .unwrap()
+                .file_transfer_available = false;
+        }
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(320., 800.),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = show(ui, &center);
+                });
+            },
+        );
+        assert!(!output.shapes.into_iter().any(|shape| matches!(
+            shape.shape,
+            egui::Shape::Text(text) if text.galley.text() == uu_i18n::text("发送…")
+        )));
     }
 }
