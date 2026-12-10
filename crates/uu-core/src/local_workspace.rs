@@ -9,7 +9,7 @@ use ring::{
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::{Read, Write},
+    io::{self, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
@@ -23,6 +23,9 @@ use zeroize::Zeroizing;
 const MAX_MESSAGE: usize = 64 * 1024;
 const MAGIC: &[u8; 8] = b"ECWS0001";
 const CONTROL_MAGIC: &[u8; 8] = b"ECCT0001";
+const CONTROL_UI_TIMEOUT: Duration = Duration::from_secs(2);
+const CONTROL_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
+pub const WORKSPACE_PREFIX: &str = "stream-workspace-v3-";
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Endpoint {
@@ -35,6 +38,8 @@ struct Endpoint {
 #[serde(deny_unknown_fields)]
 pub struct ControlRequest {
     pub request_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<uuid::Uuid>,
     pub command: ControlCommand,
 }
 
@@ -43,6 +48,7 @@ pub struct ControlRequest {
 pub enum ControlCommand {
     Status,
     ListTransfers { session: Option<u64> },
+    GetTransfer { session: Option<u64>, transfer_id: u64 },
     SendFile { session: Option<u64>, path: PathBuf },
     DismissFinished { session: Option<u64> },
 }
@@ -53,24 +59,29 @@ pub struct ControlResponse {
     pub ok: bool,
     pub result: serde_json::Value,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<uuid::Uuid>,
 }
 
 impl ControlResponse {
     pub fn ok(result: serde_json::Value) -> Self {
-        Self { ok: true, result, error: None }
+        Self { ok: true, result, error: None, workspace: None }
     }
     pub fn error(message: impl Into<String>) -> Self {
-        Self { ok: false, result: serde_json::Value::Null, error: Some(message.into()) }
+        Self { ok: false, result: serde_json::Value::Null, error: Some(message.into()), workspace: None }
     }
 }
 
 pub struct ControlCall {
-    pub request: ControlRequest,
+    request: ControlRequest,
     reply: mpsc::SyncSender<ControlResponse>,
+    deadline: Instant,
 }
 impl ControlCall {
-    pub fn finish(self, response: ControlResponse) {
-        let _ = self.reply.try_send(response);
+    pub fn respond(self, action: impl FnOnce(ControlCommand) -> ControlResponse) {
+        if Instant::now() < self.deadline {
+            let _ = self.reply.try_send(action(self.request.command));
+        }
     }
 }
 
@@ -238,6 +249,7 @@ pub fn call_control(directory: &Path, request: &ControlRequest) -> Result<Contro
     stream.write_all(&(bytes.len() as u32).to_be_bytes())?;
     stream.write_all(&bytes)?;
     stream.write_all(hmac::sign(&key, &control_transcript(1, &client, &server, &bytes)).as_ref())?;
+    stream.set_read_timeout(Some(CONTROL_REPLY_TIMEOUT))?;
     let mut length = [0u8; 4];
     stream.read_exact(&mut length)?;
     let length = u32::from_be_bytes(length) as usize;
@@ -250,10 +262,26 @@ pub fn call_control(directory: &Path, request: &ControlRequest) -> Result<Contro
         .map_err(|_| anyhow::anyhow!("{}", uu_i18n::text("本地控制响应身份验证失败")))?;
     Ok(serde_json::from_slice(&response)?)
 }
+
+/// Distinguish a stale endpoint from a running owner that can't answer control requests.
+pub fn workspace_active(directory: &Path) -> io::Result<bool> {
+    let lock = match fs::File::open(directory.join("workspace.lock")) {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    match FileExt::try_lock_shared(&lock) {
+        Ok(()) => Ok(false),
+        Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
 fn owner(directory: &Path, lock: fs::File) -> Result<Owner> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     listener.set_nonblocking(true)?;
     let token = nonce()?;
+    let workspace = uuid::Uuid::new_v4();
     let endpoint = Endpoint {
         port: listener.local_addr()?.port(),
         pid: std::process::id(),
@@ -281,7 +309,7 @@ fn owner(directory: &Path, lock: fs::File) -> Result<Owner> {
                             if &magic == MAGIC {
                                 receive(&mut stream, &token, &send, &notifier, &stopped)
                             } else if &magic == CONTROL_MAGIC {
-                                receive_control(&mut stream, &token, &control_send, &notifier, &stopped)
+                                receive_control(&mut stream, &token, workspace, &control_send, &notifier, &stopped)
                             } else {
                                 anyhow::bail!("{}", uu_i18n::format!("本地协议不匹配"))
                             }
@@ -351,6 +379,7 @@ fn receive(
 fn receive_control(
     stream: &mut TcpStream,
     token: &[u8; 32],
+    workspace: uuid::Uuid,
     send: &mpsc::SyncSender<ControlCall>,
     wake: &Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     stop: &AtomicBool,
@@ -372,27 +401,58 @@ fn receive_control(
     hmac::verify(&key, &control_transcript(1, &client, &server, &bytes), &proof)
         .map_err(|_| anyhow::anyhow!("{}", uu_i18n::text("本地控制请求身份验证失败")))?;
     let request: ControlRequest = serde_json::from_slice(&bytes)?;
+    if request.workspace.is_some_and(|expected| expected != workspace) {
+        return write_control_response(
+            stream, &key, &client, &server, workspace,
+            ControlResponse::error("串流工作区已重新启动，请重新列出会话"),
+        );
+    }
     let (reply, receipt) = mpsc::sync_channel(1);
-    send.try_send(ControlCall { request, reply })
-        .map_err(|_| anyhow::anyhow!("{}", uu_i18n::text("本地控制请求队列已满")))?;
+    let deadline = Instant::now() + CONTROL_UI_TIMEOUT;
+    if send.try_send(ControlCall { request, reply, deadline }).is_err() {
+        return write_control_response(
+            stream, &key, &client, &server, workspace,
+            ControlResponse::error("本地控制请求队列不可用"),
+        );
+    }
     if let Some(wake) = wake.lock().unwrap().clone() {
         wake();
     }
-    let deadline = Instant::now() + Duration::from_secs(15);
     while !stop.load(Ordering::Acquire) && Instant::now() < deadline {
-        match receipt.recv_timeout(Duration::from_millis(50)) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match receipt.recv_timeout(remaining.min(Duration::from_millis(50))) {
             Ok(response) => {
-                let bytes = Zeroizing::new(serde_json::to_vec(&response)?);
-                stream.write_all(&(bytes.len() as u32).to_be_bytes())?;
-                stream.write_all(&bytes)?;
-                stream.write_all(hmac::sign(&key, &control_transcript(2, &client, &server, &bytes)).as_ref())?;
-                return Ok(());
+                return write_control_response(stream, &key, &client, &server, workspace, response);
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(_) => break,
         }
     }
-    anyhow::bail!("{}", uu_i18n::text("本地控制请求已取消"))
+    write_control_response(
+        stream, &key, &client, &server, workspace,
+        ControlResponse::error("串流窗口未及时确认请求；如有改动，请查询当前状态"),
+    )
+}
+
+fn write_control_response(
+    stream: &mut TcpStream,
+    key: &hmac::Key,
+    client: &[u8; 32],
+    server: &[u8; 32],
+    workspace: uuid::Uuid,
+    mut response: ControlResponse,
+) -> Result<()> {
+    response.workspace = Some(workspace);
+    let mut bytes = Zeroizing::new(serde_json::to_vec(&response)?);
+    if bytes.len() > MAX_MESSAGE {
+        let mut error = ControlResponse::error("本地控制结果过大，请清除已结束的传输记录或查询单条传输");
+        error.workspace = Some(workspace);
+        bytes = Zeroizing::new(serde_json::to_vec(&error)?);
+    }
+    stream.write_all(&(bytes.len() as u32).to_be_bytes())?;
+    stream.write_all(&bytes)?;
+    stream.write_all(hmac::sign(key, &control_transcript(2, client, server, &bytes)).as_ref())?;
+    Ok(())
 }
 
 fn private_directory(path: &Path) -> Result<()> {
@@ -525,6 +585,7 @@ mod tests {
                 &path,
                 &ControlRequest {
                     request_id: 9,
+                    workspace: None,
                     command: ControlCommand::Status,
                 },
             )
@@ -532,14 +593,46 @@ mod tests {
         let call = control_call(&owner);
         assert_eq!(call.request.request_id, 9);
         assert_eq!(call.request.command, ControlCommand::Status);
-        call.finish(ControlResponse::ok(serde_json::json!({"sessions":[]})));
+        assert!(workspace_active(&directory.0).unwrap());
+        // The authentication timeout must not also govern the GUI reply.
+        std::thread::sleep(Duration::from_millis(850));
+        call.respond(|_| ControlResponse::ok(serde_json::json!({"sessions":[]})));
         let response = pending.join().unwrap().unwrap();
         assert!(response.ok);
+        assert!(response.workspace.is_some());
         assert_eq!(response.result, serde_json::json!({"sessions":[]}));
         assert!(!fs::read(directory.0.join("endpoint.json"))
             .unwrap()
             .windows(4)
             .any(|bytes| bytes == b"ECCT"));
+        drop(owner);
+        assert!(!workspace_active(&directory.0).unwrap());
+        let Join::Owner(reopened) = join(&directory.0, b"second").unwrap() else {
+            panic!("new owner");
+        };
+        let reply = call_control(&directory.0, &ControlRequest {
+            request_id: 10,
+            workspace: response.workspace,
+            command: ControlCommand::DismissFinished { session: Some(2) },
+        }).unwrap();
+        assert!(!reply.ok);
+        assert_ne!(reply.workspace, response.workspace);
+        assert!(reopened.try_recv_control().is_none());
+    }
+
+    #[test]
+    fn expired_control_does_not_reach_a_resuming_ui() {
+        let (reply, receipt) = mpsc::sync_channel(1);
+        ControlCall {
+            request: ControlRequest {
+                request_id: 1,
+                workspace: None,
+                command: ControlCommand::DismissFinished { session: Some(2) },
+            },
+            reply,
+            deadline: Instant::now(),
+        }.respond(|_| panic!("expired command must never start"));
+        assert!(matches!(receipt.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
     }
 
     #[test]

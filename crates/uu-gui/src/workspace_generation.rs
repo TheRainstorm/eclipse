@@ -12,7 +12,7 @@
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
-const PREFIX: &str = "stream-workspace-v3-";
+use uu_core::local_workspace::WORKSPACE_PREFIX as PREFIX;
 const DOMAIN: &[u8] = b"eclipse/local-stream-workspace/generation/v3\0";
 
 pub(super) fn directory(config: &uu_core::Config) -> PathBuf {

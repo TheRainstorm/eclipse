@@ -1,54 +1,95 @@
-//! Minimal local stdio MCP server for controlling live Eclipse stream windows.
-//!
-//! The server never accepts a network address or launches a shell. Every tool
-//! call is forwarded through the same private, HMAC-authenticated local
-//! workspace endpoint used by the GUI's single-instance handoff.
-use anyhow::{Context, Result};
-use serde_json::{json, Value};
+//! Stdio MCP for the current user's live Eclipse stream workspaces.
+use anyhow::{bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
 use std::{
-    io::{self, BufRead, Write},
+    fs,
+    io::{self, BufRead, Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 use uu_core::{
-    local_workspace::{call_control, ControlCommand, ControlRequest, ControlResponse},
+    file_transfer::TransferSnapshot,
+    local_workspace::{
+        call_control, workspace_active, ControlCommand, ControlRequest, ControlResponse,
+        WORKSPACE_PREFIX,
+    },
     Config,
 };
+use uuid::Uuid;
 
-const DEFAULT_PROTOCOL: &str = "2024-11-05";
+const DEFAULT_PROTOCOL: &str = "2025-06-18";
+const MAX_REQUEST: usize = 128 * 1024;
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 
 pub fn run(config: Config) -> Result<()> {
-    let stdin = io::stdin();
-    let mut stdout = io::stdout();
-    for line in stdin.lock().lines() {
-        let line = line.context("读取 MCP stdin 失败")?;
-        if line.trim().is_empty() {
+    serve(io::stdin().lock(), io::stdout().lock(), &config)
+}
+
+fn serve(mut stdin: impl BufRead, mut stdout: impl Write, config: &Config) -> Result<()> {
+    let mut line = Vec::new();
+    let mut negotiated = false;
+    loop {
+        line.clear();
+        let length = (&mut stdin)
+            .take(MAX_REQUEST as u64 + 1)
+            .read_until(b'\n', &mut line)
+            .context("读取 MCP stdin 失败")?;
+        if length == 0 {
+            return Ok(());
+        }
+        if length > MAX_REQUEST {
+            write_message(
+                &mut stdout,
+                &rpc_error(&Value::Null, -32600, "MCP 请求过大"),
+            )?;
+            return Ok(());
+        }
+        if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let request: Value = match serde_json::from_str(&line) {
+        let request: Value = match serde_json::from_slice(&line) {
             Ok(value) => value,
             Err(error) => {
                 write_message(
                     &mut stdout,
-                    &json!({"jsonrpc":"2.0","id":Value::Null,"error":{"code":-32700,"message":error.to_string()}}),
+                    &rpc_error(&Value::Null, -32700, &error.to_string()),
                 )?;
                 continue;
             }
         };
-        let Some(id) = request.get("id").cloned() else {
-            // MCP notifications, including notifications/initialized, have no response.
+        let id = request.get("id");
+        let method = request.get("method").and_then(Value::as_str);
+        if request.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+            || method.is_none()
+            || id.is_some_and(|id| !(id.is_string() || id.is_i64() || id.is_u64()))
+        {
+            write_message(
+                &mut stdout,
+                &rpc_error(&Value::Null, -32600, "无效的 JSON-RPC 请求"),
+            )?;
             continue;
-        };
-        let method = request.get("method").and_then(Value::as_str).unwrap_or("");
-        let params = request.get("params").cloned().unwrap_or(Value::Null);
-        let response = match method {
+        }
+        let Some(id) = id else {
+            continue;
+        }; // Notifications have no response.
+        let params = request.get("params").unwrap_or(&Value::Null);
+        let result = match method.unwrap() {
             "initialize" => {
-                let protocol = params
-                    .get("protocolVersion")
-                    .and_then(Value::as_str)
-                    .unwrap_or(DEFAULT_PROTOCOL);
+                let version = params.get("protocolVersion").and_then(Value::as_str);
+                let Some(version) = version.filter(|_| !negotiated) else {
+                    write_message(
+                        &mut stdout,
+                        &rpc_error(id, -32602, "无效的 initialize 请求"),
+                    )?;
+                    continue;
+                };
+                let protocol = match version {
+                    "2024-11-05" | "2025-03-26" | DEFAULT_PROTOCOL => version,
+                    _ => DEFAULT_PROTOCOL,
+                };
+                negotiated = true;
                 json!({
                     "protocolVersion": protocol,
                     "capabilities": {"tools": {}},
@@ -56,28 +97,44 @@ pub fn run(config: Config) -> Result<()> {
                 })
             }
             "ping" => json!({}),
+            "tools/list" | "tools/call" if !negotiated => {
+                write_message(&mut stdout, &rpc_error(id, -32000, "请先初始化 MCP"))?;
+                continue;
+            }
             "tools/list" => json!({"tools": tools()}),
-            "tools/call" => match call_tool(&config, &params) {
-                Ok((text, is_error)) => json!({
-                    "content": [{"type": "text", "text": text}],
-                    "isError": is_error
-                }),
-                Err(error) => json!({
-                    "content": [{"type": "text", "text": error.to_string()}],
-                    "isError": true
-                }),
-            },
+            "tools/call" => {
+                let operation = match Operation::parse(params) {
+                    Ok(operation) => operation,
+                    Err(error) => {
+                        write_message(&mut stdout, &rpc_error(id, -32602, &error.to_string()))?;
+                        continue;
+                    }
+                };
+                match operation.execute(config) {
+                    Ok(value) => json!({
+                        "content": [{"type": "text", "text": serde_json::to_string(&value)?}],
+                        "isError": false,
+                    }),
+                    Err(error) => json!({
+                        "content": [{"type": "text", "text": format!("{error:#}")}],
+                        "isError": true,
+                    }),
+                }
+            }
             _ => {
-                write_message(
-                    &mut stdout,
-                    &json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"method not found"}}),
-                )?;
+                write_message(&mut stdout, &rpc_error(id, -32601, "method not found"))?;
                 continue;
             }
         };
-        write_message(&mut stdout, &json!({"jsonrpc":"2.0","id":id,"result":response}))?;
+        write_message(
+            &mut stdout,
+            &json!({"jsonrpc":"2.0","id":id,"result":result}),
+        )?;
     }
-    Ok(())
+}
+
+fn rpc_error(id: &Value, code: i32, message: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
 fn write_message(stdout: &mut impl Write, value: &Value) -> Result<()> {
@@ -88,183 +145,348 @@ fn write_message(stdout: &mut impl Write, value: &Value) -> Result<()> {
 }
 
 fn tools() -> Vec<Value> {
+    let target = json!({
+        "session": {"type": "integer", "minimum": 1},
+        "workspace": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Workspace instance from eclipse_list_sessions; disambiguates overlapping session IDs."
+        }
+    });
+    let tool = |name, description, properties, required: &[&str]| {
+        json!({
+            "name": name,
+            "description": description,
+            "inputSchema": {
+                "type": "object", "properties": properties, "required": required, "additionalProperties": false
+            }
+        })
+    };
+    let mut send = target.clone();
+    send["path"] = json!({"type":"string","description":"Absolute local file path"});
+    let mut wait = target.clone();
+    wait["transfer_id"] = json!({"type":"integer","minimum":1});
+    wait["timeout_ms"] = json!({"type":"integer","minimum":100,"maximum":600000});
     vec![
-        json!({
-            "name": "eclipse_list_sessions",
-            "description": "List live Eclipse stream sessions and whether their file-transfer direct channel is available.",
-            "inputSchema": {"type":"object","additionalProperties":false}
-        }),
-        json!({
-            "name": "eclipse_list_transfers",
-            "description": "List file transfers for a live stream session.",
-            "inputSchema": {"type":"object","properties":{"session":{"type":"integer","minimum":1}},"additionalProperties":false}
-        }),
-        json!({
-            "name": "eclipse_send_file",
-            "description": "Send an absolute local file path from the controller to the current remote host.",
-            "inputSchema": {
-                "type":"object",
-                "properties":{
-                    "path":{"type":"string","description":"Absolute local file path"},
-                    "session":{"type":"integer","minimum":1}
-                },
-                "required":["path"],
-                "additionalProperties":false
-            }
-        }),
-        json!({
-            "name": "eclipse_dismiss_finished",
-            "description": "Remove all completed, cancelled and failed transfer rows from the HUD.",
-            "inputSchema": {"type":"object","properties":{"session":{"type":"integer","minimum":1}},"additionalProperties":false}
-        }),
-        json!({
-            "name": "eclipse_wait_transfer",
-            "description": "Wait until a transfer reaches a terminal state, then return its final snapshot.",
-            "inputSchema": {
-                "type":"object",
-                "properties":{
-                    "session":{"type":"integer","minimum":1},
-                    "transfer_id":{"type":"integer","minimum":1},
-                    "timeout_ms":{"type":"integer","minimum":100,"maximum":600000}
-                },
-                "required":["transfer_id"],
-                "additionalProperties":false
-            }
-        }),
+        tool(
+            "eclipse_list_sessions",
+            "List live Eclipse stream sessions.",
+            json!({}),
+            &[],
+        ),
+        tool(
+            "eclipse_list_transfers",
+            "List file transfers for a live stream session.",
+            target.clone(),
+            &[],
+        ),
+        tool(
+            "eclipse_send_file",
+            "Send an absolute local file path to the selected remote host.",
+            send,
+            &["path"],
+        ),
+        tool(
+            "eclipse_dismiss_finished",
+            "Clear terminal transfer rows without stopping active jobs.",
+            target,
+            &[],
+        ),
+        tool(
+            "eclipse_wait_transfer",
+            "Wait for a transfer to reach a terminal state.",
+            wait,
+            &["transfer_id"],
+        ),
     ]
 }
 
-fn call_tool(config: &Config, params: &Value) -> Result<(String, bool)> {
-    let name = params.get("name").and_then(Value::as_str).context("tools/call 缺少 name")?;
-    let arguments = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-    match name {
-        "eclipse_list_sessions" => {
-            let sessions = list_sessions(config)?;
-            Ok((serde_json::to_string(&sessions)?, false))
+#[derive(Default)]
+struct Target {
+    session: Option<u64>,
+    workspace: Option<Uuid>,
+}
+
+enum Operation {
+    Sessions,
+    List(Target),
+    Send(Target, PathBuf),
+    Dismiss(Target),
+    Wait(Target, u64, Duration),
+}
+
+impl Operation {
+    fn parse(params: &Value) -> Result<Self> {
+        let name = params
+            .get("name")
+            .and_then(Value::as_str)
+            .context("tools/call 缺少 name")?;
+        let empty = Map::new();
+        let args = match params.get("arguments") {
+            Some(args) => args.as_object().context("arguments 必须是对象")?,
+            None => &empty,
+        };
+        let allowed: &[&str] = match name {
+            "eclipse_list_sessions" => &[],
+            "eclipse_list_transfers" | "eclipse_dismiss_finished" => &["workspace", "session"],
+            "eclipse_send_file" => &["workspace", "session", "path"],
+            "eclipse_wait_transfer" => &["workspace", "session", "transfer_id", "timeout_ms"],
+            _ => bail!("未知工具：{name}"),
+        };
+        if let Some(field) = args.keys().find(|key| !allowed.contains(&key.as_str())) {
+            bail!("未知参数：{field}");
         }
-        "eclipse_list_transfers" => {
-            let session = requested_session(&arguments)?;
-            let (workspace, id) = resolve_session(config, session)?;
-            let response = control(
-                &workspace,
-                ControlCommand::ListTransfers { session: Some(id) },
-            )?;
-            Ok((serde_json::to_string(&response)?, !response.ok))
-        }
-        "eclipse_send_file" => {
-            let path = arguments.get("path").and_then(Value::as_str).context("send_file 缺少 path")?;
-            let path = PathBuf::from(path);
-            anyhow::ensure!(path.is_absolute(), "path 必须是绝对路径");
-            let session = requested_session(&arguments)?;
-            let (workspace, id) = resolve_session(config, session)?;
-            let response = control(
-                &workspace,
-                ControlCommand::SendFile { session: Some(id), path },
-            )?;
-            Ok((serde_json::to_string(&response)?, !response.ok))
-        }
-        "eclipse_dismiss_finished" => {
-            let session = requested_session(&arguments)?;
-            let (workspace, id) = resolve_session(config, session)?;
-            let response = control(
-                &workspace,
-                ControlCommand::DismissFinished { session: Some(id) },
-            )?;
-            Ok((serde_json::to_string(&response)?, !response.ok))
-        }
-        "eclipse_wait_transfer" => {
-            let transfer_id = arguments.get("transfer_id").and_then(Value::as_u64).context("wait_transfer 缺少 transfer_id")?;
-            let timeout_ms = arguments.get("timeout_ms").and_then(Value::as_u64).unwrap_or(30_000).clamp(100, 600_000);
-            let session = requested_session(&arguments)?;
-            let (workspace, id) = resolve_session(config, session)?;
-            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-            loop {
-                let response = control(&workspace, ControlCommand::ListTransfers { session: Some(id) })?;
-                if !response.ok {
-                    return Ok((serde_json::to_string(&response)?, true));
+        let integer = |key| -> Result<Option<u64>> {
+            args.get(key)
+                .map(|value| {
+                    value
+                        .as_u64()
+                        .filter(|value| *value > 0)
+                        .with_context(|| format!("{key} 必须是正整数"))
+                })
+                .transpose()
+        };
+        let target = Target {
+            session: integer("session")?,
+            workspace: args
+                .get("workspace")
+                .map(|value| {
+                    value
+                        .as_str()
+                        .and_then(|value| Uuid::parse_str(value).ok())
+                        .context("workspace 必须是 eclipse_list_sessions 返回的实例 ID")
+                })
+                .transpose()?,
+        };
+        Ok(match name {
+            "eclipse_list_sessions" => Self::Sessions,
+            "eclipse_list_transfers" => Self::List(target),
+            "eclipse_dismiss_finished" => Self::Dismiss(target),
+            "eclipse_send_file" => {
+                let path = args
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .context("send_file 缺少 path")?;
+                ensure!(!path.contains('\0'), "path 包含无效字符");
+                let path = PathBuf::from(path);
+                ensure!(path.is_absolute(), "path 必须是绝对路径");
+                Self::Send(target, path)
+            }
+            "eclipse_wait_transfer" => {
+                let transfer = integer("transfer_id")?.context("wait_transfer 缺少 transfer_id")?;
+                let timeout = integer("timeout_ms")?.unwrap_or(30_000);
+                ensure!(
+                    (100..=600_000).contains(&timeout),
+                    "timeout_ms 必须在 100 至 600000 之间"
+                );
+                Self::Wait(target, transfer, Duration::from_millis(timeout))
+            }
+            _ => unreachable!("validated tool name"),
+        })
+    }
+
+    fn execute(self, config: &Config) -> Result<Value> {
+        let inventory = Inventory::read(config)?;
+        let response = match self {
+            Self::Sessions => return Ok(inventory.list()),
+            Self::List(target) => inventory
+                .resolve(target)?
+                .call(|session| ControlCommand::ListTransfers { session })?,
+            Self::Send(target, path) => {
+                let target = inventory.resolve(target)?;
+                let mut receipt =
+                    target.call(|session| ControlCommand::SendFile { session, path })?;
+                if let Some(receipt) = receipt.as_object_mut() {
+                    receipt.insert("workspace".into(), json!(target.workspace.id));
                 }
-                if let Some(transfer) = response.result.get("transfers").and_then(Value::as_array).and_then(|items| items.iter().find(|item| item.get("transfer_id").and_then(Value::as_u64) == Some(transfer_id))) {
-                    if terminal(transfer.get("status")) {
-                        return Ok((serde_json::to_string(transfer)?, false));
+                receipt
+            }
+            Self::Dismiss(target) => inventory
+                .resolve(target)?
+                .call(|session| ControlCommand::DismissFinished { session })?,
+            Self::Wait(target, transfer_id, timeout) => {
+                let target = inventory.resolve(target)?;
+                let end = Instant::now() + timeout;
+                loop {
+                    let response = target.call(|session| ControlCommand::GetTransfer {
+                        session,
+                        transfer_id,
+                    })?;
+                    let snapshot: TransferSnapshot = serde_json::from_value(response.clone())?;
+                    if snapshot.status.is_terminal() {
+                        return Ok(response);
                     }
+                    let remaining = end.saturating_duration_since(Instant::now());
+                    ensure!(!remaining.is_zero(), "等待文件传输超时");
+                    std::thread::sleep(Duration::from_millis(100).min(remaining));
+                    ensure!(Instant::now() < end, "等待文件传输超时");
                 }
-                anyhow::ensure!(Instant::now() < deadline, "等待文件传输超时");
-                std::thread::sleep(Duration::from_millis(100));
+            }
+        };
+        Ok(response)
+    }
+}
+
+fn control(
+    directory: &Path,
+    workspace: Option<Uuid>,
+    command: ControlCommand,
+) -> Result<ControlResponse> {
+    call_control(
+        directory,
+        &ControlRequest {
+            request_id: NEXT_REQUEST.fetch_add(1, Ordering::Relaxed),
+            workspace,
+            command,
+        },
+    )
+}
+
+#[derive(Deserialize, Serialize)]
+struct Session {
+    session: u64,
+    alias: String,
+    file_transfer: Value,
+}
+
+#[derive(Deserialize)]
+struct Status {
+    sessions: Vec<Session>,
+}
+
+struct Workspace {
+    directory: PathBuf,
+    id: Uuid,
+    sessions: Vec<Session>,
+}
+
+struct Resolved<'a> {
+    workspace: &'a Workspace,
+    session: u64,
+}
+impl Resolved<'_> {
+    fn call(&self, command: impl FnOnce(Option<u64>) -> ControlCommand) -> Result<Value> {
+        let response = control(
+            &self.workspace.directory,
+            Some(self.workspace.id),
+            command(Some(self.session)),
+        )
+        .context("工作区未确认操作，请查询当前状态")?;
+        ensure!(
+            response.ok,
+            "{}",
+            response.error.as_deref().unwrap_or("工作区拒绝操作")
+        );
+        ensure!(
+            response.workspace == Some(self.workspace.id),
+            "串流工作区已重新启动，请重新列出会话"
+        );
+        Ok(response.result)
+    }
+}
+
+#[derive(Default)]
+struct Inventory {
+    workspaces: Vec<Workspace>,
+    unavailable: usize,
+}
+
+impl Inventory {
+    fn read(config: &Config) -> Result<Self> {
+        let entries = match fs::read_dir(&config.data_dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) => return Err(error).context("读取串流工作区目录失败"),
+        };
+        let mut inventory = Self::default();
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            if !entry.file_type()?.is_dir()
+                || !name
+                    .to_str()
+                    .and_then(|name| name.strip_prefix(WORKSPACE_PREFIX))
+                    .is_some_and(|suffix| {
+                        suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+                    })
+            {
+                continue;
+            }
+            let directory = entry.path();
+            if !workspace_active(&directory)? {
+                continue;
+            }
+            let result = control(&directory, None, ControlCommand::Status).and_then(|response| {
+                ensure!(response.ok, "工作区拒绝列出会话");
+                let id = response.workspace.context("工作区未提供实例 ID")?;
+                let status: Status = serde_json::from_value(response.result)?;
+                Ok(Workspace {
+                    directory,
+                    id,
+                    sessions: status.sessions,
+                })
+            });
+            match result {
+                Ok(workspace) => inventory.workspaces.push(workspace),
+                Err(_) => inventory.unavailable += 1,
             }
         }
-        _ => anyhow::bail!("未知工具：{name}"),
+        inventory
+            .workspaces
+            .sort_by(|a, b| a.directory.cmp(&b.directory));
+        Ok(inventory)
     }
-}
 
-fn requested_session(arguments: &Value) -> Result<Option<u64>> {
-    match arguments.get("session") {
-        None | Some(Value::Null) => Ok(None),
-        Some(value) => value.as_u64().map(Some).context("session 必须是整数"),
+    fn list(&self) -> Value {
+        let sessions: Vec<_> = self
+            .workspaces
+            .iter()
+            .flat_map(|workspace| {
+                workspace.sessions.iter().map(|session| {
+                    json!({
+                        "session": session.session,
+                        "alias": session.alias,
+                        "workspace": workspace.id,
+                        "file_transfer": session.file_transfer,
+                    })
+                })
+            })
+            .collect();
+        json!({"sessions": sessions, "unavailable_workspaces": self.unavailable})
     }
-}
 
-fn terminal(status: Option<&Value>) -> bool {
-    let Some(status) = status else { return false; };
-    status.as_str().is_some_and(|value| value.eq_ignore_ascii_case("completed") || value.eq_ignore_ascii_case("cancelled") || value.eq_ignore_ascii_case("failed"))
-        || status.as_object().is_some_and(|map| ["Completed", "Cancelled", "Failed"].iter().any(|key| map.contains_key(*key)))
-}
-
-fn control(directory: &Path, command: ControlCommand) -> Result<ControlResponse> {
-    let request = ControlRequest {
-        request_id: NEXT_REQUEST.fetch_add(1, Ordering::AcqRel),
-        command,
-    };
-    call_control(directory, &request)
-}
-
-fn workspaces(config: &Config) -> Result<Vec<PathBuf>> {
-    let mut found = Vec::new();
-    let Ok(entries) = std::fs::read_dir(&config.data_dir) else {
-        return Ok(found);
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        if name.to_string_lossy().starts_with("stream-workspace-v3-") && entry.path().join("endpoint.json").is_file() {
-            found.push(entry.path());
-        }
-    }
-    found.sort();
-    Ok(found)
-}
-
-fn list_sessions(config: &Config) -> Result<Value> {
-    let mut sessions = Vec::new();
-    for workspace in workspaces(config)? {
-        let Ok(response) = control(&workspace, ControlCommand::Status) else { continue; };
-        if !response.ok {
-            continue;
-        }
-        if let Some(items) = response.result.get("sessions").and_then(Value::as_array) {
-            for item in items {
-                let mut item = item.clone();
-                if let Some(map) = item.as_object_mut() {
-                    map.insert("workspace".into(), json!(workspace.display().to_string()));
-                }
-                sessions.push(item);
+    fn resolve(&self, target: Target) -> Result<Resolved<'_>> {
+        ensure!(
+            target.workspace.is_some() || self.unavailable == 0,
+            "有串流工作区未响应或版本过旧，请从 eclipse_list_sessions 显式指定 workspace"
+        );
+        let mut matches = self
+            .workspaces
+            .iter()
+            .filter(|workspace| target.workspace.is_none_or(|id| workspace.id == id))
+            .flat_map(|workspace| {
+                workspace.sessions.iter().filter_map(move |session| {
+                    target
+                        .session
+                        .is_none_or(|id| session.session == id)
+                        .then_some(Resolved {
+                            workspace,
+                            session: session.session,
+                        })
+                })
+            });
+        let first = matches.next().with_context(|| {
+            if target.session.is_some() || target.workspace.is_some() {
+                "指定的会话或工作区不存在"
+            } else {
+                "没有活动的串流会话"
             }
-        }
-    }
-    Ok(json!({"sessions": sessions}))
-}
-
-fn resolve_session(config: &Config, requested: Option<u64>) -> Result<(PathBuf, u64)> {
-    let sessions = list_sessions(config)?;
-    let items = sessions.get("sessions").and_then(Value::as_array).context("读取活动会话失败")?;
-    let candidates: Vec<_> = items.iter().filter_map(|item| {
-        let id = item.get("session")?.as_u64()?;
-        let workspace = item.get("workspace")?.as_str()?;
-        (requested.is_none() || requested == Some(id)).then(|| (PathBuf::from(workspace), id))
-    }).collect();
-    match candidates.as_slice() {
-        [(workspace, id)] => Ok((workspace.clone(), *id)),
-        [] if requested.is_some() => anyhow::bail!("指定的会话不存在"),
-        [] => anyhow::bail!("没有活动的串流会话"),
-        _ => anyhow::bail!("存在多个活动会话，请指定 session"),
+        })?;
+        ensure!(
+            matches.next().is_none(),
+            "存在多个匹配会话，请同时指定 workspace 和 session"
+        );
+        Ok(first)
     }
 }
 
@@ -272,21 +494,99 @@ fn resolve_session(config: &Config, requested: Option<u64>) -> Result<(PathBuf, 
 mod tests {
     use super::*;
 
-    #[test]
-    fn tools_have_stable_unique_names_and_bounded_wait_schema() {
-        let tools = tools();
-        let names: Vec<_> = tools.iter().filter_map(|tool| tool.get("name").and_then(Value::as_str)).collect();
-        assert_eq!(names, ["eclipse_list_sessions", "eclipse_list_transfers", "eclipse_send_file", "eclipse_dismiss_finished", "eclipse_wait_transfer"]);
-        let wait = tools.iter().find(|tool| tool["name"] == "eclipse_wait_transfer").unwrap();
-        assert_eq!(wait["inputSchema"]["properties"]["timeout_ms"]["maximum"], 600000);
+    fn config(root: &Path) -> Config {
+        Config {
+            data_dir: root.into(),
+            state_dir: root.join("unused"),
+            signaling_host: String::new(),
+        }
     }
 
     #[test]
-    fn terminal_states_cover_both_legacy_and_enum_json_shapes() {
-        assert!(terminal(Some(&json!("Completed"))));
-        assert!(terminal(Some(&json!("Cancelled"))));
-        assert!(terminal(Some(&json!({"Failed":{"reason":"generated"}}))));
-        assert!(!terminal(Some(&json!("Transferring"))));
-        assert!(!terminal(None));
+    fn tools_have_stable_unique_names_and_bounded_wait_schema() {
+        let tools = tools();
+        let names: Vec<_> = tools
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "eclipse_list_sessions",
+                "eclipse_list_transfers",
+                "eclipse_send_file",
+                "eclipse_dismiss_finished",
+                "eclipse_wait_transfer"
+            ]
+        );
+        assert_eq!(
+            tools[4]["inputSchema"]["properties"]["timeout_ms"]["maximum"],
+            600000
+        );
+    }
+
+    #[test]
+    fn stdio_negotiates_and_keeps_invalid_arguments_out_of_tool_dispatch() {
+        let root = tempfile::tempdir().unwrap();
+        let request = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"unknown\"}}\n",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"eclipse_list_sessions\",\"arguments\":{\"unknown\":1}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"eclipse_wait_transfer\",\"arguments\":{\"transfer_id\":1,\"timeout_ms\":99}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"eclipse_list_sessions\"}}\n",
+        );
+        let mut out = Vec::new();
+        serve(request.as_bytes(), &mut out, &config(root.path())).unwrap();
+        let lines: Vec<Value> = out
+            .as_slice()
+            .lines()
+            .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0]["result"]["protocolVersion"], DEFAULT_PROTOCOL);
+        assert_eq!(lines[1]["error"]["code"], -32602);
+        assert_eq!(lines[2]["error"]["code"], -32602);
+        assert_eq!(lines[3]["result"]["isError"], false);
+    }
+
+    #[test]
+    fn overlapping_session_ids_require_workspace_selection_and_unknown_owners_fail_closed() {
+        let workspace = |id| Workspace {
+            directory: PathBuf::new(),
+            id,
+            sessions: vec![Session {
+                session: 2,
+                alias: "Generated".into(),
+                file_transfer: Value::Null,
+            }],
+        };
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let mut inventory = Inventory {
+            workspaces: vec![workspace(a), workspace(b)],
+            unavailable: 0,
+        };
+        assert!(inventory
+            .resolve(Target {
+                session: Some(2),
+                workspace: None
+            })
+            .is_err());
+        let selected = inventory
+            .resolve(Target {
+                session: Some(2),
+                workspace: Some(b),
+            })
+            .unwrap();
+        assert_eq!(selected.workspace.id, b);
+        inventory.workspaces.pop();
+        inventory.unavailable = 1;
+        assert!(inventory.resolve(Target::default()).is_err());
+        assert!(inventory
+            .resolve(Target {
+                session: None,
+                workspace: Some(a)
+            })
+            .is_ok());
     }
 }

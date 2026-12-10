@@ -29,7 +29,7 @@ Windows 完整包内通常是 `eclipse-cli.exe`；请把 MCP 客户端配置中�
 | `eclipse_dismiss_finished` | 一次性清除所有完成、失败或取消的 HUD 记录，活动任务不受影响 |
 | `eclipse_wait_transfer` | 等待指定传输到达终态并返回最终快照 |
 
-存在多个活动串流时，除 `eclipse_list_sessions` 外的工具需要传入 `session`。只有一个活动会话时可以省略。
+只有一个活动会话且所有工作区都能响应时，可以省略目标。存在多个会话时，从 `eclipse_list_sessions` 的同一行复制 `workspace` 和 `session`。升级前后的工作区可以同时运行，编号可能重复。若 `unavailable_workspaces` 非零，必须显式指定可用的 `workspace`。工作区进程重启后需重新列出会话。
 
 示例工具调用参数：
 
@@ -37,18 +37,20 @@ Windows 完整包内通常是 `eclipse-cli.exe`；请把 MCP 客户端配置中�
 {
   "name": "eclipse_send_file",
   "arguments": {
+    "workspace": "a976bd64-46c2-424a-91e0-d3d2d30de3d2",
     "session": 2,
     "path": "C:\\Users\\example\\Desktop\\report.pdf"
   }
 }
 ```
 
-随后可以调用 `eclipse_wait_transfer`：
+发送回执会返回实际 `workspace`、`session` 和 `transfer_id`，可用这些值等待同一条记录：
 
 ```json
 {
   "name": "eclipse_wait_transfer",
   "arguments": {
+    "workspace": "a976bd64-46c2-424a-91e0-d3d2d30de3d2",
     "session": 2,
     "transfer_id": 3,
     "timeout_ms": 60000
@@ -57,6 +59,8 @@ Windows 完整包内通常是 `eclipse-cli.exe`；请把 MCP 客户端配置中�
 ```
 
 返回值包含实际传输模式和速度。`mode` 为 `DirectP2p` 时使用加密直连 TCP；`DataChannel` 是受控回退，通常明显较慢。
+
+`eclipse_wait_transfer` 查询单条记录。记录被清除或会话已结束时会返回错误。若发送请求未收到确认，先查看传输列表再决定是否重试，避免重复发送。
 
 ## 边界
 

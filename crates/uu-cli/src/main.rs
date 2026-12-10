@@ -297,6 +297,11 @@ async fn main() -> Result<()> {
         anyhow::ensure!(report.address_translation_observed.is_some(), "no usable STUN replies");
         return Ok(());
     }
+    // Stdio MCP owns stdout. It uses the native workspace endpoint and does
+    // not need plugin factories or the normal CLI stdout subscriber.
+    if matches!(&cli.command, Command::Mcp) {
+        return mcp_cli::run(Config::from_env()?);
+    }
     #[cfg(windows)]
     let background=matches!(&cli.command,Command::Service{command:service_cli::Command::Daemon{..}|service_cli::Command::SessionHost{..}});
     #[cfg(not(windows))]
@@ -361,7 +366,7 @@ async fn main() -> Result<()> {
             let loaded=extensions.lock().unwrap().get(&id)?;
             tokio::task::spawn_blocking(move||loaded.plugin.cli(arguments)).await??;Ok(())
         },
-        Command::Mcp=>mcp_cli::run(config),
+        Command::Mcp=>unreachable!("MCP owns the stdio protocol before normal CLI setup"),
     }
 }
 

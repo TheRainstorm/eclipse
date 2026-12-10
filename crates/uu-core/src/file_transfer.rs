@@ -39,6 +39,10 @@ const MAX_WIRE_FRAME: usize = 2 * 1024 * 1024;
 /// Timeout for attempting direct P2P TCP connection before falling back to DataChannel.
 const DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
 const TRANSFER_IO_TIMEOUT: Duration = Duration::from_secs(30);
+// A stream window can reconnect with a new Client under the same workspace
+// session ID. A pending local control query must never identify a new job
+// by reusing an ID from the retired client.
+static NEXT_TRANSFER_ID: AtomicU64 = AtomicU64::new(1);
 
 // Compact binary frame tags (1-byte tag avoids JSON/base64 bloat for chunks).
 const TAG_CONTROL_JSON: u8 = 0x01;
@@ -924,7 +928,6 @@ impl TransferEntry {
 
 /// Shared client-side file transfer state, attached to `MediaStats`.
 pub struct Client {
-    next_id: AtomicU64,
     next_list_id: AtomicU64,
     available: AtomicBool,
     direct_active: AtomicBool,
@@ -945,7 +948,6 @@ impl Default for Client {
 impl Client {
     pub fn new() -> Self {
         Self {
-            next_id: AtomicU64::new(1),
             next_list_id: AtomicU64::new(1),
             available: AtomicBool::new(false),
             direct_active: AtomicBool::new(false),
@@ -1020,7 +1022,7 @@ impl Client {
             .and_then(|n| n.to_str())
             .ok_or_else(|| anyhow!("无效文件名"))?
             .to_owned();
-        let transfer_id = self.next_id.fetch_add(1, Ordering::AcqRel);
+        let transfer_id = NEXT_TRANSFER_ID.fetch_add(1, Ordering::Relaxed);
         let entry = TransferEntry {
             transfer_id,
             direction: TransferDirection::Upload,
@@ -1065,7 +1067,7 @@ impl Client {
         relative_path: Option<String>,
     ) -> Result<u64> {
         ensure!(!remote_path.trim().is_empty(), "远端文件路径不能为空");
-        let transfer_id = self.next_id.fetch_add(1, Ordering::AcqRel);
+        let transfer_id = NEXT_TRANSFER_ID.fetch_add(1, Ordering::Relaxed);
         let entry = TransferEntry {
             transfer_id,
             direction: TransferDirection::Download,
@@ -1112,7 +1114,7 @@ impl Client {
     }
 
     fn queue_host_push_error(&self, message: String) {
-        let transfer_id = self.next_id.fetch_add(1, Ordering::AcqRel);
+        let transfer_id = NEXT_TRANSFER_ID.fetch_add(1, Ordering::Relaxed);
         self.transfers.lock().unwrap().push(TransferEntry {
             transfer_id,
             direction: TransferDirection::Download,
@@ -1173,6 +1175,19 @@ impl Client {
             .iter()
             .map(TransferEntry::snapshot)
             .collect()
+    }
+
+    pub fn transfer(&self, id: u64) -> Option<TransferSnapshot> {
+        self.transfers
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|entry| entry.transfer_id == id)
+            .map(TransferEntry::snapshot)
+    }
+
+    pub fn transfer_count(&self) -> usize {
+        self.transfers.lock().unwrap().len()
     }
 
     pub fn has_visible_transfers(&self) -> bool {
@@ -3365,6 +3380,17 @@ mod tests {
         assert_eq!(snapshots[0].direction, TransferDirection::Download);
         assert_eq!(snapshots[0].file_name, "a.txt");
         assert!(matches!(snapshots[0].status, TransferStatus::Queued));
+    }
+
+    #[test]
+    fn a_reconnected_client_cannot_reuse_a_pending_control_transfer_id() {
+        let prior = Client::new();
+        let id = prior.pull_file("generated".into(), "generated".into(), 10).unwrap();
+        let next = Client::new();
+        let fresh = next.pull_file("generated".into(), "generated".into(), 10).unwrap();
+        assert_ne!(id, fresh);
+        assert!(next.transfer(id).is_none());
+        assert_eq!(next.transfer(fresh).unwrap().transfer_id, fresh);
     }
 
     #[test]
