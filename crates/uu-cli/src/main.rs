@@ -11,6 +11,7 @@ mod native_cli;
 mod lan_cli;
 mod internet_cli;
 mod community_mesh_cli;
+mod mcp_cli;
 #[cfg(windows)]
 mod service_cli;
 
@@ -274,6 +275,8 @@ enum Command {
         #[arg(trailing_var_arg=true,allow_hyphen_values=true)]
         arguments:Vec<String>,
     },
+    /// Serve a local stdio MCP endpoint for AI agents controlling live stream windows.
+    Mcp,
 }
 
 #[tokio::main]
@@ -358,6 +361,7 @@ async fn main() -> Result<()> {
             let loaded=extensions.lock().unwrap().get(&id)?;
             tokio::task::spawn_blocking(move||loaded.plugin.cli(arguments)).await??;Ok(())
         },
+        Command::Mcp=>mcp_cli::run(config),
     }
 }
 

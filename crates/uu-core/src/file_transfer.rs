@@ -71,7 +71,7 @@ impl TransportMode {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TransferStatus {
     Queued,
     Transferring,
@@ -115,7 +115,7 @@ pub struct RemoteListing {
     pub loading: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TransferSnapshot {
     pub transfer_id: u64,
     pub direction: TransferDirection,

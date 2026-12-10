@@ -1199,6 +1199,61 @@ impl State {
         }
     }
 }
+impl State {
+    fn control(&mut self, request: uu_core::local_workspace::ControlRequest) -> uu_core::local_workspace::ControlResponse {
+        use uu_core::local_workspace::{ControlCommand, ControlResponse};
+        use serde_json::json;
+        let sessions: Vec<_> = self
+            .windows
+            .iter()
+            .flat_map(|window| window.sessions.iter())
+            .filter(|session| session.app.controller.is_some())
+            .map(|session| (session.id, session.app.stream_target.as_ref().map(|target| target.alias.clone()).unwrap_or_default(), session.app.controller.as_ref().map(|handle| handle.stats.file_transfer.clone())))
+            .collect();
+        let selected = match &request.command {
+            ControlCommand::Status => None,
+            ControlCommand::ListTransfers { session }
+            | ControlCommand::SendFile { session, .. }
+            | ControlCommand::DismissFinished { session } => {
+                let Some(id) = session.or_else(|| (sessions.len() == 1).then_some(sessions[0].0)) else {
+                    return ControlResponse::error(if sessions.is_empty() { "没有活动的串流会话" } else { "存在多个串流会话，请指定 session" });
+                };
+                let Some(selected) = sessions.iter().find(|(current, _, _)| *current == id) else {
+                    return ControlResponse::error("指定的串流会话不存在或尚未连接");
+                };
+                Some(selected)
+            }
+        };
+        match request.command {
+            ControlCommand::Status => ControlResponse::ok(json!({
+                "sessions": sessions.iter().map(|(id, alias, client)| {
+                    let (available, direct, transfers) = client.as_ref().map_or((false, false, 0), |client| (client.available(), client.direct_active(), client.snapshot().len()));
+                    json!({"session": id, "alias": alias, "file_transfer": {"available": available, "direct": direct, "transfers": transfers}})
+                }).collect::<Vec<_>>()
+            })),
+            ControlCommand::ListTransfers { .. } => {
+                let Some((id, _, Some(client))) = selected else { return ControlResponse::error("指定的串流没有文件传输通道") };
+                ControlResponse::ok(json!({"session": id, "transfers": client.snapshot()}))
+            }
+            ControlCommand::SendFile { path, .. } => {
+                let Some((id, _, Some(client))) = selected else { return ControlResponse::error("指定的串流没有文件传输通道") };
+                if !path.is_absolute() {
+                    return ControlResponse::error("文件路径必须是绝对路径");
+                }
+                match client.send_file(path) {
+                    Ok(transfer_id) => ControlResponse::ok(json!({"session": id, "transfer_id": transfer_id})),
+                    Err(error) => ControlResponse::error(error.to_string()),
+                }
+            }
+            ControlCommand::DismissFinished { .. } => {
+                let Some((id, _, Some(client))) = selected else { return ControlResponse::error("指定的串流没有文件传输通道") };
+                client.dismiss_finished();
+                ControlResponse::ok(json!({"session": id, "dismissed": true}))
+            }
+        }
+    }
+}
+
 impl eframe::App for Workspace {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         STATE.with(|state| {
@@ -1226,6 +1281,10 @@ impl eframe::App for Workspace {
                     .ok()
                     .is_some_and(|launch| state.attach(launch));
                 request.finish(accepted);
+            }
+            while let Some(call) = self.owner.try_recv_control() {
+                let response = state.control(call.request.clone());
+                call.finish(response);
             }
             let actions = std::mem::take(&mut *state.actions.borrow_mut());
             for action in actions {
