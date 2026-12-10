@@ -1152,7 +1152,8 @@ mod tests {
         assert_eq!(stream.application_hotkeys().chords(Action::Stats),&[Chord::ctrl_alt(0x54)]);
         let mut launcher=stream.clone();
         let mut global=launcher.application_hotkeys().clone();
-        global.set(Action::Stats,vec![Chord::ctrl_alt(0x4a)]);
+        global.set(Action::Stats,vec![Chord::ctrl_alt(0x59)]);
+        assert_eq!(global.chords(Action::SessionCenter),&[Chord::ctrl_alt(0x4a)]);
         launcher.application_hotkeys=Some(global.clone());launcher.save(&path).unwrap();
         stream.client.hotkeys=Default::default();stream.fps=165;
         stream.save_client(&path).unwrap();

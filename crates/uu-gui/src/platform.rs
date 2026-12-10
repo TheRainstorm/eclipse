@@ -161,7 +161,7 @@ impl Platform {
             let active=active&&self.route.old_proc!=0;
             if *self.bindings.borrow()!=*bindings {
                 self.route.configure_bindings(bindings);
-                if let Some(hook)=&self.hook {hook.configure_global_hotkeys(bindings);}
+                if let Some(hook)=&self.hook {hook.configure_global_hotkeys(bindings,!self.streaming);}
                 *self.bindings.borrow_mut()=bindings.clone();
             }
             self.route.set_policy(active,shortcuts,nested_passthrough);
@@ -259,6 +259,15 @@ impl Platform {
 pub fn take_global_toggle()->bool {
     #[cfg(windows)]
     {windows::GLOBAL_TOGGLE.swap(false,std::sync::atomic::Ordering::AcqRel)}
+    #[cfg(not(windows))]
+    {false}
+}
+/// The launcher-owned shortcut opens the floating host session center while
+/// any desktop or stream window is in front. Stream processes never register
+/// this command; their copy of the binding remains a settings preview only.
+pub fn take_global_session_center()->bool {
+    #[cfg(windows)]
+    {windows::GLOBAL_SESSION_CENTER.swap(false,std::sync::atomic::Ordering::AcqRel)}
     #[cfg(not(windows))]
     {false}
 }
@@ -447,22 +456,28 @@ mod windows {
     const PUMP_KEY_RECONCILE:u32=WM_APP+0x73;
     const HOTKEY_BASE:i32=0xE100;
     pub(super) static GLOBAL_TOGGLE:AtomicBool=AtomicBool::new(false);
+    pub(super) static GLOBAL_SESSION_CENTER:AtomicBool=AtomicBool::new(false);
     pub(super) static GLOBAL_TOGGLE_REGISTERED:AtomicBool=AtomicBool::new(false);
     static HOTKEY_COUNT:AtomicI32=AtomicI32::new(0);
-    fn desktop_keys(bindings:&uu_core::hotkeys::Bindings)->Vec<(uu_core::hotkeys::Action,uu_core::hotkeys::Chord)> {
-        [uu_core::hotkeys::Action::ToggleLocal,uu_core::hotkeys::Action::BossKey].into_iter()
+    fn desktop_keys(bindings:&uu_core::hotkeys::Bindings,session_center:bool)->Vec<(uu_core::hotkeys::Action,uu_core::hotkeys::Chord)> {
+        let actions = if session_center {
+            vec![uu_core::hotkeys::Action::ToggleLocal,uu_core::hotkeys::Action::BossKey,uu_core::hotkeys::Action::SessionCenter]
+        } else {
+            vec![uu_core::hotkeys::Action::ToggleLocal,uu_core::hotkeys::Action::BossKey]
+        };
+        actions.into_iter()
             .flat_map(|action|bindings.chords(action).iter().map(move|chord|(action,*chord))).collect()
     }
     fn global_hotkeys()->&'static std::sync::Mutex<Vec<(uu_core::hotkeys::Action,uu_core::hotkeys::Chord)>> {
         static KEYS:std::sync::OnceLock<std::sync::Mutex<Vec<(uu_core::hotkeys::Action,uu_core::hotkeys::Chord)>>>=std::sync::OnceLock::new();
-        KEYS.get_or_init(||std::sync::Mutex::new(desktop_keys(&uu_core::hotkeys::Bindings::default())))
+        KEYS.get_or_init(||std::sync::Mutex::new(desktop_keys(&uu_core::hotkeys::Bindings::default(),false)))
     }
     fn registered_actions()->&'static std::sync::Mutex<Vec<uu_core::hotkeys::Action>> {
         static ACTIONS:std::sync::OnceLock<std::sync::Mutex<Vec<uu_core::hotkeys::Action>>>=std::sync::OnceLock::new();
         ACTIONS.get_or_init(Default::default)
     }
-    fn set_global_hotkeys(bindings:&uu_core::hotkeys::Bindings) {
-        if let Ok(mut keys)=global_hotkeys().lock() {*keys=desktop_keys(bindings);}
+    fn set_global_hotkeys(bindings:&uu_core::hotkeys::Bindings,session_center:bool) {
+        if let Ok(mut keys)=global_hotkeys().lock() {*keys=desktop_keys(bindings,session_center);}
     }
     unsafe fn unregister_global_hotkeys() {
         let count=HOTKEY_COUNT.swap(0,Relaxed);
@@ -476,7 +491,7 @@ mod windows {
         if crate::boss_key::windows::recording_active() { return; }
         let keys=global_hotkeys().lock().map(|keys|keys.clone()).unwrap_or_default();
         let mut actions=vec![];
-        for (action,chord) in keys.into_iter().filter(|(_,chord)|chord.modifiers.ctrl||chord.modifiers.alt||chord.modifiers.shift||chord.modifiers.meta).take(6) {
+        for (action,chord) in keys.into_iter().filter(|(_,chord)|chord.modifiers.ctrl||chord.modifiers.alt||chord.modifiers.shift||chord.modifiers.meta).take(9) {
             let mut modifiers=0x4000u32;
             if chord.modifiers.alt{modifiers|=0x0001;}if chord.modifiers.ctrl{modifiers|=0x0002;}
             if chord.modifiers.shift{modifiers|=0x0004;}if chord.modifiers.meta{modifiers|=0x0008;}
@@ -726,8 +741,8 @@ mod windows {
             let ok=unsafe{PostThreadMessageW(self.id,PUMP_PROBE,now as usize,0)};
             self.probe_error.set(if ok==0 {std::io::Error::last_os_error().raw_os_error()}else{None});
         }
-        pub fn configure_global_hotkeys(&self,bindings:&uu_core::hotkeys::Bindings) {
-            set_global_hotkeys(bindings);
+        pub fn configure_global_hotkeys(&self,bindings:&uu_core::hotkeys::Bindings,session_center:bool) {
+            set_global_hotkeys(bindings,session_center);
             unsafe{PostThreadMessageW(self.id,PUMP_HOTKEY_REFRESH,0,0);}
         }
     }
@@ -872,6 +887,7 @@ mod windows {
                         match action {
                             Some(uu_core::hotkeys::Action::ToggleLocal)=>GLOBAL_TOGGLE.store(true,std::sync::atomic::Ordering::Release),
                             Some(uu_core::hotkeys::Action::BossKey)=>{crate::boss_key::windows::toggle();},
+                            Some(uu_core::hotkeys::Action::SessionCenter)=>GLOBAL_SESSION_CENTER.store(true,std::sync::atomic::Ordering::Release),
                             _=>{},
                         }
                         continue;

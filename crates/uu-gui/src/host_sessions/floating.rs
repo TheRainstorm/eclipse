@@ -31,6 +31,7 @@ pub(crate) struct Floating {
 impl Floating {
     pub fn open(&mut self) {
         self.open = true;
+        self.expanded = true;
         self.focus = true;
         self.reanchor = true;
     }
@@ -548,9 +549,10 @@ mod tests {
         floating.ball_origin = Some(egui::pos2(2400., 400.));
         floating.open();
         assert!(floating.reanchor);
+        assert!(floating.open && floating.expanded);
         floating.close();
         assert!(floating.ball_origin.is_none());
         assert!(floating.pending_origin.is_none());
-        assert!(!floating.open);
+        assert!(!floating.open && !floating.expanded);
     }
 }

@@ -341,6 +341,7 @@ pub(super) fn software(ui: &mut egui::Ui, s: &mut Settings, actions: &mut Action
         let mut bindings=s.application_hotkeys().clone();
         super::shortcuts_ui::editor(ui,&mut bindings);
         if &bindings!=s.application_hotkeys(){s.application_hotkeys=Some(bindings);}
+        note(ui,uu_i18n::text("“显示悬浮会话中心”由启动器注册为应用级命令；串流中触发时仍由本机处理，不会发送到远端。"));
         note(ui,uu_i18n::text("快捷键属于本机应用，所有串流窗口共用；保存后会更新已打开的新版窗口。设备画质配置不覆盖快捷键。"));
     }),
     SoftwareSection::General=>group(ui,uu_i18n::text("常规"),|ui| {

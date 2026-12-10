@@ -22,9 +22,10 @@ pub enum Action {
     Vsync,
     BossKey,
     RemoteHdr,
+    SessionCenter,
 }
 impl Action {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::Stats,
         Self::Menu,
         Self::Mute,
@@ -42,6 +43,7 @@ impl Action {
         Self::Vsync,
         Self::BossKey,
         Self::RemoteHdr,
+        Self::SessionCenter,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -62,10 +64,11 @@ impl Action {
             Self::NextDisplay => uu_i18n::text("下一个远端屏幕"),
             Self::PreviousComputer => uu_i18n::text("上一台串流电脑"),
             Self::NextComputer => uu_i18n::text("下一台串流电脑"),
+            Self::SessionCenter => uu_i18n::text("显示悬浮会话中心"),
         }
     }
     fn defaults(self) -> &'static [Chord] {
-        const DEFAULTS: [&[Chord]; 17] = [
+        const DEFAULTS: [&[Chord]; 18] = [
             &[Chord::ctrl_alt(0x53)],
             &[Chord::ctrl_alt(0x48)],
             &[Chord::ctrl_alt(0x4d)],
@@ -83,6 +86,7 @@ impl Action {
             &[Chord::ctrl_alt(0x56)],
             &[Chord::ctrl_alt(0x42)],
             &[Chord::ctrl_alt(0x52)],
+            &[Chord::ctrl_alt(0x4a)],
         ];
         DEFAULTS[self as usize]
     }
@@ -240,10 +244,10 @@ impl Bindings {
         }
         let chord = Chord { key, modifiers };
         Action::ALL.into_iter().find(|a| {
-            // Returning to the local desktop is an escape command and remains
-            // local even while an explicit nested-passthrough mode is active.
-            (!nested || matches!(*a, Action::ToggleNested | Action::ToggleLocal | Action::BossKey))
-                && (streaming || matches!(*a, Action::Fullscreen | Action::BossKey))
+            // Local desktop escape and launcher-owned commands remain local
+            // even while an explicit nested-passthrough mode is active.
+            (!nested || matches!(*a, Action::ToggleNested | Action::ToggleLocal | Action::BossKey | Action::SessionCenter))
+                && (streaming || matches!(*a, Action::Fullscreen | Action::BossKey | Action::SessionCenter))
                 && self.chords(*a).contains(&chord)
         })
     }
@@ -403,7 +407,7 @@ mod tests {
     #[test]
     fn all_defaults_use_ctrl_alt_and_saved_overrides_remain_exact() {
         let b:Bindings=serde_json::from_str("{}").unwrap();
-        for (action,keys) in Action::ALL.into_iter().zip([&[0x53][..],&[0x48],&[0x4d],&[0x46,0x58],&[0x51],&[0x5a],&[0x50],&[0x43],&[0x7b],&[0x44],&[0x25],&[0x27],&[0x26],&[0x28],&[0x56],&[0x42],&[0x52]]) {
+        for (action,keys) in Action::ALL.into_iter().zip([&[0x53][..],&[0x48],&[0x4d],&[0x46,0x58],&[0x51],&[0x5a],&[0x50],&[0x43],&[0x7b],&[0x44],&[0x25],&[0x27],&[0x26],&[0x28],&[0x56],&[0x42],&[0x52],&[0x4a]]) {
             assert_eq!(b.chords(action),keys.iter().map(|key|Chord::ctrl_alt(*key)).collect::<Vec<_>>());
             for key in keys {
                 assert_eq!(b.find(*key,Chord::ctrl_alt(0).modifiers,false,true,false),Some(action));
@@ -415,6 +419,16 @@ mod tests {
         assert_eq!(restored.label(Action::Stats),"Ctrl+Alt+Shift+T");assert!(restored.chords(Action::Menu).is_empty());
         assert_eq!(restored.label(Action::Mute),"Ctrl+Alt+M");
         assert_eq!(restored.find(0x54,Chord::ctrl_alt_shift(0).modifiers,false,true,false),Some(Action::Stats));
+    }
+    #[test]
+    fn session_center_stays_local_in_stream_and_nested_mode() {
+        let bindings = Bindings::default();
+        let chord = Chord::ctrl_alt(0x4a);
+        assert_eq!(bindings.label(Action::SessionCenter), "Ctrl+Alt+J");
+        assert_eq!(bindings.find(chord.key, chord.modifiers, false, false, false), Some(Action::SessionCenter));
+        assert_eq!(bindings.find(chord.key, chord.modifiers, false, true, false), Some(Action::SessionCenter));
+        assert_eq!(bindings.find(chord.key, chord.modifiers, true, true, false), Some(Action::SessionCenter));
+        assert_eq!(bindings.find(chord.key, chord.modifiers, true, true, true), None);
     }
     #[test]
     fn missing_defaults_disabled_actions_and_conflicts_roundtrip() {

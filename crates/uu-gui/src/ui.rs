@@ -30,6 +30,7 @@ impl App {
         let running = self.workspace.background_service.online();
         #[cfg(not(windows))]
         let running = self.workspace.host.running();
+        let session_center_running = running || self.workspace.host.running();
         let failed = self
             .workspace
             .host
@@ -52,7 +53,7 @@ impl App {
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     let title_color = if wallpaper_root { C::WHITE } else { super::theme::palette(ui.visuals()).text };
-                    let count=6+navigation_pages.len()+usize::from(update.is_some());
+                    let count=7+navigation_pages.len()+usize::from(update.is_some());
                     let controls_width=count as f32*super::theme::TOOLBAR_HEIGHT
                         +count.saturating_sub(1) as f32*ui.spacing().item_spacing.x+4.0;
                     let title_width=(ui.available_width()-controls_width-ui.spacing().item_spacing.x).max(0.0);
@@ -152,6 +153,36 @@ impl App {
                             .clicked()
                         {
                             self.select_workspace_page(super::workspace_ui::Page::Services);
+                        }
+                        let session_color = if session_center_running {
+                            super::theme::palette(ui.visuals()).accent
+                        } else {
+                            super::theme::palette(ui.visuals()).muted
+                        };
+                        let shortcut = self
+                            .preferences
+                            .hotkeys
+                            .label(uu_core::hotkeys::Action::SessionCenter);
+                        if icon_button_tinted(
+                            ui,
+                            Icon::Person,
+                            uu_i18n::text("会话中心"),
+                            false,
+                            session_color,
+                        )
+                        .on_hover_text(format!(
+                            "{} · {}{}",
+                            uu_i18n::text("显示悬浮会话中心"),
+                            shortcut,
+                            if session_center_running {
+                                ""
+                            } else {
+                                uu_i18n::text(" · 本机服务未运行")
+                            }
+                        ))
+                        .clicked()
+                        {
+                            self.host_sessions.open();
                         }
                         if icon_button_tinted(
                             ui,

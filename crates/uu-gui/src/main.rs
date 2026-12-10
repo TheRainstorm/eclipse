@@ -946,6 +946,7 @@ impl App {
             shortcuts::Action::BossKey=>{
                 if !boss_key::toggle(){self.status=uu_i18n::text("无法启用全局老板键，请检查系统快捷键是否可用或被占用").into();}
             },
+            shortcuts::Action::SessionCenter=>{},
             shortcuts::Action::Capture=>{
                 self.input_capture.toggle();
                 if let Some(h)=self.controller.as_ref() { h.stats.diagnostics.record(serde_json::json!({"event":"input_focus","active":self.input_capture.requested()})); }
@@ -1417,6 +1418,10 @@ impl eframe::App for App {
 impl App {
     fn launcher_close(&mut self,ctx:&egui::Context)->bool {
         if self.stream_target.is_some() || self.workspace_tabs.is_some() {return false;}
+        if !self.exit_requested && platform::take_global_session_center() {
+            self.host_sessions.open();
+            ctx.request_repaint();
+        }
         if single_instance::take_activation(ctx) && !self.exit_requested {
             self.launcher_hidden=false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
