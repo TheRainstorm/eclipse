@@ -476,34 +476,7 @@ impl super::App {
         self.expire_settings_notice(ctx);
         let dirty = self.settings_draft != self.preferences || self.storage.dirty();
         let mut actions = super::settings_page::Actions::default();
-        egui::SidePanel::left("home-settings-navigation")
-            .exact_width(if ctx.screen_rect().width() < 720.0 { 156.0 } else { 190.0 })
-            .resizable(false)
-            .frame(
-                egui::Frame::none()
-                    .fill(super::theme::palette(&ctx.style().visuals).sidebar)
-                    .inner_margin(egui::Margin::symmetric(14.0, 18.0)),
-            )
-            .show(ctx, |ui| {
-                for section in super::settings_page::SoftwareSection::ALL {
-                    let tab=super::workspace_ui::SettingsView::Software(section);
-                    if ui
-                        .add_sized(
-                            [ui.available_width(), 40.0],
-                            egui::SelectableLabel::new(self.workspace.route.settings == tab, section.label()),
-                        )
-                        .clicked()
-                    {
-                        self.workspace.route.settings = tab;
-                    }
-                    ui.add_space(4.0);
-                }
-                let plugins=super::workspace_ui::SettingsView::Plugins;
-                if ui.add_sized([ui.available_width(),40.],egui::SelectableLabel::new(self.workspace.route.settings==plugins,uu_i18n::text("插件管理"))).clicked(){self.workspace.route.settings=plugins;}
-                ui.separator();
-                let about=super::workspace_ui::SettingsView::About;
-                if ui.add_sized([ui.available_width(),40.],egui::SelectableLabel::new(self.workspace.route.settings==about,uu_i18n::text("关于"))).clicked(){self.workspace.route.settings=about;}
-            });
+        super::settings_page::navigation(ctx, &mut self.workspace.route.settings);
         let view = self.workspace.route.settings;
         let mut plugin_actions=Vec::new();
         if matches!(view,super::workspace_ui::SettingsView::Software(_)) {
@@ -518,9 +491,6 @@ impl super::App {
                     ui.horizontal_centered(|ui| {
                         if ui.add_enabled(!self.storage.busy(),super::theme::secondary_button(uu_i18n::text("恢复默认"))).clicked() {
                             actions.reset = true;
-                        }
-                        if dirty {
-                            ui.label(egui::RichText::new(uu_i18n::text("有未保存的更改")).size(12.0).color(super::theme::palette(ui.visuals()).muted));
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
@@ -542,7 +512,7 @@ impl super::App {
             .frame(
                 egui::Frame::none()
                     .fill(super::theme::palette(&ctx.style().visuals).base)
-                    .inner_margin(if ctx.screen_rect().height() < 520.0 { 14.0 } else { 24.0 }),
+                    .inner_margin(if ctx.screen_rect().height() < 520.0 || ctx.screen_rect().width() < 780. { 14.0 } else { 24.0 }),
             )
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
@@ -550,10 +520,16 @@ impl super::App {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width().min(860.0));
-                        ui.heading(match view {
+                        let heading = match view {
                             super::workspace_ui::SettingsView::Software(section) => section.label(),
                             super::workspace_ui::SettingsView::Plugins => uu_i18n::text("插件管理"),
                             super::workspace_ui::SettingsView::About => uu_i18n::text("关于 Eclipse"),
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(egui::RichText::new(heading).font(super::theme::bold_font(ui, 22.)));
+                            if dirty {
+                                super::theme::pill(ui, uu_i18n::text("有未保存的更改"), super::theme::Tone::Info);
+                            }
                         });
                         ui.add_space(12.0);
                         if !self.settings_notice.is_empty() {
@@ -574,10 +550,21 @@ impl super::App {
                                     section,
                                     &self.plugins.wallpapers(),
                                 );
-                                if section == super::settings_page::SoftwareSection::General
-                                    && self.stream_target.is_none() && self.workspace_tabs.is_none() {
-                                    self.workspace.global_client_config_entry(ui);
-                                    self.storage.show(ui);
+                                if section == super::settings_page::SoftwareSection::General {
+                                    let launcher = self.stream_target.is_none() && self.workspace_tabs.is_none();
+                                    ui.horizontal_wrapped(|ui| {
+                                        super::settings_page::tutorial_button(ui, &mut actions);
+                                        if launcher {
+                                            self.workspace.global_client_config_entry(ui);
+                                        }
+                                    });
+                                    if launcher {
+                                        ui.add_space(10.);
+                                        super::theme::card(ui.visuals()).show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            self.storage.show(ui);
+                                        });
+                                    }
                                 }
                                 if section == super::settings_page::SoftwareSection::Appearance {
                                     if self.background.favorites_editor(ui,&mut self.settings_draft) {

@@ -371,7 +371,7 @@ pub(super) fn run() {
         options,
         Box::new(move |cc| {
             let mut app = crate::App::new(cc, None, None, false, None);
-            app.preferences.wallpaper_enabled = false;
+            app.preferences.wallpaper_enabled = surface == "appearance";
             app.preferences.lan_discovery = false;
             app.preferences.color_theme = color;
             if std::env::var("ECLIPSE_UI_PREVIEW_LANGUAGE").as_deref() == Ok("en") {

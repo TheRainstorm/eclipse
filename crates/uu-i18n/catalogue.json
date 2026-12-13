@@ -2910,5 +2910,10 @@
   "添加规则": "Add rule",
   "请输入有效的本地端口 (1-65535)": "Enter a local port between 1 and 65535.",
   "请输入有效的远端端口 (1-65535)": "Enter a remote port between 1 and 65535.",
+  "发现": "Discovery",
+  "插件": "Plugins",
+  "插件管理": "Plugins",
+  "明暗模式": "Appearance mode",
+  "更改配置目录": "Change configuration folder",
   "清除已结束": "Clear finished"
 }

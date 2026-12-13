@@ -202,18 +202,60 @@ impl Storage {
         }
     }
     pub fn show(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(12.0);
-        ui.separator();
-        ui.strong(uu_i18n::text("配置存储"));
+        use super::theme;
+        ui.horizontal_wrapped(|ui| {
+            theme::section_title(ui, uu_i18n::text("配置存储"));
+            if let Some(source) = &self.source {
+                if ui
+                    .add_enabled(
+                        !self.busy(),
+                        theme::ghost_button(uu_i18n::text("打开配置目录")).small(),
+                    )
+                    .clicked()
+                {
+                    self.notice = open_directory(&source.data_dir)
+                        .err()
+                        .map(|e| e.to_string())
+                        .unwrap_or_default();
+                }
+            }
+        });
         let Some(source) = self.source.clone() else {
             ui.label(uu_i18n::text("当前配置不可用"));
             return;
         };
-        ui.label(uu_i18n::text("当前设置、设备和插件数据"));
-        ui.add(egui::Label::new(source.data_dir.display().to_string()).wrap());
-        ui.label(uu_i18n::text("当前日志和运行状态"));
-        ui.add(egui::Label::new(source.state_dir.display().to_string()).wrap());
-        ui.add_space(8.0);
+        let paths = [
+            (uu_i18n::text("当前设置、设备和插件数据"), &source.data_dir),
+            (uu_i18n::text("当前日志和运行状态"), &source.state_dir),
+        ];
+        let show_path = |ui: &mut egui::Ui, (title, path): (&str, &std::path::PathBuf)| {
+            ui.label(
+                egui::RichText::new(title)
+                    .size(theme::FONT_META)
+                    .color(theme::palette(ui.visuals()).muted),
+            );
+            ui.add(egui::Label::new(path.display().to_string()).wrap());
+        };
+        if ui.available_width() >= 640. {
+            ui.columns(2, |columns| {
+                for (column, path) in columns.iter_mut().zip(paths) {
+                    show_path(column, path);
+                }
+            });
+        } else {
+            for path in paths {
+                show_path(ui, path);
+            }
+        }
+        ui.add_space(4.0);
+        egui::CollapsingHeader::new(uu_i18n::text("更改配置目录"))
+            .id_salt("storage-migration")
+            .open((self.dirty() || self.busy()).then_some(true))
+            .show(ui, |ui| self.migration_controls(ui));
+        self.show_notice(ui);
+    }
+
+    fn migration_controls(&mut self, ui: &mut egui::Ui) {
         ui.label(uu_i18n::text("新的配置根目录"));
         ui.add_enabled_ui(!self.busy(), |ui| {
             ui.horizontal(|ui| {
@@ -235,8 +277,8 @@ impl Storage {
                     self.browse(ui.ctx());
                 }
             });
+            #[cfg(windows)]
             ui.horizontal_wrapped(|ui| {
-                #[cfg(windows)]
                 if ui
                     .add(super::theme::secondary_button(uu_i18n::text(
                         "恢复默认目录",
@@ -245,7 +287,6 @@ impl Storage {
                 {
                     self.reset();
                 }
-                #[cfg(windows)]
                 if ui
                     .add(super::theme::secondary_button(uu_i18n::text(
                         "使用旧版用户配置",
@@ -261,22 +302,14 @@ impl Storage {
                         Err(error) => self.notice = format!("{error:#}"),
                     }
                 }
-                if ui
-                    .add(super::theme::secondary_button(uu_i18n::text(
-                        "打开配置目录",
-                    )))
-                    .clicked()
-                {
-                    self.notice = open_directory(&source.data_dir)
-                        .err()
-                        .map(|e| e.to_string())
-                        .unwrap_or_default();
-                }
             });
         });
         ui.add(egui::Label::new(uu_i18n::text("修改目录后，点击下方“保存、迁移并重启”。设置、设备配对、插件数据和日志会一起迁移，原目录保留。请先退出使用同一配置的其它串流窗口。")).wrap());
         #[cfg(windows)]
         ui.add(egui::Label::new(uu_i18n::text("默认目录为程序旁的 eclipse-data。后台服务正在使用时，须等待串流和显示器操作结束；迁移服务可能需要管理员确认，不会直接断开现有会话。")).wrap());
+    }
+
+    fn show_notice(&self, ui: &mut egui::Ui) {
         if let Some(existing) = &self.existing {
             ui.add(
                 egui::Label::new(uu_i18n::format!(

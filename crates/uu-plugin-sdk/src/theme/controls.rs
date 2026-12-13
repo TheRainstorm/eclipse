@@ -209,7 +209,11 @@ pub fn number_input(ui: &mut Ui, value: egui::DragValue<'_>) -> Response {
 pub fn slider(ui:&mut Ui,value:egui::Slider<'_>)->Response {
     ui.scope(|ui|{
         let radius=(ui.spacing().slider_rail_height*0.5).max(0.);
-        ui.visuals_mut().widgets.inactive.rounding=egui::Rounding::same(radius);
+        let p = palette(ui.visuals());
+        let visuals = ui.visuals_mut();
+        visuals.widgets.inactive.rounding = egui::Rounding::same(radius);
+        visuals.widgets.inactive.bg_fill = p.border;
+        visuals.slider_trailing_fill = true;
         ui.add(value)
     }).inner
 }
@@ -217,14 +221,18 @@ pub fn slider(ui:&mut Ui,value:egui::Slider<'_>)->Response {
 const MENU_ROW_HEIGHT: f32 = 34.;
 const MENU_INSET: f32 = 9.;
 
+#[derive(Clone, Copy, PartialEq)]
+enum SwitchLayout { Inline, Compact, Menu, Setting }
+
 fn simple_switch(
     ui: &mut Ui,
     value: &mut bool,
     text: WidgetText,
     hint: &str,
-    compact: bool,
-    menu: bool,
+    layout: SwitchLayout,
 ) -> Response {
+    let full_width = matches!(layout, SwitchLayout::Menu | SwitchLayout::Setting);
+    let inset = if layout == SwitchLayout::Menu { MENU_INSET } else { 0. };
     let p = *palette(ui.visuals());
     let enabled = ui.is_enabled();
     let gap = 8.;
@@ -235,13 +243,15 @@ fn simple_switch(
         ui.available_width() * 0.4,
         TextStyle::Small,
     );
+    let wrap = if layout == SwitchLayout::Setting { egui::TextWrapMode::Wrap } else { egui::TextWrapMode::Truncate };
+    let gaps = 2. * inset + gap + if hint.is_empty() { 0. } else { gap };
     let label = text.into_galley(
         ui,
-        Some(egui::TextWrapMode::Truncate),
-        (ui.available_width() - track_size.x - hint.size().x - gap * 3.).max(1.),
+        Some(wrap),
+        (ui.available_width() - track_size.x - hint.size().x - gaps).max(1.),
         TextStyle::Button,
     );
-    let width = if menu {
+    let width = if full_width {
         ui.available_width()
     } else {
         track_size.x
@@ -251,10 +261,13 @@ fn simple_switch(
                 gap + label.size().x
             }
     };
-    let (rect, mut response) = ui.allocate_exact_size(
-        egui::vec2(width, if menu { MENU_ROW_HEIGHT } else if compact { 28. } else { CONTROL_HEIGHT }),
-        Sense::click(),
-    );
+    let height = match layout {
+        SwitchLayout::Inline => CONTROL_HEIGHT,
+        SwitchLayout::Compact => 28.,
+        SwitchLayout::Menu => MENU_ROW_HEIGHT,
+        SwitchLayout::Setting => (label.size().y + 10.).max(36.),
+    };
+    let (rect, mut response) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
     if enabled && response.clicked() {
         *value = !*value;
         response.mark_changed();
@@ -271,13 +284,13 @@ fn simple_switch(
     );
     if ui.is_rect_visible(rect) {
         let painter = super::design_system::control_painter(ui);
-        if menu {
+        if full_width {
             painter
                 .rect_filled(rect, 6., Color32::TRANSPARENT.lerp_to_gamma(p.hover, hover));
         }
         let center = egui::pos2(
-            if menu {
-                rect.right() - MENU_INSET - track_size.x * 0.5
+            if full_width {
+                rect.right() - inset - track_size.x * 0.5
             } else {
                 rect.left() + track_size.x * 0.5
             },
@@ -316,8 +329,8 @@ fn simple_switch(
             painter
                 .rect_stroke(track.expand(3.), 13., Stroke::new(1.5, p.accent));
         }
-        let x = if menu {
-            rect.left() + MENU_INSET
+        let x = if full_width {
+            rect.left() + inset
         } else {
             track.right() + gap
         };
@@ -348,30 +361,35 @@ fn switch_impl(
     value: &mut bool,
     label: WidgetText,
     hint: &str,
-    compact: bool,
-    menu: bool,
+    layout: SwitchLayout,
 ) -> Response {
     if is_animal(ui.visuals()) {
+        let full_width = matches!(layout, SwitchLayout::Menu | SwitchLayout::Setting);
         ui.add(
             island::Switch::new(value, label)
-                .compact(compact)
+                .compact(matches!(layout, SwitchLayout::Compact | SwitchLayout::Menu))
                 .hint_text(hint)
-                .full_width(menu)
-                .trailing(menu),
+                .full_width(full_width)
+                .trailing(full_width),
         )
     } else {
-        simple_switch(ui, value, label, hint, compact, menu)
+        simple_switch(ui, value, label, hint, layout)
     }
 }
 pub fn checkbox(ui: &mut Ui, value: &mut bool, label: impl Into<WidgetText>) -> Response {
-    switch_impl(ui, value, label.into(), "", false, false)
+    switch_impl(ui, value, label.into(), "", SwitchLayout::Inline)
 }
 pub fn switch(ui: &mut Ui, value: &mut bool, label: impl Into<WidgetText>) -> Response {
     checkbox(ui, value, label)
 }
 pub fn compact_switch(ui: &mut Ui, value: &mut bool, label: impl Into<WidgetText>) -> Response {
-    switch_impl(ui, value, label.into(), "", true, false)
+    switch_impl(ui, value, label.into(), "", SwitchLayout::Compact)
 }
+/// Full-row setting with a trailing switch. Long labels can occupy several lines.
+pub fn setting_switch(ui: &mut Ui, value: &mut bool, label: impl Into<WidgetText>) -> Response {
+    switch_impl(ui, value, label.into(), "", SwitchLayout::Setting)
+}
+
 pub fn menu_toggle(ui: &mut Ui, value: &mut bool, label: impl Into<WidgetText>) -> Response {
     menu_toggle_with_hint(ui, value, label, "")
 }
@@ -381,7 +399,7 @@ pub fn menu_toggle_with_hint(
     label: impl Into<WidgetText>,
     hint: &str,
 ) -> Response {
-    switch_impl(ui, value, label.into(), hint, true, true)
+    switch_impl(ui, value, label.into(), hint, SwitchLayout::Menu)
 }
 
 pub fn radio_value<T: PartialEq>(
@@ -871,6 +889,34 @@ mod tests {
             });
         }
     }
+    #[test]
+    fn wrapped_setting_is_one_keyboard_and_pointer_target() {
+        let ctx = egui::Context::default();
+        theme::apply_color_theme(&ctx, ColorTheme::SkyBlue);
+        let mut value = false;
+        let mut draw = |time, events, enabled| {
+            let mut response = None;
+            frame(&ctx, time, events, |ui| {
+                response = Some(ui.allocate_ui(egui::vec2(155., 36.), |ui| {
+                    ui.add_enabled_ui(enabled, |ui| {
+                        setting_switch(ui, &mut value, "Keep the service running when closing the main window")
+                    }).inner
+                }).inner);
+            });
+            (value, response.unwrap())
+        };
+        let (_, response) = draw(0., vec![], true);
+        assert!(response.rect.height() > 40., "{:?}", response.rect);
+        let point = response.rect.left_top() + egui::vec2(12., 12.);
+        assert!(!draw(0.1, pointer(point, true), true).0);
+        let (on, response) = draw(0.2, pointer(point, false), true);
+        assert!(on && response.changed());
+        response.request_focus();
+        assert!(!draw(0.3, vec![key(egui::Key::Space)], true).0);
+        draw(0.4, pointer(point, true), false);
+        assert!(!draw(0.5, pointer(point, false), false).0);
+    }
+
     #[test]
     fn every_color_family_uses_switch_motion_keyboard_and_quiet_idle() {
         for color in COLOR_THEMES {

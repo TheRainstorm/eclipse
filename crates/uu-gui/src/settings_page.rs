@@ -103,8 +103,10 @@ fn group(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
         })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(title).size(theme::FONT_SECTION).strong().color(theme::palette(ui.visuals()).text));
-            ui.add_space(8.0);
+            if !title.is_empty() {
+                theme::section_title(ui, title);
+                ui.add_space(4.);
+            }
             body(ui);
         });
     ui.add_space(12.0);
@@ -335,103 +337,8 @@ impl SoftwareSection {
         }
     }
 }
-pub(super) fn software(ui: &mut egui::Ui, s: &mut Settings, actions: &mut Actions,section:SoftwareSection,wallpapers:&[super::wallpaper_plugins::Available]) {
-    match section {
-    SoftwareSection::Shortcuts=>group(ui,uu_i18n::text("客户端快捷键"),|ui|{
-        let mut bindings=s.application_hotkeys().clone();
-        super::shortcuts_ui::editor(ui,&mut bindings);
-        if &bindings!=s.application_hotkeys(){s.application_hotkeys=Some(bindings);}
-        note(ui,uu_i18n::text("“显示悬浮会话中心”由启动器注册为应用级命令；串流中触发时仍由本机处理，不会发送到远端。"));
-        note(ui,uu_i18n::text("快捷键属于本机应用，所有串流窗口共用；保存后会更新已打开的新版窗口。设备画质配置不覆盖快捷键。"));
-    }),
-    SoftwareSection::General=>group(ui,uu_i18n::text("常规"),|ui| {
-        if ui.add(theme::secondary_button(uu_i18n::text("打开新手教程"))).clicked() {actions.tutorial=true;}
-        note(ui,uu_i18n::text("随时重看连接与配对说明。"));
-        ui.add_space(8.);
-        ui.horizontal(|ui| {ui.label(uu_i18n::text("界面语言"));
-            crate::theme::Select::from_id_salt("application-language").selected_text(s.language.label()).show_ui(ui,|ui|{
-                for language in uu_i18n::Language::ALL {crate::theme::selectable_value(ui,&mut s.language,language,language.label());}
-            });});
-        crate::theme::switch(ui,&mut s.app_autostart,uu_i18n::text("登录系统时自动打开软件"));
-        crate::theme::switch(ui,s.start_service_on_open.get_or_insert(true),uu_i18n::text("打开软件时自动启动服务"));
-        note(ui,uu_i18n::text("关闭后不会随软件自动启动或更新本机服务；已运行的服务继续运行，也可在服务管理中手动启停。"));
-        if super::tray::supported() {
-            ui.add_space(8.0);
-            crate::theme::switch(ui,&mut s.close_to_tray,uu_i18n::text("关闭主窗口时最小化到系统托盘"));
-            note(ui,uu_i18n::text("共享服务继续运行；从托盘菜单重新打开或退出 Eclipse。"));
-        }
-    }),
-    SoftwareSection::Appearance=>{
-        group(ui,uu_i18n::text("界面主题"),|ui| {
-            ui.add_enabled_ui(!s.color_theme.light_only(),|ui| {
-                combo(ui,"application-theme",theme::preference_label(if s.color_theme.light_only(){egui::ThemePreference::Light}else{s.theme_preference}),|ui| {
-                    for preference in theme::PREFERENCES {
-                        crate::theme::selectable_value(ui,&mut s.theme_preference,preference,theme::preference_label(preference));
-                    }
-                });
-            });
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.label(uu_i18n::text("主题配色"));
-                combo(ui,"application-color-theme",theme::color_theme_label(s.color_theme),|ui| {
-                    for color in theme::COLOR_THEMES {
-                        crate::theme::selectable_value(ui,&mut s.color_theme,color,theme::color_theme_label(color));
-                    }
-                });
-            });
-            if s.color_theme.light_only() { note(ui,uu_i18n::text("天蓝色使用浅色外观。")); }
-            note(ui,uu_i18n::text("保存后应用到主窗口和串流窗口。"));
-        });
-        group(ui,uu_i18n::text("设备页外观"),|ui| {
-        ui.horizontal(|ui| {
-            ui.label(uu_i18n::text("设备图标大小"));
-            crate::theme::slider(ui, egui::Slider::new(&mut s.device_icon_size, super::settings::DEVICE_ICON_RANGE).suffix(" px"));
-        });
-        ui.horizontal(|ui| {
-            ui.label(uu_i18n::text("设备文字大小"));
-            crate::theme::slider(ui, egui::Slider::new(&mut s.device_text_size, super::settings::DEVICE_TEXT_RANGE).suffix(" px"));
-        });
-        crate::theme::switch(ui,&mut s.wallpaper_enabled,uu_i18n::text("显示背景壁纸"));
-        ui.horizontal(|ui| {
-            ui.label(uu_i18n::text("壁纸图片来源"));
-            let selected=if s.wallpaper_source==WallpaperSource::Plugin {wallpapers.iter().find(|item|Some(&item.selection)==s.wallpaper_plugin.as_ref()).map(|item|item.source.name.as_str()).unwrap_or(uu_i18n::text("插件来源不可用"))}else{s.wallpaper_source.label()};
-            crate::theme::Select::from_id_salt("wallpaper-source").selected_text(selected).show_ui(ui,|ui| {
-                for source in WallpaperSource::ALL {crate::theme::selectable_value(ui,&mut s.wallpaper_source,source,source.label());}
-                for item in wallpapers {
-                    if crate::theme::selectable_label(ui,s.wallpaper_source==WallpaperSource::Plugin&&Some(&item.selection)==s.wallpaper_plugin.as_ref(),&item.source.name).clicked() {s.wallpaper_source=WallpaperSource::Plugin;s.wallpaper_plugin=Some(item.selection.clone());}
-                }
-            });
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.label(uu_i18n::text("壁纸刷新策略"));
-            crate::theme::Select::from_id_salt("wallpaper-refresh").selected_text(s.wallpaper_refresh.label()).show_ui(ui,|ui| {
-                for policy in super::settings::WallpaperRefresh::ALL {crate::theme::selectable_value(ui,&mut s.wallpaper_refresh,policy,policy.label());}
-            });
-            if s.wallpaper_refresh==super::settings::WallpaperRefresh::EveryHours {
-                ui.add(egui::DragValue::new(&mut s.wallpaper_refresh_hours).range(1..=8760).suffix(uu_i18n::text(" 小时")));
-            }
-        });
-        if s.wallpaper_source == WallpaperSource::Plugin {
-            note(ui,uu_i18n::text("壁纸来源及筛选条件由已启用的插件提供，可在插件设置中调整。"));
-        }
-        if s.wallpaper_source == WallpaperSource::CustomApi {
-            ui.label(uu_i18n::text("壁纸图片接口"));
-            ui.add(crate::theme::Input::new(&mut s.wallpaper_api).desired_width(f32::INFINITY).hint_text("https://example.com/image"));
-        }
-        note(ui,uu_i18n::text("摄影使用 Lorem Picsum；更多来源由插件提供。自定义 API 可填写图片地址，首次显示缓存后再按策略刷新；失败保留已有壁纸，收藏按顺序轮换。"));
-        ui.horizontal(|ui|{
-            if ui.add(crate::theme::secondary_button(uu_i18n::text("上一张壁纸"))).clicked(){actions.previous_wallpaper=true;}
-            if ui.add(crate::theme::secondary_button(uu_i18n::text("下一张壁纸"))).clicked(){actions.next_wallpaper=true;}
-            if s.wallpaper_source==WallpaperSource::Bing && ui.add(crate::theme::secondary_button(uu_i18n::text("返回今日壁纸"))).clicked(){actions.today_wallpaper=true;}
-        });
-    });
-    },
-    SoftwareSection::Discovery=>group(ui,uu_i18n::text("设备发现"),|ui| {
-        crate::theme::switch(ui,&mut s.lan_discovery,uu_i18n::text("自动查找局域网设备"));
-        note(ui,uu_i18n::text("关闭后仍可使用保存的地址或手动添加设备；本机服务入口在连接服务中管理。"));
-    }),
-    }
-}
+mod application;
+pub(super) use application::{navigation, software, tutorial_button};
 
 pub fn show(
     ctx: &egui::Context,
@@ -618,7 +525,10 @@ pub fn show(
                         Section::Input => input(ui, s, &state),
                         Section::Security => security(ui,s),
                         Section::Stream => stream(ui,s),
-                        Section::Application => software(ui, s, &mut actions,SoftwareSection::General,&[]),
+                        Section::Application => {
+                            software(ui, s, &mut actions, SoftwareSection::General, &[]);
+                            tutorial_button(ui, &mut actions);
+                        }
                         Section::Connections|Section::Server=>extra(ui,*section),
                     }
                 });
