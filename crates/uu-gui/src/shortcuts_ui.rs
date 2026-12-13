@@ -1,4 +1,5 @@
 //! Shortcut recording edits the settings draft; active routing changes on Apply.
+use crate::theme;
 use eframe::egui;
 use uu_core::hotkeys::{Action, Bindings, Chord, Modifiers};
 #[derive(Clone, Copy)]
@@ -68,8 +69,14 @@ pub fn editor(ui: &mut egui::Ui, bindings: &mut Bindings) {
     if let Some(mut active) = active.filter(|_| listening(&ctx)) {
         active.seen = pass;
         ctx.data_mut(|d| d.insert_temp(record_id, active));
-        ui.label(uu_i18n::format!("为“{}”按下快捷键；Esc 取消", active.action.label()));
-        if ui.add(crate::theme::secondary_button(uu_i18n::text("取消录入")).small()).clicked() {
+        ui.label(uu_i18n::format!(
+            "为“{}”按下快捷键；Esc 取消",
+            active.action.label()
+        ));
+        if ui
+            .add(crate::theme::secondary_button(uu_i18n::text("取消录入")).small())
+            .clicked()
+        {
             clear(&ctx);
         }
         let event = ctx.input(|i| {
@@ -137,87 +144,143 @@ pub fn editor(ui: &mut egui::Ui, bindings: &mut Bindings) {
         }
     }
     let issues = bindings.issues();
+    let palette = theme::palette(ui.visuals());
     if issues.is_empty() {
-        ui.colored_label(egui::Color32::from_rgb(55, 155, 110), uu_i18n::text("Eclipse 内部无冲突"));
+        theme::pill(
+            ui,
+            uu_i18n::text("Eclipse 内部无冲突"),
+            theme::Tone::Success,
+        );
     } else {
         for issue in &issues {
-            ui.colored_label(egui::Color32::from_rgb(210, 70, 70), &issue.message);
+            ui.colored_label(palette.danger, &issue.message);
         }
     }
-    egui::Grid::new(ui.id().with("bindings"))
-        .num_columns(2)
-        .spacing([16., 9.])
-        .show(ui, |ui| {
-            for action in Action::ALL {
-                let conflict = issues.iter().any(|e| e.actions.contains(&action));
-                ui.label(egui::RichText::new(action.label()).color(if conflict {
-                    egui::Color32::from_rgb(210, 70, 70)
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 4.;
+        for action in Action::ALL {
+            ui.separator();
+            let conflict = issues.iter().any(|e| e.actions.contains(&action));
+            ui.push_id(action as usize, |ui| {
+                let width = ui.available_width();
+                let label = egui::RichText::new(action.label()).color(if conflict {
+                    palette.danger
                 } else {
-                    ui.visuals().text_color()
-                }));
-                ui.horizontal_wrapped(|ui| {
-                    let mut chords = bindings.chords(action).to_vec();
-                    let mut changed = false;
-                    let mut remove = None;
-                    for (index, chord) in chords.iter().enumerate() {
-                        if ui.add(crate::theme::secondary_button(chord.label()))
-                            .on_hover_text(uu_i18n::text("点击重新录入"))
-                            .clicked()
-                        {
-                            ctx.data_mut(|d| {
-                                d.insert_temp(
-                                    record_id,
-                                    Recording {
-                                        action,
-                                        index: Some(index),
-                                        seen: pass,
-                                    },
-                                )
-                            });
-                        }
-                        if ui.add(crate::theme::secondary_button("×").small()).on_hover_text(uu_i18n::text("移除此绑定")).clicked() {
-                            remove = Some(index);
-                        }
-                        if let Some(warning) = chord.warning() {
-                            ui.label(
-                                egui::RichText::new("⚠")
-                                    .color(egui::Color32::from_rgb(195, 135, 55)),
-                            )
-                            .on_hover_text(warning);
-                        }
-                    }
-                    if chords.is_empty() {
-                        ui.weak(uu_i18n::text("已禁用"));
-                    }
-                    if chords.len() < 3 && ui.add(crate::theme::secondary_button("＋").small()).on_hover_text(uu_i18n::text("增加绑定")).clicked()
-                    {
-                        ctx.data_mut(|d| {
-                            d.insert_temp(
-                                record_id,
-                                Recording {
-                                    action,
-                                    index: None,
-                                    seen: pass,
-                                },
-                            )
-                        });
-                    }
-                    if let Some(index) = remove {
-                        chords.remove(index);
-                        changed = true;
-                    }
-                    if changed {
-                        bindings.set(action, chords);
-                    }
-                    if ui.add(crate::theme::secondary_button(uu_i18n::text("默认")).small()).clicked() {
-                        bindings.reset(action);
-                    }
+                    palette.text
                 });
-                ui.end_row();
-            }
-        });
+                if width < 414. {
+                    ui.add(egui::Label::new(label).wrap());
+                    binding_controls(ui, bindings, action);
+                } else {
+                    ui.horizontal_top(|ui| {
+                        let label_width = (width * 0.34).min(270.);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(label_width, theme::CONTROL_HEIGHT),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_min_width(label_width);
+                                ui.add(egui::Label::new(label).wrap());
+                            },
+                        );
+                        binding_controls(ui, bindings, action);
+                    });
+                }
+            });
+        }
+    });
+    ui.separator();
     ui.small(uu_i18n::text("仅检查本软件内的冲突；系统与其它应用的快捷键可能仍会抢占。右 Alt / AltGr 保留给远端文本输入。"));
     ui.small(uu_i18n::text("嵌套模式把其它客户端命令交给远端，只有“嵌套快捷键透传”的绑定始终在本机切换；此项须保留一个绑定。"));
+}
+
+fn binding_controls(ui: &mut egui::Ui, bindings: &mut Bindings, action: Action) {
+    let ctx = ui.ctx().clone();
+    let id = id(&ctx);
+    let seen = ctx.cumulative_pass_nr();
+    let start = |index| {
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                id,
+                Recording {
+                    action,
+                    index,
+                    seen,
+                },
+            )
+        });
+    };
+    let p = theme::palette(ui.visuals());
+    let chords = bindings.chords(action);
+    let mut remove = None;
+    let mut reset = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(4., 4.);
+        for (index, chord) in chords.iter().enumerate() {
+            let label = chord.label();
+            let warning = chord.warning();
+            // Wrap a key and its remove button as a unit. Allow room for the
+            // widest theme's padding, including the optional warning indicator.
+            let text_width = ui
+                .painter()
+                .layout_no_wrap(
+                    label.clone(),
+                    egui::TextStyle::Button.resolve(ui.style()),
+                    p.text,
+                )
+                .size()
+                .x;
+            let width = text_width + 80. + if warning.is_some() { 28. } else { 0. };
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, theme::CONTROL_HEIGHT),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 0.;
+                    if ui
+                        .add(theme::secondary_button(label).small())
+                        .on_hover_text(uu_i18n::text("点击重新录入"))
+                        .clicked()
+                    {
+                        start(Some(index));
+                    }
+                    if ui
+                        .add(theme::ghost_button(egui::RichText::new("×").color(p.muted)).small())
+                        .on_hover_text(uu_i18n::text("移除此绑定"))
+                        .clicked()
+                    {
+                        remove = Some(index);
+                    }
+                    if let Some(warning) = warning {
+                        ui.label(egui::RichText::new("⚠").color(p.warning))
+                            .on_hover_text(warning);
+                    }
+                },
+            );
+        }
+        if chords.is_empty() {
+            ui.colored_label(p.muted, uu_i18n::text("已禁用"));
+        }
+        if chords.len() < 3
+            && ui
+                .add(theme::ghost_button(egui::RichText::new("＋").color(p.accent)).small())
+                .on_hover_text(uu_i18n::text("增加绑定"))
+                .clicked()
+        {
+            start(None);
+        }
+        if bindings.is_overridden(action) {
+            reset = ui
+                .add(theme::ghost_button(uu_i18n::text("默认")).small())
+                .on_hover_text(uu_i18n::text("恢复默认"))
+                .clicked();
+        }
+    });
+    if reset {
+        bindings.reset(action);
+    } else if let Some(index) = remove {
+        let mut updated = chords.to_vec();
+        updated.remove(index);
+        bindings.set(action, updated);
+    }
 }
 
 #[cfg(test)]
@@ -279,8 +342,14 @@ mod tests {
                 },
             )
         });
-        let exit=Bindings::default().chords(Action::Exit)[0];
-        let m=egui::Modifiers{ctrl:exit.modifiers.ctrl,alt:exit.modifiers.alt,shift:exit.modifiers.shift,mac_cmd:exit.modifiers.meta,..Default::default()};
+        let exit = Bindings::default().chords(Action::Exit)[0];
+        let m = egui::Modifiers {
+            ctrl: exit.modifiers.ctrl,
+            alt: exit.modifiers.alt,
+            shift: exit.modifiers.shift,
+            mac_cmd: exit.modifiers.meta,
+            ..Default::default()
+        };
         let key = egui::Key::Q;
         let input = egui::RawInput {
             events: vec![egui::Event::Key {

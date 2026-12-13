@@ -217,6 +217,10 @@ impl Bindings {
             .map(Vec::as_slice)
             .unwrap_or_else(|| action.defaults())
     }
+    /// Explicitly storing today's defaults still opts out of future changes.
+    pub fn is_overridden(&self, action: Action) -> bool {
+        self.0.contains_key(&action)
+    }
     pub fn set(&mut self, action: Action, chords: Vec<Chord>) {
         self.0.insert(action, chords);
     }
@@ -429,6 +433,19 @@ mod tests {
         assert_eq!(bindings.find(chord.key, chord.modifiers, false, true, false), Some(Action::SessionCenter));
         assert_eq!(bindings.find(chord.key, chord.modifiers, true, true, false), Some(Action::SessionCenter));
         assert_eq!(bindings.find(chord.key, chord.modifiers, true, true, true), None);
+    }
+    #[test]
+    fn explicit_defaults_and_disabled_shortcuts_can_both_reset_to_inheritance() {
+        let mut bindings = Bindings::default();
+        assert!(!bindings.is_overridden(Action::Stats));
+        let current = bindings.chords(Action::Stats).to_vec();
+        for chords in [current, Vec::new()] {
+            bindings.set(Action::Stats, chords);
+            assert!(bindings.is_overridden(Action::Stats));
+            bindings.reset(Action::Stats);
+            assert!(!bindings.is_overridden(Action::Stats));
+            assert_eq!(bindings, Bindings::default());
+        }
     }
     #[test]
     fn missing_defaults_disabled_actions_and_conflicts_roundtrip() {
