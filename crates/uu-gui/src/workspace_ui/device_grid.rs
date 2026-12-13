@@ -2,12 +2,11 @@
 use super::{device_initial, device_placeholder_color, theme, Action, Info, LaunchConfig, Profile, Workspace};
 use crate::{
     device_presence::Status,
-    ui::{icon, icon_button, icon_menu, Icon},
+    ui::{icon, Icon},
 };
 use eframe::egui::{self, pos2, vec2, Color32, Rect, Response, RichText, Sense, Stroke, Ui, Vec2};
 
-const GUTTER: f32 = 16.;
-const INSET: f32 = 8.;
+const GUTTER: f32 = 22.;
 
 impl Workspace {
     pub(super) fn device_grid(
@@ -22,48 +21,7 @@ impl Workspace {
             self.empty_library(ui, info, actions);
             return;
         }
-        let p = theme::palette(ui.visuals());
-        let mut header = egui::Frame::none();
-        if self.dark_background {
-            header = header
-                .fill(p.card.gamma_multiply(0.94))
-                .rounding(12.)
-                .inner_margin(egui::Margin::symmetric(14., 5.));
-        }
-        header.show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.set_min_height(40.);
-                let title = if self.management.active {
-                    "设备管理"
-                } else {
-                    "我的设备"
-                };
-                ui.label(
-                    RichText::new(uu_i18n::text(title))
-                        .font(theme::bold_font(ui, 22.))
-                        .color(p.text),
-                );
-                theme::pill(ui, &profiles.len().to_string(), theme::Tone::Info);
-                if !self.management.active {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(theme::primary_button(format!("＋  {}", uu_i18n::text("添加设备"))))
-                            .clicked()
-                        {
-                            self.new_device(None, None);
-                        }
-                        if icon_button(ui, Icon::Refresh, uu_i18n::text("刷新全部在线状态")).clicked() {
-                            self.presence.refresh();
-                        }
-                        icon_menu(ui, Icon::More, uu_i18n::text("更多"), |ui| {
-                            self.library_menu(ui, info, actions)
-                        });
-                    });
-                }
-            });
-        });
-        ui.add_space(10.);
-        let width = (self.device_icon_size + INSET * 2.).min(ui.available_width()).max(1.);
+        let width = self.device_icon_size.min(ui.available_width()).max(1.);
         let columns = ((ui.available_width() + GUTTER) / (width + GUTTER))
             .floor()
             .clamp(1., 32.) as usize;
@@ -145,20 +103,21 @@ impl Workspace {
         let p = theme::palette(ui.visuals());
         let managing = self.management.active;
         let selected = managing && self.management.selected.contains(&profile.id);
-        let compact = width < 154.;
         let status = self.presence.status(&profile.id);
-        let picture_size = vec2((width - INSET * 2.).max(1.), (width - INSET * 2.).max(1.) * 9. / 16.);
-        let ink = if status == Status::Offline { p.muted } else { p.text };
-        let text_width = (width - 2. * 13. - if compact || managing { 0. } else { 32. }).max(1.);
-        let name = single_line(ui, &profile.name, self.device_text_size, ink, text_width);
-        let footer_height = name.size().y + if compact { 18. } else { 40. };
-        let sense = if managing {
-            Sense::click_and_drag()
-        } else {
-            Sense::click()
-        };
-        let (rect, response) = ui.allocate_exact_size(vec2(width, INSET + picture_size.y + footer_height), sense);
-        let picture = Rect::from_min_size(rect.min + Vec2::splat(INSET), picture_size);
+        let state = uu_i18n::text(match status {
+            Status::Online => "在线",
+            Status::Offline => "离线",
+            Status::Unknown => "状态未知",
+        });
+        let muted = if self.dark_background { Color32::from_gray(218) } else { p.muted };
+        let ink = if status == Status::Offline { muted } else if self.dark_background { Color32::WHITE } else { p.text };
+        let name = single_line(ui, &profile.name, self.device_text_size, ink, width);
+        let caption = single_line(ui, state, theme::FONT_META, muted, width);
+        let picture_size = vec2(width, width * 9. / 16.);
+        let size = vec2(width, picture_size.y + 10. + name.size().y + caption.size().y);
+        let sense = if managing { Sense::click_and_drag() } else { Sense::click() };
+        let (rect, response) = ui.allocate_exact_size(size, sense);
+        let picture = Rect::from_min_size(rect.min, picture_size);
         let assist = profile.is_assistance();
         response.widget_info(|| {
             egui::WidgetInfo::labeled(
@@ -174,108 +133,57 @@ impl Workspace {
             )
         });
 
-        let more = (!managing).then(|| {
-            let center = if compact {
-                picture.right_top() + vec2(-14., 14.)
-            } else {
-                pos2(rect.right() - 23., picture.bottom() + footer_height * 0.5)
-            };
-            let hit = Rect::from_center_size(center, Vec2::splat(if compact { 26. } else { 32. }));
-            ui.interact(hit, egui::Id::new(("device-actions", &profile.id)), Sense::click())
+        let action_id = egui::Id::new(("device-actions", &profile.id));
+        let show_actions = !managing && (response.contains_pointer() || response.has_focus()
+            || ui.memory(|m| m.has_focus(action_id)));
+        let more = show_actions.then(|| {
+            let hit = Rect::from_center_size(picture.right_top() + vec2(-18., 18.), Vec2::splat(28.));
+            ui.interact(hit, action_id, Sense::click())
         });
         let more_clicked = more.as_ref().is_some_and(Response::clicked);
-        let summary = profile
-            .route()
-            .map(|route| route.destination.label())
+        let summary = profile.route().map(|route| route.destination.label())
             .unwrap_or_else(|_| uu_i18n::text("请选择可用连接方式"));
-        let state = uu_i18n::text(match status {
-            Status::Online => "在线",
-            Status::Offline => "离线",
-            Status::Unknown => "状态未知",
-        });
         if ui.is_rect_visible(rect) {
-            let hover = response.hovered() || more.as_ref().is_some_and(Response::hovered);
-            let border = if selected || response.has_focus() {
-                Stroke::new(2., p.primary)
-            } else if hover {
-                Stroke::new(1.5, p.primary.lerp_to_gamma(p.border, 0.35))
-            } else {
-                Stroke::new(1., p.border)
-            };
-            let fill = if selected || response.is_pointer_button_down_on() {
-                p.tint
-            } else if self.dark_background {
-                p.card.gamma_multiply(0.96)
-            } else {
-                p.card
-            };
             let painter = ui.painter();
-            if !theme::is_animal(ui.visuals()) {
-                painter.add(
-                    egui::epaint::Shadow {
-                        offset: vec2(0., 3.),
-                        blur: if hover { 15. } else { 9. },
-                        spread: 0.,
-                        color: Color32::from_rgba_unmultiplied(12, 45, 79, if hover { 33 } else { 14 }),
-                    }
-                    .as_shape(rect, 14.),
-                );
-            }
-            painter.rect(rect, 14., fill, border);
+            let hover = response.hovered() || more.as_ref().is_some_and(Response::hovered);
             let mut preview = painter.clone();
-            if status == Status::Offline {
-                preview.multiply_opacity(0.56);
-            }
+            // The wallpaper remains visible through the picture; the caption
+            // and the focus ring retain their own contrast.
+            let opacity = match (status, self.dark_background) {
+                (Status::Offline, _) => 0.44,
+                (_, true) if !hover && !selected => 0.82,
+                _ => 1.,
+            };
+            preview.multiply_opacity(opacity);
             self.paint_device_picture(&preview, picture, profile);
-            if assist {
-                let center = picture.left_top() + vec2(15., 15.);
-                painter.circle_filled(center, 11., Color32::from_black_alpha(160));
-                icon(
-                    painter,
-                    Rect::from_center_size(center, Vec2::splat(18.)),
-                    Icon::Star,
-                    Color32::from_rgb(255, 220, 130),
-                );
-            }
-            let x = rect.left() + 13.;
-            let origin = pos2(
-                if compact {
-                    rect.center().x - name.size().x * 0.5
+            if selected || response.has_focus() || hover {
+                let stroke = if selected || response.has_focus() {
+                    Stroke::new(2., p.primary)
                 } else {
-                    x
-                },
-                picture.bottom() + 8.,
-            );
-            let line_y = origin.y + name.size().y + 3.;
-            painter.galley(origin, name, ink);
-            if !compact {
-                let mut route_x = x;
-                if status != Status::Unknown {
-                    let color = if status == Status::Online { p.success } else { p.muted };
-                    painter.circle_filled(pos2(x + 3., line_y + 7.), 3., color);
-                    let status_line = painter.text(
-                        pos2(x + 11., line_y),
-                        egui::Align2::LEFT_TOP,
-                        state,
-                        egui::FontId::proportional(12.),
-                        color,
+                    Stroke::new(1.5, p.accent)
+                };
+                painter.rect_stroke(picture.expand(2.), 10., stroke);
+            }
+            let y = picture.bottom() + 7.;
+            let caption_y = y + name.size().y + 3.;
+            for (line, top, color) in [(name, y, ink), (caption, caption_y, muted)] {
+                let origin = pos2(rect.center().x - line.size().x * 0.5, top);
+                if self.dark_background {
+                    painter.galley_with_override_text_color(
+                        origin + vec2(0., 1.), line.clone(), Color32::from_black_alpha(214),
                     );
-                    route_x = status_line.right() + 10.;
                 }
-                let route = single_line(ui, summary, 12., p.muted, (text_width - (route_x - x)).max(1.));
-                painter.galley(pos2(route_x, line_y), route, p.muted);
+                painter.galley(origin, line, color);
             }
             if let Some(more) = &more {
-                let show = more.hovered() || more.has_focus();
-                if show || compact {
-                    painter.rect_filled(more.rect, 8., if show { p.tint } else { p.card });
-                }
+                let active = more.hovered() || more.has_focus();
+                painter.rect_filled(more.rect, 8., if active { p.tint } else { p.card });
                 if more.has_focus() {
                     painter.rect_stroke(more.rect, 8., Stroke::new(1.5, p.accent));
                 }
-                icon(painter, more.rect, Icon::More, if show { p.accent } else { p.muted });
+                icon(painter, more.rect, Icon::More, if active { p.accent } else { p.muted });
             } else if selected {
-                let center = picture.right_top() + vec2(-12., 12.);
+                let center = picture.right_top() + vec2(-14., 14.);
                 painter.circle_filled(center, 10., p.primary);
                 painter.add(egui::Shape::line(
                     vec![center + vec2(-4., 0.), center + vec2(-1., 3.), center + vec2(5., -4.)],

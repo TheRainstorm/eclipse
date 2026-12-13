@@ -641,7 +641,12 @@ mod tests {
             h.workspace.device_icon_size = size;
             h.workspace.device_text_size = 36.;
             h.frame(Vec::new());
-            let more = h.ctx.read_response(egui::Id::new(("device-actions", &id))).unwrap();
+            let action_id = egui::Id::new(("device-actions", &id));
+            assert!(h.ctx.read_response(action_id).is_none(), "idle tiles have no overlay");
+            assert!(h.visible_text.iter().any(|text| text == "状态未知"));
+            assert!(!h.visible_text.iter().any(|text| text == "IP 直连" || text == "我的设备"));
+            h.frame(vec![egui::Event::PointerMoved(egui::pos2(30., 25.))]);
+            let more = h.ctx.read_response(action_id).unwrap();
             assert!(h.click_at(more.rect.center()).is_empty(), "more must not connect");
             assert!(h.click("设备详情…").is_empty());
             assert_eq!(h.workspace.route.device, DeviceView::Details(id));
@@ -2099,10 +2104,13 @@ impl Workspace {
         self.paint_device_picture(ui.painter(),rect,profile);
     }
     fn paint_device_picture(&self,painter:&egui::Painter,rect:egui::Rect,profile:&Profile) {
-        painter.rect_filled(rect,8.,theme::palette(&painter.ctx().style().visuals).sidebar);
         if let Some(texture)=self.previews.get(&profile.id).and_then(|p|p.texture.as_ref()) {
             let size=texture.size_vec2();let scale=(rect.width()/size.x).min(rect.height()/size.y);
-            let mut picture=egui::epaint::RectShape::filled(egui::Rect::from_center_size(rect.center(),size*scale),8.,egui::Color32::WHITE);
+            let image = egui::Rect::from_center_size(rect.center(), size * scale);
+            if (image.size() - rect.size()).length() > 1. {
+                painter.rect_filled(rect, 8., theme::palette(&painter.ctx().style().visuals).sidebar);
+            }
+            let mut picture=egui::epaint::RectShape::filled(image,8.,egui::Color32::WHITE);
             picture.fill_texture_id=texture.id();
             picture.uv=egui::Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.,1.));
             painter.add(picture);
