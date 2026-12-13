@@ -5,10 +5,18 @@ use eframe::egui::{self, ThemePreference};
 
 pub const DEFAULT_PREFERENCE: ThemePreference = ThemePreference::Light;
 pub(super) const BOLD_FONT_FAMILY:&str="eclipse.bold";
-pub(super) fn device_title_font(ui:&egui::Ui)->egui::FontId {
-    let family=egui::FontFamily::Name(BOLD_FONT_FAMILY.into());
-    let family=if ui.fonts(|fonts|fonts.families().contains(&family)){family}else{egui::TextStyle::Button.resolve(ui.style()).family};
-    egui::FontId::new(12.5,family)
+pub(super) fn bold_font(ui: &egui::Ui, size: f32) -> egui::FontId {
+    let bold = egui::FontFamily::Name(BOLD_FONT_FAMILY.into());
+    let family = if ui.fonts(|fonts| fonts.families().contains(&bold)) {
+        bold
+    } else {
+        egui::TextStyle::Button.resolve(ui.style()).family
+    };
+    egui::FontId::new(size, family)
+}
+
+pub(super) fn device_title_font(ui: &egui::Ui) -> egui::FontId {
+    bold_font(ui, 12.5)
 }
 pub const PREFERENCES: [ThemePreference; 3] = [
     ThemePreference::Light,

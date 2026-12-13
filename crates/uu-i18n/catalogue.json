@@ -1731,7 +1731,7 @@
   "超清 14M": "Ultra 14M",
   "高清 8M": "High 8M",
   "自定义": "Custom",
-  "推荐码率（LAN Quality）": "Recommended bitrate (LAN Quality)",
+  "推荐码率（LAN Quality）": "Recommended (LAN Quality)",
   "读取设置失败：{e}": "Cannot read settings: {e}",
   "无法确定设置目录，当前使用默认设置": "Cannot locate settings directory. Using defaults for now.",
   "选择连接方式": "Select connection method",

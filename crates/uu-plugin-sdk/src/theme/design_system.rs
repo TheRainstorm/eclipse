@@ -117,26 +117,27 @@ pub const COLOR_THEMES: [ColorTheme; 3] =
 impl ColorTheme {
     pub fn light_only(self) -> bool { self == Self::SkyBlue }
 }
-/// Airy blue surfaces and cloud-white cards, with ink on pale blue actions.
+/// Cloud surfaces keep navigation quiet. Reserve saturated blue for actions
+/// and state, with darker ink for links on the pale selection background.
 pub const SKY_BLUE_LIGHT: Palette = Palette {
-    base: C::from_rgb(244, 250, 255),
+    base: C::from_rgb(243, 249, 254),
     card: C::WHITE,
-    overlay: C::from_rgb(252, 254, 255),
-    sidebar: C::from_rgb(235, 247, 255),
-    text: C::from_rgb(36, 69, 92),
-    muted: C::from_rgb(78, 105, 125),
-    border: C::from_rgb(214, 232, 244),
-    control_border: C::from_rgb(119, 146, 164),
+    overlay: C::WHITE,
+    sidebar: C::from_rgb(234, 245, 254),
+    text: C::from_rgb(26, 51, 76),
+    muted: C::from_rgb(80, 104, 126),
+    border: C::from_rgb(211, 228, 241),
+    control_border: C::from_rgb(118, 144, 165),
     control: C::WHITE,
-    hover: C::from_rgb(233, 247, 255),
-    pressed: C::from_rgb(211, 236, 251),
-    tint: C::from_rgb(228, 245, 255),
-    accent: C::from_rgb(66, 107, 137),
-    primary: C::from_rgb(201, 232, 250),
-    primary_text: C::from_rgb(36, 69, 92),
-    primary_hover: C::from_rgb(184, 225, 248),
-    primary_pressed: C::from_rgb(168, 213, 241),
-    disabled: C::from_rgb(235, 243, 248),
+    hover: C::from_rgb(236, 247, 255),
+    pressed: C::from_rgb(201, 231, 253),
+    tint: C::from_rgb(220, 240, 255),
+    accent: C::from_rgb(6, 97, 158),
+    primary: C::from_rgb(7, 116, 187),
+    primary_text: C::WHITE,
+    primary_hover: C::from_rgb(5, 101, 169),
+    primary_pressed: C::from_rgb(6, 82, 141),
+    disabled: C::from_rgb(237, 243, 248),
     info_bg: C::from_rgb(228, 245, 255),
     ..LIGHT
 };
@@ -315,7 +316,19 @@ pub fn visuals_with_color(theme: egui::Theme, color: ColorTheme) -> egui::Visual
     v.widgets.active.bg_stroke.width = 1.5;
     v.widgets.open = widget(p.tint, p.accent, p.text);
     v.window_rounding = egui::Rounding::same(RADIUS);
-    v.menu_rounding = egui::Rounding::same(RADIUS);
+    v.menu_rounding = egui::Rounding::same(11.);
+    let shadow = |offset, blur, strength| egui::epaint::Shadow {
+        offset: egui::vec2(0., offset),
+        blur,
+        spread: 0.,
+        color: if v.dark_mode {
+            C::from_black_alpha(strength * 2)
+        } else {
+            C::from_rgba_unmultiplied(20, 53, 84, strength)
+        },
+    };
+    v.popup_shadow = shadow(5., 20., 34);
+    v.window_shadow = shadow(10., 36., 45);
     v.window_stroke = Stroke::new(1.0, p.border);
     v.interact_cursor = Some(egui::CursorIcon::PointingHand);
     v
@@ -351,6 +364,8 @@ pub fn apply(ctx: &egui::Context) {
         style.spacing.item_spacing = egui::vec2(SPACE_2, SPACE_2);
         style.spacing.button_padding = egui::vec2(SPACE_3, SPACE_2);
         style.spacing.interact_size.y = CONTROL_HEIGHT;
+        style.spacing.menu_margin = egui::Margin::same(6.);
+        style.spacing.window_margin = egui::Margin::same(SPACE_4);
         ctx.set_style_of(theme, style);
     }
 }
@@ -362,7 +377,7 @@ pub fn card(visuals: &egui::Visuals) -> egui::Frame {
     egui::Frame::none()
         .fill(p.card)
         .stroke(Stroke::new(1.0, p.border))
-        .rounding(RADIUS)
+        .rounding(12.)
         .inner_margin(SPACE_4)
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -439,7 +454,8 @@ fn button_visuals(v: &mut egui::Visuals, p: &Palette, kind: ButtonKind, enabled:
             v.widgets.active = widget(p.primary_pressed, p.accent, text);
         }
         ButtonKind::Secondary => {
-            v.widgets.inactive = widget(p.control, p.control_border, text);
+            let outline = p.border.lerp_to_gamma(p.control_border, 0.38);
+            v.widgets.inactive = widget(p.control, outline, text);
             v.widgets.hovered = widget(p.hover, p.accent, text);
             v.widgets.active = widget(p.pressed, p.accent, text);
         }
@@ -457,6 +473,17 @@ fn button_visuals(v: &mut egui::Visuals, p: &Palette, kind: ButtonKind, enabled:
     }
     v.widgets.active.bg_stroke.width = 1.5;
 }
+// egui already dims disabled UIs. Our custom controls have dedicated disabled
+// colors, so apply exactly one tint while preserving the layer, clip and fade.
+pub(super) fn control_painter(ui: &egui::Ui) -> egui::Painter {
+    if ui.is_enabled() || !ui.is_visible() {
+        return ui.painter().clone();
+    }
+    let mut painter = ui.ctx().layer_painter(ui.layer_id()).with_clip_rect(ui.clip_rect());
+    painter.set_opacity(ui.opacity());
+    painter
+}
+
 impl Widget for Button {
     fn ui(self, ui: &mut egui::Ui) -> Response {
         if is_animal(ui.visuals()) {
@@ -532,7 +559,9 @@ impl Widget for Button {
         let hover_fill = states.widgets.hovered.weak_bg_fill;
         let press_fill = states.widgets.active.weak_bg_fill;
         let fg = states.widgets.inactive.fg_stroke.color;
-        let border = states.widgets.inactive.bg_stroke.color;
+        let border = states.widgets.inactive.bg_stroke.color
+            .lerp_to_gamma(states.widgets.hovered.bg_stroke.color, hover)
+            .lerp_to_gamma(states.widgets.active.bg_stroke.color, press);
         let fill = if enabled {
             base.lerp_to_gamma(hover_fill, hover)
                 .lerp_to_gamma(press_fill, press)
@@ -540,7 +569,8 @@ impl Widget for Button {
             p.disabled
         };
         if ui.is_rect_visible(rect) {
-            ui.painter().rect(
+            let painter = control_painter(ui);
+            painter.rect(
                 face,
                 RADIUS,
                 fill,
@@ -550,7 +580,7 @@ impl Widget for Button {
                 ui.painter()
                     .rect_stroke(face.expand(2.), RADIUS + 2., Stroke::new(1.5, p.accent));
             }
-            ui.painter().galley_with_override_text_color(
+            painter.galley_with_override_text_color(
                 face.center() - galley.size() * 0.5,
                 galley,
                 if enabled { fg } else { p.muted },

@@ -431,6 +431,44 @@ fn vk_for(key: egui::Key) -> Option<u32> {
     })
 }
 
+fn interface_font(bold: bool) -> Option<egui::FontData> {
+    let fallback: &[&str] = match (cfg!(windows), bold) {
+        (true, false) => &[r"C:\Windows\Fonts\msyh.ttc", r"C:\Windows\Fonts\simhei.ttf", r"C:\Windows\Fonts\simsun.ttc"],
+        (true, true) => &[r"C:\Windows\Fonts\msyhbd.ttc", r"C:\Windows\Fonts\seguisb.ttf"],
+        (false, true) => &[
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
+        ],
+        (false, false) => &[
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+            "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+        ],
+    };
+    // A TTC can store the simplified Chinese face at a nonzero index, for
+    // both regular text and headings. Use the selected face for each weight.
+    #[cfg(target_os = "linux")]
+    {
+        let pattern = if bold { "sans-serif:lang=zh-cn:weight=bold" } else { "sans-serif:lang=zh-cn" };
+        if let Ok(result) = std::process::Command::new("fc-match")
+            .args(["-f", "%{file}\n%{index}\n", pattern]).output()
+        {
+            let matched = String::from_utf8_lossy(&result.stdout);
+            let mut lines = matched.lines();
+            if let Some(path) = lines.next().filter(|_| result.status.success()) {
+                if let Ok(data) = std::fs::read(path) {
+                    let mut font = egui::FontData::from_owned(data);
+                    font.index = lines.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                    return Some(font);
+                }
+            }
+        }
+    }
+    fallback.iter().find_map(|path| std::fs::read(path).ok().map(egui::FontData::from_owned))
+}
+
 fn setup_style(ctx: &egui::Context) {
     // Register both shared palettes; loaded application preferences replace the
     // light startup default before the first visible application frame.
@@ -438,64 +476,17 @@ fn setup_style(ctx: &egui::Context) {
     // Remote Ctrl +/- belongs to the remote app, never to this client's UI zoom.
     ctx.options_mut(|o| o.zoom_with_keyboard = false);
     let mut fonts = egui::FontDefinitions::default();
-    let mut candidates: Vec<(String, u32)> = if cfg!(target_os = "windows") {
-        vec![
-            r"C:\Windows\Fonts\msyh.ttc",
-            r"C:\Windows\Fonts\simhei.ttf",
-            r"C:\Windows\Fonts\simsun.ttc",
-        ]
-    } else {
-        vec![
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttc",
-            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
-            "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
-        ]
-    }.into_iter().map(|path| (path.to_owned(), 0)).collect();
-    #[cfg(target_os = "linux")]
-    if let Ok(result) = std::process::Command::new("fc-match")
-        .args(["-f", "%{file}\n%{index}\n", "sans-serif:lang=zh-cn"]).output() {
-        if result.status.success() {
-            let matched = String::from_utf8_lossy(&result.stdout);
-            let mut lines = matched.lines();
-            if let Some(path) = lines.next().filter(|path| !path.is_empty()) {
-                let index = lines.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-                candidates.insert(0, (path.to_owned(), index));
-            }
-        }
+    if let Some(font) = interface_font(false) {
+        fonts.font_data.insert("cjk".into(), font);
+        fonts.families.get_mut(&egui::FontFamily::Proportional).unwrap().insert(0, "cjk".into());
+        fonts.families.get_mut(&egui::FontFamily::Monospace).unwrap().push("cjk".into());
     }
-    for (path, index) in candidates {
-        if let Ok(data) = std::fs::read(path) {
-            let mut font = egui::FontData::from_owned(data);
-            font.index = index;
-            fonts.font_data.insert("cjk".into(), font);
-            fonts
-                .families
-                .get_mut(&egui::FontFamily::Proportional)
-                .unwrap()
-                .insert(0, "cjk".into());
-            fonts
-                .families
-                .get_mut(&egui::FontFamily::Monospace)
-                .unwrap()
-                .push("cjk".into());
-            break;
-        }
+    let mut bold = fonts.families[&egui::FontFamily::Proportional].clone();
+    if let Some(font) = interface_font(true) {
+        fonts.font_data.insert("cjk-bold".into(), font);
+        bold.insert(0, "cjk-bold".into());
     }
-    let mut bold=fonts.families[&egui::FontFamily::Proportional].clone();
-    let candidates=if cfg!(windows) {
-        vec![r"C:\Windows\Fonts\msyhbd.ttc",r"C:\Windows\Fonts\seguisb.ttf"]
-    }else{
-        vec!["/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc","/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc"]
-    };
-    for path in candidates {
-        if let Ok(data)=std::fs::read(path) {
-            fonts.font_data.insert("cjk-bold".into(),egui::FontData::from_owned(data));
-            bold.insert(0,"cjk-bold".into());break;
-        }
-    }
-    fonts.families.insert(egui::FontFamily::Name(theme::BOLD_FONT_FAMILY.into()),bold);
+    fonts.families.insert(egui::FontFamily::Name(theme::BOLD_FONT_FAMILY.into()), bold);
     theme::island::fonts::install(ctx, fonts);
 
     theme::apply(ctx);

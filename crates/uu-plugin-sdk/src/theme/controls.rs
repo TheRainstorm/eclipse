@@ -214,6 +214,9 @@ pub fn slider(ui:&mut Ui,value:egui::Slider<'_>)->Response {
     }).inner
 }
 
+const MENU_ROW_HEIGHT: f32 = 34.;
+const MENU_INSET: f32 = 9.;
+
 fn simple_switch(
     ui: &mut Ui,
     value: &mut bool,
@@ -249,7 +252,7 @@ fn simple_switch(
             }
     };
     let (rect, mut response) = ui.allocate_exact_size(
-        egui::vec2(width, if compact { 28. } else { CONTROL_HEIGHT }),
+        egui::vec2(width, if menu { MENU_ROW_HEIGHT } else if compact { 28. } else { CONTROL_HEIGHT }),
         Sense::click(),
     );
     if enabled && response.clicked() {
@@ -267,13 +270,14 @@ fn simple_switch(
         0.15,
     );
     if ui.is_rect_visible(rect) {
+        let painter = super::design_system::control_painter(ui);
         if menu {
-            ui.painter()
+            painter
                 .rect_filled(rect, 6., Color32::TRANSPARENT.lerp_to_gamma(p.hover, hover));
         }
         let center = egui::pos2(
             if menu {
-                rect.right() - 8. - track_size.x * 0.5
+                rect.right() - MENU_INSET - track_size.x * 0.5
             } else {
                 rect.left() + track_size.x * 0.5
             },
@@ -285,7 +289,7 @@ fn simple_switch(
         } else {
             p.disabled
         };
-        ui.painter().rect(
+        painter.rect(
             track,
             10.,
             fill,
@@ -302,28 +306,28 @@ fn simple_switch(
             egui::lerp((track.left() + 10.)..=(track.right() - 10.), position),
             track.center().y,
         );
-        ui.painter().circle(
+        painter.circle(
             thumb,
             7.,
-            if enabled { Color32::WHITE } else { p.muted },
-            Stroke::new(0.5, p.border),
+            if enabled { p.control_border.lerp_to_gamma(Color32::WHITE, position) } else { p.muted },
+            Stroke::NONE,
         );
         if response.has_focus() && enabled {
-            ui.painter()
+            painter
                 .rect_stroke(track.expand(3.), 13., Stroke::new(1.5, p.accent));
         }
         let x = if menu {
-            rect.left() + 8.
+            rect.left() + MENU_INSET
         } else {
             track.right() + gap
         };
-        ui.painter().galley_with_override_text_color(
+        painter.galley_with_override_text_color(
             egui::pos2(x, rect.center().y - label.size().y * 0.5),
             label,
             if enabled { p.text } else { p.muted },
         );
         if !hint.is_empty() {
-            ui.painter().galley_with_override_text_color(
+            painter.galley_with_override_text_color(
                 egui::pos2(
                     track.left() - gap - hint.size().x,
                     rect.center().y - hint.size().y * 0.5,
@@ -522,23 +526,23 @@ pub fn tab_value<T: PartialEq>(
 /// native click/focus and submenu arrow all share one response.
 pub fn compact_menu_style(ui: &mut Ui) {
     let style = ui.style_mut();
-    style.spacing.interact_size.y = 24.;
-    style.spacing.button_padding = egui::vec2(7., 3.);
+    style.spacing.interact_size.y = MENU_ROW_HEIGHT;
+    style.spacing.button_padding = egui::vec2(MENU_INSET, 3.);
     style.spacing.item_spacing = egui::Vec2::ZERO;
-    for (kind, size) in [(TextStyle::Heading, 14.), (TextStyle::Body, 13.),
-        (TextStyle::Button, 13.), (TextStyle::Small, 11.)] {
+    for (kind, size) in [(TextStyle::Heading, 15.), (TextStyle::Body, 14.),
+        (TextStyle::Button, 14.), (TextStyle::Small, 12.)] {
         if let Some(font) = style.text_styles.get_mut(&kind) { font.size = size; }
     }
 }
 
 /// Compact action with the same density and focus behavior as option rows.
 pub fn menu_action(ui: &mut Ui, enabled: bool, label: impl Into<WidgetText>) -> Response {
-    ui.add_enabled_ui(enabled, |ui| menu_row_with_gutter(ui, None, false, false, label, false, "", false)).inner
+    ui.add_enabled_ui(enabled, |ui| menu_row_with_gutter(ui, None, false, false, label, None, "", false)).inner
 }
 
 /// An ordinary action row with a right-aligned shortcut label.
 pub fn menu_action_hint(ui:&mut Ui,enabled:bool,label:impl Into<WidgetText>,hint:&str)->Response{
-    ui.add_enabled_ui(enabled,|ui|menu_row_with_gutter(ui,None,false,false,label,false,hint,false)).inner
+    ui.add_enabled_ui(enabled,|ui|menu_row_with_gutter(ui,None,false,false,label,None,hint,false)).inner
 }
 
 pub fn menu_control(
@@ -550,7 +554,20 @@ pub fn menu_control(
     hint: &str,
     active: bool,
 ) -> Response {
-    menu_row_with_gutter(ui, icon, selected, true, label, arrow, hint, active)
+    menu_row_with_gutter(ui, icon, selected, true, label, arrow.then_some(egui::Align::RIGHT), hint, active)
+}
+
+/// Menu command with a leading icon and an optional flyout on either edge.
+pub fn menu_command(
+    ui: &mut Ui,
+    enabled: bool,
+    label: impl Into<WidgetText>,
+    icon: crate::ui::Icon,
+    flyout: Option<egui::Align>,
+) -> Response {
+    ui.add_enabled_ui(enabled, |ui| {
+        menu_row_with_gutter(ui, Some(icon), false, true, label, flyout, "", false)
+    }).inner
 }
 
 fn menu_row_with_gutter(
@@ -559,7 +576,7 @@ fn menu_row_with_gutter(
     selected: bool,
     reserve_icon_gutter: bool,
     label: impl Into<WidgetText>,
-    arrow: bool,
+    arrow: Option<egui::Align>,
     hint: &str,
     active: bool,
 ) -> Response {
@@ -568,8 +585,8 @@ fn menu_row_with_gutter(
         let animal = is_animal(ui.visuals());
         let enabled = ui.is_enabled();
         // Popup density is independent of the larger controls on settings pages.
-        let h: f32 = 30.;
-        let inset = 8.;
+        let h = MENU_ROW_HEIGHT;
+        let inset = MENU_INSET;
         let gutter = if reserve_icon_gutter {24.} else {0.};
         let hint = WidgetText::from(hint).into_galley(
             ui,
@@ -577,6 +594,8 @@ fn menu_row_with_gutter(
             ui.available_width() * 0.4,
             TextStyle::Small,
         );
+        let suffix = if hint.is_empty() { 0. } else { hint.size().x + 12. }
+            + if arrow.is_some() { 20. } else { 0. };
         // Native ComboBox deliberately uses Extend so an arrow-only trigger
         // can grow its popup to its items. Fixed menus still truncate normally.
         let extend = ui.wrap_mode() == egui::TextWrapMode::Extend;
@@ -589,14 +608,12 @@ fn menu_row_with_gutter(
             }),
             (ui.available_width()
                 - inset * 2.
-                - gutter
-                - hint.size().x
-                - if arrow { 20. } else { 0. })
+                - gutter - suffix)
             .max(1.),
             TextStyle::Button,
         );
         let intrinsic =
-            text.size().x + hint.size().x + inset * 2. + gutter + if arrow { 20. } else { 0. };
+            text.size().x + inset * 2. + gutter + suffix;
         let width = if extend {
             ui.available_width().max(intrinsic)
         } else {
@@ -635,7 +652,7 @@ fn menu_row_with_gutter(
                 );
             }
             let fg = if enabled {
-                ui.visuals().override_text_color.unwrap_or(p.text)
+                ui.visuals().override_text_color.unwrap_or(if selected || active { p.accent } else { p.text })
             } else {
                 p.muted
             };
@@ -664,7 +681,7 @@ fn menu_row_with_gutter(
                 text,
                 fg,
             );
-            let right = rect.right() - inset - if arrow { 18. } else { 0. };
+            let right = rect.right() - inset - if arrow.is_some() { 18. } else { 0. };
             if !hint.is_empty() {
                 ui.painter().galley_with_override_text_color(
                     egui::pos2(right - hint.size().x, rect.center().y - hint.size().y * 0.5),
@@ -672,19 +689,20 @@ fn menu_row_with_gutter(
                     p.muted,
                 );
             }
-            if arrow {
-                let c = egui::pos2(rect.right() - inset - 4., rect.center().y);
+            if let Some(side) = arrow {
+                let c = egui::pos2(rect.right() - inset - 5., rect.center().y);
+                let sign = if side == egui::Align::LEFT { -1. } else { 1. };
                 ui.painter().add(egui::Shape::line(
                     vec![
-                        c + egui::vec2(-3., -4.),
-                        c + egui::vec2(1., 0.),
-                        c + egui::vec2(-3., 4.),
+                        c + egui::vec2(-2. * sign, -4.),
+                        c + egui::vec2(2. * sign, 0.),
+                        c + egui::vec2(-2. * sign, 4.),
                     ],
-                    Stroke::new(1.5, fg),
+                    Stroke::new(1.5, p.muted),
                 ));
             }
         }
-        response
+        if enabled { response.on_hover_cursor(egui::CursorIcon::PointingHand) } else { response }
     })
     .inner
 }

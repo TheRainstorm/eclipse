@@ -200,28 +200,35 @@ impl Workspace {
         connectable: bool, placement: Option<Side>, actions: &mut Vec<Action>, close: &mut bool)
         -> [(MenuPage, egui::Response); 2] {
         compact_context_menu(ui);
-        if theme::menu_action(ui, connectable, uu_i18n::text("连接此设备")).clicked() {
+        use uu_plugin_sdk::ui::Icon;
+        let command = |ui: &mut egui::Ui, enabled, label, icon| {
+            theme::menu_command(ui, enabled, uu_i18n::text(label), icon, None)
+        };
+        if command(ui, connectable, "连接此设备", Icon::Play).clicked() {
             actions.push(Action::Open(profile.id.clone(), LaunchConfig::Selected)); *close = true;
         }
         if cfg!(windows) && profile.route().is_ok_and(|route| crate::sessions::supports_clone(&route.destination))
-            && theme::menu_action(ui, connectable, uu_i18n::text("克隆远端多屏幕"))
+            && command(ui, connectable, "克隆远端多屏幕", Icon::Desktop)
                 .on_hover_text(crate::stream_tabs_ui::clone_displays_hint()).clicked() {
             actions.push(Action::CloneLocalDisplays(profile.id.clone()));
             *close = true;
         }
-        let arrow = if placement == Some(Side::Left) { "‹" } else { "›" };
-        let routes = theme::menu_action_hint(ui, has_routes, uu_i18n::text("连接方式"), arrow);
+        let edge = Some(if placement == Some(Side::Left) { egui::Align::LEFT } else { egui::Align::RIGHT });
+        let routes = theme::menu_command(ui, has_routes, uu_i18n::text("连接方式"), Icon::Globe, edge);
+        let configs = theme::menu_command(ui, true, uu_i18n::text("串流配置"), Icon::Settings, edge);
         ui.separator();
-        let configs = theme::menu_action_hint(ui, true, uu_i18n::text("串流配置"), arrow);
-        ui.separator();
-        if theme::menu_action(ui, true, uu_i18n::text("刷新在线状态")).clicked() {
+        if command(ui, true, "刷新在线状态", Icon::Refresh).clicked() {
             self.presence.refresh(); *close = true;
         }
-        if theme::menu_action(ui, true, uu_i18n::text("设备详情…")).clicked() {
+        if command(ui, true, "设备详情…", Icon::Info).clicked() {
             self.route.device = DeviceView::Details(profile.id.clone()); *close = true;
         }
         ui.separator();
-        if theme::menu_action(ui, self.store.is_some(), uu_i18n::text("移除此设备…")).clicked() {
+        let remove = ui.scope(|ui| {
+            ui.visuals_mut().override_text_color = Some(theme::palette(ui.visuals()).danger);
+            command(ui, self.store.is_some(), "移除此设备…", Icon::Trash)
+        });
+        if remove.inner.clicked() {
             self.confirm_device_removal(profile); *close = true;
         }
         [(MenuPage::Routes, routes), (MenuPage::Configs, configs)]

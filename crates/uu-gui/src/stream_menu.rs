@@ -288,8 +288,19 @@ fn side_submenu<R>(
     }
     egui::InnerResponse::new(inner, response)
 }
-fn menu_heading(ui:&mut egui::Ui,title:&str,status:&str) {
-    ui.horizontal(|ui|{ui.add_space(7.);ui.label(RichText::new(title).size(12.).strong());if !status.is_empty(){ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.label(RichText::new(status).size(12.).color(super::theme::palette(ui.visuals()).accent));});}});
+fn menu_heading(ui: &mut egui::Ui, title: &str, status: &str) {
+    let p = super::theme::palette(ui.visuals());
+    ui.horizontal(|ui| {
+        ui.set_min_height(30.);
+        ui.add_space(9.);
+        ui.label(RichText::new(title).font(super::theme::bold_font(ui, 14.)).color(p.text));
+        if !status.is_empty() {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(9.);
+                ui.add(egui::Label::new(RichText::new(status).size(12.).color(p.accent)).truncate());
+            });
+        }
+    });
 }
 fn nested_submenu<R>(ui:&mut egui::Ui,blocked:&mut Vec<Rect>,label:&str,status:&str,body:impl FnOnce(&mut egui::Ui)->R)->egui::InnerResponse<Option<R>> {
     let key=egui::Id::new((ui.ctx().viewport_id(),"stream-nested-menu"));let id=ui.make_persistent_id(("nested",label));
@@ -646,9 +657,13 @@ impl super::App {
         if managed {ui.label(uu_i18n::text("画质由被控端服务面板控制"));}
         else {
         if self.stream_menu.quality_detail.is_some_and(|(kind,_)|!matches!(kind,QualityDetail::Resolution|QualityDetail::FrameRate|QualityDetail::CustomFrameRate)) {self.stream_menu.quality_detail=None;}
-        let response=menu_row(ui,uu_i18n::text("分辨率"),None,false,true,"",false);
+        let resolution = self.preferences.resolved_bounds(self.local_display())
+            .map(|[width, height]| format!("{width} × {height}"))
+            .unwrap_or_else(|| uu_i18n::text("远端").to_owned());
+        let response=menu_row(ui,uu_i18n::text("分辨率"),Some(Icon::Desktop),false,true,&resolution,false);
         if response.hovered()||response.clicked(){self.stream_menu.quality_detail=Some((QualityDetail::Resolution,response.rect));}
         separator(ui);
+        menu_heading(ui, uu_i18n::text("目标帧率"), "");
         let response=menu_row(ui,uu_i18n::text("保持远端帧率"),None,self.preferences.follow_remote_fps&&!self.preferences.follow_local_fps,false,"",false);
         if response.hovered(){self.stream_menu.quality_detail=None;}
         if response.clicked(){self.preferences.follow_remote_fps=true;self.preferences.follow_local_fps=false;self.confirm_quality(ui);}
@@ -753,7 +768,13 @@ impl super::App {
         changed|=super::audio_controls::volume_slider(ui,&mut volume);
         if let Some(audio)=&audio {
             let status=audio.status.lock().unwrap().clone();
-            if !status.is_empty(){ui.add_space(4.);ui.add(egui::Label::new(RichText::new(status).small()).wrap());}
+            if !status.is_empty() {
+                ui.add_space(6.);
+                ui.horizontal(|ui| {
+                    ui.add_space(9.);
+                    ui.add(egui::Label::new(RichText::new(status).small().weak()).wrap());
+                });
+            }
             ui.response().on_hover_text(uu_i18n::format!("播放排队 {} ms · 接收 {} 包",audio.queue_ms.load(Relaxed),audio.packets.load(Relaxed)));
         }
         if changed {
@@ -786,6 +807,7 @@ impl super::App {
         // Each panel owns its measured geometry; a short custom editor must
         // not constrain a later, scrollable list to the editor's old height.
         let response = egui::Area::new(egui::Id::new(("quality-detail",kind)))
+            .default_height(screen.height() * 0.65)
             .order(egui::Order::Foreground)
             .fixed_pos(position)
             .constrain_to(screen)

@@ -1422,7 +1422,7 @@ fn card(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
         });
     ui.add_space(12.);
 }
-const COMPACT_CONTEXT_MENU_WIDTH: f32 = 190.;
+const COMPACT_CONTEXT_MENU_WIDTH: f32 = 220.;
 fn compact_context_menu(ui: &mut egui::Ui) {
     theme::compact_menu_style(ui);
     ui.set_width(COMPACT_CONTEXT_MENU_WIDTH);
