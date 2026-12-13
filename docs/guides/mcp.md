@@ -93,7 +93,7 @@ eclipse-cli mcp --ui-preview .
 
 | 页面 `surface` | 宽度范围 | 默认宽度 |
 |---|---|---|
-| `devices`、`empty`、`device-menu`、`device-details`、`device-config` | 560–1240 | 1100 |
+| `devices`、`wallpaper`、`empty`、`device-menu`、`device-details`、`device-config` | 560–1240 | 1100 |
 | `connections`、`add-server`、`add-device`、`settings`、`appearance`、`shortcuts`、`virtual-displays` | 560–1240 | 1100 |
 | `host-sessions`、`host-send` | 360–600 | 480 |
 | `menus` | 1100–1240 | 1100 |

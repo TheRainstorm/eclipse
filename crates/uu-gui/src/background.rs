@@ -4,6 +4,7 @@ use eframe::egui;
 use super::ui_feedback::{Feedback,Scope,Kind};
 use std::{path::PathBuf,sync::{mpsc,Arc},time::{Duration,Instant}};
 mod refresh;
+mod material;
 
 const CACHE_MAGIC:&[u8]=b"Eclipse-wallpaper-original-1\n";
 fn write_cache(path:&std::path::Path,source:&str,bytes:&[u8])->anyhow::Result<()> {
@@ -32,7 +33,8 @@ fn read_cache(path:&std::path::Path,source:&str,side:usize)->anyhow::Result<(wal
 
 #[derive(Default)]
 pub(super) struct Background {
-    pub texture:Option<egui::TextureHandle>,
+    texture:Option<egui::TextureHandle>,
+    frosted:Option<egui::TextureHandle>,
     pub notice:Feedback,
     worker:Option<wallpapers::Worker>,
     cache_rx:Option<mpsc::Receiver<Option<(wallpapers::Thumbnail,Duration)>>>,
@@ -85,7 +87,7 @@ impl Background {
         self.bing_refresh_on_open=self.bing_mode&&s.wallpaper_refresh!=super::settings::WallpaperRefresh::Never;
         self.provider=next_provider;
         self.schedule.configure(s.wallpaper_refresh,s.wallpaper_refresh_hours,Instant::now());
-        if !self.enabled {self.worker=None;self.cache_rx=None;self.texture=None;self.current_encoded=None;self.painted_encoded.get_mut().take();self.painted_original.get_mut().take();self.original=None;self.initialized=false;self.plugin_mode=false;self.provider=None;return;}
+        if !self.enabled {self.worker=None;self.cache_rx=None;self.texture=None;self.frosted=None;self.current_encoded=None;self.painted_encoded.get_mut().take();self.painted_original.get_mut().take();self.original=None;self.initialized=false;self.plugin_mode=false;self.provider=None;return;}
         if mode_changed {self.initialized=false;self.cache_rx=None;self.schedule.reset();self.failure=None;}
         if self.favorites_mode {
             self.worker=None;self.retry_at=None;
@@ -115,7 +117,7 @@ impl Background {
                     });
                 }
             }else if self.favorites.loaded {
-                self.texture=None;self.current_encoded=None;self.original=None;self.cache_rx=None;
+                self.texture=None;self.frosted=None;self.current_encoded=None;self.original=None;self.cache_rx=None;
             }
             self.poll(ctx);return;
         }
@@ -184,6 +186,7 @@ impl Background {
             if let Some(bytes)=&self.current_encoded{self.timeline.commit(position,bytes.clone());}
         }
         self.texture_source=image.url.clone();
+        self.frosted = Some(material::upload(ctx, &image));
         self.texture=Some(ctx.load_texture("workspace-background",egui::ColorImage::from_rgba_unmultiplied([image.width as usize,image.height as usize],&image.rgba),egui::TextureOptions::LINEAR));
         // Loading a fallback after a network failure must not erase its reason.
         if cache || self.failure.is_none() {self.notice.clear();}
@@ -316,8 +319,7 @@ impl Background {
         // click. Save the bytes of the image used by this paint pass.
         *self.painted_encoded.borrow_mut()=self.current_encoded.clone();
         *self.painted_original.borrow_mut()=self.original;
-        let source=texture.size_vec2();let ratio=(rect.width()/source.x).max(rect.height()/source.y);
-        let fraction=rect.size()/(source*ratio);let uv=egui::Rect::from_center_size(egui::pos2(0.5,0.5),fraction);
+        let uv = material::cover_uv(texture.size_vec2(), rect);
         painter.image(texture.id(),rect,uv,egui::Color32::WHITE);
         painter.rect_filled(rect,0.,egui::Color32::from_black_alpha(70));
     }

@@ -16,12 +16,10 @@ pub fn paint_logo(painter: &egui::Painter, rect: egui::Rect) {
         rect.center(),
         egui::Vec2::splat(rect.width().min(rect.height())),
     );
-    painter.image(
-        texture.id(),
-        square,
-        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-        egui::Color32::WHITE,
-    );
+    let mut mark = egui::epaint::RectShape::filled(square, square.width() * 0.24, egui::Color32::WHITE);
+    mark.fill_texture_id = texture.id();
+    mark.uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+    painter.add(mark);
 }
 
 pub fn logo_texture(ctx: &egui::Context) -> egui::TextureHandle {

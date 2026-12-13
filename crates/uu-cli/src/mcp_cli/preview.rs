@@ -8,6 +8,7 @@ use std::process::Command;
 pub(super) const NAME: &str = "eclipse_preview_ui";
 const SURFACES: &[&str] = &[
     "devices",
+    "wallpaper",
     "empty",
     "device-menu",
     "device-details",

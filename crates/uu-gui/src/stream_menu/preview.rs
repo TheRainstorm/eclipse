@@ -99,6 +99,7 @@ pub(super) fn run() {
         surface.as_str(),
         "empty"
             | "devices"
+            | "wallpaper"
             | "device-menu"
             | "settings"
             | "appearance"
@@ -181,6 +182,9 @@ pub(super) fn run() {
                 self.surface.as_str(),
                 "host-sessions" | "host-send" | "host-ball" | "host-floating"
             ) {
+                if self.surface == "wallpaper" {
+                    self.app.background.paint_background(ctx, ctx.screen_rect());
+                }
                 self.app.preview_title_bar(ctx);
             }
             if matches!(
@@ -191,6 +195,7 @@ pub(super) fn run() {
             } else if matches!(
                 self.surface.as_str(),
                 "devices"
+                    | "wallpaper"
                     | "device-menu"
                     | "empty"
                     | "device-config"
@@ -382,6 +387,10 @@ pub(super) fn run() {
             crate::theme::apply_appearance(&cc.egui_ctx, mode, color);
             cc.egui_ctx
                 .style_mut(|style| style.interaction.tooltip_delay = 60.);
+            if surface == "wallpaper" {
+                app.preferences.wallpaper_enabled = true;
+                app.background.generated_wallpaper(&cc.egui_ctx);
+            }
             let mut profile = uu_core::device_book::Profile::new(
                 "生成工作站",
                 uu_core::device_book::Destination::Ip {
@@ -433,7 +442,7 @@ pub(super) fn run() {
                 app.workspace.book.devices.clear();
             } else if matches!(
                 surface.as_str(),
-                "device-details" | "devices" | "device-menu"
+                "device-details" | "devices" | "device-menu" | "wallpaper"
             ) {
                 app.workspace
                     .open_generated_device_details(&cc.egui_ctx, &profile);

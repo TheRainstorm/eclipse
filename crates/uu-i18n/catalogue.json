@@ -1171,6 +1171,8 @@
   "网卡候选也可能含公网 IPv6；中继端点属于 TURN 服务器。这里显示的是媒体端点，不是信令服务器地址。": "Adapter candidates can also contain public IPv6 addresses. Relay endpoints belong to TURN servers. These are media endpoints, not signaling server addresses.",
   "复制连接信息": "Copy connection information",
   "设备列表": "Devices",
+  "服务": "Services",
+  "插件页面": "Plugin pages",
   "服务管理": "Service management",
   "应用设置": "Application settings",
   "最大化 / 还原": "Maximize / Restore",
