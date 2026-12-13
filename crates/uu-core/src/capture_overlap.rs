@@ -5,6 +5,9 @@ use std::time::{Duration, Instant};
 use uu_capture::{frame_info::FrameInfo, Capture, CaptureError, FrameTiming};
 use uu_media::{encoder::InputDevice, RawFrame};
 
+/// A source-paced reader treats a longer gap as a suspended capture.
+pub(crate) const DELIVERY_TIMEOUT: Duration = Duration::from_millis(250);
+
 pub fn requested(value: Option<&str>) -> Result<bool> {
     match value {
         None | Some("0") => Ok(false),
@@ -288,9 +291,9 @@ impl Input {
                 let wait = if last.is_some() {
                     Duration::ZERO
                 } else {
-                    Duration::from_millis(250)
+                    DELIVERY_TIMEOUT
                 };
-                let delivery = if paced { owner.next_event(Duration::from_millis(250)) }
+                let delivery = if paced { owner.next_event(DELIVERY_TIMEOUT) }
                     else { owner.latest(wait).map(|v|v.map(latest_capture::Delivery::Fresh)) };
                 let (fresh, repeat_allowed) = match delivery {
                     Ok(Some(latest_capture::Delivery::Fresh(packet)))=>(Some(packet),false),

@@ -61,6 +61,7 @@ struct DeliveryCadence {
     source_fps: u32,
     requested_fps: u32,
     credit: u32,
+    last_fresh: Option<(u64, u64)>,
 }
 impl DeliveryCadence {
     fn accepts(&mut self, source_fps: u32, requested_fps: u32) -> bool {
@@ -70,11 +71,13 @@ impl DeliveryCadence {
             self.source_fps = source_fps;
             self.requested_fps = requested_fps;
             self.credit = 0;
+            self.last_fresh = None;
             return true;
         }
         if self.source_fps != source_fps {
             self.credit = self.credit * source_fps / self.source_fps;
             self.source_fps = source_fps;
+            self.last_fresh = None;
         }
         // Count owner opportunities rather than comparing independent wall
         // clocks. Equal-rate readers receive every tick despite wake jitter;
@@ -86,6 +89,27 @@ impl DeliveryCadence {
         } else {
             false
         }
+    }
+
+    fn admit_image(&mut self, source: Option<uu_capture::frame_info::FrameInfo>) -> bool {
+        // A repeat is only known at the END of an acquisition cycle. Encoding
+        // it immediately can block a fresh image at the start of the next one.
+        // Skip just the first repeat of an image published to this reader.
+        let previous = self.last_fresh.take();
+        let Some(info) = source.filter(|info| info.present.is_some()) else { return true; };
+        let key = (info.generation, info.frame_id);
+        if info.duplicate {
+            return previous != Some(key);
+        }
+        // Slower readers already skip ticks. For a full-rate reader allow for
+        // a fresh image early in one cycle and two repeats at cycle ends, so
+        // a static desktop cannot hit the capture timeout at low frame rates.
+        if self.source_fps == self.requested_fps && self.source_fps > 0
+            && Duration::from_secs(3) / self.source_fps < crate::capture_overlap::DELIVERY_TIMEOUT
+        {
+            self.last_fresh = Some(key);
+        }
+        true
     }
 }
 struct Slot {
@@ -113,6 +137,7 @@ impl Subscriber {
         let mut slot = self.slot.lock().unwrap();
         if slot.closed { return; }
         if !slot.cadence.accepts(source_fps, self.fps.load(Ordering::Acquire)) { return; }
+        if !slot.cadence.admit_image(frame.source) { return; }
         slot.error = None;
         slot.frame = Some(frame.clone());
         self.changed.notify_one();
@@ -1000,8 +1025,8 @@ mod tests {
     }
 
     #[test]
-    fn repeated_images_preserve_the_published_source_identity_and_duplicate_flag() {
-        let (owner, mut first, _second) = delivery_fixture();
+    fn only_first_repeat_yields_to_new_content_without_replacing_unread_pixels() {
+        let (owner, mut first, mut second) = delivery_fixture();
         let picture = |pts| RawFrame::new_i420(2, 2, vec![0; 6], uu_media::Timestamp(pts));
         let original = source_info(11, false);
         let base = Instant::now() - Duration::from_millis(100);
@@ -1011,8 +1036,75 @@ mod tests {
         let repeated = source_info(11, true);
         owner.publish(&picture(2000), Some(repeated), timing, 60);
         assert_eq!(first.frame_info(), Some(original));
-        assert_eq!(first.next_frame().unwrap().pts.0, 2000);
-        assert_eq!(first.frame_info(), Some(repeated));
+        assert!(first.wait_updated_frame(Duration::ZERO).unwrap().is_none());
+        assert_eq!(second.wait_updated_frame(Duration::ZERO).unwrap().unwrap().pts.0, 1000);
+        assert_eq!(second.frame_info(), Some(original));
+        for pts in [3000, 4000] {
+            owner.publish(&picture(pts), Some(repeated), timing, 60);
+            assert_eq!(first.wait_updated_frame(Duration::ZERO).unwrap().unwrap().pts.0, pts);
+            assert_eq!(first.frame_info(), Some(repeated));
+        }
+        // A real image after the skipped tick never has to wait for a repeat.
+        publish_tick(&owner, 12, 60);
+        owner.publish(&picture(5000), Some(source_info(12, true)), timing, 60);
+        publish_tick(&owner, 13, 60);
+        assert_eq!(first.wait_updated_frame(Duration::ZERO).unwrap().unwrap().pts.0, 13);
+        assert_eq!(first.frame_info(), Some(source_info(13, false)));
+    }
+
+    #[test]
+    fn repeats_require_a_matching_timestamped_source_and_continuous_delivery() {
+        let fresh = source_info(1, false);
+        let repeated = source_info(1, true);
+        let mut cadence = DeliveryCadence::default();
+        assert!(cadence.accepts(165, 165));
+        assert!(cadence.admit_image(Some(repeated)), "first image on a static desktop");
+        for changed in [
+            None,
+            Some(uu_capture::frame_info::FrameInfo { present: None, ..repeated }),
+            Some(uu_capture::frame_info::FrameInfo { generation: 8, ..repeated }),
+            Some(source_info(2, true)),
+        ] {
+            assert!(cadence.admit_image(Some(fresh)));
+            assert!(cadence.admit_image(changed));
+            assert!(cadence.admit_image(Some(repeated)), "previous identity is retired");
+        }
+        assert!(cadence.admit_image(Some(fresh)));
+        assert!(!cadence.admit_image(Some(repeated)));
+        for fps in [1, 5, 12] {
+            assert!(cadence.accepts(fps, fps));
+            assert!(cadence.admit_image(Some(fresh)));
+            assert!(cadence.admit_image(Some(repeated)), "do not delay low-rate refresh");
+        }
+    }
+
+    #[test]
+    fn slow_new_and_resumed_readers_get_their_first_eligible_image() {
+        let (owner, mut first, mut slow) = delivery_fixture();
+        slow.set_frame_rate(30).unwrap();
+        let picture = RawFrame::new_i420(2, 2, vec![0; 6], uu_media::Timestamp(42));
+        let now = Instant::now();
+        let repeat = |id| owner.publish(&picture, Some(source_info(id, true)), FrameTiming { started: now, ready: now }, 60);
+        publish_tick(&owner, 1, 60);
+        slow.next_frame().unwrap();
+        publish_tick(&owner, 2, 60); // Only first is eligible on this tick.
+        first.next_frame().unwrap();
+        let newcomer = owner.subscribe(60);
+        repeat(2);
+        assert!(first.wait_updated_frame(Duration::ZERO).unwrap().is_none());
+        assert!(slow.wait_updated_frame(Duration::ZERO).unwrap().is_some());
+        assert_eq!(slow.frame_info(), Some(source_info(2, true)));
+        assert!(newcomer.take(Some(Duration::ZERO)).unwrap().is_some());
+        publish_tick(&owner, 3, 60);
+        first.set_frame_rate(30).unwrap();
+        first.set_frame_rate(60).unwrap();
+        repeat(3);
+        assert!(first.wait_updated_frame(Duration::ZERO).unwrap().is_some());
+        publish_tick(&owner, 4, 60);
+        owner.suspend("fixture pause");
+        repeat(4);
+        assert!(first.wait_updated_frame(Duration::ZERO).unwrap().is_some());
+        assert_eq!(first.frame_info(), Some(source_info(4, true)));
     }
 
     #[test]
