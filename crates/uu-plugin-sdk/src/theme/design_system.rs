@@ -649,14 +649,22 @@ pub fn pill(ui: &mut egui::Ui, text: &str, tone: Tone) -> Response {
         return ui.add(island::Tag::new(text, tone));
     }
     let (foreground, background) = palette(ui.visuals()).status(tone);
-    egui::Frame::none()
-        .fill(background)
-        .rounding(20.0)
-        .inner_margin(egui::Margin::symmetric(SPACE_2, SPACE_1))
-        .show(ui, |ui| {
-            ui.add(egui::Label::new(RichText::new(text).size(FONT_META).color(foreground)).wrap())
-        })
-        .inner
+    let padding = egui::vec2(SPACE_2, SPACE_1);
+    let text = RichText::new(text).size(FONT_META).color(foreground);
+    let galley = WidgetText::from(text).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Wrap),
+        (ui.available_width() - 2. * padding.x).max(1.),
+        egui::TextStyle::Small,
+    );
+    // Keep intrinsic tag height when placed next to a taller action or heading.
+    let (rect, response) = ui.allocate_exact_size(galley.size() + 2. * padding, egui::Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), galley.text()));
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect_filled(rect, rect.height().min(24.) * 0.5, background);
+        ui.painter().galley(rect.min + padding, galley, foreground);
+    }
+    response
 }
 
 #[cfg(test)]

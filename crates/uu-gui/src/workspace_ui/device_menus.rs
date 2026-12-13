@@ -113,11 +113,13 @@ impl Workspace {
         }
     }
 
-    pub(super) fn device_context_menu(&mut self, response: &egui::Response, profile: &Profile, actions: &mut Vec<Action>) {
+    pub(super) fn device_context_menu(&mut self, response: &egui::Response, more: Option<&egui::Response>, profile: &Profile, actions: &mut Vec<Action>) {
         let ctx = &response.ctx;
         let owner = response.id;
-        if response.secondary_clicked() {
-            let anchor = response.interact_pointer_pos().unwrap_or_else(|| response.rect.center());
+        let trigger = more.filter(|button| button.clicked() || button.secondary_clicked());
+        if response.secondary_clicked() || trigger.is_some() {
+            let anchor = trigger.map(|button| button.rect.left_bottom())
+                .or_else(|| response.interact_pointer_pos()).unwrap_or_else(|| response.rect.center());
             self.menus.context = Some(ContextMenu { owner, anchor, root: None, flyout: None, page: None });
             ctx.request_repaint();
         }

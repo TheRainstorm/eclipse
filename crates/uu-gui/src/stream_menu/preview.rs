@@ -451,20 +451,35 @@ pub(super) fn run() {
                         "Studio workstation 2026 — 主工作站与副显示器 · 远程设计环境".into();
                 }
                 if surface != "device-details" {
+                    use crate::device_presence::Status;
+                    use uu_core::device_book::Destination;
                     app.workspace.route.device = crate::workspace_ui::DeviceView::List;
+                    app.workspace.generated_status(0, Status::Online);
                     for (index, name) in ["Studio", "旅行笔记本", "客厅电脑", "Linux · Dev"]
                         .into_iter()
                         .enumerate()
                     {
-                        let mut device = uu_core::device_book::Profile::new(
-                            name,
-                            uu_core::device_book::Destination::Ip {
+                        let service = app.workspace.book.services[0].id.clone();
+                        let destination = match index {
+                            1 => Destination::Vps {
+                                service,
+                                device: "generated".into(),
+                            },
+                            2 => Destination::Assistance {
+                                service,
+                                device: "000 000".into(),
+                            },
+                            _ => Destination::Ip {
                                 address: format!("192.0.2.{}:48998", index + 10),
                                 legacy_device: None,
                             },
-                        );
+                        };
+                        let mut device = uu_core::device_book::Profile::new(name, destination);
                         device.id = format!("generated-{index}");
                         app.workspace.book.devices.push(device);
+                        if index == 1 {
+                            app.workspace.generated_status(index + 1, Status::Offline);
+                        }
                     }
                 }
             } else if surface == "device-config" {

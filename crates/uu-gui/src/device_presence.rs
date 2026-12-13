@@ -23,6 +23,11 @@ impl Monitor {
         if self.at.is_some_and(|at|at.elapsed()<Duration::from_secs(20)){self.results.get(id).copied().unwrap_or_default()}else{Status::Unknown}
     }
     pub fn refresh(&mut self){self.next=None;}
+    #[cfg(test)]
+    pub(super) fn generated_status(&mut self, id: &str, status: Status) {
+        self.at = Some(Instant::now());
+        self.results.insert(id.to_owned(), status);
+    }
     pub fn poll(&mut self,ctx:&egui::Context,config:Option<&Config>,book:&Book,provider_generation:u64) {
         // Edits and account switches retire the whole old snapshot, including
         // replies already queued by a previous worker.

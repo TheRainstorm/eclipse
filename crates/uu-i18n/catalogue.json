@@ -2657,6 +2657,7 @@
   "允许通过 IPv6 地址直连，默认开启。关闭后仅监听 IPv4；保存并重启服务后生效。": "Allow direct connections over IPv6 (enabled by default). Turn off to listen on IPv4 only; save and restart the service to apply.",
   "隐藏设备": "Hide devices",
   "显示设备": "Show devices",
+  "设备操作": "Device actions",
   "设备管理": "Manage devices",
   "设备图标大小": "Device icon size",
   "设备文字大小": "Device text size",

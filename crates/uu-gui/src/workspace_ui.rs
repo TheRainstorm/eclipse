@@ -1,6 +1,7 @@
 //! Devices are the primary object. Sharing settings and connection services
 //! have their own pages and never ask for a per-device shared key file.
 use super::{sessions::OpenMode, theme};
+mod device_grid;
 mod device_management;
 mod device_menus;
 mod device_details;
@@ -597,6 +598,53 @@ mod tests {
         assert_eq!(h.workspace.route.device, DeviceView::Details(id));
         assert!(h.texts.iter().any(|(text, _)| text == "编辑配置"));
         assert!(h.texts.iter().any(|(text, _)| text == "移除此设备…"));
+    }
+
+    #[test]
+    fn card_more_button_opens_details_without_launching_a_connection() {
+        for size in [80., 230., 480.] {
+            let mut h = Harness::new();
+            let profile = Profile::new("Studio — generated long device name", Destination::Ip {
+                address: "192.0.2.11:48998".into(), legacy_device: None,
+            });
+            let id = profile.id.clone();
+            h.workspace.book.devices.push(profile);
+            h.workspace.device_icon_size = size;
+            h.workspace.device_text_size = 36.;
+            h.frame(Vec::new());
+            let more = h.ctx.read_response(egui::Id::new(("device-actions", &id))).unwrap();
+            assert!(h.click_at(more.rect.center()).is_empty(), "more must not connect");
+            assert!(h.click("设备详情…").is_empty());
+            assert_eq!(h.workspace.route.device, DeviceView::Details(id));
+        }
+    }
+
+    #[test]
+    fn dragging_a_managed_card_reorders_it_without_launch_or_selection() {
+        let mut h = Harness::new();
+        let store = h.workspace.store.as_ref().unwrap().clone();
+        for i in [1,2] {
+            store.save_device(Profile::new(&format!("Item {i}"), Destination::Ip {
+                address: format!("192.0.2.{i}:48998"), legacy_device: None,
+            })).unwrap();
+        }
+        h.workspace.refresh();
+        h.workspace.management.active = true;
+        h.frame(Vec::new());
+        let point = |name: &str| h.texts.iter().find(|(text, _)| text == name).unwrap().1;
+        let from = point("Item 1");
+        let to = point("Item 2") + egui::vec2(110., 0.);
+        let pointer = |pos, pressed| egui::Event::PointerButton {
+            pos, pressed, button: egui::PointerButton::Primary, modifiers: Default::default(),
+        };
+        for events in [
+            vec![egui::Event::PointerMoved(from), pointer(from, true)],
+            vec![egui::Event::PointerMoved(from + egui::vec2(12., 0.))],
+            vec![egui::Event::PointerMoved(to)],
+            vec![pointer(to, false)],
+        ] { assert!(h.frame(events).is_empty()); }
+        assert_eq!(store.read().unwrap().devices[0].name, "Item 2");
+        assert!(h.workspace.management.selected.is_empty());
     }
 
     #[test]
@@ -1373,14 +1421,14 @@ fn muted(ui:&mut egui::Ui,text:impl Into<String>)->egui::Response {
 }
 fn device_placeholder_color(id: &str) -> egui::Color32 {
     let palette = [
-        egui::Color32::from_rgb(45, 93, 155),
-        egui::Color32::from_rgb(74, 119, 80),
-        egui::Color32::from_rgb(150, 92, 61),
-        egui::Color32::from_rgb(105, 82, 151),
-        egui::Color32::from_rgb(38, 124, 137),
-        egui::Color32::from_rgb(151, 82, 108),
-        egui::Color32::from_rgb(74, 101, 133),
-        egui::Color32::from_rgb(128, 104, 53),
+        egui::Color32::from_rgb(43, 103, 169),
+        egui::Color32::from_rgb(30, 121, 121),
+        egui::Color32::from_rgb(90, 95, 165),
+        egui::Color32::from_rgb(93, 84, 169),
+        egui::Color32::from_rgb(18, 119, 154),
+        egui::Color32::from_rgb(69, 94, 158),
+        egui::Color32::from_rgb(61, 104, 140),
+        egui::Color32::from_rgb(46, 102, 147),
     ];
     let mut hash = 0xcbf29ce484222325_u64;
     for byte in id.as_bytes() {
@@ -1971,100 +2019,7 @@ impl Workspace {
         self.feedback.show(ui, super::ui_feedback::Scope::Devices);
         if self.devices_hidden {return;}
         let profiles:Vec<_>=self.book.devices.iter().filter(|p|p.redirect.is_none()).cloned().collect();
-        self.device_management_toolbar(ui,&profiles);
-        if profiles.is_empty() {
-            card(ui, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.heading(uu_i18n::text("尚未添加设备"));
-                    muted(ui, uu_i18n::text("添加远端电脑，或先进行本机串流测试。"));
-                    ui.add_space(8.);
-                    if ui.add(theme::primary_button(uu_i18n::text("添加第一台电脑"))).clicked() {
-                        self.new_device(None, None);
-                    }
-                    if !info.nearby.is_empty() {
-                        ui.menu_button(uu_i18n::text("选择附近电脑"), |ui| {
-                            for (name, address) in &info.nearby {
-                                if ui.add(theme::secondary_button(name)).clicked() {
-                                    self.new_device(None, None);
-                                    if let Some(editor) = &mut self.editor {
-                                        editor.name = name.clone();
-                                        editor.set_address(address.clone());
-                                    }
-                                    ui.close_menu();
-                                }
-                            }
-                        });
-                    }
-                    if ui.add(theme::secondary_button(uu_i18n::text("本机串流测试"))).clicked() {
-                        actions.push(Action::SelfStream);
-                    }
-                });
-            });
-        }
-        let columns=((ui.available_width()+22.)/(self.device_icon_size+22.)).floor().clamp(1.,32.) as usize;
-        for row in profiles.chunks(columns) {
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x=22.;
-                for profile in row {
-                    let response=self.device_tile(ui,profile,actions);
-                    self.device_management_drag(ui,&response,&profile.id);
-                }
-            });
-            ui.add_space(22.);
-        }
-        if self.management.active {ui.add_space(70.);}
-        self.finish_device_management();
-    }
-    fn device_tile(&mut self,ui:&mut egui::Ui,profile:&Profile,actions:&mut Vec<Action>)->egui::Response {
-        ui.push_id(&profile.id,|ui| {
-            let width=self.device_icon_size.min(ui.available_width());
-            let offline=self.presence.status(&profile.id)==super::device_presence::Status::Offline;
-            let color=if offline {
-                if self.dark_background {egui::Color32::from_gray(200)}else{theme::palette(ui.visuals()).muted}
-            }else if self.dark_background {egui::Color32::WHITE}else{theme::palette(ui.visuals()).text};
-            let mut label=egui::text::LayoutJob::simple(profile.name.clone(),egui::FontId::proportional(self.device_text_size),color,width);
-            label.halign=egui::Align::Center;
-            let text=ui.painter().layout_job(label);
-            let (rect,response)=ui.allocate_exact_size(egui::vec2(width,width*9./16.+20.+text.size().y),if self.management.active {egui::Sense::click_and_drag()}else{egui::Sense::click()});
-            let assistance = profile.is_assistance();
-            response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,ui.is_enabled(),if self.management.active {
-                uu_i18n::format!("选择设备 {}",profile.name)
-            } else if assistance {
-                format!("{} · {}", uu_i18n::text("远程协助"), profile.name)
-            } else {uu_i18n::format!("连接 {}",profile.name)}));
-            if response.hovered()||response.has_focus()||response.is_pointer_button_down_on(){let p=theme::palette(ui.visuals());ui.painter().rect_filled(rect.expand(7.),theme::RADIUS,if response.is_pointer_button_down_on(){p.primary.gamma_multiply(0.35)}else{p.accent.gamma_multiply(0.18)});}
-            let picture=egui::Rect::from_min_size(rect.min,egui::vec2(width,width*9./16.));
-            let mut painter=ui.painter().clone();
-            if offline{ui.painter().rect_filled(picture,6.,egui::Color32::from_gray(50));painter.multiply_opacity(0.35);}
-            self.paint_device_picture(&painter,picture,profile);
-            if assistance && picture.size().min_elem() >= 26. {
-                let center = picture.min + egui::vec2(14.,14.);
-                ui.painter().circle_filled(center, 9., egui::Color32::from_black_alpha(195));
-                uu_plugin_sdk::ui::icon(ui.painter(),
-                    egui::Rect::from_center_size(center, egui::Vec2::splat(12.)),
-                    uu_plugin_sdk::ui::Icon::Star, egui::Color32::from_rgb(255, 218, 128));
-            }
-            let pos=egui::pos2(rect.center().x,picture.bottom()+12.);
-            if self.dark_background {
-                ui.painter().galley_with_override_text_color(pos+egui::vec2(0.,1.),text.clone(),egui::Color32::from_black_alpha(210));
-            }
-            ui.painter().galley(pos,text,color);
-            if self.management.active && self.management.selected.contains(&profile.id) {
-                let primary=theme::palette(ui.visuals()).primary;
-                ui.painter().rect_stroke(rect.expand(4.),theme::RADIUS,egui::Stroke::new(2.,primary));
-                let center=picture.right_top()+egui::vec2(-10.,10.);
-                ui.painter().circle_filled(center,10.,primary);
-                ui.painter().line_segment([center+egui::vec2(-4.,0.),center+egui::vec2(-1.,3.)],egui::Stroke::new(2.,egui::Color32::WHITE));
-                ui.painter().line_segment([center+egui::vec2(-1.,3.),center+egui::vec2(5.,-4.)],egui::Stroke::new(2.,egui::Color32::WHITE));
-            }
-            if response.clicked(){
-                if self.management.active {
-                    if !self.management.selected.remove(&profile.id) {self.management.selected.insert(profile.id.clone());}
-                }else{actions.push(Action::Open(profile.id.clone(), LaunchConfig::Selected));}
-            }
-            self.device_context_menu(&response, profile, actions);
-            response
-        }).inner
+        self.device_grid(ui, info, &profiles, actions);
     }
     fn route_visible(&self, route: &Route) -> bool {
         match &route.destination {
@@ -2110,24 +2065,22 @@ impl Workspace {
         self.paint_device_picture(ui.painter(),rect,profile);
     }
     fn paint_device_picture(&self,painter:&egui::Painter,rect:egui::Rect,profile:&Profile) {
-        painter.rect_filled(rect,6.,theme::palette(&painter.ctx().style().visuals).sidebar);
+        painter.rect_filled(rect,8.,theme::palette(&painter.ctx().style().visuals).sidebar);
         if let Some(texture)=self.previews.get(&profile.id).and_then(|p|p.texture.as_ref()) {
             let size=texture.size_vec2();let scale=(rect.width()/size.x).min(rect.height()/size.y);
-            let mut picture=egui::epaint::RectShape::filled(egui::Rect::from_center_size(rect.center(),size*scale),6.,egui::Color32::WHITE);
+            let mut picture=egui::epaint::RectShape::filled(egui::Rect::from_center_size(rect.center(),size*scale),8.,egui::Color32::WHITE);
             picture.fill_texture_id=texture.id();
             picture.uv=egui::Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.,1.));
             painter.add(picture);
         }else{
-            painter.rect_filled(rect, 6.0, device_placeholder_color(&profile.id));
-            painter.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                device_initial(&profile.name),
-                egui::FontId::proportional((rect.height() * 0.40).clamp(34.0, 76.0)),
-                egui::Color32::WHITE,
-            );
+            device_grid::placeholder(painter, rect, profile);
         }
     }
+    #[cfg(test)]
+    pub(super) fn generated_status(&mut self, index: usize, status: super::device_presence::Status) {
+        self.presence.generated_status(&self.book.devices[index].id, status);
+    }
+
     #[cfg(test)]
     pub(super) fn open_generated_preview_editor(&mut self,profile:&Profile) {
         self.edit_client_config(profile,profile.client_configs.first().cloned(),false);
