@@ -14,7 +14,50 @@ pub(crate) mod device_picker;
 pub(crate) mod endpoint;
 pub(crate) mod community;
 
-pub(crate) fn streaming_udp_ports(ui: &mut egui::Ui, ports: &mut uu_core::stream_ports::UdpPorts) {
+/// The installed and foreground hosts edit the same listener settings.
+/// The caller owns the draft, save boundary, and enabled state.
+pub(crate) fn ip_settings(
+    ui: &mut egui::Ui,
+    ipv6: &mut bool,
+    service_port: &mut u16,
+    discovery_port: &mut u16,
+    stream_ports: &mut uu_core::stream_ports::UdpPorts,
+) {
+    use crate::theme;
+    fn port(ui: &mut egui::Ui, title: &str, value: &mut u16) {
+        let p = theme::palette(ui.visuals());
+        egui::Frame::none().fill(p.base).rounding(8.)
+            .inner_margin(egui::Margin::symmetric(10., 5.))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(title);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        theme::number_input(ui, egui::DragValue::new(value).range(1..=65535));
+                    });
+                });
+            });
+    }
+    theme::setting_switch(ui, ipv6, uu_i18n::text("启用 IPv6")).on_hover_text(
+        uu_i18n::text("允许通过 IPv6 地址直连，默认开启。关闭后仅监听 IPv4；保存并重启服务后生效。"),
+    );
+    let tcp = uu_i18n::text("服务端口 · TCP");
+    let udp = uu_i18n::text("发现端口 · UDP");
+    if ui.available_width() >= 500. {
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.;
+            ui.columns(2, |cols| {
+                port(&mut cols[0], tcp, service_port);
+                port(&mut cols[1], udp, discovery_port);
+            });
+        });
+    } else {
+        port(ui, tcp, service_port);
+        port(ui, udp, discovery_port);
+    }
+    streaming_udp_ports(ui, stream_ports);
+}
+
+fn streaming_udp_ports(ui: &mut egui::Ui, ports: &mut uu_core::stream_ports::UdpPorts) {
     use uu_core::stream_ports::UdpRange;
 
     fn range(ui: &mut egui::Ui, label: &str, ports: &mut UdpRange) {
@@ -44,7 +87,7 @@ mod pending;
 pub(crate) use directory::Directory;
 pub(crate) use enrollment::Join;
 pub(crate) use servers::{Server, ServerAction, Servers};
-pub(crate) use labels::{address_key, display_name, route_name, load_names, Labels, Names};
+pub(crate) use labels::{address_key, display_name, route_name, Labels, Names};
 use std::sync::mpsc;
 
 pub(crate) fn received<T>(job: &Option<mpsc::Receiver<T>>) -> Option<Result<T, String>> {

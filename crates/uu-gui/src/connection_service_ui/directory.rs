@@ -310,7 +310,7 @@ impl Directory {
                 if ui
                     .add_enabled(
                         config.is_some() && !services.is_empty(),
-                        crate::theme::secondary_button(uu_i18n::text("刷新")).small(),
+                        crate::theme::ghost_button(uu_i18n::text("刷新")).small(),
                     )
                     .clicked()
                 {
@@ -351,30 +351,26 @@ impl Directory {
                             ));
                         }
                         for device in devices {
-                            ui.horizontal(|ui| {
-                                ui.label(&device.name);
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui
-                                            .add_enabled(
-                                                config.is_some() && self.open.is_none(),
-                                                crate::theme::primary_button(uu_i18n::text("连接"))
-                                                    .small(),
-                                            )
-                                            .clicked()
-                                        {
+                            let p = crate::theme::palette(ui.visuals());
+                            egui::Frame::none().fill(p.sidebar).rounding(8.)
+                                .inner_margin(egui::Margin::symmetric(12., 6.))
+                                .show(ui, |ui| {
+                                    ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.add_enabled(
+                                            config.is_some() && self.open.is_none(),
+                                            crate::theme::primary_button(uu_i18n::text("连接")).small(),
+                                        ).clicked() {
                                             if let Some(config) = config {
-                                                requested = Some((
-                                                    config.clone(),
-                                                    service.clone(),
-                                                    device.clone(),
-                                                ));
+                                                requested = Some((config.clone(), service.clone(), device.clone()));
                                             }
                                         }
-                                    },
-                                );
-                            });
+                                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                            let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(22.), egui::Sense::hover());
+                                            crate::ui::icon(ui.painter(), rect, crate::ui::Icon::Desktop, p.accent);
+                                            ui.add(egui::Label::new(&device.name).wrap());
+                                        });
+                                    });
+                                });
                         }
                     }
                     Some(Err(error)) => {

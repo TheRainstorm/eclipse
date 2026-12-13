@@ -20,6 +20,23 @@ pub(super) fn section_title(ui: &mut egui::Ui, title: &str) -> egui::Response {
     ui.add(egui::Label::new(text).wrap())
 }
 
+/// Secondary navigation stays attached to its own page, including wrapped rows.
+pub(super) fn section_tabs<'a, T: PartialEq>(
+    ui: &mut egui::Ui,
+    value: &mut T,
+    tabs: impl IntoIterator<Item = (T, &'a str)>,
+) {
+    card(ui.visuals()).inner_margin(6.).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4., 4.);
+            for (tab, label) in tabs {
+                tab_value(ui, value, tab, label);
+            }
+        });
+    });
+}
+
 pub(super) fn device_title_font(ui: &egui::Ui) -> egui::FontId {
     bold_font(ui, 12.5)
 }

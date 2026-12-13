@@ -2259,12 +2259,15 @@ impl Workspace {
     }
     #[cfg(not(windows))]
     fn service_workspace(&mut self, ui:&mut egui::Ui, info:&Info, actions:&mut Vec<Action>, connection:&mut dyn FnMut(&mut egui::Ui,Option<&str>)) {
-        ui.horizontal_wrapped(|ui| {
-            for (tab,label) in [(5,uu_i18n::text("服务管理")),(0,uu_i18n::text("连接服务")),(1,uu_i18n::text("输入")),(2,uu_i18n::text("音频 / 视频")),(3,uu_i18n::text("编码器")),(4,uu_i18n::text("配对设置"))] {
-                crate::theme::tab_value(ui,&mut self.service_tab,tab,label);
-            }
-        });
-        ui.add_space(14.);
+        theme::section_tabs(ui, &mut self.service_tab, [
+            (5, uu_i18n::text("服务管理")),
+            (0, uu_i18n::text("连接服务")),
+            (1, uu_i18n::text("输入")),
+            (2, uu_i18n::text("音频 / 视频")),
+            (3, uu_i18n::text("编码器")),
+            (4, uu_i18n::text("配对设置")),
+        ]);
+        ui.add_space(12.);
         let scope = self.service_scope();
         self.feedback.show(ui, scope);
         if self.service_tab==5 {

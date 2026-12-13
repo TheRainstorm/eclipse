@@ -98,33 +98,19 @@ impl Workspace {
             );
         }
         card(ui, |ui| {
-            ui.strong(uu_i18n::text("IP 直连"));
+            theme::section_title(ui, uu_i18n::text("IP 直连"));
             muted(
                 ui,
                 uu_i18n::text("同一网络或已有路由时直接连接，默认开启。"),
             );
             ui.add_enabled_ui(!locked, |ui| {
-                crate::theme::switch(ui, &mut draft.ipv6_enabled, uu_i18n::text("启用 IPv6"))
-                    .on_hover_text(uu_i18n::text(
-                    "允许通过 IPv6 地址直连，默认开启。关闭后仅监听 IPv4；保存并重启服务后生效。",
-                ));
-                egui::Grid::new("connection-ip-ports")
-                    .spacing([20., 10.])
-                    .show(ui, |ui| {
-                        ui.label(uu_i18n::text("服务端口 · TCP"));
-                        crate::theme::number_input(
-                            ui,
-                            egui::DragValue::new(&mut draft.service_port).range(1..=65535),
-                        );
-                        ui.end_row();
-                        ui.label(uu_i18n::text("发现端口 · UDP"));
-                        crate::theme::number_input(
-                            ui,
-                            egui::DragValue::new(&mut draft.discovery_port).range(1..=65535),
-                        );
-                        ui.end_row();
-                    });
-                crate::connection_service_ui::streaming_udp_ports(ui, &mut draft.stream_udp_ports);
+                crate::connection_service_ui::ip_settings(
+                    ui,
+                    &mut draft.ipv6_enabled,
+                    &mut draft.service_port,
+                    &mut draft.discovery_port,
+                    &mut draft.stream_udp_ports,
+                );
             });
             self.endpoint_state(ui, &uu_core::host_runtime::EndpointIdentity::Ip);
             ui.collapsing(uu_i18n::text("本机地址"), |ui| {
@@ -222,7 +208,7 @@ impl Workspace {
         card(ui, |ui| {
             use crate::connection_service_ui::community;
             use uu_core::host_runtime::EndpointIdentity;
-            ui.strong(uu_i18n::text("社区网络"));
+            theme::section_title(ui, uu_i18n::text("社区网络"));
             muted(ui, uu_i18n::text("社区节点只帮助设备直连。入口离线时会寻找已知的其他节点，不中转串流。"));
             community::mesh_settings(ui,self.service_config.as_ref(),&mut draft.community_mesh,&mut draft.community_mesh_enabled,!locked);
             let mut action = |ui: &mut egui::Ui, identity: EndpointIdentity, configured: bool| {

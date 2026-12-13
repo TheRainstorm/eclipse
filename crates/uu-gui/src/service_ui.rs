@@ -456,7 +456,7 @@ impl Entry {
 }
 fn section_card(ui: &mut egui::Ui, title: &str, contents: impl FnOnce(&mut egui::Ui)) {
     section_frame(ui, |ui| {
-        ui.strong(title);
+        crate::theme::section_title(ui, title);
         ui.add_space(8.);
         contents(ui);
     });
@@ -995,19 +995,17 @@ impl Manager {
     fn show_tabs(&mut self, ui: &mut egui::Ui) {
         self.virtual_display.poll(None);
         ui.add_space(10.);
-        ui.add_enabled_ui(self.confirm.is_none(),|ui|ui.horizontal_wrapped(|ui| {
-            for (tab, label) in [
-                (Section::Management, "服务管理"),
-                (Section::Input, "输入"),
-                (Section::AudioVideo, "音频 / 视频"),
-                (Section::Encoder, "编码器"),
-                (Section::Pairing, "配对设置"),
-                (Section::Connections, "连接服务"),
-                (Section::VirtualDisplays, "虚拟显示器"),
-            ] {
-                crate::theme::tab_value(ui, &mut self.section, tab, uu_i18n::text(label));
-            }
-        }));
+        ui.add_enabled_ui(self.confirm.is_none(), |ui| {
+            crate::theme::section_tabs(ui, &mut self.section, [
+                (Section::Management, uu_i18n::text("服务管理")),
+                (Section::Connections, uu_i18n::text("连接服务")),
+                (Section::Input, uu_i18n::text("输入")),
+                (Section::AudioVideo, uu_i18n::text("音频 / 视频")),
+                (Section::Encoder, uu_i18n::text("编码器")),
+                (Section::Pairing, uu_i18n::text("配对设置")),
+                (Section::VirtualDisplays, uu_i18n::text("虚拟显示器")),
+            ]);
+        });
         ui.add_space(10.);
     }
     fn show_body(&mut self, ui: &mut egui::Ui) {
@@ -1128,15 +1126,13 @@ impl Manager {
                     ui.add_enabled_ui(enabled, |ui| {
                         let before=self.draft.clone();
                         self.draft.ip_enabled=true;
-                        crate::theme::switch(ui,&mut self.draft.ipv6_enabled,uu_i18n::text("启用 IPv6"))
-                            .on_hover_text(uu_i18n::text("允许通过 IPv6 地址直连，默认开启。关闭后仅监听 IPv4；保存并重启服务后生效。"));
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(uu_i18n::text("服务端口"));
-                            crate::theme::number_input(ui,egui::DragValue::new(&mut self.draft.service_port).range(1..=65535));
-                            ui.label(uu_i18n::text("发现端口"));
-                            crate::theme::number_input(ui,egui::DragValue::new(&mut self.draft.discovery_port).range(1..=65535));
-                        });
-                        crate::connection_service_ui::streaming_udp_ports(ui, &mut self.draft.stream_udp_ports);
+                        crate::connection_service_ui::ip_settings(
+                            ui,
+                            &mut self.draft.ipv6_enabled,
+                            &mut self.draft.service_port,
+                            &mut self.draft.discovery_port,
+                            &mut self.draft.stream_udp_ports,
+                        );
                         self.dirty |= self.draft!=before;
                     });
                 });

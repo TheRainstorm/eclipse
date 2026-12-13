@@ -177,9 +177,11 @@ impl Servers {
     ) -> Option<ServerAction> {
         self.poll(ui.ctx(), config);
         let mut action = None;
-        crate::theme::card(ui.visuals()).show(ui, |ui| {
+        use crate::theme;
+        theme::card(ui.visuals()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.strong(uu_i18n::text("TURN服务器"));
+                theme::section_title(ui, uu_i18n::text("TURN服务器"));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .add_enabled(
@@ -224,12 +226,13 @@ impl Servers {
                     ui.separator();
                     let name = self.labels.display_name(&server.address);
                     ui.horizontal_wrapped(|ui| {
-                        ui.strong(&name);
-                        ui.weak(uu_i18n::text(if server.host_enabled {
-                            "本机共享已启用"
+                        ui.add(egui::Label::new(egui::RichText::new(&name).font(theme::bold_font(ui, 16.))).wrap());
+                        let (status, tone) = if server.host_enabled {
+                            (uu_i18n::text("本机共享已启用"), theme::Tone::Success)
                         } else {
-                            "本机共享已停用"
-                        }));
+                            (uu_i18n::text("本机共享已停用"), theme::Tone::Neutral)
+                        };
+                        theme::pill(ui, status, tone);
                         if ui.add_enabled(config.is_some(),
                             crate::theme::secondary_button(uu_i18n::text("分享屏幕")).small()).clicked()
                         {
@@ -277,7 +280,7 @@ impl Servers {
                                 if switched.changed() {
                                     action = Some(ServerAction::SetEnabled { id: server.id.clone(), enabled: host_enabled });
                                 }
-                                if ui.add_enabled(enabled, crate::theme::secondary_button(uu_i18n::text("删除")).small())
+                                if ui.add_enabled(enabled, crate::theme::danger_button(uu_i18n::text("删除")).small())
                                     .on_hover_text(uu_i18n::text("删除服务器及其关联地址；没有其他地址的设备也会从列表移除。"))
                                     .clicked()
                                 {
