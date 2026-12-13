@@ -187,6 +187,42 @@ fn audio_window()->(State,egui::Context,u64,u64,Arc<uu_core::media::MediaStats>,
     (state,ctx,first,second,first_stats,second_stats)
 }
 #[test]
+fn workspace_controls_require_an_unambiguous_connected_target() {
+    use uu_core::local_workspace::ControlCommand::*;
+
+    let (mut state, _ctx, first, second, _, _) = audio_window();
+    let sessions = &mut state.windows[0].sessions;
+    for session in sessions {
+        session.app.recorded_connection = false;
+        session.app.hud = false;
+    }
+    assert_eq!(state.control(Status).result["sessions"], serde_json::json!([]));
+    assert!(!state.control(ListTransfers { session: None }).ok);
+    for session in &mut state.windows[0].sessions {
+        session.app.recorded_connection = true;
+    }
+    assert!(!state.control(ListTransfers { session: None }).ok);
+    assert!(!state.control(SetStatsHud { session: None, visible: true }).ok);
+    let selected = Some(second);
+    assert!(state.control(ListTransfers { session: selected }).ok);
+    assert!(!state.control(GetTransfer { session: selected, transfer_id: 1 }).ok);
+    assert!(!state.control(SendFile { session: selected, path: "generated".into() }).ok);
+    for visible in [true, true, false] {
+        let reply = state.control(SetStatsHud { session: selected, visible });
+        assert!(reply.ok);
+        let read = state.control(GetStreamUi { session: selected });
+        assert_eq!(read.result, reply.result);
+        assert_eq!(read.result["session"], second);
+        assert_eq!(read.result["stats_hud"], visible);
+        assert_eq!(read.result["selected_display"], 1);
+        assert_eq!(state.control(GetStreamUi { session: Some(first) }).result["stats_hud"], false);
+    }
+    state.windows[0].sessions[1].app.exit_requested = true;
+    assert!(!state.control(SetStatsHud { session: selected, visible: true }).ok);
+    assert_eq!(state.control(GetStreamUi { session: None }).result["session"], first);
+}
+
+#[test]
 fn switching_video_tabs_keeps_one_audio_source_and_shared_controls_until_owner_closes() {
     let (mut state,ctx,first,second,a,b)=audio_window();
     for _ in 0..4 {

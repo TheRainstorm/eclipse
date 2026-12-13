@@ -164,9 +164,12 @@ fn tools() -> Vec<Value> {
     };
     let mut send = target.clone();
     send["path"] = json!({"type":"string","description":"Absolute local file path"});
-    let mut wait = target.clone();
-    wait["transfer_id"] = json!({"type":"integer","minimum":1});
+    let mut transfer = target.clone();
+    transfer["transfer_id"] = json!({"type":"integer","minimum":1});
+    let mut wait = transfer.clone();
     wait["timeout_ms"] = json!({"type":"integer","minimum":100,"maximum":600000});
+    let mut hud = target.clone();
+    hud["visible"] = json!({"type":"boolean"});
     vec![
         tool(
             "eclipse_list_sessions",
@@ -189,7 +192,7 @@ fn tools() -> Vec<Value> {
         tool(
             "eclipse_dismiss_finished",
             "Clear terminal transfer rows without stopping active jobs.",
-            target,
+            target.clone(),
             &[],
         ),
         tool(
@@ -197,6 +200,24 @@ fn tools() -> Vec<Value> {
             "Wait for a transfer to reach a terminal state.",
             wait,
             &["transfer_id"],
+        ),
+        tool(
+            "eclipse_get_transfer",
+            "Read one transfer without waiting for completion.",
+            transfer,
+            &["transfer_id"],
+        ),
+        tool(
+            "eclipse_get_stream_ui",
+            "Read the selected stream's local display, video size, menu and HUD state.",
+            target,
+            &[],
+        ),
+        tool(
+            "eclipse_set_stats_hud",
+            "Show or hide the local statistics HUD for this stream and return its UI state.",
+            hud,
+            &["visible"],
         ),
     ]
 }
@@ -209,7 +230,10 @@ struct Target {
 
 enum Operation {
     Sessions,
+    StreamUi(Target),
+    SetStatsHud(Target, bool),
     List(Target),
+    Transfer(Target, u64),
     Send(Target, PathBuf),
     Dismiss(Target),
     Wait(Target, u64, Duration),
@@ -228,7 +252,11 @@ impl Operation {
         };
         let allowed: &[&str] = match name {
             "eclipse_list_sessions" => &[],
-            "eclipse_list_transfers" | "eclipse_dismiss_finished" => &["workspace", "session"],
+            "eclipse_list_transfers" | "eclipse_dismiss_finished" | "eclipse_get_stream_ui" => {
+                &["workspace", "session"]
+            }
+            "eclipse_set_stats_hud" => &["workspace", "session", "visible"],
+            "eclipse_get_transfer" => &["workspace", "session", "transfer_id"],
             "eclipse_send_file" => &["workspace", "session", "path"],
             "eclipse_wait_transfer" => &["workspace", "session", "transfer_id", "timeout_ms"],
             _ => bail!("未知工具：{name}"),
@@ -260,6 +288,17 @@ impl Operation {
         };
         Ok(match name {
             "eclipse_list_sessions" => Self::Sessions,
+            "eclipse_get_stream_ui" => Self::StreamUi(target),
+            "eclipse_set_stats_hud" => Self::SetStatsHud(
+                target,
+                args.get("visible")
+                    .and_then(Value::as_bool)
+                    .context("visible 必须是布尔值")?,
+            ),
+            "eclipse_get_transfer" => Self::Transfer(
+                target,
+                integer("transfer_id")?.context("get_transfer 缺少 transfer_id")?,
+            ),
             "eclipse_list_transfers" => Self::List(target),
             "eclipse_dismiss_finished" => Self::Dismiss(target),
             "eclipse_send_file" => {
@@ -289,6 +328,15 @@ impl Operation {
         let inventory = Inventory::read(config)?;
         let response = match self {
             Self::Sessions => return Ok(inventory.list()),
+            Self::StreamUi(target) => inventory
+                .resolve(target)?
+                .call(|session| ControlCommand::GetStreamUi { session })?,
+            Self::SetStatsHud(target, visible) => inventory
+                .resolve(target)?
+                .call(|session| ControlCommand::SetStatsHud { session, visible })?,
+            Self::Transfer(target, transfer_id) => inventory
+                .resolve(target)?
+                .call(|session| ControlCommand::GetTransfer { session, transfer_id })?,
             Self::List(target) => inventory
                 .resolve(target)?
                 .call(|session| ControlCommand::ListTransfers { session })?,
@@ -516,13 +564,34 @@ mod tests {
                 "eclipse_list_transfers",
                 "eclipse_send_file",
                 "eclipse_dismiss_finished",
-                "eclipse_wait_transfer"
+                "eclipse_wait_transfer",
+                "eclipse_get_transfer",
+                "eclipse_get_stream_ui",
+                "eclipse_set_stats_hud",
             ]
         );
         assert_eq!(
             tools[4]["inputSchema"]["properties"]["timeout_ms"]["maximum"],
             600000
         );
+    }
+
+    #[test]
+    fn hud_requires_an_explicit_boolean_and_transfer_lookup_never_waits() {
+        let set = |args: Value| Operation::parse(&json!({
+            "name": "eclipse_set_stats_hud", "arguments": args
+        }));
+        for args in [json!({}), json!({"visible":1}), json!({"visible":"false"}),
+                     json!({"visible":false,"session":0}), json!({"visible":true,"toggle":true})] {
+            assert!(set(args).is_err());
+        }
+        assert!(matches!(set(json!({"visible":false})), Ok(Operation::SetStatsHud(_,false))));
+        let get = |args: Value| Operation::parse(&json!({
+            "name": "eclipse_get_transfer", "arguments": args
+        }));
+        assert!(matches!(get(json!({"transfer_id":7})), Ok(Operation::Transfer(_,7))));
+        assert!(get(json!({"transfer_id":0})).is_err());
+        assert!(get(json!({"transfer_id":1,"timeout_ms":100})).is_err());
     }
 
     #[test]

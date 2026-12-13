@@ -1199,120 +1199,110 @@ impl State {
         }
     }
 }
-struct ControlSession<'a> {
-    id: u64,
-    alias: &'a str,
-    files: &'a uu_core::file_transfer::Client,
-}
-
-fn workspace_control(
-    command: uu_core::local_workspace::ControlCommand,
-    sessions: &[ControlSession<'_>],
-) -> uu_core::local_workspace::ControlResponse {
-    use serde_json::json;
-    use uu_core::local_workspace::{ControlCommand, ControlResponse};
-
-    let requested = match &command {
-        ControlCommand::Status => {
-            let sessions: Vec<_> = sessions.iter().map(|session| json!({
-                "session": session.id,
-                "alias": session.alias,
-                "file_transfer": {
-                    "available": session.files.available(),
-                    "direct": session.files.direct_active(),
-                    "transfers": session.files.transfer_count(),
-                },
-            })).collect();
-            return ControlResponse::ok(json!({"sessions": sessions}));
-        }
-        ControlCommand::ListTransfers { session }
-        | ControlCommand::GetTransfer { session, .. }
-        | ControlCommand::SendFile { session, .. }
-        | ControlCommand::DismissFinished { session } => *session,
-    };
-    let session = match requested {
-        Some(id) => match sessions.iter().find(|session| session.id == id) {
-            Some(session) => session,
-            None => return ControlResponse::error("指定的串流会话不存在或尚未连接"),
-        },
-        None => match sessions {
-            [session] => session,
-            [] => return ControlResponse::error("没有活动的串流会话"),
-            _ => return ControlResponse::error("存在多个串流会话，请指定 session"),
-        },
-    };
-    match command {
-        ControlCommand::Status => unreachable!("handled before session resolution"),
-        ControlCommand::ListTransfers { .. } => match serde_json::to_value(session.files.snapshot()) {
-            Ok(transfers) => ControlResponse::ok(json!({"session": session.id, "transfers": transfers})),
-            Err(error) => ControlResponse::error(error.to_string()),
-        },
-        ControlCommand::GetTransfer { transfer_id, .. } => match session.files.transfer(transfer_id) {
-            Some(transfer) => match serde_json::to_value(transfer) {
-                Ok(transfer) => ControlResponse::ok(transfer),
-                Err(error) => ControlResponse::error(error.to_string()),
-            },
-            None => ControlResponse::error("指定的传输不存在或已从 HUD 清除"),
-        },
-        ControlCommand::SendFile { path, .. } => {
-            if !session.files.available() {
-                return ControlResponse::error("指定的串流没有可用的文件传输通道");
-            }
-            if !path.is_absolute() {
-                return ControlResponse::error("文件路径必须是绝对路径");
-            }
-            match session.files.send_file(path) {
-                Ok(transfer_id) => ControlResponse::ok(json!({"session": session.id, "transfer_id": transfer_id})),
-                Err(error) => ControlResponse::error(error.to_string()),
-            }
-        }
-        ControlCommand::DismissFinished { .. } => {
-            session.files.dismiss_finished();
-            ControlResponse::ok(json!({"session": session.id, "dismissed": true}))
-        }
-    }
-}
-
 impl State {
-    fn control(&self, command: uu_core::local_workspace::ControlCommand) -> uu_core::local_workspace::ControlResponse {
-        let sessions: Vec<_> = self.windows.iter().flat_map(|window| &window.sessions)
+    fn control(&mut self, command: uu_core::local_workspace::ControlCommand) -> uu_core::local_workspace::ControlResponse {
+        use serde_json::json;
+        use uu_core::local_workspace::{ControlCommand, ControlResponse};
+
+        // Resolve once on the UI thread, including live tabs in other windows.
+        let mut sessions = self.windows.iter_mut().flat_map(|window| &mut window.sessions)
             .filter_map(|session| {
                 let app = &session.app;
                 if !app.recorded_connection || app.exit_requested || app.controller.closing() || app.controller.stopped() {
                     return None;
                 }
-                Some(ControlSession {
-                    id: session.id,
-                    alias: app.stream_target.as_ref().map_or("", |target| target.alias.as_str()),
-                    files: &app.controller.as_ref()?.stats.file_transfer,
-                })
-            })
-            .collect();
-        workspace_control(command, &sessions)
+                let stats = app.controller.as_ref()?.stats.clone();
+                Some((session, stats))
+            });
+        let requested = match &command {
+            ControlCommand::Status => {
+                let rows: Vec<_> = sessions.map(|(session, stats)| {
+                    let files = &stats.file_transfer;
+                    json!({
+                        "session": session.id,
+                        "alias": session.app.stream_target.as_ref().map_or("", |target| target.alias.as_str()),
+                        "file_transfer": {
+                            "available": files.available(),
+                            "direct": files.direct_active(),
+                            "transfers": files.transfer_count(),
+                        },
+                    })
+                }).collect();
+                return ControlResponse::ok(json!({"sessions": rows}));
+            }
+            ControlCommand::GetStreamUi { session }
+            | ControlCommand::SetStatsHud { session, .. }
+            | ControlCommand::ListTransfers { session }
+            | ControlCommand::GetTransfer { session, .. }
+            | ControlCommand::SendFile { session, .. }
+            | ControlCommand::DismissFinished { session } => *session,
+        };
+        let (session, stats) = match requested {
+            Some(id) => match sessions.find(|(session, _)| session.id == id) {
+                Some(found) => found,
+                None => return ControlResponse::error("指定的串流会话不存在或尚未连接"),
+            },
+            None => match sessions.next() {
+                None => return ControlResponse::error("没有活动的串流会话"),
+                Some(found) if sessions.next().is_none() => found,
+                Some(_) => return ControlResponse::error("存在多个串流会话，请指定 session"),
+            },
+        };
+        let files = &stats.file_transfer;
+        match command {
+            ControlCommand::Status => unreachable!("handled before session resolution"),
+            ControlCommand::GetStreamUi { .. } | ControlCommand::SetStatsHud { .. } => {
+                let app = &mut session.app;
+                if let ControlCommand::SetStatsHud { visible, .. } = command {
+                    if app.hud != visible {
+                        app.hud = visible;
+                        app.persist_preferences();
+                        app.context.request_repaint();
+                    }
+                }
+                let (width, height) = stats.res();
+                ControlResponse::ok(json!({
+                    "session": session.id,
+                    "active_view": app.active_session,
+                    "fullscreen": app.fullscreen,
+                    "view_only": app.view_only,
+                    "stats_hud": app.hud,
+                    "stream_menu_open": app.stream_menu.open,
+                    "display_picker_open": app.displays.menu_open,
+                    "settings_open": app.stream_settings_open,
+                    "selected_display": app.displays.selected,
+                    "video_size": (width > 0 && height > 0).then_some([width, height]),
+                }))
+            }
+            ControlCommand::ListTransfers { .. } => match serde_json::to_value(files.snapshot()) {
+                Ok(transfers) => ControlResponse::ok(json!({"session": session.id, "transfers": transfers})),
+                Err(error) => ControlResponse::error(error.to_string()),
+            },
+            ControlCommand::GetTransfer { transfer_id, .. } => match files.transfer(transfer_id) {
+                Some(transfer) => match serde_json::to_value(transfer) {
+                    Ok(transfer) => ControlResponse::ok(transfer),
+                    Err(error) => ControlResponse::error(error.to_string()),
+                },
+                None => ControlResponse::error("指定的传输不存在或已从 HUD 清除"),
+            },
+            ControlCommand::SendFile { path, .. } => {
+                if !files.available() {
+                    return ControlResponse::error("指定的串流没有可用的文件传输通道");
+                }
+                if !path.is_absolute() {
+                    return ControlResponse::error("文件路径必须是绝对路径");
+                }
+                match files.send_file(path) {
+                    Ok(transfer_id) => ControlResponse::ok(json!({"session": session.id, "transfer_id": transfer_id})),
+                    Err(error) => ControlResponse::error(error.to_string()),
+                }
+            }
+            ControlCommand::DismissFinished { .. } => {
+                files.dismiss_finished();
+                ControlResponse::ok(json!({"session": session.id, "dismissed": true}))
+            }
+        }
     }
-}
-
-#[cfg(test)]
-#[test]
-fn workspace_controls_require_an_unambiguous_connected_target() {
-    use uu_core::local_workspace::ControlCommand;
-
-    let status = workspace_control(ControlCommand::Status, &[]);
-    assert!(status.ok);
-    assert_eq!(status.result["sessions"], serde_json::json!([]));
-    assert!(!workspace_control(ControlCommand::ListTransfers { session: None }, &[]).ok);
-
-    let files = uu_core::file_transfer::Client::new();
-    let session = |id| ControlSession { id, alias: "Generated", files: &files };
-    let sessions = [session(1), session(2)];
-    assert!(!workspace_control(ControlCommand::ListTransfers { session: None }, &sessions).ok);
-    assert!(workspace_control(ControlCommand::ListTransfers { session: Some(2) }, &sessions).ok);
-    assert!(!workspace_control(ControlCommand::GetTransfer {
-        session: Some(2), transfer_id: 1,
-    }, &sessions).ok);
-    assert!(!workspace_control(ControlCommand::SendFile {
-        session: Some(2), path: "generated".into(),
-    }, &sessions).ok);
 }
 
 impl eframe::App for Workspace {

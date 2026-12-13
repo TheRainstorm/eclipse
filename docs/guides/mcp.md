@@ -24,12 +24,17 @@ Windows 完整包内通常是 `eclipse-cli.exe`；请把 MCP 客户端配置中�
 | 工具 | 用途 |
 |---|---|
 | `eclipse_list_sessions` | 列出活动串流会话、文件传输是否可用及是否已建立直连 |
+| `eclipse_get_stream_ui` | 查看选中屏幕、视频尺寸、活动页、全屏、仅观看、统计 HUD 和菜单状态 |
+| `eclipse_set_stats_hud` | 用布尔值 `visible` 显示或隐藏指定串流的本地统计 HUD，并返回更新后的界面状态 |
 | `eclipse_list_transfers` | 查看指定会话的文件传输列表、进度、速度、方向和终态 |
+| `eclipse_get_transfer` | 按 `transfer_id` 立即读取一条传输记录 |
 | `eclipse_send_file` | 从控制端发送一个绝对路径的本地普通文件 |
 | `eclipse_dismiss_finished` | 一次性清除所有完成、失败或取消的 HUD 记录，活动任务不受影响 |
 | `eclipse_wait_transfer` | 等待指定传输到达终态并返回最终快照 |
 
 只有一个活动会话且所有工作区都能响应时，可以省略目标。存在多个会话时，从 `eclipse_list_sessions` 的同一行复制 `workspace` 和 `session`。升级前后的工作区可以同时运行，编号可能重复。若 `unavailable_workspaces` 非零，必须显式指定可用的 `workspace`。工作区进程重启后需重新列出会话。
+
+例如，单路串流时调用 `eclipse_set_stats_hud` 并传入 `{"visible":true}`，重复调用会保持开启。该选项只作用于本次串流。返回的 `active_view` 表示当前页是否活动，`stats_hud` 表示该页的显示偏好。尚未取得视频尺寸时 `video_size` 为 `null`。界面状态查询只返回元数据。
 
 示例工具调用参数：
 

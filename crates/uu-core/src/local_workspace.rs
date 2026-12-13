@@ -47,6 +47,8 @@ pub struct ControlRequest {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ControlCommand {
     Status,
+    GetStreamUi { session: Option<u64> },
+    SetStatsHud { session: Option<u64>, visible: bool },
     ListTransfers { session: Option<u64> },
     GetTransfer { session: Option<u64>, transfer_id: u64 },
     SendFile { session: Option<u64>, path: PathBuf },
