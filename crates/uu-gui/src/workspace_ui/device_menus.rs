@@ -19,7 +19,7 @@ impl State {
     pub(super) fn open_global_configs(&mut self) { self.configs = Some(ConfigManager::Global); }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum MenuPage { Routes, Configs }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -239,7 +239,11 @@ impl Workspace {
     fn device_menu_options(&mut self, ui: &mut egui::Ui, profile: &Profile, page: MenuPage,
         routes: &[&Route], connectable: bool, actions: &mut Vec<Action>, close: &mut bool) {
         compact_context_menu(ui);
-        egui::ScrollArea::vertical().max_height(ui.ctx().screen_rect().height() * 0.65)
+        // Area remembers its last size. Switching from one short route to a
+        // longer list of presets must allow the pane to grow on this frame.
+        ui.set_max_height(ui.ctx().screen_rect().height() * 0.65);
+        egui::ScrollArea::vertical()
+            .id_salt(("device-options", page))
             .show(ui, |ui| match page {
                 MenuPage::Routes => self.route_options(ui, profile, routes, close),
                 MenuPage::Configs => self.config_options(ui, profile, connectable, actions, close),

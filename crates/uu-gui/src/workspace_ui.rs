@@ -349,6 +349,7 @@ mod tests {
         focused: bool,
         texts: Vec<(String, egui::Pos2)>,
         text_lefts: Vec<(String, f32)>,
+        visible_text: Vec<String>,
 
 
     }
@@ -409,6 +410,7 @@ mod tests {
                 focused: true,
                 texts: Vec::new(),
                 text_lefts: Vec::new(),
+                visible_text: Vec::new(),
 
             }
         }
@@ -436,16 +438,19 @@ mod tests {
                     actions.extend(self.workspace.dialogs(ctx, &info));
                 },
             );
-            fn collect(shape: &egui::Shape, texts: &mut Vec<(String, egui::Pos2)>, lefts: &mut Vec<(String,f32)>) {
+            fn collect(shape: &egui::Shape, clip: egui::Rect, harness: &mut Harness) {
                 match shape {
                     egui::Shape::Text(text) => {
                         let text_value=text.galley.text().to_owned();
-                        texts.push((text_value.clone(),text.pos + text.galley.size() * 0.5));
-                        lefts.push((text_value,text.pos.x));
+                        if clip.expand(1.).contains_rect(text.galley.rect.translate(text.pos.to_vec2())) {
+                            harness.visible_text.push(text_value.clone());
+                        }
+                        harness.texts.push((text_value.clone(),text.pos + text.galley.size() * 0.5));
+                        harness.text_lefts.push((text_value,text.pos.x));
                     }
                     egui::Shape::Vec(shapes) => {
                         for s in shapes {
-                            collect(s, texts, lefts);
+                            collect(s, clip, harness);
                         }
                     }
                     _ => {}
@@ -453,8 +458,9 @@ mod tests {
             }
             self.texts.clear();
             self.text_lefts.clear();
+            self.visible_text.clear();
             for shape in output.shapes {
-                collect(&shape.shape, &mut self.texts, &mut self.text_lefts);
+                collect(&shape.shape, shape.clip_rect, self);
             }
             actions
         }
@@ -771,6 +777,10 @@ mod tests {
         assert!(x(&h,"192.0.2.4") < x(&h,"连接方式"));
         h.submenu("串流配置");
         assert!(x(&h,"默认配置") < x(&h,"串流配置"));
+        // A one-line route menu must not cap the next flyout at one row.
+        for label in ["默认配置", "新建配置…", "管理配置…"] {
+            assert!(h.visible_text.iter().any(|s| s == label), "clipped {label}: {:?}", h.visible_text);
+        }
         let config = h.texts.iter().find(|(s, _)| s == "默认配置").unwrap().1;
         let start = h.texts.iter().find(|(s, pos)| s == "串流" && pos.x > config.x && (pos.y-config.y).abs() < 5.).unwrap().1;
         assert!(matches!(&h.click_at(start)[..], [Action::Open(_, LaunchConfig::GlobalDefault)]));
