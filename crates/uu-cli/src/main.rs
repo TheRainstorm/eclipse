@@ -276,7 +276,11 @@ enum Command {
         arguments:Vec<String>,
     },
     /// Serve a local stdio MCP endpoint for AI agents controlling live stream windows.
-    Mcp,
+    Mcp {
+        /// Enable generated UI previews from a trusted Eclipse source checkout (Linux, Xvfb).
+        #[arg(long, value_name = "CHECKOUT")]
+        ui_preview: Option<std::path::PathBuf>,
+    },
 }
 
 #[tokio::main]
@@ -299,8 +303,8 @@ async fn main() -> Result<()> {
     }
     // Stdio MCP owns stdout. It uses the native workspace endpoint and does
     // not need plugin factories or the normal CLI stdout subscriber.
-    if matches!(&cli.command, Command::Mcp) {
-        return mcp_cli::run(Config::from_env()?);
+    if let Command::Mcp { ui_preview } = &cli.command {
+        return mcp_cli::run(Config::from_env()?, ui_preview.as_deref());
     }
     #[cfg(windows)]
     let background=matches!(&cli.command,Command::Service{command:service_cli::Command::Daemon{..}|service_cli::Command::SessionHost{..}});
@@ -366,7 +370,7 @@ async fn main() -> Result<()> {
             let loaded=extensions.lock().unwrap().get(&id)?;
             tokio::task::spawn_blocking(move||loaded.plugin.cli(arguments)).await??;Ok(())
         },
-        Command::Mcp=>unreachable!("MCP owns the stdio protocol before normal CLI setup"),
+        Command::Mcp { .. }=>unreachable!("MCP owns the stdio protocol before normal CLI setup"),
     }
 }
 

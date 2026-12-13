@@ -19,15 +19,18 @@ use uu_core::{
 };
 use uuid::Uuid;
 
+mod preview;
+
 const DEFAULT_PROTOCOL: &str = "2025-06-18";
 const MAX_REQUEST: usize = 128 * 1024;
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 
-pub fn run(config: Config) -> Result<()> {
-    serve(io::stdin().lock(), io::stdout().lock(), &config)
+pub fn run(config: Config, checkout: Option<&Path>) -> Result<()> {
+    let runner = checkout.map(preview::runner).transpose()?;
+    serve(io::stdin().lock(), io::stdout().lock(), &config, runner.as_deref())
 }
 
-fn serve(mut stdin: impl BufRead, mut stdout: impl Write, config: &Config) -> Result<()> {
+fn serve(mut stdin: impl BufRead, mut stdout: impl Write, config: &Config, runner: Option<&Path>) -> Result<()> {
     let mut line = Vec::new();
     let mut negotiated = false;
     loop {
@@ -101,7 +104,29 @@ fn serve(mut stdin: impl BufRead, mut stdout: impl Write, config: &Config) -> Re
                 write_message(&mut stdout, &rpc_error(id, -32000, "请先初始化 MCP"))?;
                 continue;
             }
-            "tools/list" => json!({"tools": tools()}),
+            "tools/list" => {
+                let mut available = tools();
+                if runner.is_some() {
+                    available.push(preview::tool());
+                }
+                json!({"tools": available})
+            }
+            "tools/call" if params["name"] == preview::NAME && runner.is_some() => {
+                let options = match preview::Options::parse(&params["arguments"]) {
+                    Ok(options) => options,
+                    Err(error) => {
+                        write_message(&mut stdout, &rpc_error(id, -32602, &error.to_string()))?;
+                        continue;
+                    }
+                };
+                match options.render(runner.expect("enabled preview runner")) {
+                    Ok(content) => json!({"content": content, "isError": false}),
+                    Err(error) => json!({
+                        "content": [{"type": "text", "text": format!("{error:#}")}],
+                        "isError": true,
+                    }),
+                }
+            }
             "tools/call" => {
                 let operation = match Operation::parse(params) {
                     Ok(operation) => operation,
@@ -605,7 +630,7 @@ mod tests {
             "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"eclipse_list_sessions\"}}\n",
         );
         let mut out = Vec::new();
-        serve(request.as_bytes(), &mut out, &config(root.path())).unwrap();
+        serve(request.as_bytes(), &mut out, &config(root.path()), None).unwrap();
         let lines: Vec<Value> = out
             .as_slice()
             .lines()

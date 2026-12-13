@@ -67,6 +67,39 @@ Windows 完整包内通常是 `eclipse-cli.exe`；请把 MCP 客户端配置中�
 
 `eclipse_wait_transfer` 查询单条记录。记录被清除或会话已结束时会返回错误。若发送请求未收到确认，先查看传输列表再决定是否重试，避免重复发送。
 
+## 开发时预览界面
+
+在 Linux 上安装 Python 3.9 或更高版本、Xvfb、软件 OpenGL 和中文字体。先在可信的 Eclipse 源码目录准备好 Rust 工具链、系统依赖和测试构建，再从目录根启动。
+
+```sh
+cargo test --locked -p uu-gui --bin eclipse --no-run
+eclipse-cli mcp --ui-preview .
+```
+
+此选项允许服务执行该源码目录的 Python 脚本与离线 Cargo 测试。只在信任源码及其构建脚本时启用。默认启动不会公布或接受 `eclipse_preview_ui`。每次预览都用临时配置、独立的虚拟显示器和生成的示例设备绘制原生控件，无需运行中的串流。工具调用无法指定命令、源码目录、显示器或输出路径。
+
+```json
+{
+  "name": "eclipse_preview_ui",
+  "arguments": {
+    "surface": "device-details",
+    "width": 560,
+    "language": "en",
+    "long_names": true,
+    "include_image": true
+  }
+}
+```
+
+| 页面 `surface` | 宽度范围 | 默认宽度 |
+|---|---|---|
+| `devices`、`empty`、`device-menu`、`device-details`、`device-config` | 560–1240 | 1100 |
+| `connections`、`add-server`、`add-device`、`settings`、`appearance`、`shortcuts`、`virtual-displays` | 560–1240 | 1100 |
+| `host-sessions`、`host-send` | 360–600 | 480 |
+| `menus` | 1100–1240 | 1100 |
+
+`theme` 支持 `sky_blue`（默认）、`light_blue`、`light_blue_dark`、`animal` 和 `animal_dark`。`language` 支持 `zh`（默认）和 `en`。`long_names` 可为设备和会话生成长名称。返回的第一项是布局 JSON，包含文字、矩形边界 `[左, 上, 右, 下]`、排版省略标志 `elided` 和绘制裁切标志 `clipped`。滚动区边缘和弹层下方也可能有文字，判断是否遮挡时应结合截图。第二项为 PNG，可用 `include_image: false` 省略。
+
 ## 边界
 
 - MCP 服务只控制同一用户的本地 Eclipse 会话，不替代设备配对、主机授权或屏幕选择。

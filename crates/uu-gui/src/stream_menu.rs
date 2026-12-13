@@ -1118,116 +1118,16 @@ impl super::App {
 #[cfg(all(test,target_os="linux"))]
 #[path="../../../tools/native/owned_display.rs"]
 mod owned_display;
+#[cfg(all(test, target_os = "linux"))]
+mod preview;
 #[cfg(test)]
 mod tests {
     use super::*;
     #[cfg(target_os="linux")]
     #[test]
     #[ignore="explicit screenshot on a launcher-owned Xvfb with generated controller state"]
-    fn isolated_menu_preview(){
-        use std::{sync::{Arc,atomic::{AtomicBool,Ordering}},path::PathBuf};
-        super::owned_display::check(&std::env::var("DISPLAY").unwrap()).unwrap();
-        let output=PathBuf::from(std::env::var_os("ECLIPSE_MENU_PREVIEW").expect("explicit screenshot destination"));
-        assert!(!output.exists());
-        let surface=std::env::var("ECLIPSE_UI_PREVIEW_SURFACE").unwrap_or_else(|_|"menus".into());
-        let color=match std::env::var("ECLIPSE_UI_PREVIEW_THEME").as_deref().unwrap_or("blue") {
-            "blue"=>super::super::theme::ColorTheme::Blue,
-            "light_blue"=>super::super::theme::ColorTheme::LightBlue,
-            "animal"=>super::super::theme::ColorTheme::Animal,
-            "sky_blue"=>super::super::theme::ColorTheme::SkyBlue,
-            _=>panic!("explicit supported preview theme required"),
-        };
-        assert!(matches!(surface.as_str(),"menus"|"device-config"|"device-details"|"virtual-displays"|"connections"|"add-server"|"add-device"|"host-sessions"|"host-ball"|"host-floating"));
-        struct Preview {app:super::super::App,virtual_displays:crate::virtual_display_ui::State,output:PathBuf,surface:String,frames:u32,saved:Arc<AtomicBool>,started:std::time::Instant}
-        impl eframe::App for Preview {
-            fn clear_color(&self,_:&egui::Visuals)->[f32;4] {[0.;4]}
-            fn update(&mut self,ctx:&egui::Context,_:&mut eframe::Frame){
-                if let Some(image)=ctx.input(|i|i.events.iter().find_map(|e|if let egui::Event::Screenshot{image,..}=e{Some(image.clone())}else{None})) {
-                    let data:Vec<_>=image.pixels.iter().flat_map(|p|p.to_array()).collect();
-                    image::save_buffer(&self.output,&data,image.size[0] as u32,image.size[1] as u32,image::ColorType::Rgba8).unwrap();
-                    self.saved.store(true,Ordering::Release);ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-                if !matches!(self.surface.as_str(),"host-sessions"|"host-ball"|"host-floating") {self.app.preview_title_bar(ctx);}
-                if matches!(self.surface.as_str(),"device-config"|"device-details"|"connections"|"add-server"|"add-device") {
-                    self.app.workspace_home(ctx);
-                    self.app.workspace_dialogs(ctx);
-                } else if self.surface=="host-floating" {
-                    if self.frames==0 {self.app.host_sessions.open();}
-                    let center=crate::host_sessions::fixture();
-                    self.app.host_sessions.show(ctx,crate::host_sessions::Summary::from(&center),|ui| {
-                        let _=crate::host_sessions::show(ui,&center);
-                    });
-                } else if self.surface=="host-ball" {
-                    egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx,|ui| {
-                        let _=crate::host_sessions::ball(ui,crate::host_sessions::Summary{devices:2,paused:false});
-                    });
-                } else if self.surface=="host-sessions" {
-                    egui::CentralPanel::default().frame(egui::Frame::none().fill(crate::theme::palette(&ctx.style().visuals).base).inner_margin(12.)).show(ctx,|ui| {
-                        egui::ScrollArea::vertical().show(ui,|ui|{let _=crate::host_sessions::show(ui,&crate::host_sessions::fixture());});
-                    });
-                } else if self.surface=="virtual-displays" {
-                    egui::CentralPanel::default().frame(egui::Frame::none().fill(super::super::theme::palette(&ctx.style().visuals).base).inner_margin(24.)).show(ctx,|ui| {
-                        ui.heading("虚拟显示器 · 生成数据预览");ui.add_space(12.);
-                        self.virtual_displays.show_generated_preview(ui);
-                    });
-                } else {
-                    egui::CentralPanel::default().frame(egui::Frame::none().fill(super::super::theme::palette(&ctx.style().visuals).base).inner_margin(24.)).show(ctx,|ui|{
-                        ui.heading("Eclipse · 生成业务菜单预览");ui.add_space(18.);
-                        ui.columns(3,|columns|{
-                            for (index,title) in ["画面","编码","声音"].into_iter().enumerate(){
-                                popup_frame(&mut columns[index]).show(&mut columns[index],|ui|{
-                                    ui.set_width(MENU_WIDTH);ui.spacing_mut().item_spacing=egui::Vec2::ZERO;
-                                    menu_heading(ui,title,"");separator(ui);
-                                    match index {0=>self.app.picture_menu(ui),1=>self.app.encoding_menu(ui),_=>self.app.audio_menu(ui)}
-                                });
-                            }
-                        });
-                    });
-                }
-                self.frames+=1;
-                let capture=if self.surface=="host-floating" {self.started.elapsed().as_secs()>=5}else{self.frames==6};
-                if capture {ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);}
-                ctx.request_repaint();
-            }
-        }
-        let saved=Arc::new(AtomicBool::new(false));let check=saved.clone();
-        let width=std::env::var("ECLIPSE_UI_PREVIEW_WIDTH").ok().map(|value|value.parse::<u32>().unwrap()).unwrap_or(1100);
-        assert!(if surface=="host-ball" {width==64}else if matches!(surface.as_str(),"host-sessions"|"host-floating") {(360..=600).contains(&width)}else{(800..=1240).contains(&width)});
-        let options=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_transparent(surface=="host-ball").with_inner_size([width as f32,if surface=="host-ball"{64.}else if surface=="host-sessions"{600.}else{800.}]),vsync:false,
-            event_loop_builder:Some(Box::new(|builder|{use winit::platform::x11::EventLoopBuilderExtX11;builder.with_any_thread(true);})),..Default::default()};
-        eframe::run_native("Generated application UI",options,Box::new(move|cc|{
-            let mut app=super::super::App::new(cc,None,None,false,None);
-            app.preferences.wallpaper_enabled=false;
-            app.preferences.lan_discovery=false;
-            app.preferences.color_theme=color;
-            let mode=if std::env::var("ECLIPSE_UI_PREVIEW_DARK").as_deref()==Ok("1"){egui::ThemePreference::Dark}else{egui::ThemePreference::Light};
-            super::super::theme::apply_appearance(&cc.egui_ctx,mode,color);
-            cc.egui_ctx.style_mut(|style|style.interaction.tooltip_delay=60.);
-            let mut profile=uu_core::device_book::Profile::new("生成工作站",uu_core::device_book::Destination::Ip{address:"preview.example.invalid:48998".into(),legacy_device:None});
-            let mut preview_settings=uu_core::client_settings::ClientSettings{fps:120,resolution:3,bitrate:4,custom_mbps:79,..Default::default()};
-            match std::env::var("ECLIPSE_UI_PREVIEW_VIDEO_CHOICE").as_deref() {
-                Ok("other") => {preview_settings.follow_remote_fps=false;preview_settings.fps=144;preview_settings.resolution=uu_core::client_settings::CUSTOM_RESOLUTION;preview_settings.custom_resolution=[1280,720];}
-                Ok("custom") => {preview_settings.follow_remote_fps=false;preview_settings.fps=177;preview_settings.resolution=uu_core::client_settings::CUSTOM_RESOLUTION;preview_settings.custom_resolution=[3458,1450];}
-                _ => {},
-            }
-            let config=uu_core::client_settings::NamedClientSettings::new("桌面 4K",preview_settings);
-            profile.selected_client=Some(config.id.clone());profile.client_configs.push(config);
-            app.workspace.book.devices=vec![profile.clone()];
-            if matches!(surface.as_str(),"connections"|"add-server"|"add-device") {app.workspace.open_generated_connection_preview(&surface);}
-            else if surface=="device-details" {app.workspace.open_generated_device_details(&cc.egui_ctx,&profile);}
-            else if surface=="device-config" {app.workspace.open_generated_preview_editor(&profile);}
-            else {
-                app.stream_target=Some(super::super::sessions::StreamTarget{connection:super::super::sessions::ConnectionTarget::NativeInvitation("generated-unused-invitation".into()),alias:"Generated preview".into(),view_only:true});
-                app.preferences.codec=super::super::settings::CodecPreference::Auto;app.preferences.hdr=true;app.target_fps=165;
-                let stats=Arc::new(uu_core::media::MediaStats::default());*stats.codec.lock().unwrap()="video/AV1".into();
-                stats.audio.volume.store(72,Ordering::Relaxed);*stats.audio.status.lock().unwrap()="Opus".into();
-                app.controller=crate::connection::Controller::new(uu_core::controller::ControllerHandle {stopped:Arc::new(AtomicBool::new(true)),events:std::sync::mpsc::channel().1,
-                    frames:uu_core::media::frame_channel().1,input:tokio::sync::mpsc::unbounded_channel().0,native_input:None,
-                    settings:tokio::sync::mpsc::unbounded_channel().0,close:tokio::sync::mpsc::unbounded_channel().0,stats});
-            }
-            Ok(Box::new(Preview{app,virtual_displays:crate::virtual_display_ui::State::generated_preview(),output,surface,frames:0,saved,started:std::time::Instant::now()}))
-        })).unwrap();
-        assert!(check.load(Ordering::Acquire));
+    fn isolated_menu_preview() {
+        super::preview::run();
     }
     #[test]
     fn more_has_direct_hud_toggle_and_uses_the_effective_binding() {
