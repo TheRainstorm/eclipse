@@ -197,7 +197,7 @@ impl Account {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(&view.email);
                     ui.weak(&self.login.origin);
-                    logout = ui.button(text("退出登录")).clicked();
+                    logout = ui.add(theme::secondary_button(text("退出登录"))).clicked();
                 });
                 super::certificate_choice(ui, &mut self.login.insecure_skip_verify);
                 self.remembered.show(ui, true, &mut self.login.password);
@@ -224,10 +224,12 @@ impl Account {
                 }
                 super::certificate_choice(ui, &mut self.login.insecure_skip_verify);
                 if !self.management_only {
+                    ui.separator();
                     ui.horizontal_wrapped(|ui| {
                         theme::tab_value(ui, &mut self.guest, false, text("账号登录"));
                         theme::tab_value(ui, &mut self.guest, true, text("已获设备授权"));
                     });
+                    ui.add_space(2.);
                 }
                 ui.label(text(if self.guest {
                     "网络所有者邮箱"
@@ -254,7 +256,7 @@ impl Account {
                     if let Some(id) = &self.local_id {
                         ui.horizontal_wrapped(|ui| {
                             ui.monospace(id);
-                            if ui.button(text("复制 ID")).clicked() {
+                            if ui.add(theme::secondary_button(text("复制 ID"))).clicked() {
                                 ui.ctx().copy_text(id.clone());
                             }
                         });
@@ -288,7 +290,8 @@ impl Account {
                 if !self.management_only {
                     ui.weak(text("「登录管理网络」只验证账号。将本机加入网络还需该账号允许登记设备。"));
                 }
-                ui.horizontal_wrapped(|ui| {
+                ui.separator();
+                theme::dialog_actions(ui, |ui| {
                     if !self.management_only {
                         enroll = ui
                             .add_enabled(

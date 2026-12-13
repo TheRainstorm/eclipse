@@ -261,38 +261,38 @@ impl DevicePicker {
             .map(|device| label(device, &self.devices))
             .unwrap_or_else(|| uu_i18n::text("请选择在线设备").into());
         let mut chosen = None;
-        ui.horizontal(|ui| {
-            crate::theme::Select::from_id_salt("route-online-device")
-                .selected_text(selected_label)
-                .width((ui.available_width() - 68.).max(160.))
-                .show_ui(ui, |ui| {
-                    for device in &self.devices {
-                        if crate::theme::selectable_label(
-                            ui,
-                            device.device == *selected,
-                            label(device, &self.devices),
-                        )
-                        .on_hover_text(&device.device)
-                        .clicked()
-                        {
-                            chosen = Some(device.clone());
+        let refresh = crate::theme::field_with_action(
+            ui,
+            uu_i18n::text("刷新"),
+            service.is_some() && !self.loading,
+            |ui, width| {
+                crate::theme::Select::from_id_salt("route-online-device")
+                    .selected_text(selected_label)
+                    .width(width)
+                    .truncate()
+                    .show_ui(ui, |ui| {
+                        for device in &self.devices {
+                            if crate::theme::selectable_label(
+                                ui,
+                                device.device == *selected,
+                                label(device, &self.devices),
+                            )
+                            .on_hover_text(&device.device)
+                            .clicked()
+                            {
+                                chosen = Some(device.clone());
+                            }
                         }
-                    }
-                });
-            if ui
-                .add_enabled(
-                    service.is_some() && !self.loading,
-                    crate::theme::secondary_button(uu_i18n::text("刷新")),
-                )
-                .clicked()
-            {
-                self.preferred = selected.clone();
-                selected.clear();
-                if let Some(service) = service {
-                    self.query(service, ui.ctx());
-                }
+                    });
+            },
+        );
+        if refresh.clicked() {
+            self.preferred = selected.clone();
+            selected.clear();
+            if let Some(service) = service {
+                self.query(service, ui.ctx());
             }
-        });
+        }
         if self.loading {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -540,10 +540,15 @@ mod tests {
             first.published_name
         );
         let enrollment = uu_core::internet::enrollment::Enrollment::new(
-            "Fixture account".into(), first.address.clone(),
-            zeroize::Zeroizing::new("ab".repeat(32)), None,
-        ).unwrap();
-        first.token_file = uu_core::internet::enrollment::import(&root, &enrollment, false).unwrap().token_file;
+            "Fixture account".into(),
+            first.address.clone(),
+            zeroize::Zeroizing::new("ab".repeat(32)),
+            None,
+        )
+        .unwrap();
+        first.token_file = uu_core::internet::enrollment::import(&root, &enrollment, false)
+            .unwrap()
+            .token_file;
         let mut worker = Worker::new(egui::Context::default()).unwrap();
         worker.request.send_replace(Some(Request {
             epoch: 1,

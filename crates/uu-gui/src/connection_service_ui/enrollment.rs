@@ -254,15 +254,10 @@ impl Join {
         } else {
             "添加服务器"
         };
-        egui::Window::new(uu_i18n::text(title))
-            .id("connection-service-enrollment".into())
+        crate::theme::dialog(ctx, "connection-service-enrollment", uu_i18n::text(title), egui::vec2(540., 472.))
             .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .vscroll(true)
-            .default_width(540.)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .show(ctx, |ui| {
+            .default_height(0.)
+            .show(ctx, |ui| crate::theme::dialog_body(ui, |ui| {
                 if let Some(job) = self.account.show(ui, config, self.pending.is_some()) {
                     self.pending = Some(job);
                     self.error.clear();
@@ -270,7 +265,7 @@ impl Join {
                 if !self.error.is_empty() {
                     ui.colored_label(crate::theme::palette(ui.visuals()).danger, &self.error);
                 }
-            });
+            }));
         // Do not discard a pending credential change or its result merely
         // because the user clicked the close button during a vault operation.
         self.open = self.open && (open || self.account.busy() || self.pending.is_some());

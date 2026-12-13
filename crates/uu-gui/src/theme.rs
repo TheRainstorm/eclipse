@@ -20,6 +20,84 @@ pub(super) fn section_title(ui: &mut egui::Ui, title: &str) -> egui::Response {
     ui.add(egui::Label::new(text).wrap())
 }
 
+/// Constrain the whole frame, including its title and padding, to the viewport.
+/// An initial position (instead of an anchor) keeps ordinary dialogs draggable.
+pub(super) fn dialog(
+    ctx: &egui::Context,
+    id: &'static str,
+    title: &str,
+    preferred: egui::Vec2,
+) -> egui::Window<'static> {
+    let screen = ctx.screen_rect();
+    let margin = if screen.width() < 480. || screen.height() < 520. { 6. } else { 16. };
+    let bounds = screen.shrink(margin);
+    let padding = egui::vec2(36., 100.);
+    let max = (bounds.size() - padding).max(egui::vec2(240., 120.));
+    let initial = preferred.min(max);
+    let family = egui::FontFamily::Name(BOLD_FONT_FAMILY.into());
+    let title = egui::RichText::new(title).size(18.);
+    let title = if ctx.fonts(|fonts| fonts.families().contains(&family)) {
+        title.family(family)
+    } else {
+        title.strong()
+    };
+    egui::Window::new(title)
+        .id(id.into())
+        .collapsible(false)
+        .resizable(true)
+        .min_width(320_f32.min(max.x))
+        .max_size(max)
+        .default_size(initial)
+        .default_pos(bounds.center() - (initial + padding) * 0.5)
+        .constrain_to(bounds)
+}
+
+/// An auto-sized dialog starts at zero requested height. Offer its scroll
+/// area the full safe height, then shrink to the form or the user's resize.
+pub(super) fn dialog_body(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
+    let height = (ui.ctx().screen_rect().height() - 136.).max(110.);
+    ui.set_min_height(ui.available_height());
+    ui.set_max_height(height);
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, true])
+        .show(ui, body);
+}
+
+/// Keep the default keyboard order (field, then action). Reserve the button's
+/// own text and theme padding before deciding how wide the field can be.
+pub(super) fn field_with_action(
+    ui: &mut egui::Ui,
+    action: &str,
+    enabled: bool,
+    field: impl FnOnce(&mut egui::Ui, f32),
+) -> egui::Response {
+    let (label, padding) = if is_animal(ui.visuals()) {
+        (egui::WidgetText::from(action).strong(), 40.)
+    } else {
+        (egui::WidgetText::from(action), 24.)
+    };
+    let text_width = label.into_galley(
+        ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button
+    ).size().x;
+    let width = ui.available_width() - ui.spacing().item_spacing.x - text_width.ceil() - padding;
+    if width < 154. {
+        field(ui, ui.available_width());
+        return ui.add_enabled(enabled, secondary_button(action));
+    }
+    ui.horizontal(|ui| {
+        field(ui, width);
+        ui.add_enabled(enabled, secondary_button(action))
+    }).inner
+}
+
+pub(super) fn dialog_actions(ui: &mut egui::Ui, actions: impl FnOnce(&mut egui::Ui)) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), CONTROL_HEIGHT),
+        egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
+        actions,
+    );
+}
+
 /// Secondary navigation stays attached to its own page, including wrapped rows.
 pub(super) fn section_tabs<'a, T: PartialEq>(
     ui: &mut egui::Ui,

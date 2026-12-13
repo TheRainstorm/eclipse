@@ -258,25 +258,26 @@ impl Storage {
     fn migration_controls(&mut self, ui: &mut egui::Ui) {
         ui.label(uu_i18n::text("新的配置根目录"));
         ui.add_enabled_ui(!self.busy(), |ui| {
-            ui.horizontal(|ui| {
-                let width = (ui.available_width() - 90.0).max(120.0);
-                if ui
-                    .add(
-                        super::theme::Input::new(&mut self.draft)
-                            .desired_width(width)
-                            .hint_text(uu_i18n::text("选择绝对目录，内含 data 和 state")),
-                    )
-                    .changed()
-                {
-                    self.existing = None;
-                }
-                if ui
-                    .add(super::theme::secondary_button(uu_i18n::text("浏览…")))
-                    .clicked()
-                {
-                    self.browse(ui.ctx());
-                }
-            });
+            let browse = super::theme::field_with_action(
+                ui,
+                uu_i18n::text("浏览…"),
+                true,
+                |ui, width| {
+                    if ui
+                        .add(
+                            super::theme::Input::new(&mut self.draft)
+                                .desired_width(width)
+                                .hint_text(uu_i18n::text("选择绝对目录，内含 data 和 state")),
+                        )
+                        .changed()
+                    {
+                        self.existing = None;
+                    }
+                },
+            );
+            if browse.clicked() {
+                self.browse(ui.ctx());
+            }
             #[cfg(windows)]
             ui.horizontal_wrapped(|ui| {
                 if ui
