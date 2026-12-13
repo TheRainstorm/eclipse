@@ -165,13 +165,6 @@ impl App {
                 status: None,
             },
             Destination {
-                label: uu_i18n::text("会话中心"),
-                short: uu_i18n::text("会话"),
-                icon: Icon::Person,
-                selected: false,
-                status: None,
-            },
-            Destination {
                 label: uu_i18n::text("服务管理"),
                 short: uu_i18n::text("服务"),
                 icon: Icon::Globe,
@@ -229,15 +222,14 @@ impl App {
                     {
                         self.select_workspace_page(Page::Devices);
                     }
+                    let navigation = items.iter().map(|item| item.width(ui, mode) + GAP).sum::<f32>();
+                    // Keep the native drag affordance between the brand and
+                    // the entire navigation group, including optional actions.
+                    if drag(ui, ui.available_width() - right - navigation - GAP).double_clicked() {
+                        self.toggle_maximized(ctx);
+                    }
                     if items[0].show(ui, mode).clicked() {
                         self.select_workspace_page(Page::Devices);
-                    }
-                    if items[1]
-                        .show(ui, mode)
-                        .on_hover_text(self.session_center_hint(running))
-                        .clicked()
-                    {
-                        self.host_sessions.open();
                     }
                     let service = if failed {
                         "服务管理 · 部分入口异常"
@@ -246,18 +238,15 @@ impl App {
                     } else {
                         "服务管理 · 已停止"
                     };
-                    if items[2]
+                    if items[1]
                         .show(ui, mode)
                         .on_hover_text(uu_i18n::text(service))
                         .clicked()
                     {
                         self.select_workspace_page(Page::Services);
                     }
-                    if items[3].show(ui, mode).clicked() {
+                    if items[2].show(ui, mode).clicked() {
                         self.select_workspace_page(Page::Settings);
-                    }
-                    if drag(ui, ui.available_width() - right).double_clicked() {
-                        self.toggle_maximized(ctx);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if icon_button_tinted(ui, Icon::Close, uu_i18n::text("关闭"), false, p.muted)
@@ -288,35 +277,6 @@ impl App {
                     });
                 });
             });
-    }
-
-    fn session_center_hint(&self, running: bool) -> String {
-        let shortcut = self
-            .preferences
-            .hotkeys
-            .label(uu_core::hotkeys::Action::SessionCenter);
-        #[cfg(windows)]
-        let shortcut = if !self
-            .preferences
-            .hotkeys
-            .chords(uu_core::hotkeys::Action::SessionCenter)
-            .is_empty()
-            && !crate::platform::session_center_global_registered()
-        {
-            uu_i18n::format!("{}（系统热键不可用）", shortcut)
-        } else {
-            shortcut
-        };
-        format!(
-            "{} · {}{}",
-            uu_i18n::text("显示悬浮会话中心"),
-            shortcut,
-            if running || self.workspace.host.running() {
-                ""
-            } else {
-                uu_i18n::text(" · 本机服务未运行")
-            }
-        )
     }
 
     fn plugin_navigation(&mut self, ui: &mut egui::Ui, mut pages: Vec<(String, uu_plugin_sdk::Page)>) {
@@ -378,10 +338,9 @@ mod tests {
         let _ = ctx.run(Default::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let items = [
-                    ("Devices", "Devices"),
-                    ("Session center", "Sessions"),
-                    ("Service management", "Services"),
-                    ("Application settings", "Settings"),
+                    ("设备列表", "设备"),
+                    ("服务管理", "服务"),
+                    ("应用设置", "设置"),
                 ]
                 .map(|(label, short)| Destination {
                     label,
@@ -392,13 +351,14 @@ mod tests {
                 });
                 let reserved = 28. + 3. * (theme::TOOLBAR_HEIGHT + GAP) + 12.;
                 assert_eq!(layout(ui, &items, 1100. - reserved, 124.), (Mode::Full, true));
-                let available = 560. - reserved;
+                let short = items.iter().map(|item| item.width(ui, Mode::Short) + GAP).sum::<f32>();
+                let available = short + DRAG_SPACE + 42.;
                 let (mode, wordmark) = layout(ui, &items, available, 124.);
                 assert_eq!(mode, Mode::Short);
                 let used = items.iter().map(|item| item.width(ui, mode) + GAP).sum::<f32>();
                 let logo = if wordmark { 124. } else { 42. };
                 assert!(available - logo - used >= DRAG_SPACE);
-                assert_eq!(layout(ui, &items, 248., 124.), (Mode::Icons, false));
+                assert_eq!(layout(ui, &items, available - 1., 124.), (Mode::Icons, false));
             });
         });
     }

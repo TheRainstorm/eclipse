@@ -75,6 +75,13 @@ pub(crate) fn software(
     match section {
         SoftwareSection::Shortcuts => group(ui, uu_i18n::text("客户端快捷键"), |ui| {
             let mut bindings = s.application_hotkeys().clone();
+            #[cfg(windows)]
+            if !s.application_hotkeys().chords(uu_core::hotkeys::Action::SessionCenter).is_empty()
+                && !crate::platform::session_center_global_registered()
+                && !crate::shortcuts_ui::recording(ui.ctx())
+            {
+                note(ui, &uu_i18n::format!("{}（系统热键不可用）", uu_core::hotkeys::Action::SessionCenter.label()));
+            }
             crate::shortcuts_ui::editor(ui, &mut bindings);
             if &bindings != s.application_hotkeys() {
                 s.application_hotkeys = Some(bindings);
