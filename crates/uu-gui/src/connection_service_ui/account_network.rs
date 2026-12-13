@@ -270,13 +270,11 @@ impl Network {
             let mut cancel = false;
             let mut open = true;
             let enabled = ui.is_enabled();
-            egui::Window::new(text("确认操作"))
-                .id(ui.id().with("account-network-confirm"))
+            crate::ui::back::window(ui.ctx(), ui.id().with("account-network-confirm"), text("确认操作"), &mut open)
                 .order(egui::Order::Foreground)
                 .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                 .collapsible(false)
                 .resizable(false)
-                .open(&mut open)
                 .show(ui.ctx(), |ui| {
                     ui.set_max_width(440.0);
                     ui.add(egui::Label::new(egui::RichText::new(label).strong()).wrap());
@@ -307,14 +305,12 @@ impl Network {
         let mut cancel = false;
         let mut open = true;
         let enabled = ui.is_enabled();
-        egui::Window::new(title)
-            .id(ui.id().with("account-network-transfer"))
+        crate::ui::back::window(ui.ctx(), ui.id().with("account-network-transfer"), title, &mut open)
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .collapsible(false)
             .resizable(false)
             .vscroll(true)
-            .open(&mut open)
             .show(ui.ctx(), |ui| {
                 ui.set_width(
                     400.0_f32

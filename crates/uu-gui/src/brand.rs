@@ -106,9 +106,7 @@ impl super::App {
             return;
         }
         let mut open = true;
-        egui::Window::new(uu_i18n::format!("关于 {NAME}"))
-            .id(egui::Id::new("about-client"))
-            .open(&mut open)
+        crate::ui::back::window(ctx, "about-client", uu_i18n::format!("关于 {NAME}"), &mut open)
             .collapsible(false)
             .resizable(false)
             .default_width(400.0_f32.min((ctx.screen_rect().width() - 48.0).max(260.0)))

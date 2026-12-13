@@ -22,12 +22,13 @@ pub(super) fn section_title(ui: &mut egui::Ui, title: &str) -> egui::Response {
 
 /// Constrain the whole frame, including its title and padding, to the viewport.
 /// An initial position (instead of an anchor) keeps ordinary dialogs draggable.
-pub(super) fn dialog(
+pub(super) fn dialog<'a>(
     ctx: &egui::Context,
     id: &'static str,
+    open: &'a mut bool,
     title: &str,
     preferred: egui::Vec2,
-) -> egui::Window<'static> {
+) -> egui::Window<'a> {
     let screen = ctx.screen_rect();
     let margin = if screen.width() < 480. || screen.height() < 520. { 6. } else { 16. };
     let bounds = screen.shrink(margin);
@@ -41,8 +42,7 @@ pub(super) fn dialog(
     } else {
         title.strong()
     };
-    egui::Window::new(title)
-        .id(id.into())
+    crate::ui::back::window(ctx, id, title, open)
         .collapsible(false)
         .resizable(true)
         .min_width(320_f32.min(max.x))

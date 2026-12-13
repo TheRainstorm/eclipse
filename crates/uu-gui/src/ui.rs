@@ -1,6 +1,7 @@
 //! Application navigation and provider-independent streaming surfaces.
 use super::App;
 use eframe::egui::{self, Color32 as C, Rect, RichText, Sense};
+pub(crate) mod back;
 mod navigation;
 pub(super) use uu_plugin_sdk::ui::*;
 pub(super) fn logo(p: &egui::Painter, rect: Rect) {

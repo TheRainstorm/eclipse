@@ -254,8 +254,7 @@ impl Join {
         } else {
             "添加服务器"
         };
-        crate::theme::dialog(ctx, "connection-service-enrollment", uu_i18n::text(title), egui::vec2(540., 472.))
-            .open(&mut open)
+        crate::theme::dialog(ctx, "connection-service-enrollment", &mut open, uu_i18n::text(title), egui::vec2(540., 472.))
             .default_height(0.)
             .show(ctx, |ui| crate::theme::dialog_body(ui, |ui| {
                 if let Some(job) = self.account.show(ui, config, self.pending.is_some()) {

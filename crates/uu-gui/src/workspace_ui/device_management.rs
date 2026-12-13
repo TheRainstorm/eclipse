@@ -35,7 +35,16 @@ impl Workspace {
         if !self.management.active { return; }
         self.management.selected.retain(|id| profiles.iter().any(|p| &p.id == id));
         let bounds=ui.clip_rect().intersect(ui.ctx().screen_rect());
-        egui::Area::new(ui.id().with("device-management-controls"))
+        let id = ui.id().with("device-management-controls");
+        if crate::ui::back::take(ui.ctx(), Some(id)) {
+            if self.management.confirm_delete {
+                self.management.confirm_delete = false;
+            } else {
+                self.management = State::default();
+                return;
+            }
+        }
+        egui::Area::new(id)
             .order(egui::Order::Foreground).movable(false).pivot(egui::Align2::RIGHT_BOTTOM)
             .fixed_pos(bounds.right_bottom()-egui::vec2(16.,16.)).constrain_to(bounds)
             .show(ui.ctx(),|ui| {

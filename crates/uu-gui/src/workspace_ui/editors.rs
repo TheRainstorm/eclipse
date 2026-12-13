@@ -30,10 +30,10 @@ impl Workspace {
         theme::dialog(
             ctx,
             "device-client-editor",
+            &mut open,
             uu_i18n::text(title),
             egui::vec2(720., 610.),
         )
-        .open(&mut open)
         .show(ctx, |ui| {
             if !editor.error.is_empty() {
                 ui.colored_label(theme::palette(ui.visuals()).danger, &editor.error);
@@ -280,8 +280,7 @@ impl Workspace {
         } else {
             uu_i18n::text("添加连接地址")
         };
-        theme::dialog(ctx, "device-editor", title, egui::vec2(520., 430.))
-            .open(&mut open)
+        theme::dialog(ctx, "device-editor", &mut open, title, egui::vec2(520., 430.))
             .default_height(0.)
             .show(ctx, |ui| {
                 theme::dialog_body(ui, |ui| {

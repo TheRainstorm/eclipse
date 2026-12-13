@@ -49,9 +49,7 @@ impl Prompt {
     pub(super) fn show(&mut self, ctx: &egui::Context) -> Response {
         let mut open = true;
         let mut action = Response::Wait;
-        egui::Window::new(text("远程协助"))
-            .id(egui::Id::new("saved-assistance"))
-            .open(&mut open)
+        crate::ui::back::window(ctx, "saved-assistance", text("远程协助"), &mut open)
             .collapsible(false)
             .resizable(false)
             .default_width(380.)
@@ -80,7 +78,7 @@ impl Prompt {
                     }
                 });
             });
-        if !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if !open {
             Response::Cancel
         } else {
             action

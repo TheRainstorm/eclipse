@@ -240,10 +240,8 @@ impl App {
         let mut open = true;
         let mut connect = false;
         let mut share = false;
-        egui::Window::new(uu_i18n::text("原生直连"))
-            .id("native-connect".into())
+        crate::ui::back::window(ctx, "native-connect", uu_i18n::text("原生直连"), &mut open)
             .frame(egui::Frame::window(&ctx.style()).fill(super::theme::palette(&ctx.style().visuals).overlay).rounding(super::theme::RADIUS).inner_margin(14.0))
-            .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .default_width(440.0)

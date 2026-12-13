@@ -142,8 +142,7 @@ impl Floating {
                 self.pending_origin = None;
                 self.pending_scale = None;
             }
-            let escape = !ctx.memory(|m| m.any_popup_open())
-                && ctx.input(|i| i.focused && i.key_pressed(egui::Key::Escape));
+            let escape = crate::ui::back::take(ctx, None);
             let before = self.expanded;
             if self.expanded {
                 crate::window::resize_border(ctx, false);

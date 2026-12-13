@@ -2883,6 +2883,7 @@
   "单个发送路径过长": "A send path is too long",
   "会话中心": "Session center",
   "显示悬浮会话中心": "Open floating session center",
+  "← 返回设备列表": "← Back to devices",
   "打开或关闭会话中心": "Toggle session center",
   "{}（系统热键不可用）": "{} (system hotkey unavailable)",
   " · 本机服务未运行": " · Local host service is not running",

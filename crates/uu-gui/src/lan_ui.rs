@@ -692,9 +692,7 @@ impl LanUi {
         if self.add_open {
             let mut open = true;
             let mut add = false;
-            egui::Window::new(uu_i18n::text("添加局域网设备"))
-                .id("lan-add-device".into())
-                .open(&mut open)
+            crate::ui::back::window(ctx, "lan-add-device", uu_i18n::text("添加局域网设备"), &mut open)
                 .collapsible(false)
                 .resizable(false)
                 .default_width(380.)

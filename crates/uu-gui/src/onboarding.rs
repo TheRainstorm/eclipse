@@ -3,9 +3,7 @@ use eframe::egui;
 
 fn show(ctx: &egui::Context, open: &mut bool) {
     let mut close = false;
-    egui::Window::new(uu_i18n::text("新手教程"))
-        .id(egui::Id::new("getting-started"))
-        .open(open)
+    crate::ui::back::window(ctx, "getting-started", uu_i18n::text("新手教程"), open)
         .collapsible(false)
         .default_width(520.)
         .max_height((ctx.screen_rect().height() - 80.).max(180.))

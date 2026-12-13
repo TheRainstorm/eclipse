@@ -232,7 +232,7 @@ impl View {
         if !self.open{return;}
         if !self.history_tab {self.poll(config.map(|config|config.at("stream-statistics.json")),ctx);}
         let mut open=true;
-        egui::Window::new(uu_i18n::text("串流统计")).id("stream-statistics".into()).open(&mut open)
+        crate::ui::back::window(ctx, "stream-statistics", uu_i18n::text("串流统计"), &mut open)
             .collapsible(false).default_width(660.).max_width((ctx.screen_rect().width()-40.).max(280.))
             .show(ctx,|ui| {
                 if let Some(config)=config {

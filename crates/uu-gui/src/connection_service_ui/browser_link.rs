@@ -269,12 +269,10 @@ impl Share {
         let mut close = false;
         let screen = ctx.screen_rect();
         let width = (screen.width() - 40.0).clamp(200.0, 410.0);
-        egui::Window::new(text("分享屏幕"))
-            .id(egui::Id::new("eclipse-browser-share"))
+        crate::ui::back::window(ctx, "eclipse-browser-share", text("分享屏幕"), &mut open)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .collapsible(false)
             .resizable(false)
-            .open(&mut open)
             .show(ctx, |ui| {
                 ui.set_width(width);
                 close = self.form(ui, name, config, address, now, (screen.height() - 225.0).max(110.0));

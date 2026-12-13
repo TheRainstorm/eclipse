@@ -55,6 +55,7 @@ pub(super) struct HomeRoute {
     pub plugin: Option<(String,String)>,
     pub settings: SettingsView,
     pub settings_return: Page,
+    settings_device: DeviceView,
 }
 pub(super) enum Action {
     DevicesHidden(bool),
@@ -464,6 +465,16 @@ mod tests {
             }
             actions
         }
+        fn escape(&mut self) {
+            for _ in 0..3 { self.frame(Vec::new()); }
+            for pressed in [true, false] {
+                let event = egui::Event::Key {
+                    key: egui::Key::Escape, physical_key: None, pressed,
+                    repeat: false, modifiers: Default::default(),
+                };
+                assert!(self.frame(vec![event]).is_empty());
+            }
+        }
         fn click(&mut self, label: &str) -> Vec<Action> {
             for _ in 0..3 {
                 self.frame(Vec::new());
@@ -576,6 +587,64 @@ mod tests {
         assert!(h.click("管理配置…").is_empty());
         for _ in 0..3 { h.frame(vec![]); }
         assert!(h.texts.iter().any(|(label,_)| label == "新建全局配置…"));
+    }
+
+    #[test]
+    fn details_back_restores_list_and_escape_only_closes_the_front_layer() {
+        let mut h = Harness::new();
+        let profile = Profile::new("工作站", Destination::Ip {
+            address: "192.0.2.19:48998".into(), legacy_device: None,
+        });
+        let details = DeviceView::Details(profile.id.clone());
+        h.workspace.book.devices.push(profile.clone());
+        h.workspace.route.device = details.clone();
+        h.click("← 返回设备列表");
+        assert_eq!(h.workspace.route.device, DeviceView::List);
+        h.workspace.route.device = details.clone();
+        h.workspace.new_device(Some(profile.id.clone()), None);
+        h.escape();
+        assert!(h.workspace.editor.is_none());
+        assert_eq!(h.workspace.route.device, details);
+        h.workspace.edit_selected_client_config(&profile);
+        h.escape();
+        assert!(h.workspace.client_editor.is_none());
+        assert_eq!(h.workspace.route.device, details);
+        h.workspace.confirm_device_removal(&profile);
+        h.escape();
+        assert!(!h.texts.iter().any(|(text, _)| text == "确认移除"));
+        assert_eq!(h.workspace.route.device, details);
+        assert_eq!(h.workspace.book.devices.len(), 1);
+        h.escape();
+        assert_eq!(h.workspace.route.device, DeviceView::List);
+        h.escape();
+        assert_eq!(h.workspace.route.page, Page::Devices);
+    }
+
+    #[test]
+    fn escape_dismisses_one_level_of_nested_configuration_and_management() {
+        let mut h = Harness::new();
+        h.workspace.menus.open_global_configs();
+        h.click("编辑全局默认");
+        assert!(h.workspace.client_editor.is_some());
+        h.escape();
+        assert!(h.workspace.client_editor.is_none());
+        assert!(h.texts.iter().any(|(s, _)| s == "管理全局串流配置"));
+        h.escape();
+        assert!(!h.texts.iter().any(|(s, _)| s == "管理全局串流配置"));
+
+        let profile = Profile::new("工作站", Destination::Ip {
+            address: "192.0.2.23:48998".into(), legacy_device: None,
+        });
+        h.workspace.book.devices.push(profile);
+        h.workspace.management.active = true;
+        h.batch("全选");
+        h.batch("删除所选");
+        h.escape();
+        assert!(h.workspace.management.active);
+        assert_eq!(h.workspace.management.selected.len(), 1);
+        h.escape();
+        assert!(!h.workspace.management.active);
+        assert_eq!(h.workspace.book.devices.len(), 1);
     }
 
     #[test]
@@ -2026,7 +2095,23 @@ impl Workspace {
         self.refresh();
         Ok(id)
     }
+    fn device_navigation(&mut self, ui: &mut egui::Ui) {
+        if self.route.page != Page::Devices || matches!(self.route.device, DeviceView::List) {
+            return;
+        }
+        let back = ui.add(theme::secondary_button(uu_i18n::text("← 返回设备列表")))
+            .on_hover_text("Esc")
+            .clicked();
+        ui.add_space(6.);
+        if back || (self.device_name_edit.is_none() && crate::ui::back::take(ui.ctx(), None)) {
+            self.route.device = DeviceView::List;
+            self.device_name_edit = None;
+            ui.ctx().request_repaint();
+        }
+    }
+
     pub fn show(&mut self, ui: &mut egui::Ui, info: &Info) -> Vec<Action> {
+        self.device_navigation(ui);
         self.show_with_connections(ui,info,&mut |_,_|{})
     }
     pub fn show_with_connections(&mut self, ui: &mut egui::Ui, info: &Info, connection:&mut dyn FnMut(&mut egui::Ui,Option<&str>)) -> Vec<Action> {
@@ -2654,6 +2739,7 @@ impl super::App {
         }
         if page == Page::Settings && previous != Page::Settings {
             self.workspace.route.settings_return = previous;
+            self.workspace.route.settings_device = self.workspace.route.device.clone();
             self.prepare_home_settings();
         }
         self.workspace.route.page = page;
@@ -2666,7 +2752,7 @@ impl super::App {
         let return_page = self.workspace.route.settings_return;
         self.discard_home_settings();
         self.workspace.route.page = return_page;
-        self.workspace.route.device = DeviceView::List;
+        self.workspace.route.device = std::mem::take(&mut self.workspace.route.settings_device);
         self.context.request_repaint();
     }
     pub(super) fn workspace_info(&self)->Info {
@@ -2691,7 +2777,14 @@ impl super::App {
                     .inner_margin(24.),
             )
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
+                self.workspace.device_navigation(ui);
+                // Keep the list's scroll position while inspecting one device.
+                let scroll = match &self.workspace.route.device {
+                    DeviceView::List if self.workspace.route.page == Page::Devices => egui::Id::new("device-list"),
+                    DeviceView::Details(id) => egui::Id::new(("device-details", id)),
+                    _ => egui::Id::new("service-page"),
+                };
+                egui::ScrollArea::vertical().id_salt(scroll).show(ui, |ui| {
                     actions = self.workspace.show_with_connections(ui, &info,&mut |ui,provider| {
                         let placement=if provider.is_some(){uu_plugin_sdk::Placement::Connections}else{uu_plugin_sdk::Placement::Services};
                         for (id,page) in self.plugins.pages(placement) {
@@ -2854,6 +2947,12 @@ impl super::App {
         let info = self.workspace_info();
         let actions = self.workspace.dialogs(ctx, &info);
         self.workspace_actions(actions, ctx);
+        // Inner pages, e.g. connection history, get the first chance at Esc.
+        if matches!(self.workspace.route.page, Page::Services | Page::Plugin)
+            && crate::ui::back::take(ctx, None)
+        {
+            self.select_workspace_page(Page::Devices);
+        }
     }
     pub(super) fn device_pairing_ui(&mut self,ctx:&egui::Context) {
         let Some(controller)=self.controller.as_ref() else {self.workspace.pairing_visible=false;return;};

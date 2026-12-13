@@ -383,9 +383,7 @@ impl HostUi {
             let mut open = true;
             let mut start = false;
             let mut stop = false;
-            egui::Window::new(uu_i18n::text("共享本机"))
-                .id("lan-host-settings".into())
-                .open(&mut open)
+            crate::ui::back::window(ctx, "lan-host-settings", uu_i18n::text("共享本机"), &mut open)
                 .collapsible(false)
                 .default_width(480.)
                 .show(ctx, |ui| {

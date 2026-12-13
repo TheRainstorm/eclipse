@@ -56,7 +56,11 @@ impl State {
     pub fn show(&mut self, ui: &mut egui::Ui, source: Option<ReportSource>) -> bool {
         let mut refresh = false;
         ui.horizontal(|ui| {
-            if ui.add(crate::theme::secondary_button(uu_i18n::text("返回会话"))).clicked(){self.open=false;}
+            if ui.add(crate::theme::secondary_button(uu_i18n::text("返回会话"))).clicked()
+                || crate::ui::back::take(ui.ctx(), None)
+            {
+                self.open = false;
+            }
             ui.strong(uu_i18n::text("连接历史（最近 200 次）"));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui| {
                 if ui.add(crate::theme::secondary_button(uu_i18n::text("刷新")).small()).clicked(){self.next_read=None;self.reports.invalidate();refresh=true;}

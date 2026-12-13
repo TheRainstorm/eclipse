@@ -480,9 +480,7 @@ impl State {
         let mut open = true;
         let mut confirm = false;
         let mut cancel = false;
-        egui::Window::new(uu_i18n::text("清理并重装虚拟显示器驱动？"))
-            .id(egui::Id::new("vdd-reinstall-confirmation"))
-            .open(&mut open).collapsible(false).resizable(false)
+        crate::ui::back::window(ctx, "vdd-reinstall-confirmation", uu_i18n::text("清理并重装虚拟显示器驱动？"), &mut open).collapsible(false).resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(ctx, |ui| {
                 ui.label(uu_i18n::text("这会移除本配置的 Eclipse 虚拟显示器及其名称、规格和布局。正在串流这些显示器时，请先切换到其它显示器或断开对应会话。"));
@@ -509,9 +507,7 @@ impl State {
         let mut open = true;
         let mut install = false;
         let mut cancel = false;
-        egui::Window::new(uu_i18n::text("安装虚拟显示器驱动？"))
-            .id(egui::Id::new("vdd-install-confirmation"))
-            .open(&mut open).collapsible(false).resizable(false)
+        crate::ui::back::window(ctx, "vdd-install-confirmation", uu_i18n::text("安装虚拟显示器驱动？"), &mut open).collapsible(false).resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(ctx, |ui| {
                 ui.label(uu_i18n::text("尚未检测到虚拟显示器所需的驱动，是否安装并准备？"));
@@ -911,9 +907,8 @@ impl State {
         }
         self.prepare_interaction(ctx, client);
         let mut open = self.open;
-        egui::Window::new(uu_i18n::text("虚拟副屏"))
-            .id(egui::Id::new(("virtual-display-manager", ctx.viewport_id())))
-            .open(&mut open)
+        let id = egui::Id::new(("virtual-display-manager", ctx.viewport_id()));
+        crate::ui::back::window(ctx, id, uu_i18n::text("虚拟副屏"), &mut open)
             .collapsible(false)
             .default_width(760.)
             .show(ctx, |ui| self.contents(ui, ctx, client, false));

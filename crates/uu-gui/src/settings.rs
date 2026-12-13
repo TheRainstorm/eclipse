@@ -473,6 +473,7 @@ impl super::App {
     }
 
     pub(super) fn settings_home(&mut self, ctx: &egui::Context) {
+        let back = !self.storage.busy() && crate::ui::back::take(ctx, None);
         self.expire_settings_notice(ctx);
         let dirty = self.settings_draft != self.preferences || self.storage.dirty();
         let mut actions = super::settings_page::Actions::default();
@@ -591,7 +592,7 @@ impl super::App {
             });
         self.plugin_actions(plugin_actions);
         if actions.tutorial {self.onboarding_open = true;}
-        if actions.back {
+        if actions.back || back {
             self.leave_settings();
         }
         if actions.reset {
@@ -693,6 +694,7 @@ impl super::App {
     }
     pub(super) fn stream_settings_ui(&mut self, ctx: &egui::Context) {
         if !self.stream_settings_open {return;}
+        let back = crate::ui::back::take(ctx, None);
         self.expire_settings_notice(ctx);
         let dirty=self.settings_draft!=self.preferences;
         let gamepad_status=self.gamepad_status();
@@ -724,7 +726,7 @@ impl super::App {
                 actual_size,
                 local_display,remote_refresh,
             },|ui,section|remote.show(ui,section,stats.as_deref()));
-        if actions.back {self.workspace.discard_server_draft();self.stream_settings_open=false;ctx.request_repaint();}
+        if actions.back || back {self.workspace.discard_server_draft();self.stream_settings_open=false;ctx.request_repaint();}
         if actions.maximize {self.toggle_maximized(ctx);}
         if actions.reset {
             if child {self.settings_draft.client=ClientSettings::default();}

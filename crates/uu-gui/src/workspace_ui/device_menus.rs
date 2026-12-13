@@ -464,7 +464,7 @@ impl Workspace {
             };
             if profile.is_some() || matches!(manager, ConfigManager::Global) {
                 let title = if profile.is_some() { "管理串流配置" } else { "管理全局串流配置" };
-                egui::Window::new(uu_i18n::text(title)).id("device-config-manager".into()).open(&mut open)
+                crate::ui::back::window(ctx, "device-config-manager", uu_i18n::text(title), &mut open)
                     .collapsible(false).default_width((ctx.screen_rect().width() - 80.).clamp(300., 620.))
                     .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                     .show(ctx, |ui| {
@@ -489,7 +489,7 @@ impl Workspace {
         if let Some(id) = self.menus.remove.clone() {
             let mut open = true; let mut remove = false; let mut cancel = false;
             if let Ok(profile) = self.book.device(&id) {
-                egui::Window::new(uu_i18n::text("移除此设备…")).id("device-remove-confirmation".into()).open(&mut open)
+                crate::ui::back::window(ctx, "device-remove-confirmation", uu_i18n::text("移除此设备…"), &mut open)
                     .collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO).show(ctx, |ui| {
                         ui.label(uu_i18n::format!("移除设备“{}”？", profile.name));
                         ui.label(uu_i18n::text("仅移除本地记录，现有串流和被控端授权不受影响。"));

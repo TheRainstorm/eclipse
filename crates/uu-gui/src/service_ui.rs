@@ -934,9 +934,14 @@ impl Manager {
             if let Some(action)=self.confirm.take(){self.apply_action(action);}
             return;
         }
+        let id = egui::Id::new("service-action-confirmation");
+        if crate::ui::back::take(ctx, Some(id)) {
+            self.confirm = None;
+            return;
+        }
         let mut accept=false;let mut cancel=false;
         egui::Window::new(uu_i18n::text("确认继续"))
-            .id(egui::Id::new("service-action-confirmation"))
+            .id(id)
             .anchor(egui::Align2::CENTER_CENTER,egui::Vec2::ZERO)
             .collapsible(false).resizable(false).default_width(420.).show(ctx,|ui|{
                 if let Some(snapshot)=&self.snapshot {

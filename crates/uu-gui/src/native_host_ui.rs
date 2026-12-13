@@ -298,9 +298,7 @@ impl App {
         let mut open = true;
         let owner_window = self.platform.window_id();
         let host = &mut self.native_host;
-        egui::Window::new(uu_i18n::text("共享此设备"))
-            .id("native-host".into())
-            .open(&mut open)
+        crate::ui::back::window(ctx, "native-host", uu_i18n::text("共享此设备"), &mut open)
             .collapsible(false)
             .frame(
                 egui::Frame::window(&ctx.style())
