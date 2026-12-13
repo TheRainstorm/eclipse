@@ -44,7 +44,7 @@ impl Description {
         (len <= MAX_BYTES).then_some(len)
     }
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Shape {
     pub description: Description,
     pub data: Vec<u8>,
@@ -143,14 +143,18 @@ impl Stream {
         }
     }
     pub fn update(&self, desktop: [u32; 2], position: Option<[i32; 2]>, shape: Option<Shape>) {
+        if shape.as_ref().is_some_and(|s| !s.valid()) {
+            return;
+        }
         let mut state = self.0.state.lock().unwrap();
+        // DXGI can report the same bitmap again on a position update. Keep
+        // the current shape and its identity so a move never waits on a new
+        // transfer of pixels already present at the viewer.
+        let shape = shape.filter(|s| state.desktop != desktop || state.shape.as_deref() != Some(s));
         if state.desktop == desktop && state.position == position && shape.is_none() {
             return;
         }
         if let Some(shape) = shape {
-            if !shape.valid() {
-                return;
-            }
             state.shape_id = state.shape_id.wrapping_add(1).max(1);
             state.shape = Some(Arc::new(shape));
         }
@@ -292,6 +296,46 @@ mod tests {
         .bytes()
         .is_none());
     }
+    #[test]
+    fn duplicate_shapes_do_not_restart_transfers_or_wake_idle_readers() {
+        let stream = Stream::default();
+        let wakeups = Arc::new(AtomicUsize::new(0));
+        let count = wakeups.clone();
+        let _subscription = stream.subscribe(move || { count.fetch_add(1, Ordering::Relaxed); });
+        let mut shape = Shape {
+            description: Description { kind: 2, width: 2, height: 1, pitch: 8, hotspot: [0, 0] },
+            data: vec![1, 2, 3, 255, 4, 5, 6, 255],
+        };
+        let desktop = [1280, 720];
+        stream.update(desktop, Some([8, 7]), Some(shape.clone()));
+        let first = stream.snapshot();
+        stream.update(desktop, Some([8, 7]), Some(shape.clone()));
+        assert_eq!(stream.snapshot().revision, first.revision);
+        assert_eq!(wakeups.load(Ordering::Relaxed), 1);
+        stream.update(desktop, Some([9, 7]), Some(shape.clone()));
+        let moved = stream.snapshot();
+        assert_eq!(moved.revision, first.revision + 1);
+        assert_eq!(moved.position, Some([9, 7]));
+        assert_eq!(moved.shape_id, first.shape_id);
+        assert!(Arc::ptr_eq(first.shape.as_ref().unwrap(), moved.shape.as_ref().unwrap()));
+        assert_eq!(wakeups.load(Ordering::Relaxed), 2);
+
+        shape.description.hotspot[0] = 1;
+        stream.update(desktop, moved.position, Some(shape.clone()));
+        assert_eq!(stream.snapshot().shape_id, first.shape_id + 1);
+        shape.data[4] ^= 1;
+        stream.update(desktop, moved.position, Some(shape.clone()));
+        let changed = stream.snapshot();
+        assert_eq!(changed.shape_id, first.shape_id + 2);
+        stream.update(desktop, None, Some(shape.clone()));
+        assert_eq!(stream.snapshot().position, None);
+        assert_eq!(stream.snapshot().shape_id, changed.shape_id);
+        stream.clear();
+        assert!(stream.snapshot().shape.is_none());
+        stream.update(desktop, moved.position, Some(shape));
+        assert!(stream.snapshot().shape_id > changed.shape_id);
+    }
+
     #[test]
     fn color_alpha_and_masked_color_are_distinct() {
         let mut shape = Shape {
