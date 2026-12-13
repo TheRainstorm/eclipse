@@ -39,6 +39,12 @@ struct Binding {
     owned: HDESK,
     access: u32,
 }
+impl Binding {
+    fn covers(&self, current: HDESK, required: u32) -> bool {
+        !self.owned.is_null() && current == self.owned && self.access & required == required
+    }
+}
+
 impl Drop for Binding {
     fn drop(&mut self) {
         // SetThreadDesktop's handle must remain valid while it is assigned.
@@ -113,7 +119,37 @@ pub fn sync_injection_desktop() -> io::Result<bool> {
     )
 }
 
+// The worker must still have the same checked handle, all requested access
+// and a positive OS indication that this desktop is currently receiving input.
+fn bound_to_input(access: u32) -> bool {
+    BINDING.with(|binding| {
+        let binding = binding.borrow();
+        let current = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
+        if !binding.covers(current, access) {
+            return false;
+        }
+        let mut active = 0i32;
+        let mut length = 0;
+        let size = std::mem::size_of::<i32>() as u32;
+        let ok = unsafe {
+            GetUserObjectInformationW(
+                binding.owned as HANDLE,
+                UOI_IO,
+                (&mut active as *mut i32).cast(),
+                size,
+                &mut length,
+            )
+        };
+        ok != 0 && length == size && active != 0
+    })
+}
+
 fn sync_desktop(access: u32) -> io::Result<bool> {
+    // Check on every operation: a desktop switch must never wait for a cache
+    // timer. A negative or unavailable UOI_IO result needs the full rebind.
+    if bound_to_input(access) {
+        return Ok(false);
+    }
     let input = unsafe { OpenInputDesktop(0, 0, access) };
     if input.is_null() {
         return Err(io::Error::last_os_error());
@@ -127,7 +163,7 @@ fn sync_desktop(access: u32) -> io::Result<bool> {
             // The desktop name alone does not describe the assigned handle's
             // access. Bind our checked handle on first use and upgrade a capture
             // binding before injecting, even when the desktop did not change.
-            if !changed && current == binding.owned && binding.access & access == access {
+            if !changed && binding.covers(current, access) {
                 return Ok(false);
             }
             if unsafe { SetThreadDesktop(input) } == 0 {
@@ -229,6 +265,11 @@ mod tests {
             );
             assert!(!fixture.is_null());
             assert_ne!(SetThreadDesktop(fixture), 0);
+            assert!(!bound_to_input(DESKTOP_READOBJECTS));
+            assert!(sync_input_desktop().unwrap());
+            assert!(bound_to_input(DESKTOP_READOBJECTS));
+            assert_ne!(SetThreadDesktop(fixture), 0);
+            assert!(!bound_to_input(DESKTOP_READOBJECTS));
             assert!(sync_input_desktop().unwrap());
             for _ in 0..128 {
                 assert!(!sync_input_desktop().unwrap());
@@ -273,6 +314,8 @@ mod tests {
                 unsafe { SendInput(1, &packet, std::mem::size_of::<INPUT>() as i32) }
             }
             assert!(!sync_input_desktop().unwrap());
+            assert!(bound_to_input(DESKTOP_READOBJECTS));
+            assert!(!bound_to_input(DESKTOP_JOURNALPLAYBACK));
             assert_eq!(
                 action_free_packet(),
                 0,
@@ -281,6 +324,7 @@ mod tests {
             assert_eq!(io::Error::last_os_error().raw_os_error(), Some(5));
             // Equal desktop names must still permit upgrading the handle.
             assert!(!sync_injection_desktop().unwrap());
+            assert!(bound_to_input(DESKTOP_JOURNALPLAYBACK));
             assert_eq!(
                 action_free_packet(),
                 1,
