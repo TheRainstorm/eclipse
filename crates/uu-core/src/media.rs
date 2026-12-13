@@ -338,6 +338,12 @@ pub(crate) async fn receive_video(
         *s.codec.lock().unwrap() = track.codec().capability.mime_type.clone();
     }
     let generation = Arc::new(AtomicU64::new(0));
+    let wait_ms = std::env::var("UU_JITTER_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(60)
+        .clamp(10, 200);
+    let repair_window = Duration::from_millis(wait_ms);
     let request_generation = Arc::new(crate::decode_gate::RecoverySignal::default());
     let refresh = Arc::new(tokio::sync::Notify::new());
     let backlog=Arc::new(crate::decode_backlog::Budget::default());
@@ -414,7 +420,14 @@ pub(crate) async fn receive_video(
             queue_times.push(Instant::now().duration_since(enqueued).as_secs_f64() * 1000.0);
             let current_epoch = worker_generation.load(Ordering::Acquire);
             let key = match sample_codec {VideoCodec::Hevc=>uu_media::hevc::is_keyframe(&data),VideoCodec::Av1=>uu_media::av1::is_keyframe(&data),VideoCodec::H264=>uu_media::EncodedFrame::detect_h264_keyframe(&data),VideoCodec::Pyrowave=>uu_media::pyrowave::sequence_header(&data).is_ok()};
-            if !gate.accepts(sample_epoch, current_epoch, key) { continue; }
+            if !gate.accepts(sample_epoch, current_epoch, key) {
+                if sample_epoch == current_epoch
+                    && gate.note_blocked_delta(&worker_requests, sample_request, enqueued, repair_window)
+                {
+                    worker_refresh.notify_one();
+                }
+                continue;
+            }
             if sample_codec != codec {
                 // Codec ownership travels with each AU, not a racy track
                 // snapshot. A format change cannot feed the previous decoder.
@@ -575,34 +588,24 @@ pub(crate) async fn receive_video(
             .unwrap_or(55.0)
             * 1_000_000.0;
         let mut ticker = tokio::time::interval(Duration::from_millis(100));
-        let mut last_refresh = None;
+        let mut refresh_schedule = crate::decode_gate::RefreshSchedule::default();
         let mut last_remb = None;
         let mut fir_seq = 0u8;
-        let mut retries = 0u32;
         loop {
             tokio::select! { _ = ticker.tick() => {}, _ = feedback_refresh.notified() => {} }
             let now = Instant::now();
             let mut packets: Vec<Box<dyn webrtc::rtcp::packet::Packet + Send + Sync>> = Vec::new();
             let needs_refresh = feedback_waiting.is_waiting();
-            if !needs_refresh {
-                retries = 0;
-                last_refresh = None;
-            }
             if let Some(s) = &feedback_stats {
                 s.waiting_for_keyframe
                     .store(needs_refresh as u32, Ordering::Relaxed);
             }
-            if needs_refresh
-                && last_refresh.map_or(true, |at: Instant| {
-                    now.duration_since(at) >= Duration::from_millis(if retries < 2 { 200 } else { 500 })
-                })
-            {
+            if let Some(attempt) = refresh_schedule.poll(&feedback_waiting, now) {
                 packets.push(Box::new(PictureLossIndication {
                     sender_ssrc,
                     media_ssrc: ssrc,
                 }));
-                retries += 1;
-                if retries % 4 == 0 {
+                if attempt % 4 == 0 {
                     fir_seq = fir_seq.wrapping_add(1);
                     packets.push(Box::new(FullIntraRequest {
                         sender_ssrc,
@@ -614,7 +617,6 @@ pub(crate) async fn receive_video(
                         }],
                     }));
                 }
-                last_refresh = Some(now);
                 if let Some(s) = &feedback_stats {
                     s.keyframe_requests.fetch_add(1, Ordering::Relaxed);
                 }
@@ -636,16 +638,11 @@ pub(crate) async fn receive_video(
             }
         }
     });
-    let wait_ms = std::env::var("UU_JITTER_MS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(60)
-        .clamp(10, 200);
     let mut repair_rx = repairs.subscribe(track.ssrc());
     let nack_sender = u32::from_be_bytes(uuid::Uuid::new_v4().as_bytes()[..4].try_into().unwrap());
     let mut last_nack = Instant::now();
-    let mut receiver = VideoReceiver::with_codec(Duration::from_millis(wait_ms), codec);
-    let mut network_loss=crate::network_loss::Observer::new(Duration::from_millis(wait_ms));
+    let mut receiver = VideoReceiver::with_codec(repair_window, codec);
+    let mut network_loss=crate::network_loss::Observer::new(repair_window);
     let mut ticker = tokio::time::interval(Duration::from_millis(5));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let strict = !std::env::var("UU_STRICT_RECOVERY").is_ok_and(|v| v == "0");
