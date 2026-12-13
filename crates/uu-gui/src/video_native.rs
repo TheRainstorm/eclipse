@@ -349,13 +349,13 @@ impl Presenter for NativePresenter {
             return Ok(false);
         }
         let next = image.consumed.load(Ordering::Acquire).saturating_add(1);
-        self.native.image(
+        self.native.image_with_color(
             image.id,
             image.handles,
             image.ready,
             next,
             image.rect,
-            image.hdr,
+            image.color,
             image.source_white,
         )?;
         let mut bounds = None;
@@ -420,7 +420,7 @@ impl Presenter for NativePresenter {
         let scene = self.image.as_ref().map(|image| Scene {
             image: (image.id, image.ready),
             rect: image.rect,
-            source_hdr: image.hdr,
+            source_hdr: image.color.hdr(),
             source_white: image.source_white,
             cursor_revision: image.cursor.as_ref().map(|cursor| (
                 cursor.revision,

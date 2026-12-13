@@ -50,11 +50,12 @@ mod native_capacity;
 #[cfg(windows)]
 #[derive(Clone)]
 pub(crate) struct NativeImage {
+    pub color: YuvColor,
     pub id:u64,pub handles:[usize;3],pub ready:u64,
     pub consumed:Arc<std::sync::atomic::AtomicU64>,pub valid:Arc<std::sync::atomic::AtomicBool>,
-    pub rect:[f32;4],pub hdr:bool,pub source_white:f32,pub cursor:Option<uu_core::native_cursor::Snapshot>,
+    pub rect:[f32;4],pub source_white:f32,pub cursor:Option<uu_core::native_cursor::Snapshot>,
     pub observation:Option<FrameObservation>,
-    pub half_scale:bool,
+    layout: native_scale::Layout,
 }
 /// Keep normal presentation unchanged until the client explicitly opts in.
 pub(super) fn late_latch_enabled() -> bool {
@@ -332,23 +333,28 @@ impl VideoTexture {
                             let replaced = state.latch_pending();
                             if let Some(image)=state.native_image(&ctx,viewport,rect,source_white,replaced.as_ref()) {
                                 let observation=image.observation.clone();
-                                let half = image.half_scale;
+                                let layout = image.layout;
                                 let mut offered = eframe::glow_presentation::native_video(&ctx, viewport, Arc::new(image));
                                 if offered.is_err()
-                                    && half
+                                    && layout != native_scale::Layout::Original
                                     && state
                                         .native
                                         .as_mut()
-                                        .is_some_and(|source| source.disable_half())
+                                        .is_some_and(|source| source.disable_alternate())
                                 {
+                                    let event = if layout == native_scale::Layout::Half {
+                                        "native_video_half_scale_fallback"
+                                    } else {
+                                        "native_video_nv12_fallback"
+                                    };
                                     Planes::record_native(
                                         observation.as_ref(),
-                                        serde_json::json!({"event":"native_video_half_scale_fallback","phase":"composition_offer","reason":offered.as_ref().err().map(|s|s.chars().take(512).collect::<String>())}),
+                                        serde_json::json!({"event":event,"phase":"composition_offer","reason":offered.as_ref().err().map(|s|s.chars().take(512).collect::<String>())}),
                                     );
                                     // Re-convert the same retained decoded image once. A
-                                    // failed R10 import never changes its frozen identity.
+                                    // failed import never changes its frozen identity.
                                     if let Some(original) = state.native_image(&ctx, viewport, rect, source_white,None) {
-                                        if !original.half_scale {
+                                        if original.layout == native_scale::Layout::Original {
                                             offered =
                                                 eframe::glow_presentation::native_video(&ctx, viewport, Arc::new(original));
                                         }
@@ -779,8 +785,7 @@ impl Planes {
             return None;
         }
         let wanted = |frame: &RawFrame, color: YuvColor| {
-            native_scale::select(
-                native_scale::enabled(),
+            native_scale::output(
                 frame.format == PixelFormat::Nv12 && !color.hdr(),
                 [frame.width, frame.height],
                 rect,
@@ -803,7 +808,7 @@ impl Planes {
             }
         });
         if let Some((frame, color, observation)) = selected {
-            let half = wanted(frame, *color);
+            let layout = wanted(frame, *color);
             let Some(surface) = frame.d3d11.as_ref().filter(|_| frame.gpu) else {
                 self.restore_native_frame();
                 return None;
@@ -818,13 +823,13 @@ impl Planes {
             let prepared = (|| -> Result<Update, native_source::Failure> {
                 if self.native.as_ref().is_none_or(|n| !n.matches(surface)) {
                     self.native.take();
-                    self.native = Some(native_source::Source::new(surface, half)?);
+                    self.native = Some(native_source::Source::new(surface, layout)?);
                 }
                 self.native.as_mut().unwrap().set(
                     surface.clone(),
                     *color,
                     observation.clone(),
-                    half,
+                    layout,
                 )
             })();
             match prepared {
@@ -851,7 +856,6 @@ impl Planes {
                         return self.native_active.then(|| {
                             self.native.as_ref().unwrap().image(
                                 rect,
-                                self.color.hdr(),
                                 source_white,
                                 self.cursor.state.clone(),
                             )
@@ -900,7 +904,6 @@ impl Planes {
         self.native_active.then(|| {
             self.native.as_ref().unwrap().image(
                 rect,
-                self.color.hdr(),
                 source_white,
                 self.cursor.state.clone(),
             )

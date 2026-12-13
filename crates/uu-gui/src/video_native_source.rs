@@ -11,6 +11,7 @@ use uu_core::display_frames::{
     YuvColor,
 };
 use super::native_capacity::{Admission,Leases,Snapshot,Transition};
+use super::native_scale::Layout;
 #[derive(Clone,Copy,Debug,serde::Serialize)]
 #[serde(rename_all="snake_case")]
 pub(super) enum DeferredReason { Capacity }
@@ -34,25 +35,30 @@ impl Failure {
 struct Output {
     converter: Converter,
     sync: ExternalSync,
-    leases: Leases<Arc<Frame>,Option<super::frame_observation::FrameObservation>>,
+    leases: Leases<Arc<Frame>, (YuvColor, Option<super::frame_observation::FrameObservation>)>,
     image: super::native_scale::ImageOwner,
     available:bool,
-    half:bool,
+    layout: Layout,
     consumed: Arc<AtomicU64>,
 }
 // Created, used and dropped on the owning render thread. Native immediate
 // contexts themselves are protected; only immutable handles cross presenters.
 unsafe impl Send for Output {}
 impl Output {
-    pub fn new(frame: &Frame,half:bool) -> Result<Self, Failure> {
-        let converter = (if half {Converter::with_external_sdr_half(frame)}else{Converter::with_external_export(frame)}).map_err(|e|Failure::new("converter_create",e))?;
+    pub fn new(frame: &Frame, layout: Layout) -> Result<Self, Failure> {
+        let converter = match layout {
+            Layout::Original => Converter::with_external_export(frame),
+            Layout::Half => Converter::with_external_sdr_half(frame),
+            Layout::DirectNv12 => Converter::with_external_nv12(frame),
+        }.map_err(|e|Failure::new("converter_create",e))?;
         let sync = converter.external_sync().map_err(|e|Failure::new("external_sync_create",e))?;
         Ok(Self {
             converter,
             sync,
             leases: Leases::new(8),
             image:super::native_scale::ImageOwner::new(),
-            available:true,half,
+            available: true,
+            layout,
             consumed: Arc::new(AtomicU64::new(0)),
         })
     }
@@ -79,7 +85,8 @@ impl Output {
         self.leases.reserve(frame.clone());
         self.converter.convert(&frame, color).map_err(|e|self.failure("convert_submit","backend_error",e))?;
         let ready = self.sync.ready().map_err(|e|self.failure("producer_signal","backend_error",e))?;
-        self.leases.produced(ready,observation,Instant::now());
+        // A deferred offer must retain the original frame's conversion matrix.
+        self.leases.produced(ready, (color, observation), Instant::now());
         Ok(Update::Updated{transition})
     }
     /// Owner-thread housekeeping is independent of incoming frames and paints.
@@ -112,23 +119,22 @@ impl Output {
     pub fn image(
         &self,
         rect: [f32; 4],
-        hdr: bool,
         source_white: f32,
         cursor: Option<uu_core::native_cursor::Snapshot>,
     ) -> super::NativeImage {
-        let (ready,observation)=self.leases.published().expect("native image needs an admitted conversion");
+        let (ready, (color, observation)) = self.leases.published().expect("native image needs an admitted conversion");
         super::NativeImage {
             id: self.image.id,
+            color: *color,
             handles: self.sync.handles().map(|h| h as usize),
             ready,
             consumed: self.consumed.clone(),
             valid: self.image.valid.clone(),
             rect,
-            hdr,
             source_white,
             cursor,
             observation:observation.clone(),
-            half_scale:self.half,
+            layout: self.layout,
         }
     }
     pub fn backend(&self) -> &'static str {
@@ -149,63 +155,42 @@ impl Drop for Output {
     }
 }
 
-struct Experimental {
-    other: Option<Output>,
-    half_disabled: bool,
-}
-/// The default owns exactly the original output. The experiment lazily caches
-/// its alternate output; geometry changes never synchronously retire a source.
+/// The decoder generation owns one standard output and at most one alternate.
+/// Keep both until retirement: resizing must not wait on in-flight GPU reads.
 pub(super) struct Source {
     active: Output,
-    experiment: Option<Box<Experimental>>,
+    other: Option<Box<Output>>,
+    alternate_disabled: bool,
     reported_image: Option<u64>,
 }
 impl Source {
-    pub fn new(frame: &Frame, half: bool) -> Result<Self, Failure> {
-        let experimental = super::native_scale::enabled();
-        let half = half && experimental;
-        let (active, half_disabled) = match Output::new(frame, half) {
+    pub fn new(frame: &Frame, layout: Layout) -> Result<Self, Failure> {
+        let (active, alternate_disabled) = match Output::new(frame, layout) {
             Ok(output) => (output, false),
-            Err(error) if half => {
-                eprintln!("experimental R10 output unavailable; using original native output: {error}");
-                (Output::new(frame, false)?, true)
+            Err(error) if layout != Layout::Original => {
+                eprintln!("{layout:?} unavailable; using original native output: {error}");
+                (Output::new(frame, Layout::Original)?, true)
             }
             Err(error) => return Err(error),
         };
-        Ok(Self {
-            active,
-            experiment: experimental.then(|| {
-                Box::new(Experimental {
-                    other: None,
-                    half_disabled,
-                })
-            }),
-            reported_image: None,
-        })
+        Ok(Self { active, other: None, alternate_disabled, reported_image: None })
     }
     pub fn matches(&self, frame: &Frame) -> bool {
         self.active.matches(frame)
     }
-    fn target_half(&self, wanted: bool) -> bool {
-        wanted
-            && self
-                .experiment
-                .as_ref()
-                .is_some_and(|cache| !cache.half_disabled)
+    fn target(&self, wanted: Layout) -> Layout {
+        if self.alternate_disabled { Layout::Original } else { wanted }
     }
-    pub fn needs_selection(&self, wanted: bool) -> bool {
-        self.active.half != self.target_half(wanted)
+    pub fn needs_selection(&self, wanted: Layout) -> bool {
+        self.active.layout != self.target(wanted)
     }
-    /// A failed presenter import gets one ordinary-output retry, and this
-    /// input generation never attempts the unsupported half output again.
-    pub fn disable_half(&mut self) -> bool {
-        let Some(cache) = self.experiment.as_mut() else {
-            return false;
-        };
-        if !self.active.half || cache.half_disabled {
+    /// Retry an unsupported shared texture with the ordinary shader on the
+    /// same decoded image. Do not retry that alternate for this generation.
+    pub fn disable_alternate(&mut self) -> bool {
+        if self.active.layout == Layout::Original || self.alternate_disabled {
             return false;
         }
-        cache.half_disabled = true;
+        self.alternate_disabled = true;
         true
     }
     pub fn set(
@@ -213,33 +198,27 @@ impl Source {
         frame: Arc<Frame>,
         color: YuvColor,
         observation: Option<super::frame_observation::FrameObservation>,
-        wanted_half: bool,
+        wanted: Layout,
     ) -> Result<Update, Failure> {
-        let half = self.target_half(wanted_half);
-        if half == self.active.half {
+        let layout = self.target(wanted);
+        if layout == self.active.layout {
             return self.active.set(frame, color, observation);
         }
-        let cache = self
-            .experiment
-            .as_mut()
-            .expect("only the experiment selects an alternate output");
-        if cache.other.is_none() {
-            match Output::new(&frame, half) {
-                Ok(output) => cache.other = Some(output),
-                Err(error) if half => {
-                    eprintln!("experimental R10 output unavailable; retaining original native output: {error}");
-                    cache.half_disabled = true;
+        if self.other.is_none() {
+            match Output::new(&frame, layout) {
+                Ok(output) => self.other = Some(Box::new(output)),
+                Err(error) if layout != Layout::Original => {
+                    eprintln!("{layout:?} unavailable; retaining original native output: {error}");
+                    self.alternate_disabled = true;
                     return self.active.set(frame, color, observation);
                 }
                 Err(error) => return Err(error),
             }
         }
-        let other = cache.other.as_mut().unwrap();
-        debug_assert_eq!(other.half, half);
+        let other = self.other.as_deref_mut().unwrap();
+        debug_assert_eq!(other.layout, layout);
         let result = other.set(frame, color, observation)?;
         if matches!(result, Update::Updated { .. }) {
-            // Even a cached resource has a fresh ready value and publication
-            // id on re-entry. Retire late offers without dropping GPU leases.
             self.active.image.invalidate();
             other.image.renew();
             std::mem::swap(&mut self.active, other);
@@ -248,11 +227,7 @@ impl Source {
     }
     pub fn poll_completion(&mut self) -> Result<Option<std::time::Duration>, Failure> {
         let first = self.active.poll_completion()?;
-        let second = if let Some(other) = self
-            .experiment
-            .as_mut()
-            .and_then(|cache| cache.other.as_mut())
-        {
+        let second = if let Some(other) = self.other.as_deref_mut() {
             match other.poll_completion() {
                 Ok(retry) => retry,
                 Err(error) => {
@@ -271,10 +246,7 @@ impl Source {
     }
     pub fn completion_retry(&self) -> Option<std::time::Duration> {
         let first = self.active.completion_retry();
-        let second = self
-            .experiment
-            .as_ref()
-            .and_then(|cache| cache.other.as_ref())
+        let second = self.other.as_deref()
             .and_then(Output::completion_retry);
         match (first, second) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -284,11 +256,10 @@ impl Source {
     pub fn image(
         &self,
         rect: [f32; 4],
-        hdr: bool,
         white: f32,
         cursor: Option<uu_core::native_cursor::Snapshot>,
     ) -> super::NativeImage {
-        self.active.image(rect, hdr, white, cursor)
+        self.active.image(rect, white, cursor)
     }
     pub fn backend(&self) -> &'static str {
         self.active.backend()
@@ -297,12 +268,11 @@ impl Source {
         let mut value = self.active.diagnostics();
         value["backend"] = self.backend().into();
         value["output_size"] = serde_json::json!(self.active.converter.output_size());
-        value["half_scale"] = self.active.half.into();
+        value["half_scale"] = (self.active.layout == Layout::Half).into();
         value
     }
     pub fn take_selection_event(&mut self, source_size: [u32; 2]) -> Option<serde_json::Value> {
-        if self.experiment.is_none()
-            || self.active.leases.published().is_none()
+        if self.active.leases.published().is_none()
             || self.reported_image == Some(self.active.image.id)
         {
             return None;
@@ -310,7 +280,7 @@ impl Source {
         self.reported_image = Some(self.active.image.id);
         Some(
             serde_json::json!({"event":"native_video_conversion","backend":self.backend(),"source_size":source_size,
-            "output_size":self.active.converter.output_size(),"half_scale":self.active.half,"source_id":self.active.image.id}),
+            "output_size":self.active.converter.output_size(),"half_scale":self.active.layout == Layout::Half,"source_id":self.active.image.id}),
         )
     }
 }

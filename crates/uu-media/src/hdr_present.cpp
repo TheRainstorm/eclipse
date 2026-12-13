@@ -369,7 +369,7 @@ struct NativePresentation:Presentation {
     ComPtr<ID3D11Device5> modern;
     ComPtr<ID3D11DeviceContext4> commands;
     ComPtr<ID3D11Texture2D> image;
-    ComPtr<ID3D11ShaderResourceView> image_view;
+    ComPtr<ID3D11ShaderResourceView> image_view,chroma_view;
     ComPtr<ID3D11Fence> ready,consumed;
     ComPtr<ID3D11VertexShader> vertex;
     ComPtr<ID3D11PixelShader> pixel,sdr_pixel;
@@ -385,15 +385,16 @@ struct NativePresentation:Presentation {
     bool debug_enabled=false;int debug_hdr=-1;float debug_white=0;uint64_t debug_serial=0;
     ComPtr<ID3D11Texture2D> debug_target;std::vector<uint16_t> debug_pixels;
     unsigned debug_width=0,debug_height=0;
-    struct alignas(16) Params {float rect[4]{},output[4]{},flags[4]{},cursor[4]{};} params;
+    struct alignas(16) Params {float rect[4]{},output[4]{},flags[4]{},cursor[4]{},levels[4]{},coeff[4]{},planes[4]{};} params;
     explicit NativePresentation(HWND hwnd):Presentation(hwnd,true) {
         check(device.As(&modern),"query native presentation fence device");check(context.As(&commands),"query native presentation fence context");
         std::fprintf(stderr,"{\"event\":\"native_composition\",\"ui_slots\":3}\n");
         const char shader[]=R"(
+Texture2D<float2> chroma:register(t4);
 Texture2D<float4> video:register(t0);Texture2D<float4> overlay:register(t1);
 Texture2D<float4> cursor_alpha:register(t2);Texture2D<float4> cursor_xor:register(t3);
 SamplerState bilinear:register(s0);SamplerState point_sample:register(s1);
-cbuffer Params:register(b0){float4 rect;float4 output;float4 flags;float4 cursor;}
+cbuffer Params:register(b0){float4 rect;float4 output;float4 flags;float4 cursor;float4 levels;float4 coeff;float4 planes;}
 float4 vs(uint id:SV_VertexID):SV_Position{float2 p=float2((id<<1)&2,id&2);return float4(p.x*2-1,1-p.y*2,0,1);}
 float3 gamma_rgb(float3 v){return sign(v)*lerp(abs(v)*12.92,1.055*pow(abs(v),1.0/2.4)-0.055,step(0.0031308,abs(v)));}
 float3 linear_rgb(float3 v){return sign(v)*lerp(abs(v)/12.92,pow((abs(v)+0.055)/1.055,2.4),step(0.04045,abs(v)));}
@@ -401,6 +402,14 @@ float3 compose(float4 pos){
  float2 uv=(pos.xy-rect.xy)/max(rect.zw,1);float3 base=0;
  if(flags.z>0 && all(uv>=0) && all(uv<1)){
   float3 rgb=video.SampleLevel(bilinear,uv,0).rgb;
+  // NV12 is only exported for exact 1:1, pixel-aligned SDR. Preserve LEFT
+  // chroma siting and the old RGB8 clamping before cursor and UI blending.
+  if(planes.x>0) {
+   float2 chroma_uv=clamp(uv+float2(0.5*planes.x,0),planes.xy,1-planes.xy);
+   float y=(rgb.r-levels.x)*levels.y;
+   float2 cc=(chroma.SampleLevel(bilinear,chroma_uv,0)-levels.z)*levels.w;
+   rgb=round(saturate(float3(y+coeff.x*cc.y,y-coeff.y*cc.x-coeff.z*cc.y,y+coeff.w*cc.x))*255)/255;
+  }
   if(flags.x>0){
    if(flags.y>0)rgb=gamma_rgb(rgb/output.z);
    else{rgb=max(rgb*80/output.w,0);float peak=max(rgb.r,max(rgb.g,rgb.b));if(peak>0.75)rgb=rgb/peak*(1-0.25*exp(-4*(peak-0.75)));rgb=gamma_rgb(rgb);}
@@ -479,15 +488,32 @@ float4 ps_sdr(float4 pos:SV_Position):SV_Target{return float4(compose(pos),1);}
             check(device->CreateShaderResourceView(sampled.Get(),nullptr,&overlay_views[i]),"create native UI ring view");
         }
     }
-    void offer(uint64_t id,void* const* handles,uint64_t produced_value,uint64_t consumed_value,const float* rect,bool source_hdr,float source_white){
+    void offer(uint64_t id,void* const* handles,uint64_t produced_value,uint64_t consumed_value,const float* rect,bool source_hdr,float source_white,const float* levels,const float* coeff){
         if(source_id!=id){
             ComPtr<ID3D11Texture2D> next_image;ComPtr<ID3D11Fence> next_ready,next_consumed;ComPtr<ID3D11ShaderResourceView> next_view;
             check(modern->OpenSharedResource1(handles[0],IID_PPV_ARGS(&next_image)),"open native video image");
             check(modern->OpenSharedFence(handles[1],IID_PPV_ARGS(&next_ready)),"open native video ready fence");
             check(modern->OpenSharedFence(handles[2],IID_PPV_ARGS(&next_consumed)),"open native video return fence");
-            check(device->CreateShaderResourceView(next_image.Get(),nullptr,&next_view),"create native video view");
+            D3D11_TEXTURE2D_DESC desc{};
+            next_image->GetDesc(&desc);
+            ComPtr<ID3D11ShaderResourceView> next_chroma;
+            if(desc.Format==DXGI_FORMAT_NV12){
+                D3D11_SHADER_RESOURCE_VIEW_DESC vd{};
+                vd.ViewDimension=D3D11_SRV_DIMENSION_TEXTURE2D;
+                vd.Texture2D.MipLevels=1;
+                vd.Format=DXGI_FORMAT_R8_UNORM;
+                check(device->CreateShaderResourceView(next_image.Get(),&vd,&next_view),"open shared Y plane");
+                vd.Format=DXGI_FORMAT_R8G8_UNORM;
+                check(device->CreateShaderResourceView(next_image.Get(),&vd,&next_chroma),"open shared UV plane");
+            } else {
+                check(device->CreateShaderResourceView(next_image.Get(),nullptr,&next_view),"create native video view");
+            }
+            chroma_view=std::move(next_chroma);
+            params.planes[0]=chroma_view?1.f/desc.Width:0;
+            params.planes[1]=chroma_view?1.f/desc.Height:0;
             image=next_image;image_view=next_view;ready=next_ready;consumed=next_consumed;source_id=id;
         }
+        for(unsigned i=0;i<4;i++){params.levels[i]=levels[i];params.coeff[i]=coeff[i];}
         offered=true;ready_value=produced_value;return_value=consumed_value;
         for(unsigned i=0;i<4;i++)params.rect[i]=rect[i];params.flags[0]=source_hdr?1:0;params.output[3]=source_white;
     }
@@ -503,7 +529,7 @@ float4 ps_sdr(float4 pos:SV_Position):SV_Target{return float4(compose(pos),1);}
     void deactivate(){
         Presentation::deactivate();
         last_present_result=E_FAIL;
-        image_view.Reset();image.Reset();ready.Reset();consumed.Reset();source_id=0;
+        chroma_view.Reset();image_view.Reset();image.Reset();ready.Reset();consumed.Reset();source_id=0;
         offered=false;submitted_return=0;params.flags[3]=0;
         for(auto& v:cursor_views)v.Reset();for(auto& c:cursors)c.Reset();cursor_width=cursor_height=0;
     }
@@ -530,9 +556,9 @@ float4 ps_sdr(float4 pos:SV_Position):SV_Target{return float4(compose(pos),1);}
         context->OMSetRenderTargets(1,render_target.GetAddressOf(),nullptr);context->OMSetBlendState(nullptr,nullptr,0xffffffff);context->OMSetDepthStencilState(nullptr,0);context->RSSetState(rasterizer.Get());
         D3D11_VIEWPORT viewport{0,0,float(width),float(height),0,1};context->RSSetViewports(1,&viewport);context->IASetInputLayout(nullptr);context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         context->VSSetShader(vertex.Get(),nullptr,0);context->PSSetShader(buffer_format==sdr_format?sdr_pixel.Get():pixel.Get(),nullptr,0);context->PSSetConstantBuffers(0,1,parameters.GetAddressOf());
-        ID3D11ShaderResourceView* views[4]={offered?image_view.Get():nullptr,overlay_views[index].Get(),cursor_views[0].Get(),cursor_views[1].Get()};context->PSSetShaderResources(0,4,views);
+        ID3D11ShaderResourceView* views[5]={offered?image_view.Get():nullptr,overlay_views[index].Get(),cursor_views[0].Get(),cursor_views[1].Get(),offered?chroma_view.Get():nullptr};context->PSSetShaderResources(0,5,views);
         ID3D11SamplerState* samplers[2]={linear.Get(),nearest.Get()};context->PSSetSamplers(0,2,samplers);context->Draw(3,0);
-        ID3D11ShaderResourceView* none[4]={};context->PSSetShaderResources(0,4,none);context->OMSetRenderTargets(0,nullptr,nullptr);
+        ID3D11ShaderResourceView* none[5]={};context->PSSetShaderResources(0,5,none);context->OMSetRenderTargets(0,nullptr,nullptr);
         if(offered){check(commands->Signal(consumed.Get(),return_value),"return native video image to producer");submitted_return=return_value;}
         if(debug_enabled){
             // Explicit generated-image probe only. Production never allocates a
@@ -582,7 +608,7 @@ extern "C" int eclipse_native_present_admit(void* value,int vsync,char* error,si
     try{return ((NativePresentation*)value)->admit_frame(vsync!=0)?0:2;}catch(const std::exception& e){if(capacity)std::snprintf(error,capacity,"%s",e.what());return -1;}
 }
 extern "C" void eclipse_native_present_begin(void* value){((NativePresentation*)value)->begin();}
-extern "C" int eclipse_native_present_image(void* value,uint64_t id,void* const* handles,uint64_t ready,uint64_t consumed,const float* rect,int hdr,float white,char* error,size_t capacity){try{((NativePresentation*)value)->offer(id,handles,ready,consumed,rect,hdr!=0,white);return 0;}catch(const std::exception& e){if(capacity)std::snprintf(error,capacity,"%s",e.what());return -1;}}
+extern "C" int eclipse_native_present_image(void* value,uint64_t id,void* const* handles,uint64_t ready,uint64_t consumed,const float* rect,int hdr,float white,const float* levels,const float* coeff,char* error,size_t capacity){try{((NativePresentation*)value)->offer(id,handles,ready,consumed,rect,hdr!=0,white,levels,coeff);return 0;}catch(const std::exception& e){if(capacity)std::snprintf(error,capacity,"%s",e.what());return -1;}}
 extern "C" int eclipse_native_present_cursor(void* value,unsigned w,unsigned h,const unsigned char* alpha,const unsigned char* xored,char* error,size_t capacity){try{((NativePresentation*)value)->cursor_shape(w,h,alpha,xored);return 0;}catch(const std::exception& e){if(capacity)std::snprintf(error,capacity,"%s",e.what());return -1;}}
 extern "C" void eclipse_native_present_cursor_position(void* value,const float* rect){((NativePresentation*)value)->cursor_position(rect);}
 extern "C" int eclipse_native_present_frame(void* value,unsigned index,int vsync,int unchanged,uint64_t* submitted,char* error,size_t capacity){auto p=(NativePresentation*)value;try{const int result=p->present(index,vsync!=0,unchanged!=0);*submitted=p->submitted_return;return result;}catch(const std::exception& e){p->last_present_result=E_FAIL;p->context->Flush();*submitted=p->submitted_return;if(capacity)std::snprintf(error,capacity,"%s",e.what());return -1;}}
