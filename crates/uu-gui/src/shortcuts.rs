@@ -5,6 +5,20 @@ use eframe::egui::{Key, Modifiers};
 
 pub use uu_core::hotkeys::Action;
 use uu_core::hotkeys::{Bindings,Modifiers as ChordModifiers};
+/// The launcher and its separate panel both receive ordinary key events on
+/// Linux. On Windows the global hotkey already owns these transitions.
+#[cfg(any(not(windows), test))]
+pub(super) fn session_center_pressed(event: &eframe::egui::Event, bindings: &Bindings) -> bool {
+    let eframe::egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } = event else {
+        return false;
+    };
+    let chord = ChordModifiers {
+        ctrl: modifiers.ctrl, alt: modifiers.alt, shift: modifiers.shift, meta: modifiers.mac_cmd,
+    };
+    crate::vk_for(*key).and_then(|vk| bindings.find(vk, chord, false, false, false))
+        == Some(Action::SessionCenter)
+}
+
 #[derive(Debug, PartialEq)]
 pub enum KeyAction { Forward, Consumed, Trigger(Action) }
 #[derive(Default)]
@@ -36,6 +50,20 @@ impl Shortcuts {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn session_center_uses_fresh_presses_and_the_current_binding() {
+        let mut bindings = Bindings::default();
+        let key = |key, pressed, repeat| eframe::egui::Event::Key {
+            key, physical_key: Some(key), pressed, repeat, modifiers: CHORD,
+        };
+        assert!(session_center_pressed(&key(Key::J, true, false), &bindings));
+        assert!(!session_center_pressed(&key(Key::J, true, true), &bindings));
+        assert!(!session_center_pressed(&key(Key::J, false, false), &bindings));
+        bindings.set(Action::SessionCenter, vec![uu_core::hotkeys::Chord::ctrl_alt(0x4b)]);
+        assert!(!session_center_pressed(&key(Key::J, true, false), &bindings));
+        assert!(session_center_pressed(&key(Key::K, true, false), &bindings));
+    }
+
     #[test]
     fn boss_key_owns_repeat_and_release_after_hiding_and_leaving_the_stream() {
         let mut keys=Shortcuts::default();

@@ -20,7 +20,8 @@ impl Activation {
         if let Some(context) = self.0.context.lock().unwrap().as_ref() { context.request_repaint(); }
     }
     fn open_sessions(&self) {
-        self.0.session_center.store(true, Ordering::Release);
+        // Two presses between launcher frames cancel each other out.
+        self.0.session_center.fetch_xor(true, Ordering::Release);
         if let Some(context) = self.0.context.lock().unwrap().as_ref() { context.request_repaint(); }
     }
 }
@@ -138,6 +139,10 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(send_session_center(&launcher_name(&config).unwrap())).unwrap();
         assert!(take_session_center());
+        for _ in 0..2 {
+            runtime.block_on(send_session_center(&launcher_name(&config).unwrap())).unwrap();
+        }
+        assert!(!take_session_center(), "both toggles must be accounted for");
         assert!(!take_activation(&context), "opening the panel must not restore the launcher");
         let other = uu_core::Config { data_dir: root.join("another/data"), ..config.clone() };
         assert!(claim(&other).unwrap().is_some());

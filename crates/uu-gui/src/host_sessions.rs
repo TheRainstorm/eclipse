@@ -182,7 +182,14 @@ impl crate::App {
             .session_summary(&self.workspace.host);
         #[cfg(not(windows))]
         let summary = self.workspace.host.session_summary();
+        #[cfg(not(windows))]
+        let mut toggle = false;
         self.host_sessions.show(ctx, summary, |ui| {
+            #[cfg(not(windows))]
+            if !ui.ctx().wants_keyboard_input() && !crate::shortcuts_ui::recording(ui.ctx()) {
+                toggle = ui.input(|i| i.focused && i.events.iter().any(|event|
+                    crate::shortcuts::session_center_pressed(event, &self.preferences.hotkeys)));
+            }
             #[cfg(windows)]
             self.workspace
                 .background_service
@@ -190,5 +197,10 @@ impl crate::App {
             #[cfg(not(windows))]
             self.workspace.host.session_center(ui);
         });
+        #[cfg(not(windows))]
+        if toggle {
+            self.host_sessions.toggle();
+            ctx.request_repaint();
+        }
     }
 }

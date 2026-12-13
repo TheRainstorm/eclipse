@@ -632,7 +632,7 @@ mod windows {
         let Some(state)=route(window) else{return DefWindowProcW(window,message,wparam,lparam)};
         if message==WM_NULL { state.context.request_repaint_of(state.viewport); }
         if crate::single_instance::is_session_center_message(window as isize, message) {
-            GLOBAL_SESSION_CENTER.store(true, std::sync::atomic::Ordering::Release);
+            GLOBAL_SESSION_CENTER.fetch_xor(true, std::sync::atomic::Ordering::Release);
             state.context.request_repaint_of(state.viewport);
             return 0;
         }
@@ -939,7 +939,7 @@ mod windows {
                             Some(uu_core::hotkeys::Action::ToggleLocal)=>GLOBAL_TOGGLE.store(true,std::sync::atomic::Ordering::Release),
                             Some(uu_core::hotkeys::Action::BossKey)=>{crate::boss_key::windows::toggle();},
                             Some(uu_core::hotkeys::Action::SessionCenter)=>{
-                                GLOBAL_SESSION_CENTER.store(true,std::sync::atomic::Ordering::Release);
+                                GLOBAL_SESSION_CENTER.fetch_xor(true, std::sync::atomic::Ordering::Release);
                                 PostMessageW(wake_window as HWND, WM_NULL, 0, 0);
                             },
                             _=>{},

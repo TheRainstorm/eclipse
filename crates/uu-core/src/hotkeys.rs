@@ -64,7 +64,7 @@ impl Action {
             Self::NextDisplay => uu_i18n::text("下一个远端屏幕"),
             Self::PreviousComputer => uu_i18n::text("上一台串流电脑"),
             Self::NextComputer => uu_i18n::text("下一台串流电脑"),
-            Self::SessionCenter => uu_i18n::text("显示悬浮会话中心"),
+            Self::SessionCenter => uu_i18n::text("打开或关闭会话中心"),
         }
     }
     fn defaults(self) -> &'static [Chord] {

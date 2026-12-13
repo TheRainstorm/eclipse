@@ -29,6 +29,16 @@ pub(crate) struct Floating {
     gesture: Gesture,
 }
 impl Floating {
+    /// Tray and page commands always reveal the panel. Only the shortcut
+    /// toggles it, and a collapsed ball counts as a hidden panel.
+    pub fn toggle(&mut self) {
+        if self.expanded {
+            self.close();
+        } else {
+            self.open();
+        }
+    }
+
     pub fn open(&mut self) {
         self.open = true;
         self.expanded = true;
@@ -132,6 +142,8 @@ impl Floating {
                 self.pending_origin = None;
                 self.pending_scale = None;
             }
+            let escape = !ctx.memory(|m| m.any_popup_open())
+                && ctx.input(|i| i.focused && i.key_pressed(egui::Key::Escape));
             let before = self.expanded;
             if self.expanded {
                 crate::window::resize_border(ctx, false);
@@ -181,7 +193,7 @@ impl Floating {
                         }
                     });
             }
-            if ctx.input(|input| input.viewport().close_requested()) {
+            if escape || ctx.input(|input| input.viewport().close_requested()) {
                 self.close();
             }
             // The expanded panel belongs to the native window manager until it
@@ -267,6 +279,7 @@ impl Floating {
     fn close(&mut self) {
         self.open = false;
         self.expanded = false;
+        self.focus = false;
         self.reanchor = false;
         self.ball_origin = None;
         self.pending_origin = None;
@@ -574,6 +587,23 @@ mod tests {
             let panel_rect = Rect::from_min_size(panel_origin, PANEL * work.scale);
             assert!(work.rect.contains_rect(panel_rect));
         }
+    }
+
+    #[test]
+    fn shortcut_alternates_without_changing_explicit_open_or_leaving_a_ball() {
+        let mut floating = Floating::default();
+        floating.toggle();
+        assert!(floating.open && floating.expanded && floating.focus);
+        floating.open();
+        assert!(floating.expanded, "explicit open is idempotent");
+        floating.toggle();
+        assert!(!floating.open && !floating.expanded && !floating.reanchor && !floating.focus);
+        floating.open();
+        floating.expanded = false;
+        floating.toggle();
+        assert!(floating.open && floating.expanded && floating.reanchor);
+        floating.toggle();
+        assert!(!floating.open);
     }
 
     #[test]

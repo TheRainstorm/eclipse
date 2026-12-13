@@ -941,7 +941,7 @@ impl App {
             },
             shortcuts::Action::SessionCenter=>{
                 if self.stream_target.is_none() {
-                    self.host_sessions.open();
+                    self.host_sessions.toggle();
                 } else if !uu_core::Config::from_env().is_ok_and(|config| single_instance::request_session_center(&config)) {
                     self.status=uu_i18n::text("请先打开同一配置的 Eclipse 启动器，再使用会话中心快捷键").into();
                 }
@@ -1025,16 +1025,8 @@ impl App {
                 if shortcuts_ui::recording(ctx) { continue; }
                 if self.stream_target.is_none() {
                     #[cfg(not(windows))]
-                    if *pressed && !*repeat && !ctx.wants_keyboard_input() {
-                        let command = vk_for(*key).and_then(|vk| self.preferences.hotkeys.find(
-                            vk, uu_core::hotkeys::Modifiers {
-                                ctrl: modifiers.ctrl, alt: modifiers.alt,
-                                shift: modifiers.shift, meta: modifiers.mac_cmd,
-                            }, false, false, false,
-                        ));
-                        if command == Some(shortcuts::Action::SessionCenter) {
-                            self.local_shortcut(shortcuts::Action::SessionCenter, ctx);
-                        }
+                    if !ctx.wants_keyboard_input() && shortcuts::session_center_pressed(event, &self.preferences.hotkeys) {
+                        self.local_shortcut(shortcuts::Action::SessionCenter, ctx);
                     }
                     continue;
                 }
@@ -1441,8 +1433,8 @@ impl App {
         if self.stream_target.is_some() || self.workspace_tabs.is_some() {return false;}
         let global_sessions = platform::take_global_session_center();
         let requested_sessions = single_instance::take_session_center();
-        if !self.exit_requested && (global_sessions || requested_sessions) {
-            self.host_sessions.open();
+        if !self.exit_requested && (global_sessions ^ requested_sessions) {
+            self.host_sessions.toggle();
             ctx.request_repaint();
         }
         if single_instance::take_activation(ctx) && !self.exit_requested {
