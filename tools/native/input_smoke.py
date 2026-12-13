@@ -61,13 +61,18 @@ def owned_display(out, screen='1280x720x24'):
             env['UU_INPUT_TEST_SERVER_PID'] = str(server.pid)
             yield env
     finally:
-        if server and server.poll() is None:
-            server.terminate()
-            try:
-                server.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                server.kill(); server.wait(timeout=5)
-        shutil.rmtree(runtime)
+        try:
+            if server and server.poll() is None:
+                server.terminate()
+                try:
+                    server.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.wait(timeout=5)
+        finally:
+            # The server may still be in an uninterruptible filesystem wait.
+            # Never leave its private profile behind on a second timeout.
+            shutil.rmtree(runtime)
 
 
 def main():
