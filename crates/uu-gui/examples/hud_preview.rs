@@ -2,6 +2,8 @@
 #[allow(dead_code)]
 #[path = "../src/hud_panel.rs"]
 mod hud_panel;
+#[path = "../src/input_capture/selection.rs"]
+mod input_capture;
 #[cfg(target_os = "linux")]
 #[path = "../../../tools/native/owned_display.rs"]
 mod owned_display;
