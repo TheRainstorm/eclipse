@@ -129,7 +129,7 @@ unsafe extern "C" {
     fn eclipse_native_present_begin(value:*mut c_void);
     fn eclipse_native_present_debug(value:*mut c_void,enabled:i32,hdr:i32,white:f32);
     fn eclipse_native_present_debug_pixels(value:*mut c_void,data:*mut u16,capacity:usize,w:*mut u32,h:*mut u32,serial:*mut u64)->usize;
-    fn eclipse_native_present_image(value:*mut c_void,id:u64,handles:*const *mut c_void,ready:u64,consumed:u64,rect:*const f32,hdr:i32,white:f32,levels:*const f32,coeff:*const f32,error:*mut c_char,len:usize)->i32;
+    fn eclipse_native_present_image(value:*mut c_void,id:u64,handles:*const *mut c_void,ready:u64,consumed:u64,rect:*const f32,hdr:i32,white:f32,levels:*const f32,coeff:*const f32,bounds:*const f32,error:*mut c_char,len:usize)->i32;
     fn eclipse_native_present_cursor(value:*mut c_void,w:u32,h:u32,alpha:*const u8,xored:*const u8,error:*mut c_char,len:usize)->i32;
     fn eclipse_native_present_cursor_position(value:*mut c_void,rect:*const f32);
     fn eclipse_native_present_frame(value:*mut c_void,index:u32,vsync:i32,unchanged:i32,submitted:*mut u64,error:*mut c_char,len:usize)->i32;
@@ -155,13 +155,16 @@ impl NativePresentation {
     pub fn image(&mut self,id:u64,handles:[usize;3],ready:u64,consumed:u64,rect:[f32;4],hdr:bool,white:f32)->Result<(),String>{
         use crate::color::YuvColor;
         let color = if hdr { YuvColor::Limited2020Pq } else { YuvColor::default() };
-        self.image_with_color(id, handles, ready, consumed, rect, color, white)
+        self.image_with_color(id, handles, ready, consumed, rect, color, white, None)
     }
 
     /// Pass the color metadata from the same publication as the ready fence.
+    /// Supply a physical [left, top, right, bottom] only if the rest of the
+    /// overlay is known to be transparent. None samples the entire layer.
     pub fn image_with_color(
         &mut self, id: u64, handles: [usize; 3], ready: u64, consumed: u64,
         rect: [f32; 4], color: crate::color::YuvColor, white: f32,
+        overlay_bounds: Option<[f32; 4]>,
     ) -> Result<(), String> {
         let (levels, coeff) = color.shader_conversion(false);
         let handles = handles.map(|h| h as *mut c_void);
@@ -170,6 +173,7 @@ impl NativePresentation {
             eclipse_native_present_image(
                 self.0.as_ptr(), id, handles.as_ptr(), ready, consumed, rect.as_ptr(),
                 i32::from(color.hdr()), white, levels.as_ptr(), coeff.as_ptr(),
+                overlay_bounds.as_ref().map_or(std::ptr::null(), |b| b.as_ptr()),
                 error.as_mut_ptr(), error.len(),
             )
         };

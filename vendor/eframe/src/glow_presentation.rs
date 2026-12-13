@@ -25,6 +25,9 @@ pub trait Presenter: Send {
     /// Opt-in UI-layer reuse. Video callbacks still run for every frame.
     fn cache_ui(&self)->bool{false}
     fn prepare_ui(&mut self,_signature:Option<u64>){}
+    /// Conservative physical-pixel bounds for the meshes following a single
+    /// callback. Only usable when the callback clears the whole UI layer.
+    fn set_overlay_bounds(&mut self, _bounds: Option<[f32; 4]>) {}
     fn ui_reused(&self)->bool{false}
     fn invalidate_ui(&mut self){}
 
@@ -135,14 +138,26 @@ pub(crate) fn prepare_ui(ctx:&Context,viewport:ViewportId,size:[u32;2],ppp:f32,p
     let mut hash=std::collections::hash_map::DefaultHasher::new();
     size.hash(&mut hash);ppp.to_bits().hash(&mut hash);clear.map(f32::to_bits).hash(&mut hash);
     let rect=|r:egui::Rect|[r.min.x.to_bits(),r.min.y.to_bits(),r.max.x.to_bits(),r.max.y.to_bits()];
+    // The video callback can clear earlier primitives. Track only geometry
+    // drawn after it, in the same pass that computes the UI signature.
+    let mut callbacks = 0;
+    let mut bounds = egui::Rect::NOTHING;
+    let mut valid = ppp > 0. && ppp.is_finite();
     for p in primitives {
         rect(p.clip_rect).hash(&mut hash);
         match &p.primitive {
             egui::epaint::Primitive::Mesh(mesh)=>{
                 0u8.hash(&mut hash);mesh.texture_id.hash(&mut hash);mesh.indices.hash(&mut hash);
-                for v in &mesh.vertices {v.pos.x.to_bits().hash(&mut hash);v.pos.y.to_bits().hash(&mut hash);v.uv.x.to_bits().hash(&mut hash);v.uv.y.to_bits().hash(&mut hash);v.color.to_array().hash(&mut hash);}
+                for v in &mesh.vertices {
+                    if callbacks == 1 {
+                        if v.pos.is_finite() { bounds.extend_with(v.pos); } else { valid = false; }
+                    }
+                    v.pos.x.to_bits().hash(&mut hash);v.pos.y.to_bits().hash(&mut hash);
+                    v.uv.x.to_bits().hash(&mut hash);v.uv.y.to_bits().hash(&mut hash);
+                    v.color.to_array().hash(&mut hash);
+                }
             },
-            egui::epaint::Primitive::Callback(c)=>{1u8.hash(&mut hash);rect(c.rect).hash(&mut hash);},
+            egui::epaint::Primitive::Callback(c)=>{callbacks+=1;1u8.hash(&mut hash);rect(c.rect).hash(&mut hash);},
         }
     }
     let signature=textures_unchanged().then(||hash.finish());
@@ -150,6 +165,17 @@ pub(crate) fn prepare_ui(ctx:&Context,viewport:ViewportId,size:[u32;2],ppp:f32,p
     // Changed texture contents must invalidate the previously painted layer.
     // Admission alone must keep it reusable for static scenes.
     if signature.is_none() {state.presenter.invalidate_ui();}
+    let coverage = (valid && callbacks == 1).then(|| {
+        if bounds.is_negative() {
+            [0.; 4]
+        } else {
+            // Allow for raster rounding and the bilinear filter footprint.
+            let lo = bounds.min * ppp - egui::Vec2::splat(2.);
+            let hi = bounds.max * ppp + egui::Vec2::splat(2.);
+            [lo.x, lo.y, hi.x, hi.y]
+        }
+    });
+    state.presenter.set_overlay_bounds(coverage);
     state.presenter.prepare_ui(signature);
 }
 pub fn ui_reused(ctx:&Context,viewport:ViewportId)->bool{
@@ -339,12 +365,17 @@ mod tests {
         assert!(requests.lock().unwrap().is_empty(), "successful presentation must not start a repaint loop");
         assert_eq!(*intervals.lock().unwrap(), [true, true]);
     }
+    #[derive(Default)]
     struct CacheProbe {
         enabled: bool,
+        coverage: Arc<Mutex<Vec<Option<[f32; 4]>>>>,
         keys: Arc<Mutex<Vec<Option<u64>>>>,
     }
     impl Presenter for CacheProbe {
         fn cache_ui(&self) -> bool { self.enabled }
+        fn set_overlay_bounds(&mut self, bounds: Option<[f32; 4]>) {
+            self.coverage.lock().unwrap().push(bounds);
+        }
         fn prepare_ui(&mut self, key: Option<u64>) { self.keys.lock().unwrap().push(key); }
         fn begin(&mut self, _: [u32; 2]) -> Result<ColorTarget, String> {
             Ok(ColorTarget { hdr: false, sdr_white_nits: 80. })
@@ -355,16 +386,52 @@ mod tests {
     }
 
     #[test]
+    fn coverage_requires_one_callback_and_bounds_only_its_following_meshes() {
+        use egui::{epaint::Primitive, pos2, ClippedPrimitive, Mesh, PaintCallback, Rect};
+        let ctx = Context::default();
+        let probe = CacheProbe { enabled: true, ..Default::default() };
+        let coverage = probe.coverage.clone();
+        let color = ColorTarget { hdr: false, sdr_white_nits: 80. };
+        install(&ctx, Box::new(probe), false, color);
+        set_active(&ctx, ViewportId::ROOT, true, false);
+        let screen = Rect::from_min_max(pos2(0., 0.), pos2(320., 240.));
+        let mesh = |rect| {
+            let mut mesh = Mesh::default();
+            mesh.add_colored_rect(rect, egui::Color32::WHITE);
+            ClippedPrimitive { clip_rect: screen, primitive: Primitive::Mesh(mesh) }
+        };
+        let callback = || ClippedPrimitive {
+            clip_rect: screen,
+            primitive: Primitive::Callback(PaintCallback { rect: screen, callback: Arc::new(()) }),
+        };
+        let paint = |ppp, primitives: &[ClippedPrimitive]| {
+            prepare_ui(&ctx, ViewportId::ROOT, [640, 480], ppp, primitives, || true, [0.; 4]);
+            coverage.lock().unwrap().pop().unwrap()
+        };
+        let hud = || mesh(Rect::from_min_max(pos2(10., 16.), pos2(40., 24.)));
+        let menu = || mesh(Rect::from_min_max(pos2(25., 8.), pos2(90., 60.)));
+        assert_eq!(paint(2., &[mesh(screen), callback(), hud(), menu()]), Some([18., 14., 182., 122.]));
+        assert_eq!(paint(1.5, &[callback(), hud()]), Some([13., 22., 62., 38.]));
+        assert_eq!(paint(2., &[mesh(screen), callback()]), Some([0.; 4]));
+        assert_eq!(paint(2., &[hud()]), None);
+        assert_eq!(paint(2., &[callback(), hud(), callback()]), None);
+        assert_eq!(paint(f32::NAN, &[callback(), hud()]), None);
+        let mut invalid = hud();
+        if let Primitive::Mesh(mesh) = &mut invalid.primitive { mesh.vertices[0].pos.x = f32::NAN; }
+        assert_eq!(paint(2., &[callback(), invalid]), None);
+    }
+
+    #[test]
     fn texture_content_proof_is_lazy_and_dpi_remains_part_of_ui_identity() {
         let ctx = Context::default();
         let viewport = ViewportId::ROOT;
         let keys = Arc::new(Mutex::new(vec![]));
         let color = ColorTarget { hdr: false, sdr_white_nits: 80. };
         prepare_ui(&ctx, viewport, [640, 480], 1., &[], || panic!("no surface"), [0.; 4]);
-        install(&ctx, Box::new(CacheProbe { enabled: false, keys: keys.clone() }), false, color);
+        install(&ctx, Box::new(CacheProbe { enabled: false, keys: keys.clone(), ..Default::default() }), false, color);
         set_active(&ctx, viewport, true, false);
         prepare_ui(&ctx, viewport, [640, 480], 1., &[], || panic!("cache disabled"), [0.; 4]);
-        install(&ctx, Box::new(CacheProbe { enabled: true, keys: keys.clone() }), false, color);
+        install(&ctx, Box::new(CacheProbe { enabled: true, keys: keys.clone(), ..Default::default() }), false, color);
         prepare_ui(&ctx, viewport, [640, 480], 1., &[], || panic!("inactive surface"), [0.; 4]);
         set_active(&ctx, viewport, true, false);
         prepare_ui(&ctx, viewport, [640, 480], 1., &[], || true, [0.; 4]);

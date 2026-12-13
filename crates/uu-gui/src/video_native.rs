@@ -58,6 +58,7 @@ struct NativePresenter {
     device: Handle,
     ui_key: Option<u64>,
     next_ui_key: Option<u64>,
+    overlay_bounds: Option<[f32; 4]>,
     reuse_ui: bool,
     last_native: bool,
     deferred: bool,
@@ -165,6 +166,7 @@ impl NativePresenter {
             device,
             ui_key: None,
             next_ui_key: None,
+            overlay_bounds: None,
             reuse_ui: false,
             last_native: false,
             deferred: false,
@@ -281,6 +283,9 @@ impl Presenter for NativePresenter {
     fn cache_ui(&self) -> bool {
         std::env::var("UU_NATIVE_UI_CACHE").as_deref() != Ok("0")
     }
+    fn set_overlay_bounds(&mut self, bounds: Option<[f32; 4]>) {
+        self.overlay_bounds = bounds;
+    }
     fn prepare_ui(&mut self, key: Option<u64>) {
         self.reuse_ui = self.last_native && key.is_some() && key == self.ui_key;
         self.next_ui_key = key;
@@ -349,6 +354,9 @@ impl Presenter for NativePresenter {
             return Ok(false);
         }
         let next = image.consumed.load(Ordering::Acquire).saturating_add(1);
+        // The video callback clears precisely this rectangle in the GL layer.
+        // Outside it, earlier meshes and the clear color may still be visible.
+        let full = [0., 0., self.size[0] as f32, self.size[1] as f32];
         self.native.image_with_color(
             image.id,
             image.handles,
@@ -357,6 +365,7 @@ impl Presenter for NativePresenter {
             image.rect,
             image.color,
             image.source_white,
+            self.overlay_bounds.filter(|_| image.rect == full),
         )?;
         let mut bounds = None;
         if let Some(s) = &image.cursor {
@@ -511,6 +520,7 @@ impl Presenter for NativePresenter {
     }
     fn present_deferred(&self) -> bool { self.deferred }
     fn finish(&mut self) {
+        self.overlay_bounds = None;
         unsafe {
             if self.locked {
                 if (self.api.unlock)(self.device, 1, &mut self.overlays[self.index].object) == 0 {
