@@ -129,6 +129,24 @@ impl From<&Display> for DisplayEditor {
     fn from(display:&Display)->Self {Self{id:display.id,name:display.name.clone(),spec:display.spec}}
 }
 
+impl DisplayEditor {
+    fn properties(&mut self, ui: &mut egui::Ui, wide: bool) {
+        let mut name = |ui: &mut egui::Ui| {
+            ui.label(uu_i18n::text("名称"));
+            let width = if wide { 148. } else { ui.available_width() };
+            ui.add(crate::theme::Input::new(&mut self.name).desired_width(width).char_limit(64))
+                .on_hover_text(uu_i18n::text("名称同步到 Windows 设备属性；显示设置中的名称在下次启用时更新。"));
+        };
+        if wide {
+            name(ui);
+            crate::virtual_display_presets::display_spec_row(ui, &mut self.spec);
+        } else {
+            ui.horizontal(name);
+            crate::virtual_display_presets::spec_editor(ui, &mut self.spec);
+        }
+    }
+}
+
 fn different_local_spec(
     original: Spec,
     local: uu_core::client_settings::LocalDisplay,
@@ -931,7 +949,10 @@ impl State {
         let mut selected_owner = None;
         let mut preparation_action = None;
         ui.horizontal(|ui| {
-            ui.strong(uu_i18n::text("虚拟显示器"));
+            crate::theme::section_title(ui, uu_i18n::text("虚拟显示器"));
+            if !self.displays.is_empty() {
+                crate::theme::pill(ui, &self.displays.len().to_string(), crate::theme::Tone::Info);
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let supports_catalog=self.status.as_ref().is_some_and(|s|s.supports_catalog);
                 if ui.add_enabled(can_edit&&!mutations_blocked&&supports_catalog&&self.displays.len()<16,crate::theme::primary_button("＋")).on_hover_text(uu_i18n::text("添加显示器配置；启用后才会出现在 Windows 显示设置中")).clicked() {
@@ -965,9 +986,7 @@ impl State {
             ui.weak(uu_i18n::text("请更新主机服务，以使用显示器配置列表和启用、禁用操作。"));
         }
         self.feedback.show(ui, Scope::VirtualDisplays);
-        ui.add_space(8.);
-        ui.separator();
-        ui.add_space(8.);
+        ui.add_space(4.);
         if self.displays.is_empty() && remote_ready {
             ui.weak(uu_i18n::text("点击右上角加号添加显示器配置，编辑后点击启用。"));
         }
@@ -982,25 +1001,25 @@ impl State {
         let supports_configuration=self.status.as_ref().is_some_and(|s|s.supports_configuration);
         let supports_catalog=self.status.as_ref().is_some_and(|s|s.supports_catalog);
         let local_hint = client.map(|_| crate::window::virtual_display_local_mode_hint(ctx, ui.ctx().viewport_id()));
-        let row_width=ui.available_width().max(860.);
-        egui::ScrollArea::horizontal().id_salt("virtual-display-property-rows").auto_shrink([false,true]).show(ui,|ui| {
-          ui.set_min_width(row_width);
-          list.show(ui, |ui| {
+        list.auto_shrink([false, true]).show(ui, |ui| {
             for display in &displays {
                 let fixed_current=client.is_some() && self.fixed_source.as_ref()==Some(&display.source);
                 let original=DisplayEditor::from(display);
                 let mut draft=self.editors.get(&display.id).cloned().unwrap_or_else(||original.clone());
                 let mut cancel=false;
                 ui.push_id(display.id.0,|ui|{
-                    egui::Frame::group(ui.style()).show(ui,|ui|{
-                        ui.set_min_width((row_width-20.).max(0.));
-                        ui.horizontal(|ui| {
-                            ui.add_enabled_ui(can_edit&&supports_configuration,|ui| {
-                                ui.label(uu_i18n::text("名称"));
-                                ui.add(crate::theme::Input::new(&mut draft.name).desired_width(148.).char_limit(64)).on_hover_text(uu_i18n::text("名称同步到 Windows 设备属性；显示设置中的名称在下次启用时更新。"));
-                                crate::virtual_display_presets::display_spec_row(ui,&mut draft.spec);
-                            });
-                            let dirty=draft!=original;
+                    use crate::theme;
+                    theme::card(ui.visuals()).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let wide = ui.available_width() >= 960.;
+                        if !wide {
+                            ui.add_enabled_ui(can_edit && supports_configuration, |ui| draft.properties(ui, false));
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            if wide {
+                                ui.add_enabled_ui(can_edit && supports_configuration, |ui| draft.properties(ui, true));
+                            }
+                            let dirty = draft != original;
                             let can_save = supports_configuration && can_edit && !mutations_blocked;
                             if let Some(hint) = local_hint {
                                 match match_local_screen(ui, &original, hint, dirty, can_save) {
@@ -1016,11 +1035,12 @@ impl State {
                             if dirty && ui.add_enabled(!busy,crate::theme::secondary_button(uu_i18n::text("还原修改"))).clicked() {cancel=true;}
                             if ui.add_enabled(can_edit&&!mutations_blocked&&supports_catalog&&!dirty&&!display.device_present()&&!display.cleanup_pending,crate::theme::primary_button(uu_i18n::text("启用"))).on_hover_text(uu_i18n::text("将设备添加到 Windows；编辑后的属性请先保存。")).clicked() {command=Some(Request::SetEnabled{id:display.id,enabled:true});}
                             if ui.add_enabled(can_edit&&!mutations_blocked&&supports_catalog&&display.enabled&&!fixed_current,crate::theme::secondary_button(uu_i18n::text("禁用"))).on_hover_text(uu_i18n::text("从 Windows 移除设备，保留此配置和上次位置。")).clicked() {command=Some(Request::SetEnabled{id:display.id,enabled:false});}
-                            if ui.add_enabled(can_edit&&!mutations_blocked&&!fixed_current,crate::theme::secondary_button(if display.cleanup_pending {uu_i18n::text("重试删除")}else{uu_i18n::text("删除")}))
+                            if ui.add_enabled(can_edit&&!mutations_blocked&&!fixed_current,theme::danger_button(if display.cleanup_pending {uu_i18n::text("重试删除")}else{uu_i18n::text("删除")}))
                                 .on_disabled_hover_text(uu_i18n::text("关闭此串流标签即可断开并移除它的临时虚拟屏")).clicked() {
                                 command=Some(Request::Remove{id:display.id});
                             }
                         });
+                        ui.separator();
                         ui.horizontal_wrapped(|ui| {
                             let mut temporary=!display.persistent;
                             if ui.add_enabled_ui(can_edit&&!mutations_blocked&&(client_is_none||supports_lifetimes),|ui|crate::theme::compact_switch(ui,&mut temporary,uu_i18n::text("断开串流后自动禁用"))).inner.changed() {
@@ -1030,7 +1050,14 @@ impl State {
                             if ui.add_enabled_ui(can_edit&&!mutations_blocked&&supports_catalog,|ui|crate::theme::compact_switch(ui,&mut restore,uu_i18n::text("恢复上次布局"))).inner.on_hover_text(uu_i18n::text("创建设备时优先恢复此屏上次位置，否则向主屏右侧扩展。不改变已有设备在 Windows 中的连接状态。")).changed() {
                                 command=Some(Request::SetRestoreLayout{id:display.id,restore});
                             }
-                            let status = ui.weak(uu_i18n::text(if display.cleanup_pending {
+                            let tone = if display.cleanup_pending || display.detached || (display.enabled && !display.active) {
+                                theme::Tone::Warning
+                            } else if display.active {
+                                theme::Tone::Success
+                            } else {
+                                theme::Tone::Neutral
+                            };
+                            let status = theme::pill(ui, uu_i18n::text(if display.cleanup_pending {
                                 "等待清理"
                             } else if display.detached {
                                 "已启用 · Windows 已断开"
@@ -1040,7 +1067,7 @@ impl State {
                                 "未检测到设备，可重试启用"
                             } else {
                                 "已禁用"
-                            }));
+                            }), tone);
                             if display.detached {
                                 status.on_hover_text(uu_i18n::text("设备仍在 Windows 显示设置中。选择扩展桌面即可重新连接。"));
                             } else if let Some(actual)=display.actual {
@@ -1058,7 +1085,6 @@ impl State {
                 if cancel||draft==original {self.editors.remove(&display.id);}
                 else {self.editors.insert(display.id,draft);}
             }
-          });
         });
         if let Some(draft)=save_edit {
             self.submitted_editor=Some(draft.id);
@@ -1809,7 +1835,10 @@ mod tests {
                 }
             }
             assert!(!texts.iter().any(|(text,_)|text=="虚拟显示器上限"||text=="创建设置"));
-            if width>=1000. {assert_eq!(texts.iter().filter(|(text,_)|text=="恢复上次布局").count(),2);}
+            for label in ["名称", "分辨率", "刷新率", "HDR", "保存", "启用", "禁用", "删除", "恢复上次布局"] {
+                let visible = rows.iter().filter(|(text, rect)| text == label && rect.right() <= width).count();
+                assert_eq!(visible, 2, "{label} must be visible at {width} without horizontal scrolling");
+            }
             assert!(!texts.iter().any(|(text,_)|text=="编辑"));
             let point=texts.iter().find(|(text,_)|text==&first.name).unwrap().1.center();
             let button=|pressed|egui::Event::PointerButton{pos:point,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE};

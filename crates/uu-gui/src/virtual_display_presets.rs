@@ -238,6 +238,9 @@ fn spec_controls(ui:&mut egui::Ui,spec:&mut Spec,inline:bool) {
     if inline {
         resolution(ui);
         refresh(ui);
+    } else if ui.available_width() < 450. {
+        ui.horizontal_wrapped(resolution);
+        ui.horizontal_wrapped(refresh);
     } else {
         ui.horizontal_wrapped(|ui| {
             resolution(ui);
