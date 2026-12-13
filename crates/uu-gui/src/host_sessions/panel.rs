@@ -7,6 +7,7 @@ use uu_core::{
 };
 use uu_plugin_sdk::ui::{icon, icon_button, icon_button_selected, Icon};
 use super::Action;
+use crate::theme::{self, Tone};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum DeviceKey<'a> {
@@ -132,13 +133,13 @@ fn screen_name(screen: &RemoteScreen) -> String {
 // the full name on hover and in the accessibility node at compact widths.
 fn disclosure(
     ui: &mut egui::Ui,
-    kind: Icon,
     title: &str,
     subtitle: &str,
     device: bool,
+    badge: Option<(&str, Tone)>,
     open: bool,
 ) -> egui::Response {
-    let h = if device { 51. } else { 43. };
+    let h = if device { 56. } else { 50. };
     let (r, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), h), egui::Sense::click());
     let p = crate::theme::palette(ui.visuals());
@@ -149,31 +150,43 @@ fn disclosure(
         ui.painter()
             .rect_stroke(r, 5., egui::Stroke::new(1., p.accent));
     }
-    let face_size = if device { 31. } else { 24. };
+    let face_size = if device { 36. } else { 24. };
     let face = egui::Rect::from_center_size(
         egui::pos2(r.left() + 5. + face_size / 2., r.center().y),
         egui::Vec2::splat(face_size),
     );
     if device {
-        ui.painter().rect_filled(face, 7., p.tint);
+        ui.painter().rect_filled(face, 10., p.tint);
     }
     icon(
         ui.painter(),
         face,
-        kind,
+        if device { Icon::Desktop } else { Icon::Picture },
         if device { p.accent } else { p.muted },
     );
     let left = face.right() + 8.;
     let text_width = (r.right() - left - 22.).max(1.);
-    let first = if device {
-        RichText::new(title).strong()
-    } else {
-        RichText::new(title)
+    let badge = badge.map(|(label, tone)| {
+        let (ink, fill) = p.status(tone);
+        let text = ui.painter().layout_no_wrap(label.into(), egui::FontId::proportional(theme::FONT_META), ink);
+        let size = text.size() + egui::vec2(14., 5.);
+        (label, text, size, ink, fill)
+    });
+    // Preserve a readable title even when a status translation is unusually wide.
+    let combined;
+    let (badge, subtitle) = match badge {
+        Some((state, _, size, ..)) if size.x + 76. > text_width => {
+            combined = format!("{state} · {subtitle}");
+            (None, combined.as_str())
+        }
+        _ => (badge, subtitle),
     };
+    let badge_width = badge.as_ref().map_or(0., |(_, _, size, ..)| size.x + 8.);
+    let first = RichText::new(title).font(theme::bold_font(ui, if device { 16. } else { 14. }));
     let primary = egui::WidgetText::from(first).into_galley(
         ui,
         Some(egui::TextWrapMode::Truncate),
-        text_width,
+        (text_width - badge_width).max(1.),
         egui::TextStyle::Body,
     );
     let secondary = egui::WidgetText::from(subtitle).into_galley(
@@ -190,6 +203,14 @@ fn disclosure(
         secondary,
         p.muted,
     );
+    if let Some((_, text, size, ink, fill)) = &badge {
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(left + primary.size().x + 8., top + (primary.size().y - size.y) / 2.),
+            *size,
+        );
+        ui.painter().rect_filled(rect, rect.height() / 2., *fill);
+        ui.painter().galley(rect.center() - text.size() * 0.5, text.clone(), *ink);
+    }
     let chevron = egui::pos2(r.right() - 11., r.center().y);
     let points = if open {
         [(-4., -2.), (0., 2.), (4., -2.)]
@@ -203,7 +224,11 @@ fn disclosure(
             .collect(),
         egui::Stroke::new(1.5, p.muted),
     ));
-    let label = format!("{title} · {subtitle}");
+    let mut label = format!("{title} · {subtitle}");
+    if let Some((state, ..)) = badge {
+        label.push_str(" · ");
+        label.push_str(state);
+    }
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::WidgetType::CollapsingHeader,
@@ -241,7 +266,10 @@ pub(crate) fn show(ui: &mut egui::Ui, center: &SessionCenter) -> Vec<Action> {
             egui::vec2(width, 30.),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
-                ui.strong(uu_i18n::text("串流"));
+                theme::section_title(ui, uu_i18n::text("串流"));
+                if !groups.is_empty() {
+                    theme::pill(ui, &uu_i18n::format!("{} 路连接", center.sessions.len()), Tone::Info);
+                }
             },
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -263,7 +291,7 @@ pub(crate) fn show(ui: &mut egui::Ui, center: &SessionCenter) -> Vec<Action> {
         });
     });
     if center.input.keyboard_mouse_paused {
-        ui.weak(uu_i18n::text("远程键鼠已暂停，手柄不受影响"));
+        theme::pill(ui, uu_i18n::text("远程键鼠已暂停，手柄不受影响"), Tone::Warning);
     }
     if let Some(error) = center.desktop.as_ref().and_then(|d| d.error.as_ref()) {
         ui.colored_label(crate::theme::palette(ui.visuals()).warning, error);
@@ -311,11 +339,11 @@ pub(crate) fn show(ui: &mut egui::Ui, center: &SessionCenter) -> Vec<Action> {
                     let header_width = (ui.available_width() - menu_width - gap).max(1.0);
                     let clicked = ui
                         .allocate_ui_with_layout(
-                            egui::vec2(header_width, 51.0),
+                            egui::vec2(header_width, 56.0),
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
                                 ui.set_width(header_width);
-                                disclosure(ui, Icon::Desktop, name, &summary, true, open)
+                                disclosure(ui, name, &summary, true, None, open)
                             },
                         )
                         .inner
@@ -325,14 +353,11 @@ pub(crate) fn show(ui: &mut egui::Ui, center: &SessionCenter) -> Vec<Action> {
                     }
                     if let Some(session) = transfer_session {
                         let response = ui.menu_button(
-                            RichText::new(uu_i18n::text("发送…")).size(13.0),
+                            RichText::new(uu_i18n::text("发送…")).size(14.0),
                             |ui| {
-                                crate::theme::compact_menu_style(ui);
-                                if crate::theme::menu_action(
-                                    ui,
-                                    true,
-                                    uu_i18n::text("发送文件…"),
-                                )
+                                theme::compact_menu_style(ui);
+                                ui.set_width(180.);
+                                if theme::menu_control(ui, uu_i18n::text("发送文件…"), Some(Icon::File), false, false, "", false)
                                 .clicked()
                                 {
                                     actions.push(Action::ChooseFiles {
@@ -340,11 +365,7 @@ pub(crate) fn show(ui: &mut egui::Ui, center: &SessionCenter) -> Vec<Action> {
                                     });
                                     ui.close_menu();
                                 }
-                                if crate::theme::menu_action(
-                                    ui,
-                                    true,
-                                    uu_i18n::text("发送文件夹…"),
-                                )
+                                if theme::menu_control(ui, uu_i18n::text("发送文件夹…"), Some(Icon::Folder), false, false, "", false)
                                 .clicked()
                                 {
                                     actions.push(Action::ChooseFolder {
@@ -385,18 +406,14 @@ pub(crate) fn show(ui: &mut egui::Ui, center: &SessionCenter) -> Vec<Action> {
 fn host_settings(ui: &mut egui::Ui, center: &SessionCenter, actions: &mut Vec<Action>) {
     let mut policy = center.input.policy;
     ui.label(RichText::new(uu_i18n::text("输入权限")).strong());
-    crate::theme::switch(ui, &mut policy.game_room, uu_i18n::text("共享游戏厅")).on_hover_text(
+    theme::setting_switch(ui, &mut policy.game_room, uu_i18n::text("共享游戏厅")).on_hover_text(
         uu_i18n::text("新加入的会话仅观看；由你逐项开启键盘、鼠标和手柄。"),
     );
-    crate::theme::switch(
-        ui,
-        &mut policy.local_priority,
+    theme::setting_switch(ui, &mut policy.local_priority,
         uu_i18n::text("本机键鼠优先"),
     );
     ui.add_enabled_ui(policy.local_priority, |ui| {
-        crate::theme::compact_switch(
-            ui,
-            &mut policy.automatic_resume,
+        theme::setting_switch(ui, &mut policy.automatic_resume,
             uu_i18n::text("空闲 3 秒后恢复"),
         )
         .on_hover_text(uu_i18n::text("本机空闲 3 秒后自动恢复远程键鼠"));
@@ -470,18 +487,18 @@ fn screen_row(
         status.push_str(" · ");
         status.extend(session.id.chars().take(8));
     }
-    if let Some(control) = &session.control {
+    let badge = session.control.as_ref().and_then(|control| {
         if control.keyboard_mouse_active && !center.input.keyboard_mouse_paused {
-            status.push_str(" · ");
-            status.push_str(uu_i18n::text("键鼠控制中"));
+            Some((uu_i18n::text("键鼠控制中"), Tone::Success))
         } else if control.input == uu_core::device_trust::InputPermissions::NONE {
-            status.push_str(" · ");
-            status.push_str(uu_i18n::text("仅观看"));
+            Some((uu_i18n::text("仅观看"), Tone::Neutral))
+        } else {
+            None
         }
-    }
+    });
     let id = ui.make_persistent_id("edit");
     let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
-    if disclosure(ui, Icon::Picture, &title, &status, false, open).clicked() {
+    if disclosure(ui, &title, &status, false, badge, open).clicked() {
         open = !open;
         ui.data_mut(|d| d.insert_temp(id, open));
     }

@@ -38,6 +38,7 @@ pub enum Icon {
     Trash,
     More,
     Wrench,
+    File,
 }
 pub fn icon(p: &egui::Painter, rect: Rect, kind: Icon, color: C) {
     let r = Rect::from_center_size(rect.center(), Vec2::splat(18.0));
@@ -247,6 +248,16 @@ pub fn icon(p: &egui::Painter, rect: Rect, kind: Icon, color: C) {
                 vec![pt(7.0, 5.0), pt(13.0, 9.0), pt(7.0, 13.0)],
                 stroke,
             ));
+        }
+        Icon::File => {
+            p.add(egui::Shape::closed_line(
+                vec![pt(3., 1.), pt(10., 1.), pt(15., 6.), pt(15., 17.), pt(3., 17.)],
+                stroke,
+            ));
+            line((10., 1.), (10., 6.));
+            line((10., 6.), (15., 6.));
+            line((6., 10.), (12., 10.));
+            line((6., 13.), (10., 13.));
         }
         Icon::Folder => {
             p.rect_stroke(
