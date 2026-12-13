@@ -20,6 +20,7 @@ const SURFACES: &[&str] = &[
     "appearance",
     "shortcuts",
     "virtual-displays",
+    "transfers",
     "host-sessions",
     "host-send",
     "menus",

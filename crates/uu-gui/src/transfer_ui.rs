@@ -1,6 +1,7 @@
 //! Stream-window file transfer, progress HUD, and port-forwarding dialog.
+pub(super) mod hud;
 use super::{theme, App};
-use eframe::egui::{self, Align2, Color32, RichText, Vec2};
+use eframe::egui::{self, Align2, Color32, Vec2};
 use uu_core::file_transfer::{
     TransferDirection, TransferSnapshot, TransferStatus, TransportMode,
 };
@@ -243,20 +244,21 @@ impl App {
                 egui::Order::Foreground,
                 egui::Id::new("stream-file-drop-overlay"),
             ));
-            painter.rect_filled(screen, 0.0, Color32::from_black_alpha(150));
+            let palette = theme::palette(&ctx.style().visuals);
+            painter.rect_filled(screen, 0.0, Color32::from_black_alpha(98));
             let box_rect = egui::Rect::from_center_size(screen.center(), Vec2::new(360.0, 96.0));
-            painter.rect_filled(box_rect, 12.0, Color32::from_rgba_unmultiplied(24, 30, 42, 235));
+            painter.rect_filled(box_rect, 12.0, palette.card);
             painter.rect_stroke(
                 box_rect,
                 12.0,
-                egui::Stroke::new(2.0, theme::palette(&ctx.style().visuals).accent),
+                egui::Stroke::new(2.0, palette.accent),
             );
             painter.text(
                 box_rect.center(),
                 Align2::CENTER_CENTER,
                 uu_i18n::text("松开鼠标发送文件到远端"),
                 egui::FontId::proportional(18.0),
-                Color32::WHITE,
+                palette.text,
             );
         }
 
@@ -294,151 +296,7 @@ impl App {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
         }
 
-        let palette = theme::palette(&ctx.style().visuals);
-        let resp = egui::Area::new(egui::Id::new("stream-transfer-hud"))
-            .order(egui::Order::Foreground)
-            .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -16.0))
-            .show(ctx, |ui| {
-                egui::Frame::window(ui.style())
-                    .fill(Color32::from_rgba_unmultiplied(18, 22, 30, 236))
-                    .stroke(egui::Stroke::new(1.0, Color32::from_white_alpha(28)))
-                    .rounding(10.0)
-                    .inner_margin(egui::Margin::same(12.0))
-                    .show(ui, |ui| {
-                        ui.set_width((ctx.screen_rect().width() - 44.0).clamp(96.0, 350.0));
-                        ui.horizontal(|ui| {
-                            ui.strong(RichText::new(uu_i18n::text("文件传输")).color(Color32::WHITE));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let finished = snapshots.iter().filter(|snap| snap.status.is_terminal()).count();
-                                if finished > 0
-                                    && ui.add(theme::ghost_button(uu_i18n::text("清除已结束")).small()).clicked()
-                                {
-                                    handle.stats.file_transfer.dismiss_finished();
-                                    ctx.request_repaint();
-                                }
-                                let mode_label = if handle.stats.file_transfer.direct_active() {
-                                    TransportMode::DirectP2p.label()
-                                } else {
-                                    TransportMode::DataChannel.label()
-                                };
-                                ui.label(
-                                    RichText::new(mode_label)
-                                        .small()
-                                        .color(palette.success),
-                                );
-                            });
-                        });
-                        ui.add_space(6.0);
-                        for snap in snapshots.iter().rev().take(4) {
-                            ui.separator();
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                let (dir_tag, dir_color) = match snap.direction {
-                                    TransferDirection::Upload => ("↑", palette.accent),
-                                    TransferDirection::Download => ("↓", palette.success),
-                                };
-                                ui.label(RichText::new(dir_tag).strong().color(dir_color));
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&snap.file_name)
-                                            .color(Color32::WHITE)
-                                            .strong(),
-                                    )
-                                    .truncate()
-                                    .selectable(true),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if snap.status.is_terminal() {
-                                            if ui.small_button("×").clicked() {
-                                                handle.stats.file_transfer.dismiss(snap.transfer_id);
-                                            }
-                                        } else if ui.small_button(uu_i18n::text("取消")).clicked() {
-                                            handle.stats.file_transfer.cancel(snap.transfer_id);
-                                        }
-                                    },
-                                );
-                            });
-                            let progress = snap.progress();
-                            ui.add(
-                                egui::ProgressBar::new(progress)
-                                    .desired_height(6.0)
-                                    .fill(match snap.status {
-                                        TransferStatus::Completed { .. } => palette.success,
-                                        TransferStatus::Failed { .. }
-                                        | TransferStatus::Cancelled { .. } => palette.danger,
-                                        _ => palette.accent,
-                                    }),
-                            );
-                            ui.horizontal(|ui| {
-                                let detail = match &snap.status {
-                                    TransferStatus::Queued => "排队中…".to_owned(),
-                                    TransferStatus::Transferring => {
-                                        let mut line = format!(
-                                            "{} / {}  ·  {}",
-                                            format_bytes(snap.transferred_bytes),
-                                            format_bytes(snap.total_bytes),
-                                            format_speed(snap.speed_bytes_per_sec)
-                                        );
-                                        if let Some(eta) = snap.eta_secs {
-                                            line.push_str(&format!("  ·  ETA {}", format_eta(eta)));
-                                        }
-                                        line
-                                    }
-                                    TransferStatus::Verifying => "正在校验 SHA-256…".to_owned(),
-                                    TransferStatus::Completed { .. } => format!(
-                                        "已完成 · {} · {}",
-                                        format_bytes(snap.total_bytes),
-                                        format_speed(snap.speed_bytes_per_sec)
-                                    ),
-                                    TransferStatus::Cancelled { .. } => "已取消".into(),
-                                    TransferStatus::Failed { .. } => "失败".into(),
-                                };
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(detail)
-                                            .small()
-                                            .color(Color32::from_gray(205)),
-                                    )
-                                    .wrap()
-                                    .selectable(true),
-                                );
-                            });
-                            match &snap.status {
-                                TransferStatus::Completed { saved_path } => {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(saved_path)
-                                                .small()
-                                                .monospace()
-                                                .color(Color32::from_gray(188)),
-                                        )
-                                        .wrap()
-                                        .selectable(true),
-                                    );
-                                }
-                                TransferStatus::Failed { reason }
-                                | TransferStatus::Cancelled { reason } => {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(reason)
-                                                .small()
-                                                .color(palette.danger),
-                                        )
-                                        .wrap()
-                                        .selectable(true),
-                                    );
-                                }
-                                TransferStatus::Queued
-                                | TransferStatus::Transferring
-                                | TransferStatus::Verifying => {}
-                            }
-                            terminal_actions_ui(ui, snap);
-                        }
-                    });
-            });
-        let bounds = resp.response.rect;
+        let bounds = hud::transfer_panel(ctx, &handle.stats.file_transfer, &snapshots);
         self.transfer_hud.set_bounds(Some(bounds));
         Some(bounds)
     }
@@ -708,6 +566,51 @@ mod tests {
             mode: TransportMode::DirectP2p,
             status,
         }
+    }
+
+    #[test]
+    fn transfer_hud_keeps_controls_and_selectable_detail_inside_a_small_viewport() {
+        let ctx = egui::Context::default();
+        theme::apply_color_theme(&ctx, theme::ColorTheme::SkyBlue);
+        let client = uu_core::file_transfer::Client::new();
+        let mut active = snapshot(TransferDirection::Upload, TransferStatus::Transferring);
+        active.file_name = "long file name ".repeat(12);
+        active.transfer_id = 8;
+        let saved = snapshot(TransferDirection::Download, TransferStatus::Completed {
+            saved_path: "Downloads/sample.bin".into(),
+        });
+        let rows = [saved, active];
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360., 460.));
+        let mut bounds = egui::Rect::NOTHING;
+        let mut cancel = None;
+        let mut copy = None;
+        for _ in 0..3 {
+            let output = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+                bounds = hud::transfer_panel(ctx, &client, &rows);
+            });
+            copy = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == uu_i18n::text("复制路径") =>
+                    Some(t.galley.rect.translate(t.pos.to_vec2()).center()),
+                _ => None,
+            });
+            cancel = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == uu_i18n::text("取消") =>
+                    Some(t.galley.rect.translate(t.pos.to_vec2())),
+                _ => None,
+            });
+        }
+        assert!(screen.contains_rect(bounds), "{screen:?} {bounds:?}");
+        assert!(bounds.contains_rect(cancel.expect("long filenames must leave Cancel visible")));
+        let pos = copy.expect("completed transfers must keep the copy action");
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            events: [true, false].into_iter().map(|pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+            }).collect(),
+            ..Default::default()
+        };
+        let output = ctx.run(input, |ctx| { hud::transfer_panel(ctx, &client, &rows); });
+        assert_eq!(output.platform_output.copied_text, "Downloads/sample.bin");
     }
 
     #[test]

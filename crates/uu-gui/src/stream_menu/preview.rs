@@ -74,6 +74,53 @@ fn generated_center() -> uu_core::host_admin::SessionCenter {
     center
 }
 
+fn transfer_fixture(ctx: &egui::Context) {
+    use uu_core::file_transfer::{
+        Client, TransferDirection, TransferSnapshot, TransferStatus, TransportMode,
+    };
+    let client = Client::new();
+    let saved = "海岛旅行相册.zip";
+    let status = [
+        TransferStatus::Failed {
+            reason: "目标目录空间不足".into(),
+        },
+        TransferStatus::Completed {
+            saved_path: format!("Downloads/{saved}"),
+        },
+        TransferStatus::Transferring,
+    ];
+    let names = [
+        "设计草图.pdf",
+        saved,
+        if long_names() {
+            "新版本演示视频_工作区与串流界面操作演示_高分辨率版_第一段.mp4"
+        } else {
+            "演示视频.mp4"
+        },
+    ];
+    let rows = status
+        .into_iter()
+        .enumerate()
+        .map(|(i, status)| TransferSnapshot {
+            transfer_id: i as u64 + 1,
+            direction: if i == 2 {
+                TransferDirection::Upload
+            } else {
+                TransferDirection::Download
+            },
+            file_name: names[i].into(),
+            local_path: PathBuf::new(),
+            total_bytes: 256 << 20,
+            transferred_bytes: if i == 2 { 96 << 20 } else { 256 << 20 },
+            speed_bytes_per_sec: (20 << 20) as f64,
+            eta_secs: (i == 2).then_some(8.),
+            mode: TransportMode::DataChannel,
+            status,
+        })
+        .collect::<Vec<_>>();
+    crate::transfer_ui::hud::transfer_panel(ctx, &client, &rows);
+}
+
 pub(super) fn run() {
     use std::sync::{
         atomic::{AtomicBool, Ordering},
@@ -109,6 +156,7 @@ pub(super) fn run() {
             | "device-config"
             | "device-details"
             | "virtual-displays"
+            | "transfers"
             | "connections"
             | "add-server"
             | "add-device"
@@ -180,7 +228,7 @@ pub(super) fn run() {
             }
             if !matches!(
                 self.surface.as_str(),
-                "host-sessions" | "host-send" | "host-ball" | "host-floating"
+                "host-sessions" | "host-send" | "host-ball" | "host-floating" | "transfers"
             ) {
                 if self.surface == "wallpaper" {
                     self.app.background.paint_background(ctx, ctx.screen_rect());
@@ -242,6 +290,13 @@ pub(super) fn run() {
                             let _ = crate::host_sessions::show(ui, &generated_center());
                         });
                     });
+            } else if self.surface == "transfers" {
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::none().fill(crate::theme::palette(&ctx.style().visuals).base),
+                    )
+                    .show(ctx, |_| {});
+                transfer_fixture(ctx);
             } else if self.surface == "virtual-displays" {
                 egui::CentralPanel::default()
                     .frame(
@@ -250,8 +305,6 @@ pub(super) fn run() {
                             .inner_margin(24.),
                     )
                     .show(ctx, |ui| {
-                        ui.heading("虚拟显示器 · 生成数据预览");
-                        ui.add_space(12.);
                         self.virtual_displays.show_generated_preview(ui);
                     });
             } else {

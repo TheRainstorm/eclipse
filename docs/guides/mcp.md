@@ -94,11 +94,11 @@ eclipse-cli mcp --ui-preview .
 | 页面 `surface` | 宽度范围 | 默认宽度 |
 |---|---|---|
 | `devices`、`wallpaper`、`empty`、`device-menu`、`device-details`、`device-config` | 560–1240 | 1100 |
-| `connections`、`add-server`、`add-device`、`settings`、`appearance`、`shortcuts`、`virtual-displays` | 560–1240 | 1100 |
+| `connections`、`add-server`、`add-device`、`settings`、`appearance`、`shortcuts`、`virtual-displays`、`transfers` | 560–1240 | 1100 |
 | `host-sessions`、`host-send` | 360–600 | 480 |
 | `menus` | 1100–1240 | 1100 |
 
-`theme` 支持 `sky_blue`（默认）、`light_blue`、`light_blue_dark`、`animal` 和 `animal_dark`。`language` 支持 `zh`（默认）和 `en`。`long_names` 可为设备和会话生成长名称。返回的第一项是布局 JSON，包含文字、矩形边界 `[左, 上, 右, 下]`、排版省略标志 `elided` 和绘制裁切标志 `clipped`。滚动区边缘和弹层下方也可能有文字，判断是否遮挡时应结合截图。第二项为 PNG，可用 `include_image: false` 省略。
+`theme` 支持 `sky_blue`（默认）、`light_blue`、`light_blue_dark`、`animal` 和 `animal_dark`。`language` 支持 `zh`（默认）和 `en`。`long_names` 可为设备、会话和传输文件生成长名称。返回的第一项是布局 JSON，包含文字、矩形边界 `[左, 上, 右, 下]`、排版省略标志 `elided` 和绘制裁切标志 `clipped`。滚动区边缘和弹层下方也可能有文字，判断是否遮挡时应结合截图。第二项为 PNG，可用 `include_image: false` 省略。
 
 ## 边界
 
