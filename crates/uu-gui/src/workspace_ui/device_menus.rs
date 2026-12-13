@@ -352,7 +352,21 @@ impl Workspace {
         }
     }
 
-    pub(super) fn client_config_list(&mut self, ui: &mut egui::Ui, profile: &Profile) {
+    pub(super) fn device_config_summary(&mut self, ui: &mut egui::Ui, profile: &Profile) {
+        ui.horizontal(|ui| {
+            theme::section_title(ui, uu_i18n::text("串流配置"));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add(theme::secondary_button(uu_i18n::text("管理配置…")).small()).clicked() {
+                    self.menus.configs = Some(ConfigManager::Device(profile.id.clone()));
+                }
+            });
+        });
+        ui.add_space(4.);
+        self.client_config_picker(ui, profile);
+        muted(ui, uu_i18n::text("修改配置只影响下次连接。"));
+    }
+
+    fn client_config_list(&mut self, ui: &mut egui::Ui, profile: &Profile) {
         ui.strong(uu_i18n::text("串流配置"));
         ui.add_space(8.);
         self.client_config_picker(ui, profile);
@@ -447,7 +461,8 @@ impl Workspace {
             if profile.is_some() || matches!(manager, ConfigManager::Global) {
                 let title = if profile.is_some() { "管理串流配置" } else { "管理全局串流配置" };
                 egui::Window::new(uu_i18n::text(title)).id("device-config-manager".into()).open(&mut open)
-                    .collapsible(false).default_width(620.).anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .collapsible(false).default_width((ctx.screen_rect().width() - 80.).clamp(300., 620.))
+                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                     .show(ctx, |ui| {
                         ui.add_enabled_ui(self.client_editor.is_none(), |ui| {
                             egui::ScrollArea::vertical().max_height((ctx.screen_rect().height()-180.).max(160.)).show(ui, |ui| {

@@ -1,7 +1,7 @@
 //! A centered, responsive device page. Identity details stay secondary to
 //! connecting, choosing a route, and editing the current streaming profile.
-use super::{card, muted, primary, theme, Action, DeviceView, Profile, Workspace};
-use eframe::egui::{self,RichText};
+use super::{card, muted, theme, Action, DeviceView, Profile, Workspace};
+use eframe::egui::{self, RichText};
 
 #[derive(Clone)]
 pub(super) struct NameEdit {
@@ -13,107 +13,199 @@ pub(super) struct NameEdit {
 }
 
 impl Workspace {
-    pub(super) fn device_details(&mut self,ui:&mut egui::Ui,id:&str,actions:&mut Vec<Action>) {
-        let profile=match self.book.device(id).cloned() {
-            Ok(profile)=>profile,
-            Err(error)=>{self.feedback.error(super::super::ui_feedback::Scope::Devices,error.to_string());self.route.device=DeviceView::List;return;}
+    pub(super) fn device_details(&mut self, ui: &mut egui::Ui, id: &str, actions: &mut Vec<Action>) {
+        let profile = match self.book.device(id).cloned() {
+            Ok(profile) => profile,
+            Err(error) => {
+                self.feedback
+                    .error(super::super::ui_feedback::Scope::Devices, error.to_string());
+                self.route.device = DeviceView::List;
+                return;
+            }
         };
-        self.statistics.poll(self.service_config.as_ref().map(|config|config.at("stream-statistics.json")),ui.ctx());
-        let width=ui.available_width().min(1160.);
-        let inset=((ui.available_width()-width)*0.5).max(0.);
-        ui.horizontal_top(|ui| {
-            ui.add_space(inset);
-            ui.vertical(|ui| {
+        self.statistics.poll(
+            self.service_config
+                .as_ref()
+                .map(|config| config.at("stream-statistics.json")),
+            ui.ctx(),
+        );
+        let width = ui.available_width().min(1160.);
+        let inset = ((ui.available_width() - width) * 0.5).max(0.);
+        egui::Frame::none()
+            .inner_margin(egui::Margin::symmetric(inset, 0.))
+            .show(ui, |ui| {
                 ui.set_width(width);
-                self.feedback.show(ui,super::super::ui_feedback::Scope::DeviceDetails(id.to_owned()));
-                if width>=740. {
+                self.feedback
+                    .show(ui, super::super::ui_feedback::Scope::DeviceDetails(id.to_owned()));
+                card(ui, |ui| {
+                    let width = ui.available_width();
+                    let thumbnail = (width * 0.30).clamp(162., 270.);
+                    let gap = if width >= 700. { 24. } else { 16. };
                     ui.horizontal_top(|ui| {
-                        self.device_picture(ui,&profile,300.);
-                        ui.add_space(24.);
-                        ui.vertical(|ui|{ui.set_width((width-324.).max(240.));self.device_summary(ui,&profile,actions);});
+                        ui.spacing_mut().item_spacing.x = gap;
+                        ui.vertical(|ui| {
+                            ui.set_width(thumbnail);
+                            self.device_picture(ui, &profile, thumbnail);
+                            if let Some(preview) = &profile.preview {
+                                let mut pinned = preview.pinned;
+                                let toggle = ui
+                                    .add_enabled_ui(self.store.is_some(), |ui| {
+                                        theme::compact_switch(ui, &mut pinned, uu_i18n::text("固定当前截图"))
+                                    })
+                                    .inner;
+                                if toggle
+                                    .on_hover_text(uu_i18n::text(
+                                        "固定后保留这张截图；取消固定后，下次串流结束时自动更新",
+                                    ))
+                                    .changed()
+                                {
+                                    if let Some(store) = &self.store {
+                                        if let Err(error) = store.pin_preview(&profile.id, &preview.id, pinned) {
+                                            self.feedback.error(
+                                                self.device_scope(),
+                                                uu_i18n::format!("无法保存截图设置：{error:#}"),
+                                            );
+                                        }
+                                        self.refresh();
+                                    }
+                                }
+                            }
+                        });
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.;
+                            ui.set_width((width - thumbnail - gap).max(1.));
+                            self.device_summary(ui, &profile, actions);
+                        });
                     });
-                }else {
-                    self.device_picture(ui,&profile,width.min(320.));
-                    ui.add_space(14.);self.device_summary(ui,&profile,actions);
-                }
-                ui.add_space(22.);
-                if width>=1000. {
-                    let left=(width-24.)*0.44;
-                    let item_gap=ui.spacing().item_spacing.x;
+                });
+                if width >= 860. {
+                    let gap = 18.;
+                    let left = (width - gap) * 0.52;
                     ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x=24.;
-                        ui.allocate_ui_with_layout(egui::vec2(left,0.),egui::Layout::top_down(egui::Align::Min),|ui| {
-                            ui.spacing_mut().item_spacing.x=item_gap;
-                            ui.set_width(left);
-                            card(ui,|ui|self.device_routes(ui,&profile));
-                        });
-                        ui.allocate_ui_with_layout(egui::vec2(width-left-24.,0.),egui::Layout::top_down(egui::Align::Min),|ui| {
-                            ui.spacing_mut().item_spacing.x=item_gap;
-                            ui.set_width(width-left-24.);
-                            card(ui,|ui|self.client_config_list(ui,&profile));
-                        });
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for (size, routes) in [(left, true), (width - left - gap, false)] {
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(size, 0.),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.;
+                                    ui.set_width(size);
+                                    card(ui, |ui| {
+                                        ui.set_min_height(124.);
+                                        if routes {
+                                            self.device_routes(ui, &profile);
+                                        } else {
+                                            self.device_config_summary(ui, &profile);
+                                        }
+                                    });
+                                },
+                            );
+                        }
                     });
-                }else {
-                    card(ui,|ui|self.device_routes(ui,&profile));
-                    card(ui,|ui|self.client_config_list(ui,&profile));
+                } else {
+                    card(ui, |ui| self.device_routes(ui, &profile));
+                    card(ui, |ui| self.device_config_summary(ui, &profile));
                 }
                 if let Some(config) = &self.service_config {
                     card(ui, |ui| self.reports.show(ui, config, &self.book, Some(&profile.id)));
                 }
-                card(ui, |ui| self.device_port_forwarding(ui, &profile));
-                ui.collapsing(uu_i18n::text("设备身份与配对详情"),|ui| {
-                    if let Some(peer)=&profile.peer {
-                        muted(ui,uu_i18n::text("设备公钥指纹"));
-                        ui.add(egui::Label::new(RichText::new(peer).monospace()).wrap());
-                        if ui.add(theme::secondary_button(uu_i18n::text("复制指纹")).small()).clicked(){ui.ctx().copy_text(peer.clone());}
-                    } else if profile.is_assistance() {
-                        ui.weak(uu_i18n::text("远程协助使用临时密码，不会建立永久配对。"));
-                    } else { ui.weak(uu_i18n::text("首次连接时，被控端输入控制端显示的短码即可保存授权。")); }
+                card(ui, |ui| {
+                    ui.push_id(("device-options", &profile.id), |ui| {
+                        egui::CollapsingHeader::new(uu_i18n::text("端口转发规则"))
+                            .id_salt("forwarding")
+                            .default_open(!profile.forward_rules.is_empty())
+                            .show(ui, |ui| self.device_port_forwarding(ui, &profile));
+                        ui.separator();
+                        ui.collapsing(uu_i18n::text("设备身份与配对详情"), |ui| {
+                            if let Some(peer) = &profile.peer {
+                                muted(ui, uu_i18n::text("设备公钥指纹"));
+                                ui.add(egui::Label::new(RichText::new(peer).monospace()).wrap());
+                                if ui
+                                    .add(theme::secondary_button(uu_i18n::text("复制指纹")).small())
+                                    .clicked()
+                                {
+                                    ui.ctx().copy_text(peer.clone());
+                                }
+                            } else if profile.is_assistance() {
+                                ui.weak(uu_i18n::text("远程协助使用临时密码，不会建立永久配对。"));
+                            } else {
+                                ui.weak(uu_i18n::text("首次连接时，被控端输入控制端显示的短码即可保存授权。"));
+                            }
+                        });
+                    })
+                    .inner
                 });
-                ui.add_space(12.);
-                ui.horizontal(|ui| {ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui| {
-                    if ui.add(theme::secondary_button(uu_i18n::text("移除此设备…"))).clicked(){self.confirm_device_removal(&profile);}
-                });});
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(theme::danger_button(uu_i18n::text("移除此设备…"))).clicked() {
+                            self.confirm_device_removal(&profile);
+                        }
+                    });
+                });
             });
-        });
     }
 
-    fn device_summary(&mut self,ui:&mut egui::Ui,profile:&Profile,actions:&mut Vec<Action>) {
-        if self.device_name_edit.as_ref().is_some_and(|edit| edit.profile != profile.id) {
+    fn device_summary(&mut self, ui: &mut egui::Ui, profile: &Profile, actions: &mut Vec<Action>) {
+        if self
+            .device_name_edit
+            .as_ref()
+            .is_some_and(|edit| edit.profile != profile.id)
+        {
             self.device_name_edit = None;
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.heading(&profile.name);
-            if self.device_name_edit.is_none() && ui.add_enabled(self.store.is_some(),
-                theme::secondary_button(uu_i18n::text("改名")).small()).clicked() {
-                self.device_name_edit = Some(NameEdit { profile: profile.id.clone(), expected: profile.name.clone(),
-                    value: profile.name.clone(), focus: true, error: String::new() });
-            }
-            if primary(ui,uu_i18n::text("连接此设备")).clicked(){actions.push(Action::Open(profile.id.clone(), super::LaunchConfig::Selected));}
-            if ui.add(theme::secondary_button(uu_i18n::text("发送文件…")))
-                .on_hover_text(uu_i18n::text("连接到此设备并通过 P2P 高速通道发送文件（串流窗口也支持直接拖入文件）"))
-                .clicked()
-            {
-                actions.push(Action::Open(profile.id.clone(), super::LaunchConfig::Selected));
-            }
-            if cfg!(windows) && profile.route().is_ok_and(|route| crate::sessions::supports_clone(&route.destination))
-                && ui.add(theme::secondary_button(uu_i18n::text("克隆远端多屏幕")))
-                    .on_hover_text(crate::stream_tabs_ui::clone_displays_hint()).clicked() {
-                actions.push(Action::CloneLocalDisplays(profile.id.clone()));
-            }
-        });
-        if let Some(mut edit) = self.device_name_edit.take() {
+        let p = theme::palette(ui.visuals());
+        if self.device_name_edit.is_none() {
+            ui.horizontal(|ui| {
+                let rename = uu_i18n::text("改名");
+                let action = ui.painter().layout_no_wrap(rename.into(), egui::TextStyle::Button.resolve(ui.style()), p.text);
+                let available = (ui.available_width() - action.size().x - 26. - ui.spacing().item_spacing.x).max(60.);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(available, 32.),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_min_width(available);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&profile.name)
+                                    .font(theme::bold_font(ui, if available < 280. { 20. } else { 22. }))
+                                    .color(p.text),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(&profile.name);
+                    },
+                );
+                if ui
+                    .add_enabled(self.store.is_some(), theme::ghost_button(rename).small())
+                    .clicked()
+                {
+                    self.device_name_edit = Some(NameEdit {
+                        profile: profile.id.clone(),
+                        expected: profile.name.clone(),
+                        value: profile.name.clone(),
+                        focus: true,
+                        error: String::new(),
+                    });
+                }
+            });
+        } else if let Some(mut edit) = self.device_name_edit.take() {
             let mut save = false;
             let mut cancel = false;
             ui.push_id(("rename-device", &profile.id), |ui| {
                 ui.horizontal_wrapped(|ui| {
                     let width = ui.available_width().min(280.);
                     let input = theme::text_input(ui, &mut edit.value, uu_i18n::text("设备名称"), width);
-                    if std::mem::take(&mut edit.focus) { input.request_focus(); }
+                    if std::mem::take(&mut edit.focus) {
+                        input.request_focus();
+                    }
                     let ready = !edit.value.trim().is_empty();
-                    save = ui.add_enabled(ready, theme::primary_button(uu_i18n::text("保存名称")).small()).clicked()
-                        || (ready && (input.has_focus() || input.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-                    cancel = ui.button(uu_i18n::text("取消")).clicked()
+                    save = ui
+                        .add_enabled(ready, theme::primary_button(uu_i18n::text("保存名称")).small())
+                        .clicked()
+                        || (ready
+                            && (input.has_focus() || input.lost_focus())
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                    cancel = ui.add(theme::ghost_button(uu_i18n::text("取消")).small()).clicked()
                         || ui.input(|i| i.key_pressed(egui::Key::Escape));
                 });
                 if !edit.error.is_empty() {
@@ -122,64 +214,135 @@ impl Workspace {
             });
             if !cancel {
                 if save {
-                    let result = self.store.as_ref().ok_or_else(|| anyhow::anyhow!("{}", uu_i18n::text("设备配置不可用")))
+                    let result = self
+                        .store
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("{}", uu_i18n::text("设备配置不可用")))
                         .and_then(|store| store.rename_device(&edit.profile, &edit.expected, &edit.value));
                     match result {
                         Ok(()) => self.refresh(),
-                        Err(error) => { edit.error = error.to_string(); self.device_name_edit = Some(edit); }
+                        Err(error) => {
+                            edit.error = error.to_string();
+                            self.device_name_edit = Some(edit);
+                        }
                     }
-                } else { self.device_name_edit = Some(edit); }
+                } else {
+                    self.device_name_edit = Some(edit);
+                }
             }
         }
-        ui.add_space(6.);
+        let (label, tone) = if profile.is_assistance() {
+            ("每次连接需要临时密码", theme::Tone::Info)
+        } else if profile.peer.is_some() {
+            ("已完成设备配对", theme::Tone::Success)
+        } else {
+            ("首次连接需要配对", theme::Tone::Neutral)
+        };
         ui.horizontal_wrapped(|ui| {
-            ui.colored_label(if profile.peer.is_some(){theme::palette(ui.visuals()).success}else{theme::palette(ui.visuals()).muted},uu_i18n::text(if profile.is_assistance(){"每次连接需要临时密码"}else if profile.peer.is_some(){"已完成设备配对"}else{"首次连接需要配对"}));
-            muted(ui,super::last_connection(profile.last_connected));
+            theme::pill(ui, uu_i18n::text(label), tone);
+            muted(ui, super::last_connection(profile.last_connected));
         });
-        if let Some(route)=profile.route().ok().filter(|route|self.route_visible(route)) {muted(ui,self.route_label(route));}
-        muted(ui,uu_i18n::format!("累计串流时长：{}",self.statistics.device_time(&profile.id)));
-        ui.add_space(10.);
-        let mut pinned=profile.preview.as_ref().is_some_and(|preview|preview.pinned);
-        if ui.add_enabled_ui(profile.preview.is_some(),|ui|theme::switch(ui,&mut pinned,uu_i18n::text("固定当前截图"))).inner
-            .on_hover_text(uu_i18n::text("固定后保留这张截图；取消固定后，下次串流结束时自动更新")).changed() {
-            if let (Some(store),Some(preview))=(&self.store,&profile.preview) {
-                if let Err(error)=store.pin_preview(&profile.id,&preview.id,pinned){self.feedback.error(self.device_scope(),uu_i18n::format!("无法保存截图设置：{error:#}"));}
-                self.refresh();
+        muted(ui, uu_i18n::format!("累计串流时长：{}", self.statistics.device_time(&profile.id)));
+        ui.add_space(4.);
+        let route = profile.route().ok().filter(|route| self.route_visible(route));
+        ui.horizontal_wrapped(|ui| {
+            let connect = theme::primary_button(uu_i18n::text("连接此设备")).min_size(egui::vec2(128., 36.));
+            if ui
+                .add_enabled(route.is_some(), connect)
+                .on_disabled_hover_text(uu_i18n::text("请选择可用连接方式"))
+                .clicked()
+            {
+                actions.push(Action::Open(profile.id.clone(), super::LaunchConfig::Selected));
             }
+            if cfg!(windows)
+                && route.is_some_and(|route| crate::sessions::supports_clone(&route.destination))
+                && ui
+                    .add(theme::secondary_button(uu_i18n::text("克隆远端多屏幕")))
+                    .on_hover_text(crate::stream_tabs_ui::clone_displays_hint())
+                    .clicked()
+            {
+                actions.push(Action::CloneLocalDisplays(profile.id.clone()));
+            }
+        });
+        if route.is_some_and(|r| !matches!(r.destination, uu_core::device_book::Destination::Plugin { .. })) {
+            muted(ui, uu_i18n::text("连接后可将文件拖入串流窗口发送。"));
         }
     }
 
-    fn device_routes(&mut self,ui:&mut egui::Ui,profile:&Profile) {
+    fn device_routes(&mut self, ui: &mut egui::Ui, profile: &Profile) {
         ui.horizontal(|ui| {
-            ui.strong(uu_i18n::text("连接方式"));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui| {
-                if ui.add(theme::secondary_button(uu_i18n::text("添加地址")).small()).clicked(){self.new_device(Some(profile.id.clone()),None);}
+            theme::section_title(ui, uu_i18n::text("连接方式"));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(theme::secondary_button(uu_i18n::text("添加地址")).small())
+                    .clicked()
+                {
+                    self.new_device(Some(profile.id.clone()), None);
+                }
             });
         });
         ui.add_space(8.);
-        let routes:Vec<_>=profile.routes.iter().filter(|route|self.route_visible(route)).collect();
-        if routes.is_empty(){ui.weak(uu_i18n::text("请选择可用连接方式"));}
+        let routes: Vec<_> = profile
+            .routes
+            .iter()
+            .filter(|route| self.route_visible(route))
+            .collect();
+        if routes.is_empty() {
+            ui.weak(uu_i18n::text("请选择可用连接方式"));
+        }
         for route in routes {
-            ui.push_id(&route.id,|ui| {
+            ui.push_id(&route.id, |ui| {
                 ui.horizontal(|ui| {
-                    let label=self.route_label(route);
-                    let text_width=(ui.available_width()-28.-ui.spacing().item_spacing.x).max(60.);
-                    let choose=ui.allocate_ui_with_layout(egui::vec2(text_width,36.),egui::Layout::left_to_right(egui::Align::Center),|ui| {
-                        ui.set_min_size(ui.available_size());
-                        let radio=ui.radio(profile.selected_route==route.id,"");
-                        let text=ui.add(egui::Label::new(&label).truncate().sense(egui::Sense::click())).on_hover_text(&label);
-                        radio.clicked()||text.clicked()
-                    }).inner;
+                    let label = self.route_label(route);
+                    let text_width = (ui.available_width() - 28. - ui.spacing().item_spacing.x).max(60.);
+                    let choose = ui
+                        .allocate_ui_with_layout(
+                            egui::vec2(text_width, 34.),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_width(text_width);
+                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                let mut job = egui::text::LayoutJob::simple(
+                                    label.clone(), egui::TextStyle::Button.resolve(ui.style()), ui.visuals().text_color(),
+                                    (text_width - 46.).max(1.),
+                                );
+                                job.wrap.max_rows = 2;
+                                theme::menu_row(ui, profile.selected_route == route.id, ui.painter().layout_job(job))
+                                    .on_hover_text(&label)
+                                    .clicked()
+                            },
+                        )
+                        .inner;
                     if choose {
-                        if let Some(store)=&self.store {if let Err(error)=store.select_route(&profile.id, &route.id){self.feedback.error(self.device_scope(),uu_i18n::format!("无法保存连接方式：{e:#}",e=error));}}
+                        if let Some(store) = &self.store {
+                            if let Err(error) = store.select_route(&profile.id, &route.id) {
+                                self.feedback.error(
+                                    self.device_scope(),
+                                    uu_i18n::format!("无法保存连接方式：{e:#}", e = error),
+                                );
+                            }
+                        }
                         self.refresh();
                     }
-                    uu_plugin_sdk::ui::icon_menu(ui,uu_plugin_sdk::ui::Icon::More,uu_i18n::text("更多"),|ui| {
-                        if theme::menu_action(ui,true,uu_i18n::text("编辑")).clicked(){self.new_device(Some(profile.id.clone()),Some(route.id.clone()));ui.close_menu();}
-                        if theme::menu_action(ui,profile.routes.len()>1,uu_i18n::text("移除")).clicked() {
-                            let mut updated=profile.clone();updated.routes.retain(|item|item.id!=route.id);
-                            if updated.selected_route==route.id {updated.selected_route=updated.routes[0].id.clone();}
-                            if let Some(store)=&self.store {match store.save_device(updated){Ok(())=>self.refresh(),Err(error)=>self.feedback.error(self.device_scope(),uu_i18n::format!("无法移除地址：{e}",e=error))}}
+                    uu_plugin_sdk::ui::icon_menu(ui, uu_plugin_sdk::ui::Icon::More, uu_i18n::text("更多"), |ui| {
+                        if theme::menu_action(ui, true, uu_i18n::text("编辑")).clicked() {
+                            self.new_device(Some(profile.id.clone()), Some(route.id.clone()));
+                            ui.close_menu();
+                        }
+                        if theme::menu_action(ui, profile.routes.len() > 1, uu_i18n::text("移除")).clicked() {
+                            let mut updated = profile.clone();
+                            updated.routes.retain(|item| item.id != route.id);
+                            if updated.selected_route == route.id {
+                                updated.selected_route = updated.routes[0].id.clone();
+                            }
+                            if let Some(store) = &self.store {
+                                match store.save_device(updated) {
+                                    Ok(()) => self.refresh(),
+                                    Err(error) => self
+                                        .feedback
+                                        .error(self.device_scope(), uu_i18n::format!("无法移除地址：{e}", e = error)),
+                                }
+                            }
                             ui.close_menu();
                         }
                     });
@@ -188,7 +351,10 @@ impl Workspace {
                     ui.horizontal_wrapped(|ui| {
                         ui.weak(uu_i18n::text("对方协助 ID"));
                         ui.add(egui::Label::new(RichText::new(device).monospace()).wrap());
-                        if ui.add(theme::secondary_button(uu_i18n::text("复制 ID")).small()).clicked() {
+                        if ui
+                            .add(theme::secondary_button(uu_i18n::text("复制 ID")).small())
+                            .clicked()
+                        {
                             ui.ctx().copy_text(device.clone());
                         }
                     });
@@ -198,15 +364,11 @@ impl Workspace {
     }
 
     fn device_port_forwarding(&mut self, ui: &mut egui::Ui, profile: &Profile) {
-        ui.horizontal(|ui| {
-            ui.strong(uu_i18n::text("端口转发规则"));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                muted(ui, uu_i18n::text("本地 127.0.0.1 → 远端设备"));
-            });
-        });
-        ui.add_space(6.0);
+        muted(ui, uu_i18n::text("本地 127.0.0.1 → 远端设备"));
         if profile.forward_rules.is_empty() {
-            ui.weak(uu_i18n::text("尚未配置端口转发规则。添加规则并勾选「自动开启」后，连接此设备时会自动建立加密隧道。"));
+            ui.weak(uu_i18n::text(
+                "尚未配置端口转发规则。添加规则并勾选「自动开启」后，连接此设备时会自动建立加密隧道。",
+            ));
         } else {
             for rule in &profile.forward_rules {
                 ui.push_id(&rule.id, |ui| {
@@ -214,7 +376,7 @@ impl Workspace {
                         ui.strong(rule.display_name());
                         muted(
                             ui,
-                            format!("127.0.0.1:{} → 远端:{}", rule.local_port, rule.remote_port),
+                            uu_i18n::format!("127.0.0.1:{} → 远端:{}", rule.local_port, rule.remote_port),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
@@ -228,7 +390,7 @@ impl Workspace {
                                     if let Err(err) = store.remove_forward_rule(&profile.id, &rule.id) {
                                         self.feedback.error(
                                             self.device_scope(),
-                                            format!("无法删除端口转发规则：{err:#}"),
+                                            uu_i18n::format!("无法删除端口转发规则：{err:#}"),
                                         );
                                     } else {
                                         self.refresh();
@@ -244,12 +406,10 @@ impl Workspace {
                                 .changed()
                             {
                                 if let Some(store) = &self.store {
-                                    if let Err(err) =
-                                        store.set_forward_rule_auto_start(&profile.id, &rule.id, auto)
-                                    {
+                                    if let Err(err) = store.set_forward_rule_auto_start(&profile.id, &rule.id, auto) {
                                         self.feedback.error(
                                             self.device_scope(),
-                                            format!("无法更新自动开启设置：{err:#}"),
+                                            uu_i18n::format!("无法更新自动开启设置：{err:#}"),
                                         );
                                     } else {
                                         self.refresh();
@@ -307,10 +467,7 @@ impl Workspace {
             }
         });
         if !self.forward_draft.error.is_empty() {
-            ui.colored_label(
-                theme::palette(ui.visuals()).danger,
-                &self.forward_draft.error,
-            );
+            ui.colored_label(theme::palette(ui.visuals()).danger, &self.forward_draft.error);
         }
     }
 }

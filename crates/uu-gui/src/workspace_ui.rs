@@ -550,6 +550,28 @@ mod tests {
     }
 
     #[test]
+    fn details_keep_connection_and_preset_management_separate() {
+        let mut h = Harness::new();
+        let profile = Profile::new("Studio", Destination::Ip {
+            address: "192.0.2.19:48998".into(), legacy_device: None,
+        });
+        let id = profile.id.clone();
+        h.workspace.book.devices.push(profile);
+        h.workspace.route.device = DeviceView::Details(id.clone());
+        h.frame(vec![]);
+        for label in ["新建全局配置…", "发送文件…", "添加规则"] {
+            assert!(!h.texts.iter().any(|(text, _)| text == label));
+        }
+        assert!(matches!(&h.click("连接此设备")[..], [Action::Open(found, LaunchConfig::Selected)] if found == &id));
+        h.click("端口转发规则");
+        for _ in 0..10 { h.frame(vec![]); }
+        assert!(h.texts.iter().any(|(label,_)| label == "添加规则"));
+        assert!(h.click("管理配置…").is_empty());
+        for _ in 0..3 { h.frame(vec![]); }
+        assert!(h.texts.iter().any(|(label,_)| label == "新建全局配置…"));
+    }
+
+    #[test]
     fn details_renames_only_the_saved_device_identity() {
         let mut h = Harness::new();
         let profile = Profile::new("Before rename", Destination::Ip {
@@ -1305,6 +1327,7 @@ mod tests {
         assert_eq!(h.workspace.client_defaults.fps,120);
         assert_eq!(book.sharing.fps,60);
         h.workspace.route.device = DeviceView::Details(id);
+        h.click("管理配置…");
         for _ in 0..3 {h.frame(Vec::new());}
         let more=h.ctx.data(|data|data.get_temp::<egui::Rect>(egui::Id::new(("config-more",&profile.client_configs[0].id)))).unwrap();
         h.click_at(more.center());h.click("复制");
@@ -2091,6 +2114,7 @@ impl Workspace {
         let mut profile=profile.clone();
         profile.name="Notebook · Eclipse".into();
         profile.peer=Some("ab".repeat(32));
+        profile.preview=Some(uu_core::device_book::Preview{id:"generated".into(),at:0,pinned:false});
         profile.routes[0].destination=Destination::Ip{address:"192.0.2.40:48998".into(),legacy_device:None};
         profile.routes.push(Route::new(Destination::Vps{service:self.book.services[0].id.clone(),device:"generated-target".into()}));
         profile.client_configs.push(uu_core::client_settings::NamedClientSettings::new("办公",uu_core::client_settings::ClientSettings{fps:60,..Default::default()}));

@@ -30,12 +30,12 @@ impl ForwardDraft {
             .local_port
             .trim()
             .parse()
-            .map_err(|_| "请输入有效的本地端口 (1-65535)".to_owned())?;
+            .map_err(|_| uu_i18n::text("请输入有效的本地端口 (1-65535)").to_owned())?;
         let remote_port: u16 = self
             .remote_port
             .trim()
             .parse()
-            .map_err(|_| "请输入有效的远端端口 (1-65535)".to_owned())?;
+            .map_err(|_| uu_i18n::text("请输入有效的远端端口 (1-65535)").to_owned())?;
         ForwardRule::new(&self.name, local_port, remote_port, self.auto_start)
             .map_err(|e| e.to_string())
     }

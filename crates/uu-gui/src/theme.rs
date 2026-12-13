@@ -15,6 +15,11 @@ pub(super) fn bold_font(ui: &egui::Ui, size: f32) -> egui::FontId {
     egui::FontId::new(size, family)
 }
 
+pub(super) fn section_title(ui: &mut egui::Ui, title: &str) -> egui::Response {
+    let text = egui::RichText::new(title).font(bold_font(ui, FONT_SECTION)).color(palette(ui.visuals()).text);
+    ui.add(egui::Label::new(text).wrap())
+}
+
 pub(super) fn device_title_font(ui: &egui::Ui) -> egui::FontId {
     bold_font(ui, 12.5)
 }
