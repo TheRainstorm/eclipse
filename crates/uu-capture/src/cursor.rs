@@ -2,6 +2,9 @@
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex, Weak};
 
+#[cfg(any(windows, test))]
+pub(crate) mod motion;
+
 pub const MAX_BYTES: usize = 1024 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

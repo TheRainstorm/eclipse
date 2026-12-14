@@ -384,12 +384,13 @@ fn capture_in_cycle(capture: &mut dyn Capture, deadline: Instant, retry_wait: Du
         let timing = capture.frame_timing().unwrap_or(FrameTiming { started, ready: Instant::now() });
         let source = capture.frame_info();
         if stop.load(Ordering::Acquire) { return Ok(None); }
-        let wait = deadline.saturating_duration_since(Instant::now()).min(retry_wait);
+        let now = Instant::now();
+        let wait = deadline.saturating_duration_since(now).min(retry_wait);
         if !source.is_some_and(|info| info.duplicate) || wait.is_zero() {
             return Ok(Some(PublishedFrame { frame, source, timing }));
         }
         drop(frame);
-        std::thread::sleep(wait);
+        capture.pace_until(now + wait);
     }
 }
 
@@ -470,7 +471,7 @@ fn run_capture(owner: Weak<Owner>, mut capture: Box<dyn Capture>, configured_fps
         let period = Duration::from_secs_f64(1.0 / f64::from(configured_fps));
         if owner.key.source.needs_external_pacing() {
             let now = Instant::now();
-            if next > now { std::thread::sleep(next - now); }
+            if next > now { capture.pace_until(next); }
             else if now.duration_since(next) >= period { next = now; }
         }
         let deadline = next + period;
@@ -724,15 +725,21 @@ mod tests {
         live: Arc<std::sync::atomic::AtomicUsize>,
         stop: Arc<AtomicBool>,
         calls: usize,
+        waits: usize,
         cancel_at: Option<usize>,
         suspend_at: Option<usize>,
     }
     impl CycleCapture {
         fn new(steps: impl IntoIterator<Item=Option<uu_capture::frame_info::FrameInfo>>) -> Self {
-            Self { steps: steps.into_iter().collect(), source: None, live: Arc::default(), stop: Arc::default(), calls: 0, cancel_at: None, suspend_at: None }
+            Self { steps: steps.into_iter().collect(), source: None, live: Arc::default(), stop: Arc::default(), calls: 0, waits: 0, cancel_at: None, suspend_at: None }
         }
     }
     impl Capture for CycleCapture {
+        fn pace_until(&mut self, deadline: Instant) {
+            assert_eq!(self.live.load(Ordering::Acquire), 0, "cannot service motion while retaining pixels");
+            self.waits += 1;
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        }
         fn resolution(&self) -> (u32, u32) { (2, 2) }
         fn frame_info(&self) -> Option<uu_capture::frame_info::FrameInfo> { self.source }
         fn next_frame(&mut self) -> Result<RawFrame, CaptureError> {
@@ -754,6 +761,7 @@ mod tests {
         let stop = capture.stop.clone();
         let image = capture_in_cycle(&mut capture, Instant::now() + Duration::from_secs(1), Duration::from_millis(1), &stop).unwrap().unwrap();
         assert_eq!(capture.calls, 2);
+        assert_eq!(capture.waits, 1);
         assert_eq!(image.source.unwrap().frame_id, 8);
         assert!(!image.source.unwrap().duplicate);
         assert_eq!(capture.live.load(Ordering::Acquire), 1);

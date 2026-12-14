@@ -1,5 +1,6 @@
 //! Backend trait plus per-platform selection.
 
+use std::time::{Duration, Instant};
 use uu_media::frame::RawFrame;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,6 +56,13 @@ pub struct FrameTiming {
 pub trait Capture: Send {
     /// Independently updated pointer metadata, scoped to this capture source.
     fn cursor(&self)->Option<crate::cursor::Stream>{None}
+    /// Wait for the owner's next acquisition. A backend may publish pointer
+    /// metadata while idle, without acquiring or advancing the video frame.
+    fn pace_until(&mut self, deadline: Instant) {
+        if let Some(wait) = deadline.checked_duration_since(Instant::now()) {
+            std::thread::sleep(wait);
+        }
+    }
     /// Opt-in overlap requires a real bounded source wait and immutable GPU snapshots.
     /// Unsupported backends fail explicitly; they never poll their cached next_frame.
     fn enable_separate_encode_device(&mut self)->Result<(),CaptureError>{Err(CaptureError::Backend("separate encode device requires unscaled unrotated AMD DXGI capture".into()))}
@@ -114,10 +122,13 @@ struct MappingState {
     bounds:std::sync::Mutex<(Option<DesktopRect>,u64)>,
     live:std::sync::atomic::AtomicBool,
     revision:std::sync::atomic::AtomicU64,
+    motion: std::sync::Mutex<bool>,
+    moved: std::sync::Condvar,
 }
 impl DesktopMapping {
     pub fn new(rect:DesktopRect)->Self {Self(std::sync::Arc::new(MappingState {
         bounds:std::sync::Mutex::new((Some(rect),0)),live:std::sync::atomic::AtomicBool::new(true),revision:std::sync::atomic::AtomicU64::new(0),
+        motion: Default::default(), moved: Default::default(),
     }), None)}
     /// The Windows monitor interface pinned by this capture across DXGI recovery.
     /// The source name, position and display number can all change independently.
@@ -136,10 +147,39 @@ impl DesktopMapping {
         use std::sync::atomic::Ordering;
         let mut value=self.0.bounds.lock().unwrap();
         self.0.live.store(false,Ordering::Release);
+        *self.0.motion.lock().unwrap() = false;
         value.0=rect;value.1=value.1.wrapping_add(1);
         self.0.revision.store(value.1,Ordering::Release);
         self.0.live.store(rect.is_some(),Ordering::Release);
     }
+    /// Call under the live mapping guard after a successful move. One hint
+    /// per output is sufficient. Never forward a requested coordinate as if
+    /// it were an observed system cursor position.
+    pub fn pointer_moved(&self) {
+        let mut pending = self.0.motion.lock().unwrap();
+        if !*pending {
+            *pending = true;
+            self.0.moved.notify_one();
+        }
+    }
+
+    /// Only the capture owner consumes hints. Keep the last fractional
+    /// millisecond for the owner's precise sleep, since Windows condition
+    /// variable timeouts round up to whole milliseconds.
+    pub fn wait_for_pointer_motion(&self, deadline: Instant) -> bool {
+        let mut pending = self.0.motion.lock().unwrap();
+        while !*pending {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            let millis = wait.as_millis().min(u128::from(u64::MAX)) as u64;
+            if millis == 0 {
+                return false;
+            }
+            pending = self.0.moved.wait_timeout(pending, Duration::from_millis(millis)).unwrap().0;
+        }
+        *pending = false;
+        true
+    }
+
     /// Nonblocking gate for input devices whose release path waits for its own
     /// worker. Such workers must not take the coordinate lock during reset.
     pub fn live_revision(&self)->Option<u64> {

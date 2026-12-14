@@ -265,6 +265,7 @@ fn ccd_outputs()->std::collections::HashMap<String,CcdOutput> {
 pub struct DxgiCapture {
     diagnostics: Option<crate::capture_diagnostics::Recorder>,
     cursor:crate::cursor::Stream,
+    pointer: crate::cursor::motion::Tracker,
     source: Monitor,
     identity:OutputIdentity,
     mapping:crate::DesktopMapping,
@@ -365,6 +366,7 @@ impl DxgiCapture {
         let mut capture = Self {
             diagnostics,
             cursor:Default::default(),
+            pointer: Default::default(),
             source: selected.monitor,
             identity,
             mapping,
@@ -401,7 +403,15 @@ impl DxgiCapture {
     fn timestamp(&self) -> Timestamp {
         Timestamp(self.started.elapsed().as_micros().min(u64::MAX as u128) as u64)
     }
-    fn update_cursor(&self,duplication:&IDXGIOutputDuplication,frame:&DXGI_OUTDUPL_FRAME_INFO) {
+    fn output_rect(&self) -> crate::DesktopRect {
+        crate::DesktopRect {
+            x: self.source.x,
+            y: self.source.y,
+            width: self.source.width,
+            height: self.source.height,
+        }
+    }
+    fn update_cursor(&mut self,duplication:&IDXGIOutputDuplication,frame:&DXGI_OUTDUPL_FRAME_INFO) {
         let previous=self.cursor.snapshot();
         let position=if frame.LastMouseUpdateTime!=0 {
             frame.PointerPosition.Visible.as_bool().then_some([frame.PointerPosition.Position.x,frame.PointerPosition.Position.y])
@@ -420,11 +430,23 @@ impl DxgiCapture {
                 }
                 if needed<=size {break;}size=needed;
             }
-            if shape.is_none() {self.cursor.clear();return;}
+            if shape.is_none() {
+                self.pointer = Default::default();
+                self.cursor.clear();
+                return;
+            }
         }
-        self.cursor.update([self.source.width,self.source.height],position,shape);
+        let desktop = [self.source.width, self.source.height];
+        let position = self.pointer.reconcile(
+            &previous, position, shape.as_ref().map(|s| s.description), frame.LastMouseUpdateTime,
+        );
+        self.cursor.update(desktop, position, shape);
+        if frame.LastMouseUpdateTime > 0 && position.is_some() {
+            self.pointer.bind(self.output_rect(), &self.cursor, observe_pointer);
+        }
     }
     fn invalidate(&mut self) {
+        self.pointer = Default::default();
         self.cpu_fallback=false;
         self.mapping.update(None);
         if let Some(observer) = &mut self.diagnostics {
@@ -702,6 +724,9 @@ impl DxgiCapture {
 }
 impl Capture for DxgiCapture {
     fn cursor(&self)->Option<crate::cursor::Stream>{Some(self.cursor.clone())}
+    fn pace_until(&mut self, deadline: Instant) {
+        self.pointer.pace(deadline, &self.mapping, self.output_rect(), &self.cursor, observe_pointer);
+    }
     fn enable_separate_encode_device(&mut self)->Result<(),CaptureError>{
         if self.rotation!=Rotation::None || self.adapter_vendor!=0x1002{return Err(backend("separate capture requires unrotated AMD DXGI / native AMF"));}
         if self.encode_device.is_some(){return Err(backend("separate capture already configured"));}
@@ -764,12 +789,7 @@ impl Capture for DxgiCapture {
     }
     fn desktop_mapping(&self)->Option<crate::DesktopMapping>{Some(self.mapping.clone())}
     fn desktop_rect(&self) -> Option<crate::DesktopRect> {
-        Some(crate::DesktopRect {
-            x: self.source.x,
-            y: self.source.y,
-            width: self.source.width,
-            height: self.source.height,
-        })
+        Some(self.output_rect())
     }
     fn next_frame(&mut self) -> Result<RawFrame, CaptureError> {
         if self.initial_hdr.take().is_some() {
@@ -819,6 +839,7 @@ impl DxgiCapture {
         if self.hdr.is_some()||self.overlap||self.encode_device.is_some() {
             return Err(CaptureError::Suspended("等待当前桌面首帧；当前 GPU/HDR 模式不能使用 CPU 兼容采集".into()));
         }
+        self.pointer = Default::default();
         let frame=match gdi::snapshot(&self.source,&self.identity.monitor_interface,self.timestamp(),&self.cursor) {
             Ok(frame)=>frame,
             Err(error)=>{self.invalidate();return Err(error);},
@@ -855,6 +876,31 @@ impl Drop for DxgiCapture {
         }
     }
 }
+/// Observe only on the existing duplication thread. Never rebind or import
+/// coordinates from a different input desktop during the inter-frame wait.
+fn observe_pointer() -> Option<crate::cursor::motion::Observation> {
+    use uu_input::windows_desktop::{capture_desktop_active, PhysicalCoordinates};
+    use windows::Win32::UI::WindowsAndMessaging::{GetCursorInfo, CURSORINFO, CURSOR_SHOWING};
+    if !capture_desktop_active() {
+        return None;
+    }
+    let _coordinates = PhysicalCoordinates::enter().ok()?;
+    let mut cursor = CURSORINFO {
+        cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+        ..Default::default()
+    };
+    let qpc = qpc_now()?;
+    unsafe { GetCursorInfo(&mut cursor).ok()?; }
+    if cursor.flags != CURSOR_SHOWING || !capture_desktop_active() {
+        return None;
+    }
+    Some(crate::cursor::motion::Observation {
+        handle: cursor.hCursor.0 as usize,
+        screen: [cursor.ptScreenPos.x, cursor.ptScreenPos.y],
+        qpc,
+    })
+}
+
 fn qpc_now() -> Option<u64> {
     let mut value = 0;
     unsafe { windows::Win32::System::Performance::QueryPerformanceCounter(&mut value).ok()?; }

@@ -16,6 +16,7 @@ pub fn bounded(inner:Box<dyn Capture>,bounds:Option<[u32;2]>)->Box<dyn Capture> 
 struct Scaled {inner:Box<dyn Capture>,output:(u32,u32),last_timing:Option<crate::FrameTiming>}
 impl Capture for Scaled {
     fn cursor(&self)->Option<crate::cursor::Stream>{self.inner.cursor()}
+    fn pace_until(&mut self, deadline: std::time::Instant) { self.inner.pace_until(deadline); }
     fn frame_info(&self)->Option<crate::frame_info::FrameInfo>{self.inner.frame_info()}
     fn frame_timing(&self)->Option<crate::FrameTiming>{self.last_timing}
     fn owns_frame_cadence(&self)->bool{self.inner.owns_frame_cadence()}

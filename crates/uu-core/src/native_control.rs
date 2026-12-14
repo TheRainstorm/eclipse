@@ -434,6 +434,15 @@ impl InputWorker {
                             let injected=job.reply.as_ref().and_then(|_|actor.timing.video_e2e.input_clock_stamp());
                             actor.timing.input(queue_us,inject_us);
                             if let Some(reply)=job.reply {let _=reply.send(InputApplied{queue_us,inject_us,injected});}
+                            // The successful injection is a wakeup only. The destination
+                            // capture owns the actual position, including cross-output drags.
+                            if matches!(event, Some(uu_input::InputEvent::MouseMoveAbsolute { .. }
+                                | uu_input::InputEvent::MouseMoveRelative { .. }))
+                            {
+                                if let Some(output) = job.destination.as_ref().map(|target| &target.mapping).or(mapping.as_ref()) {
+                                    output.pointer_moved();
+                                }
+                            }
                             actor.applied.fetch_add(1, Ordering::Relaxed);
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1633,6 +1642,34 @@ mod tests {
         .await;
     }
     #[tokio::test]
+    async fn only_successfully_injected_motion_wakes_the_capture_owner() {
+        let worker = InputWorker::with_factory(DesktopRect::new(0, 0, 640, 480).unwrap(), || {
+            Ok(Box::new(Fixture { events: Arc::default(), releases: Arc::default() }))
+        }).await.unwrap();
+        let mapping = uu_capture::DesktopMapping::new(uu_capture::DesktopRect {
+            x: 0, y: 0, width: 640, height: 480,
+        });
+        *worker.state.mapping.write().unwrap() = Some(mapping.clone());
+        let moved = || mapping.wait_for_pointer_motion(Instant::now());
+        assert!(!worker.push(InputCommand::Relative { dx: 1, dy: 2 }));
+        assert!(!moved());
+        wait_for_grant(&worker).await;
+        for (i, (command, expected)) in [
+            (InputCommand::Key { usage: 4, pressed: true }, false),
+            (InputCommand::Absolute { x: 3, y: 4 }, true),
+            (InputCommand::Wheel { dx: 0, dy: 1 }, false),
+            (InputCommand::Relative { dx: 5, dy: 2 }, true),
+            (InputCommand::ReleaseAll {}, false),
+        ].into_iter().enumerate() {
+            assert!(worker.push(command));
+            wait(|| worker.state.applied.load(Ordering::Acquire) == (i + 1) as u64).await;
+            assert_eq!(moved(), expected);
+            assert!(!moved());
+        }
+        worker.stop().await;
+    }
+
+    #[tokio::test]
     async fn capture_mapping_retirement_releases_held_input_and_resumes_at_new_origin() {
         let events=Arc::new(Mutex::new(Vec::new()));let releases=Arc::new(AtomicU64::new(0));
         let recorded=events.clone();let released=releases.clone();
@@ -1681,10 +1718,15 @@ mod tests {
         let authority=Arc::new(crate::input_ownership::Authority::default());let rect=DesktopRect::new(0,0,640,480).unwrap();
         let a=InputWorker::with_timing_factory(rect,move||Ok(Box::new(Interrupted{fail:failure,cleanup:release,events:recorded})),Arc::default(),authority.clone()).await.unwrap();
         let b=InputWorker::with_timing_factory(rect,||Ok(Box::new(Fixture{events:Arc::default(),releases:Arc::default()})),Arc::default(),authority).await.unwrap();
+        let mapping = uu_capture::DesktopMapping::new(uu_capture::DesktopRect {
+            x: 0, y: 0, width: 640, height: 480,
+        });
+        *a.state.mapping.write().unwrap() = Some(mapping.clone());
         a.request(true);assert!(a.push(InputCommand::Key{usage:4,pressed:true}));wait(||a.state.applied.load(Ordering::Acquire)==1).await;
         cleanup.store(false,Ordering::Release);fail.store(true,Ordering::Release);
         assert!(a.push(InputCommand::Relative{dx:1,dy:1}));
         wait(||!a.available()).await;
+        assert!(!mapping.wait_for_pointer_motion(Instant::now()), "failed injection woke the capture owner");
         b.request(true);
         let (ack, blocked)=oneshot::channel();
         assert!(b.push_with_ack(InputCommand::Relative{dx:1,dy:1},Some(ack)));

@@ -108,6 +108,16 @@ pub fn input_desktop_changed() -> io::Result<bool> {
     result
 }
 
+/// Fast, read-only check for observations between capture frames. A stale
+/// or unverifiable binding must wait for normal desktop recovery.
+pub fn capture_desktop_active() -> bool {
+    // When UOI_IO is unavailable, explicitly compare the current thread
+    // desktop with a freshly opened input desktop. An inactive or unbound
+    // worker is never eligible for this fallback.
+    input_binding_status(DESKTOP_READOBJECTS)
+        .unwrap_or_else(|| matches!(input_desktop_changed(), Ok(false)))
+}
+
 /// SendInput also requires journal playback access on the attached desktop.
 /// This is a desktop handle right, not a journal hook or a token privilege.
 pub fn sync_injection_desktop() -> io::Result<bool> {
@@ -122,11 +132,15 @@ pub fn sync_injection_desktop() -> io::Result<bool> {
 // The worker must still have the same checked handle, all requested access
 // and a positive OS indication that this desktop is currently receiving input.
 fn bound_to_input(access: u32) -> bool {
+    input_binding_status(access) == Some(true)
+}
+
+fn input_binding_status(access: u32) -> Option<bool> {
     BINDING.with(|binding| {
         let binding = binding.borrow();
         let current = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
         if !binding.covers(current, access) {
-            return false;
+            return Some(false);
         }
         let mut active = 0i32;
         let mut length = 0;
@@ -140,7 +154,7 @@ fn bound_to_input(access: u32) -> bool {
                 &mut length,
             )
         };
-        ok != 0 && length == size && active != 0
+        (ok != 0 && length == size).then_some(active != 0)
     })
 }
 

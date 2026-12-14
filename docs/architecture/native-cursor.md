@@ -15,6 +15,8 @@ Ctrl+Alt+C 循环切换模式。窗口失焦或打开菜单不会停止显示远
 
 DXGI 捕获所有者在成功取得帧后读取位置和形状，再判断是否存在新桌面图像。因此只有光标变化的通知也会更新光标，不会被误送成新视频表面。
 
+在两次采集之间，主机成功注入鼠标移动后会唤醒对应屏幕的采集线程。线程只在已绑定的活动桌面上读取 [Windows 实际光标](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getcursorinfo)。当光标可见、形状与热点已由 DXGI 确认、指针仍在该屏幕内时，线程可以提前发送位置。快速连续的移动会合并，视频采集继续遵循原有帧率。桌面切换、隐藏和形状变化由采集线程统一处理。输入指令中的目标坐标不参与光标绘制。
+
 位置以源输出的物理像素表示，客户端按视频实际绘制区域缩放，适用于输出缩放、留黑边和不同 DPI。DXGI 提供的是形状左上角位置，绘制远端光标时不再减热点；热点仍随形状传输。[Microsoft 的位置说明](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/ns-dxgi1_2-dxgi_outdupl_pointer_position)、[Desktop Duplication API](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/desktop-dup-api)。
 
 形状仅在变化时压缩分块发送，位置由变化事件立即唤醒发送；背压时保留最新状态。独立 SCTP 流有消息、形状尺寸和缓冲上限，不向视频或键盘队列追加光标事件。断线、显示器重选和桌面失去访问权限会清空当前光标，旧连接的迟到消息不能更新新连接。

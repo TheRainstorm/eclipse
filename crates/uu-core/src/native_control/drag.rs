@@ -112,7 +112,7 @@ mod tests {
             wait(|| host.worker.as_ref().unwrap().available()).await;
             (host, lease, mapping)
         };
-        let (source, _source_lease, _) = make("viewer", 0).await;
+        let (source, _source_lease, origin) = make("viewer", 0).await;
         let (destination, dest_lease, mapping) = make("viewer", -800).await;
         let (other, _other_lease, _) = make("another-viewer", 800).await;
         let connect = async |host: &Arc<HostControl>, requested| {
@@ -158,6 +158,8 @@ mod tests {
         barrier(InputCommand::Absolute { x: 0, y: 0 }).await;
         assert_eq!(events.lock().unwrap().as_slice(), &[InputEvent::MouseMoveAbsolute { x: 0, y: -50 }],
             "a surface cannot claim an idle pointer");
+        assert!(origin.wait_for_pointer_motion(Instant::now() + Duration::from_secs(1)));
+        assert!(!mapping.wait_for_pointer_motion(Instant::now()));
         let button = |pressed| InputCommand::Button { button: MouseButton::Left, pressed };
         // All three events traverse the viewer FIFO, real DTLS/SCTP channel
         // and host FIFO. The OS injector is the sole recording boundary.
@@ -170,6 +172,8 @@ mod tests {
             InputEvent::MouseMoveAbsolute { x: -800, y: 549 },
             InputEvent::MouseButton { button: MouseButton::Left, pressed: false },
         ]);
+        assert!(mapping.wait_for_pointer_motion(Instant::now()));
+        assert!(!origin.wait_for_pointer_motion(Instant::now()));
         let pending = source.drag_destination(destination_id).unwrap();
         gate.set_session_input(dest_lease.id(), InputPermissions::NONE).unwrap();
         assert!(!source.drag_absolute(destination_id, 0, 0), "a revoked mouse grant is immediately ineligible");
@@ -178,6 +182,7 @@ mod tests {
         assert!(worker.enqueue(Some(InputCommand::Absolute { x: 12, y: 12 }), None, Some(pending), None));
         barrier(button(false)).await;
         assert_eq!(events.lock().unwrap().len(), 6, "queued movement cannot survive a revoke and regrant");
+        assert!(!mapping.wait_for_pointer_motion(Instant::now()));
 
         assert!(!source.drag_absolute(destination_id, 0, 0), "on-wire coordinates cannot outlive their grant");
         let renewed_id = destination.drag_surface_id().unwrap();
