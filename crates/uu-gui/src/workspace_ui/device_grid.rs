@@ -112,24 +112,24 @@ impl Workspace {
         let muted = if self.dark_background { Color32::from_gray(218) } else { p.muted };
         let ink = if status == Status::Offline { muted } else if self.dark_background { Color32::WHITE } else { p.text };
         let name = single_line(ui, &profile.name, self.device_text_size, ink, width);
-        let caption = single_line(ui, state, theme::FONT_META, muted, width);
         let picture_size = vec2(width, width * 9. / 16.);
-        let size = vec2(width, picture_size.y + 10. + name.size().y + caption.size().y);
+        let size = vec2(width, picture_size.y + 7. + name.size().y);
         let sense = if managing { Sense::click_and_drag() } else { Sense::click() };
         let (rect, response) = ui.allocate_exact_size(size, sense);
         let picture = Rect::from_min_size(rect.min, picture_size);
         let assist = profile.is_assistance();
         response.widget_info(|| {
+            let action = if managing {
+                uu_i18n::format!("选择设备 {}", profile.name)
+            } else if assist {
+                format!("{} · {}", uu_i18n::text("远程协助"), profile.name)
+            } else {
+                uu_i18n::format!("连接 {}", profile.name)
+            };
             egui::WidgetInfo::labeled(
                 egui::WidgetType::Button,
                 ui.is_enabled(),
-                if managing {
-                    uu_i18n::format!("选择设备 {}", profile.name)
-                } else if assist {
-                    format!("{} · {}", uu_i18n::text("远程协助"), profile.name)
-                } else {
-                    uu_i18n::format!("连接 {}", profile.name)
-                },
+                format!("{action} · {state}"),
             )
         });
 
@@ -147,8 +147,7 @@ impl Workspace {
             let painter = ui.painter();
             let hover = response.hovered() || more.as_ref().is_some_and(Response::hovered);
             let mut preview = painter.clone();
-            // The wallpaper remains visible through the picture; the caption
-            // and the focus ring retain their own contrast.
+            // Fade only the picture. Keep the name and focus ring legible.
             let opacity = match (status, self.dark_background) {
                 (Status::Offline, _) => 0.44,
                 (_, true) if !hover && !selected => 0.82,
@@ -164,17 +163,13 @@ impl Workspace {
                 };
                 painter.rect_stroke(picture.expand(2.), 10., stroke);
             }
-            let y = picture.bottom() + 7.;
-            let caption_y = y + name.size().y + 3.;
-            for (line, top, color) in [(name, y, ink), (caption, caption_y, muted)] {
-                let origin = pos2(rect.center().x - line.size().x * 0.5, top);
-                if self.dark_background {
-                    painter.galley_with_override_text_color(
-                        origin + vec2(0., 1.), line.clone(), Color32::from_black_alpha(214),
-                    );
-                }
-                painter.galley(origin, line, color);
+            let origin = pos2(rect.center().x - name.size().x * 0.5, picture.bottom() + 7.);
+            if self.dark_background {
+                painter.galley_with_override_text_color(
+                    origin + vec2(0., 1.), name.clone(), Color32::from_black_alpha(214),
+                );
             }
+            painter.galley(origin, name, ink);
             if let Some(more) = &more {
                 let active = more.hovered() || more.has_focus();
                 painter.rect_filled(more.rect, 8., if active { p.tint } else { p.card });
@@ -209,7 +204,7 @@ impl Workspace {
         }
         response
             .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(format!("{}\n{summary} · {state}", profile.name))
+            .on_hover_text(format!("{}\n{summary}", profile.name))
     }
 }
 

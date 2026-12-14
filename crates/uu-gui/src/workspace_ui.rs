@@ -699,6 +699,29 @@ mod tests {
     }
 
     #[test]
+    fn device_grid_shows_names_without_presence_captions() {
+        use crate::device_presence::Status;
+        let mut h = Harness::new();
+        for (name, status) in [("办公室", Status::Online), ("客厅", Status::Offline), ("书房", Status::Unknown)] {
+            let profile = Profile::new(name, Destination::Ip {
+                address: "192.0.2.10:48998".into(), legacy_device: None,
+            });
+            h.workspace.presence.generated_status(&profile.id, status);
+            h.workspace.book.devices.push(profile);
+        }
+        for wallpaper in [false, true] {
+            h.workspace.dark_background = wallpaper;
+            h.frame(Vec::new());
+            for name in ["办公室", "客厅", "书房"] {
+                assert!(h.visible_text.iter().any(|s| s == name));
+            }
+            for label in ["在线", "离线", "状态未知"] {
+                assert!(!h.visible_text.iter().any(|s| s == label));
+            }
+        }
+    }
+
+    #[test]
     fn card_more_button_opens_details_without_launching_a_connection() {
         for size in [80., 230., 480.] {
             let mut h = Harness::new();
@@ -712,7 +735,7 @@ mod tests {
             h.frame(Vec::new());
             let action_id = egui::Id::new(("device-actions", &id));
             assert!(h.ctx.read_response(action_id).is_none(), "idle tiles have no overlay");
-            assert!(h.visible_text.iter().any(|text| text == "状态未知"));
+            assert!(!h.visible_text.iter().any(|text| text == "状态未知"));
             assert!(!h.visible_text.iter().any(|text| text == "IP 直连" || text == "我的设备"));
             h.frame(vec![egui::Event::PointerMoved(egui::pos2(30., 25.))]);
             let more = h.ctx.read_response(action_id).unwrap();
