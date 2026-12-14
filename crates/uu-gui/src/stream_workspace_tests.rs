@@ -27,6 +27,26 @@ fn launch(path: PathBuf, name: &str) -> Launch {
         clone_local_displays:false,
     }
 }
+#[cfg(unix)]
+#[test]
+fn workspace_identity_keeps_the_invitation_resolved_at_launch() {
+    use std::{fs, os::unix::fs::symlink};
+    let root = Directory(std::env::temp_dir().join(format!("eclipse-view-{}", uuid::Uuid::new_v4())));
+    fs::create_dir(&root.0).unwrap();
+    let invite = root.0.join("current");
+    let replacement = root.0.join("replacement");
+    fs::write(&invite, b"first").unwrap();
+    fs::write(&replacement, b"second").unwrap();
+
+    let admitted = Launch::new(launch(invite.clone(), "fixture").target, None).unwrap();
+    let identity = base_key(&admitted.target);
+    fs::remove_file(&invite).unwrap();
+    symlink(&replacement, &invite).unwrap();
+    assert_eq!(base_key(&admitted.target), identity);
+    let later = Launch::new(launch(invite, "fixture").target, None).unwrap();
+    assert_ne!(base_key(&later.target), identity);
+}
+
 #[test]
 fn connection_identity_groups_profiles_independently_of_the_launch_snapshot() {
     let target = |path: &str| StreamTarget {
@@ -38,6 +58,7 @@ fn connection_identity_groups_profiles_independently_of_the_launch_snapshot() {
         view_only: false,
     };
     assert_eq!(target("one.json").key(), target("two.json").key());
+    assert_eq!(base_key(&target("one.json")), target("two.json").key());
     let launch = Launch::new(
         StreamTarget {
             connection: ConnectionTarget::Plugin{plugin:"example-addon".into(),identity:"generated-target".into()},

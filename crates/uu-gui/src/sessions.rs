@@ -142,9 +142,21 @@ impl ConnectionTarget {
         }
         Ok(())
     }
+    /// Launch::new has already resolved any file paths before the workspace
+    /// accepts the target. Grouping audio, tabs and screens must not re-open
+    /// those paths on every redraw or follow a later replacement on disk.
+    pub(super) fn admitted_device_key(&self) -> Self {
+        match self.base() {
+            Self::NativeProfile { id, .. } => Self::NativeProfile {
+                id: id.clone(),
+                snapshot: PathBuf::new(),
+            },
+            device => device.clone(),
+        }
+    }
+
     fn key(&self)->Self {
         match self {
-            Self::NativeProfile{id,..}=>Self::NativeProfile{id:id.clone(),snapshot:PathBuf::new()},
             Self::NativeInvitation(path)=>Self::NativeInvitation(path.canonicalize().unwrap_or_else(|_|path.clone())),
             Self::NativeDisplay{connection,display}=>Self::NativeDisplay {
                 connection:Box::new(connection.key()),
@@ -155,7 +167,7 @@ impl ConnectionTarget {
             Self::NativeVirtual{connection,virtual_display}=>Self::NativeVirtual {
                 connection:Box::new(connection.key()),virtual_display:virtual_display.clone(),
             },
-            other=>other.clone(),
+            other=>other.admitted_device_key(),
         }
     }
 }

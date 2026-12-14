@@ -323,7 +323,7 @@ fn session_title(app:&App)->String {
     else {target.alias.clone()}
 }
 fn base_key(target:&StreamTarget)->ConnectionTarget {
-    StreamTarget{connection:target.connection.base().clone(),alias:String::new(),view_only:target.view_only}.key()
+    target.connection.admitted_device_key()
 }
 fn display_launch(target:&StreamTarget,screen:&uu_core::screen_control::RemoteScreen)->anyhow::Result<Launch> {
     anyhow::ensure!(target.is_native(),"independent displays require a native connection");
