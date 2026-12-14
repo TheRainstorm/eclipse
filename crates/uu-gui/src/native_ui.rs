@@ -118,7 +118,7 @@ impl App {
             stats.desktop_lock.prefer_exit_lock(self.preferences.exit_lock);
         }
         let cursor_context=self.context.clone();
-        stats.native_cursor.set_waker(move||cursor_context.request_repaint());
+        stats.native_cursor.set_waker(move||cursor_context.request_video_frame());
         stats.pairing.enable_choices();
         let kind=self.decoder_kind();
         let _=stats.decoder_preference.set(kind);

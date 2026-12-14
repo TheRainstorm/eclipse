@@ -178,7 +178,9 @@ impl Received {
 #[derive(Default)]
 pub struct Client {
     supported: AtomicBool,
-    received: Mutex<Received>,
+    // Only an immutable snapshot crosses to the GUI. Packet
+    // assembly and decompression belong to the ordered channel callback.
+    latest: Mutex<Option<Snapshot>>,
     wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 impl Client {
@@ -195,17 +197,52 @@ impl Client {
         }
     }
     pub(crate) fn reset(&self, supported: bool) {
-        *self.received.lock().unwrap() = Received::default();
+        let mut latest = self.latest.lock().unwrap();
+        *latest = None;
         self.supported.store(supported, Ordering::Release);
+        drop(latest);
         self.notify();
     }
     pub fn snapshot(&self) -> Option<Snapshot> {
-        if self.supported() {
-            self.received.lock().unwrap().snapshot()
-        } else {
-            None
-        }
+        self.latest.lock().unwrap().clone()
     }
+}
+
+fn visible(snapshot: &Snapshot) -> Option<([u32; 2], [i32; 2], u64)> {
+    snapshot.shape.as_ref()?;
+    Some((snapshot.desktop, snapshot.position?, snapshot.shape_id))
+}
+
+/// Only a newer position or completion of its matching bitmap changes what
+/// can be drawn. A fragmented shape must not wake the window for every chunk.
+fn publish(stats: &crate::media::MediaStats, epoch: u64, next: Option<Snapshot>) {
+    let client = &stats.native_cursor;
+    let mut latest = client.latest.lock().unwrap();
+    // Check again *after* decoding, under the same lock used by reset. Old
+    // callbacks and closes cannot overwrite a replacement connection.
+    if stats.native_media_epoch.load(Ordering::Acquire) != epoch || !client.supported() {
+        return;
+    }
+    if let Some(next) = next {
+        if stats.native_media_retired.load(Ordering::Acquire)
+            || latest.as_ref().is_some_and(|old| {
+                old.revision > next.revision
+                    || (old.revision == next.revision && (old.shape.is_some() || next.shape.is_none()))
+            })
+        {
+            return;
+        }
+        let redraw = latest.as_ref().and_then(visible) != visible(&next);
+        *latest = Some(next);
+        if !redraw {
+            return;
+        }
+    } else {
+        *latest = None;
+        client.supported.store(false, Ordering::Release);
+    }
+    drop(latest);
+    client.notify();
 }
 async fn send(channel: &RTCDataChannel, packet: &Packet) -> Result<()> {
     let data = serde_json::to_vec(packet)?;
@@ -325,9 +362,7 @@ pub(crate) struct ViewerChannel {
 }
 impl Drop for ViewerChannel {
     fn drop(&mut self) {
-        if self.stats.native_media_epoch.load(Ordering::Acquire) == self.epoch {
-            self.stats.native_cursor.reset(false);
-        }
+        publish(&self.stats, self.epoch, None);
     }
 }
 pub(crate) async fn viewer_channel(
@@ -337,27 +372,25 @@ pub(crate) async fn viewer_channel(
     let epoch = stats.native_media_epoch.load(Ordering::Acquire);
     let channel = pc.create_data_channel(LABEL, None).await?;
     let incoming = stats.clone();
+    let mut reader = Received::default();
     channel.on_message(Box::new(move |message| {
         if incoming.native_media_epoch.load(Ordering::Acquire) != epoch {
             return Box::pin(async {});
         }
         if message.data.len() <= MAX_MESSAGE {
             if let Ok(packet) = serde_json::from_slice(&message.data) {
-                let mut reader = incoming.native_cursor.received.lock().unwrap();
                 if reader.receive(packet).is_err() {
                     reader.partial = None;
+                } else if let Some(snapshot) = reader.snapshot() {
+                    publish(&incoming, epoch, Some(snapshot));
                 }
-                drop(reader);
-                incoming.native_cursor.notify();
             }
         }
         Box::pin(async {})
     }));
     let closed = stats.clone();
     channel.on_close(Box::new(move || {
-        if closed.native_media_epoch.load(Ordering::Acquire) == epoch {
-            closed.native_cursor.reset(false);
-        }
+        publish(&closed, epoch, None);
         Box::pin(async {})
     }));
     Ok(ViewerChannel {
@@ -502,6 +535,59 @@ mod tests {
         viewer.close().await;
         result.unwrap();
     }
+    #[test]
+    fn only_current_position_and_completed_shape_wake_the_window() {
+        use std::sync::atomic::AtomicUsize;
+
+        let stats = Arc::new(crate::media::MediaStats::default());
+        stats.native_media_epoch.store(5, Ordering::Release);
+        stats.native_cursor.reset(true);
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let count = wakes.clone();
+        let weak = Arc::downgrade(&stats);
+        stats.native_cursor.set_waker(move || {
+            // The UI may sample immediately, without any decoder lock.
+            let _ = weak.upgrade().unwrap().native_cursor.snapshot();
+            count.fetch_add(1, Ordering::Relaxed);
+        });
+
+        let mut reader = Received::default();
+        reader.receive(Packet::Position { state: Position {
+            revision: 7, shape_id: 1, position: Some([22, 40]), desktop: [1920, 1080],
+        }}).unwrap();
+        publish(&stats, 5, reader.snapshot());
+        let mut encoded = Encoded::new(1, &random_shape()).unwrap();
+        assert!(encoded.data.len() > CHUNK);
+        while encoded.offset < encoded.data.len() {
+            assert_eq!(wakes.load(Ordering::Relaxed), 0, "incomplete shape triggered a redraw");
+            reader.receive(encoded.packet()).unwrap();
+            publish(&stats, 5, reader.snapshot());
+            encoded.offset += CHUNK;
+        }
+        publish(&stats, 5, reader.snapshot());
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        let mut hidden = stats.native_cursor.snapshot().unwrap();
+        assert!(hidden.shape.is_some());
+        hidden.revision += 1;
+        hidden.position = None;
+        publish(&stats, 5, Some(hidden));
+        assert_eq!(wakes.load(Ordering::Relaxed), 2);
+
+        stats.native_media_epoch.store(6, Ordering::Release);
+        stats.native_cursor.reset(true);
+        publish(&stats, 5, reader.snapshot());
+        publish(&stats, 5, None);
+        assert!(stats.native_cursor.supported());
+        assert!(stats.native_cursor.snapshot().is_none());
+        stats.native_media_retired.store(true, Ordering::Release);
+        publish(&stats, 6, reader.snapshot());
+        assert_eq!(wakes.load(Ordering::Relaxed), 3);
+        publish(&stats, 6, None);
+        publish(&stats, 6, None);
+        assert!(!stats.native_cursor.supported());
+        assert_eq!(wakes.load(Ordering::Relaxed), 4);
+    }
+
     #[test]
     fn chunks_are_bounded_and_visibility_shape_replacement_and_replay_are_scoped() {
         let shape = random_shape();
