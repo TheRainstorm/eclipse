@@ -57,6 +57,12 @@ pub(super) struct HomeRoute {
     pub settings_return: Page,
     settings_device: DeviceView,
 }
+impl HomeRoute {
+    pub(super) fn is_device_list(&self) -> bool {
+        self.page == Page::Devices && self.device == DeviceView::List
+    }
+}
+
 pub(super) enum Action {
     DevicesHidden(bool),
     Open(String, LaunchConfig),
@@ -2781,11 +2787,13 @@ impl super::App {
     pub(super) fn workspace_info(&self)->Info {
         Info {wallpaper_previous:self.background.can_previous(),wallpaper_next:self.background.can_next(),wallpaper_bing:self.background.is_bing(),wallpaper_enabled:self.preferences.wallpaper_enabled,wallpaper_ready:self.background.has_wallpaper(),wallpaper_download_ready:self.background.can_download(),wallpaper_size:self.background.original_size(),nearby:self.lan.nearby(self.workspace.host.server_id()),providers:uu_core::plugins::registry().descriptors()}
     }
+    pub(super) fn device_wallpaper(&self) -> bool {
+        self.workspace.route.is_device_list() && self.preferences.wallpaper_enabled
+    }
+
     pub(super) fn workspace_home(&mut self, ctx: &egui::Context) {
         let info = self.workspace_info();
-        let wallpaper_root = self.workspace.route.page == Page::Devices
-            && matches!(self.workspace.route.device, DeviceView::List)
-            && self.preferences.wallpaper_enabled;
+        let wallpaper_root = self.device_wallpaper();
         self.workspace.client_defaults = self.preferences.client.clone();
         self.workspace.dark_background = wallpaper_root;
         self.workspace.devices_hidden = self.preferences.devices_hidden;
