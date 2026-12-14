@@ -119,10 +119,21 @@ impl FrameObservation {
     pub(crate) fn current_identity(&self) -> Option<FrameIdentity> {
         self.current_stats().map(|_| self.identity)
     }
+    fn owns_media(&self, stats: &MediaStats) -> bool {
+        stats.native_media_epoch.load(Ordering::Acquire) == self.identity.media_epoch
+            && !stats.native_media_retired.load(Ordering::Acquire)
+    }
+    /// A cursor follows the live media session, independently of optional
+    /// timing tokens. Recheck ownership after reading the latest snapshot.
+    #[cfg(any(windows, test))]
+    pub(crate) fn current_cursor(&self) -> Option<uu_core::native_cursor::Snapshot> {
+        let stats = self.stats.upgrade()?;
+        let cursor = stats.native_cursor.snapshot()?;
+        self.owns_media(&stats).then_some(cursor)
+    }
     pub(crate) fn current_stats(&self) -> Option<Arc<MediaStats>> {
         let stats = self.stats.upgrade()?;
-        (stats.native_media_epoch.load(Ordering::Acquire) == self.identity.media_epoch
-            && !stats.native_media_retired.load(Ordering::Acquire)
+        (self.owns_media(&stats)
             && self.identity.token.is_none_or(|token| stats.video_e2e.current_token(token.into())))
         .then_some(stats)
     }
@@ -170,6 +181,21 @@ mod tests {
             YuvColor::Limited709,
         )
     }
+    #[test]
+    fn late_cursor_sampling_cannot_follow_a_replacement_or_retired_owner() {
+        let stats = Arc::new(MediaStats::default());
+        let first = FrameObservation::new(&stats, &image(), None).unwrap();
+        assert!(first.owns_media(&stats));
+        stats.native_media_epoch.fetch_add(1, Ordering::AcqRel);
+        assert!(!first.owns_media(&stats));
+        let second = FrameObservation::new(&stats, &image(), None).unwrap();
+        assert!(second.owns_media(&stats));
+        stats.native_media_retired.store(true, Ordering::Release);
+        assert!(!second.owns_media(&stats));
+        drop(stats);
+        assert!(second.current_cursor().is_none());
+    }
+
     #[test]
     fn decoded_identity_is_frozen_and_session_retirement_clears_it() {
         let stats = Arc::new(MediaStats::default());

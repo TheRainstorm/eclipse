@@ -149,6 +149,49 @@ pub fn enable(ctx: &egui::Context, gl: Arc<glow::Context>, vsync: bool) -> Resul
     Ok(color.hdr)
 }
 impl NativePresenter {
+    /// Sample after the GL pass. The cursor may have moved while we were
+    /// preparing the image. Keep the exact selection on the scene so reuse
+    /// and a deferred Present agree with the cursor actually composited.
+    fn prepare_cursor(&mut self) -> Result<(), String> {
+        let Some(image) = &mut self.image else { return Ok(()) };
+        if let (Some(_), Some(owner)) = (&image.cursor, &image.observation) {
+            image.cursor = owner.current_cursor();
+        }
+        let mut bounds = None;
+        if let Some(s) = &image.cursor {
+            if let (Some(position), Some(shape)) = (s.position, s.shape.as_ref()) {
+                if !s.desktop.contains(&0) {
+                    if let Some(size) = shape.description.size() {
+                        if self
+                            .shape
+                            .as_ref()
+                            .is_none_or(|old| !Arc::ptr_eq(old, shape))
+                        {
+                            if let Some((alpha, xor)) = shape.layers() {
+                                self.native.cursor(size, &alpha, &xor)?;
+                                self.shape = Some(shape.clone());
+                            }
+                        }
+                        if self
+                            .shape
+                            .as_ref()
+                            .is_some_and(|old| Arc::ptr_eq(old, shape))
+                        {
+                            bounds = Some([
+                                position[0] as f32 / s.desktop[0] as f32,
+                                position[1] as f32 / s.desktop[1] as f32,
+                                size[0] as f32 / s.desktop[0] as f32,
+                                size[1] as f32 / s.desktop[1] as f32,
+                            ]);
+                        }
+                    }
+                }
+            }
+        }
+        self.native.cursor_position(bounds);
+        Ok(())
+    }
+
     unsafe fn new(gl: Arc<glow::Context>, hwnd: Handle) -> Result<Self, String> {
         let api = Api::load().ok_or("native UI requires WGL interop")?;
         let mut native = NativePresentation::new(hwnd)?;
@@ -367,38 +410,6 @@ impl Presenter for NativePresenter {
             image.source_white,
             self.overlay_bounds.filter(|_| image.rect == full),
         )?;
-        let mut bounds = None;
-        if let Some(s) = &image.cursor {
-            if let (Some(position), Some(shape)) = (s.position, s.shape.as_ref()) {
-                if !s.desktop.contains(&0) {
-                    if let Some(size) = shape.description.size() {
-                        if self
-                            .shape
-                            .as_ref()
-                            .is_none_or(|old| !Arc::ptr_eq(old, shape))
-                        {
-                            if let Some((alpha, xor)) = shape.layers() {
-                                self.native.cursor(size, &alpha, &xor)?;
-                                self.shape = Some(shape.clone());
-                            }
-                        }
-                        if self
-                            .shape
-                            .as_ref()
-                            .is_some_and(|old| Arc::ptr_eq(old, shape))
-                        {
-                            bounds = Some([
-                                position[0] as f32 / s.desktop[0] as f32,
-                                position[1] as f32 / s.desktop[1] as f32,
-                                size[0] as f32 / s.desktop[0] as f32,
-                                size[1] as f32 / s.desktop[1] as f32,
-                            ]);
-                        }
-                    }
-                }
-            }
-        }
-        self.native.cursor_position(bounds);
         self.image = Some(image.clone());
         Ok(true)
     }
@@ -408,6 +419,9 @@ impl Presenter for NativePresenter {
         self.deferred = false;
         self.finish();
         let finished=started.elapsed().as_secs_f64()*1000.;
+        if self.finish_error.is_none() {
+            self.finish_error = self.prepare_cursor().err();
+        }
         if let Some(error) = self.finish_error.take() {
             self.timing.record(stats.as_deref(),vsync,3,[finished,0.,0.,0.],None);
             self.receipt.reset();
