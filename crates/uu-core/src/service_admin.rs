@@ -43,6 +43,10 @@ pub enum Request {
     Reject {
         id: String,
     },
+    ReviewAssistance {
+        id: uuid::Uuid,
+        allow: bool,
+    },
     Admin {
         request: host_admin::Request,
     },
@@ -184,6 +188,8 @@ pub enum Response {
         keep_virtual_displays: Option<bool>,
         endpoints: Vec<(String, String)>,
         pending: Vec<Pairing>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assistance_review: Option<crate::device_auth::AssistanceReview>,
         snapshot: host_admin::Snapshot,
     },
     Endpoints {

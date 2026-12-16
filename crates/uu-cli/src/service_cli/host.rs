@@ -283,6 +283,7 @@ async fn connection(
                             .map(|e| (e.name.clone(), e.state.borrow().label()))
                             .collect(),
                         pending,
+                        assistance_review: access.pairing.assistance_review(),
                         snapshot: snapshot()?,
                     };
                 let response = if let Some(profile) = profile { Response::ProfileStatus { profile, response:Box::new(response) } } else { response };
@@ -308,6 +309,10 @@ async fn connection(
                     .respond
                     .send(Some(approval))
                     .map_err(|_| anyhow::anyhow!("配对请求已结束"))?;
+                Ok((Response::Applied, false))
+            }
+            Request::ReviewAssistance { id, allow } => {
+                access.pairing.review_assistance(id, allow)?;
                 Ok((Response::Applied, false))
             }
             Request::Reject { id } => {

@@ -1,4 +1,13 @@
 {
+  "远程协助认证中断，请核对临时密码和设备身份。如果被控端撤销过授权，请在被控端确认本次协助": "Assistance authentication was interrupted. Check the temporary password and device identity. If access was revoked, ask the host to approve this session.",
+  "已验证的公钥指纹 {}": "Verified public key fingerprint {}",
+  "这次协助请求已结束": "This assistance request has ended",
+  "此设备的授权已撤销，被控端未同意本次临时协助": "Access for this device was revoked. The host did not approve this assistance session.",
+  "设备授权已撤销，请先在本机重新确认对方身份": "Access was revoked. Confirm the remote device identity locally before reconnecting.",
+  "确认本次远程协助": "Confirm this assistance session",
+  "你曾撤销这台设备的授权。对方已通过临时密码验证，仅在你确认后才能观看本机画面并按本机设置使用键盘和鼠标。": "You previously revoked access for this device. It has verified the temporary password. Approval lets it view this desktop and use the keyboard and mouse as allowed by local settings.",
+  "只允许这一次，断开后失效，不恢复长期授权。": "Access expires on disconnect. Permanent access remains revoked.",
+  "仅允许本次协助": "Allow this session only",
   "累计统计": "Usage statistics",
   "串流记录": "Stream history",
   "串流结束后，可在这里查看性能报告。": "Performance reports appear here after a stream ends.",

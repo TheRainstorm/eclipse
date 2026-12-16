@@ -736,6 +736,17 @@ impl HostUi {
         }
     }
     pub fn dialogs(&mut self, ctx: &egui::Context) -> bool {
+        if let Some(access) = &self.access {
+            if let Some(review) = access.pairing.assistance_review() {
+                let (announce, decision) = crate::pairing_ui::review_assistance(ctx, &review, true);
+                if let Some(allow) = decision {
+                    if let Err(error) = access.pairing.review_assistance(review.id, allow) {
+                        self.notice = error.to_string();
+                    }
+                }
+                return announce;
+            }
+        }
         let Some(pending) = self.pending.first_mut() else { return false; };
         let announce = pending.code.announce_once();
         let waiting = pending.respond.is_some() && *pending.status.borrow() == PairStatus::Waiting;

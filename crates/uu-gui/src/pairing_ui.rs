@@ -61,6 +61,49 @@ impl IncomingCode {
     }
 }
 
+/// A new, explicit grant for this verified session. The approve button is
+/// deliberately distinct from ordinary pairing and never reacts to Enter.
+pub(super) fn review_assistance(
+    ctx: &egui::Context,
+    request: &uu_core::device_auth::AssistanceReview,
+    enabled: bool,
+) -> (bool, Option<bool>) {
+    use uu_i18n::text;
+    let key = egui::Id::new("announced-assistance-review");
+    let announce = ctx.data_mut(|d| {
+        let previous = d.get_temp::<uuid::Uuid>(key);
+        d.insert_temp(key, request.id);
+        previous != Some(request.id)
+    });
+    let mut open = true;
+    let mut decision = None;
+    crate::ui::back::window(ctx, egui::Id::new(("assistance-review", request.id)), text("确认本次远程协助"), &mut open)
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .default_width(420.)
+        .collapsible(false)
+        .resizable(false)
+        .show(ctx, |ui| {
+            ui.strong(&request.device.name);
+            ui.weak(uu_i18n::format!("已验证的公钥指纹 {}", &request.device.id()[..16]));
+            ui.add_space(8.);
+            ui.label(text("你曾撤销这台设备的授权。对方已通过临时密码验证，仅在你确认后才能观看本机画面并按本机设置使用键盘和鼠标。"));
+            ui.weak(text("只允许这一次，断开后失效，不恢复长期授权。"));
+            ui.add_space(12.);
+            ui.horizontal_wrapped(|ui| {
+                if ui.add_enabled(enabled, crate::theme::secondary_button(text("拒绝"))).clicked() {
+                    decision = Some(false);
+                }
+                if ui.add_enabled(enabled && !announce, crate::theme::primary_button(text("仅允许本次协助"))).clicked() {
+                    decision = Some(true);
+                }
+            });
+        });
+    if !open && enabled { decision = Some(false); }
+    if announce { ctx.request_repaint(); }
+    (announce, decision)
+}
+
 pub(super) fn incoming_dialog(
     ctx: &egui::Context,
     id: egui::Id,

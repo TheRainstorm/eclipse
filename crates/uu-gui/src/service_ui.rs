@@ -538,6 +538,7 @@ struct Manager {
     endpoints: Vec<(String, String)>,
     endpoint_status: crate::connection_service_ui::endpoint::Cache,
     pending: Vec<uu_core::service_admin::Pairing>,
+    assistance_review: Option<uu_core::device_auth::AssistanceReview>,
     draft: Sharing,
     revision: String,
     dirty: bool,
@@ -599,6 +600,7 @@ impl Manager {
             endpoints: vec![],
             endpoint_status: Default::default(),
             pending: vec![],
+            assistance_review: None,
             draft: Sharing::default(),
             revision: String::new(),
             dirty: false,
@@ -716,12 +718,14 @@ impl Manager {
                         },
                         response => response,
                     });
+                    self.assistance_review = None;
                     match response {
                         Ok(Response::Status {
                             ready,
                             keep_virtual_displays,
                             endpoints,
                             pending,
+                            assistance_review,
                             snapshot,
                         }) => {
                             self.connection_error.clear();
@@ -729,6 +733,7 @@ impl Manager {
                             self.ready = ready;
                             self.endpoints = endpoints;
                             self.pending = pending;
+                            self.assistance_review = assistance_review;
                             self.session_controls.retain(|session| snapshot.connections.iter().any(|connection| connection.id == session.id));
                             if snapshot.connections.is_empty() { self.session_controls_error.clear(); }
                             if !self.dirty {
@@ -1191,6 +1196,15 @@ impl Manager {
         if self.state != SERVICE_RUNNING || !self.ready || !self.owns_profile() {
             self.pairing_draft = None;
             return false;
+        }
+        if let Some(review) = self.assistance_review.as_ref() {
+            let (announce, decision) = crate::pairing_ui::review_assistance(ctx, review, !self.busy && !deploying);
+            if let Some(allow) = decision {
+                let id = review.id;
+                self.assistance_review = None;
+                self.submit(Job::Rpc(Request::ReviewAssistance { id, allow }));
+            }
+            return announce;
         }
         let selected = self.pairing_draft.as_ref()
             .and_then(|draft| self.pending.iter().find(|pairing| pairing.id == draft.id))
@@ -1815,6 +1829,7 @@ mod tests {
                 keep_virtual_displays: Some(true),
                 endpoints: vec![],
                 pending: vec![],
+                assistance_review: None,
                 snapshot: host_admin::Snapshot {
                     own_permissions: Permissions::CONTROL,
                     connections: vec![],

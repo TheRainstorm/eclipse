@@ -14,6 +14,8 @@ use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 use zeroize::Zeroizing;
 
 pub(crate) mod assistance;
+mod assistance_inbox;
+pub use assistance_inbox::AssistanceReview;
 
 pub const MAX_AUTH_MESSAGE: usize = 8 * 1024;
 const WAIT: Duration = Duration::from_secs(180);
@@ -69,6 +71,7 @@ enum Rejection {
     Declined,
     AuthenticationFailed,
     MethodUnavailable,
+    AssistanceDeclined,
 }
 impl std::fmt::Display for Rejection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -77,6 +80,7 @@ impl std::fmt::Display for Rejection {
             Self::Busy => uu_i18n::text("被控端正在确认另一台设备，请稍后重试"),
             Self::Declined => uu_i18n::text("被控端拒绝或取消了配对，请重新发起"),
             Self::AuthenticationFailed => uu_i18n::text("设备身份认证失败，请核对短码和被控端授权后重新连接"),
+            Self::AssistanceDeclined => uu_i18n::text("此设备的授权已撤销，被控端未同意本次临时协助"),
             Self::MethodUnavailable => uu_i18n::text("主机未启用所选配对方式，请核对密码设置或升级两端"),
         })
     }
@@ -287,6 +291,7 @@ impl Default for Window {
     }
 }
 pub struct PairingControl {
+    assistance_inbox: assistance_inbox::Inbox,
     window: Mutex<Window>,
     slot: Arc<Semaphore>,
     requests: mpsc::UnboundedSender<PairRequest>,
@@ -304,6 +309,7 @@ impl PairingControl {
             slot: Arc::new(Semaphore::new(1)),
             requests,
             temporary:Default::default(),
+            assistance_inbox: Default::default(),
         }
     }
     pub fn open(&self) {
@@ -879,6 +885,112 @@ mod tests {
         let (c, d) = mpsc::channel(8);
         (Memory { tx: a, rx: d }, Memory { tx: c, rx: b })
     }
+    #[tokio::test]
+    async fn revoked_assistance_requires_fresh_local_consent_and_never_restores_trust() {
+        let temp = tempfile::tempdir().unwrap();
+        let viewer = TrustStore::open(temp.path().join("viewer")).unwrap();
+        let host = TrustStore::open(temp.path().join("host")).unwrap();
+        let remote = viewer.card("Viewer");
+        let peer = remote.id();
+        host.remember(remote.clone()).unwrap();
+        host.revoke(&peer).unwrap();
+        let before = std::fs::read(host.directory().join("peers.json")).unwrap();
+        let (events, _rx) = mpsc::unbounded_channel();
+        let pairing = PairingControl::new(events);
+        let mut last_id = uuid::Uuid::nil();
+        for allow in [false, true, false] {
+            let (mut x, mut y) = wires();
+            let decision = async {
+                let request = tokio::time::timeout(Duration::from_secs(2), async {
+                    loop {
+                        if let Some(request) = pairing.assistance_review() { break request; }
+                        tokio::task::yield_now().await;
+                    }
+                }).await.unwrap();
+                assert_eq!(request.device, remote);
+                assert!(pairing.temporary_peer(&peer).is_none());
+                assert!(pairing.review_assistance(last_id, true).is_err());
+                last_id = request.id;
+                pairing.review_assistance(request.id, allow).unwrap();
+                assert!(pairing.review_assistance(request.id, true).is_err());
+            };
+            let (left, right, _) = tokio::join!(
+                async { let r=assistance::authenticate(&mut x,&viewer,"Viewer",&[1;32],&[2;16],None,None).await; drop(x); r },
+                async { let r=assistance::authenticate(&mut y,&host,"Host",&[1;32],&[2;16],Some(&pairing),None).await; drop(y); r },
+                decision,
+            );
+            assert_eq!(left.is_ok(), allow);
+            assert_eq!(right.is_ok(), allow);
+            if allow {
+                let (_, permissions) = pairing.temporary_peer(&peer).unwrap();
+                assert!(permissions.view && permissions.control);
+                assert!(!permissions.details().manage_server && !permissions.details().clipboard);
+            }
+            drop(right);
+            assert!(pairing.temporary_peer(&peer).is_none());
+            assert!(pairing.assistance_review().is_none());
+            assert_eq!(std::fs::read(host.directory().join("peers.json")).unwrap(), before);
+        }
+        pairing.close();
+        let (mut x, mut y) = wires();
+        let (left, right) = tokio::join!(
+            assistance::authenticate(&mut x, &viewer, "Viewer", &[1;32], &[2;16], None, None),
+            assistance::authenticate(&mut y, &host, "Host", &[1;32], &[2;16], Some(&pairing), None)
+        );
+        assert!(left.is_err() && right.is_err());
+        assert!(pairing.assistance_review().is_none());
+    }
+
+    #[tokio::test]
+    async fn revoked_peer_must_prove_identity_before_review_and_cancel_retires_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let viewer = TrustStore::open(temp.path().join("viewer")).unwrap();
+        let host = TrustStore::open(temp.path().join("host")).unwrap();
+        let peer = viewer.card("Viewer");
+        host.remember(peer.clone()).unwrap();
+        host.revoke(&peer.id()).unwrap();
+        let (events, _rx) = mpsc::unbounded_channel();
+        let pairing = PairingControl::new(events);
+        let (mut x, mut y) = wires();
+        let (client, server) = tokio::join!(
+            assistance::authenticate(&mut x, &viewer, "Viewer", &[1;32], &[2;16], None, None),
+            assistance::authenticate(&mut y, &host, "Host", &[1;32], &[3;16], Some(&pairing), None)
+        );
+        assert!(client.is_err() && server.is_err());
+        assert!(pairing.assistance_review().is_none());
+
+        let (mut x, mut y) = wires();
+        let (mut x_browser, mut y_browser) = wires();
+        let viewer_id = peer.id();
+        let (_, web) = tokio::join!(
+            async { let _ = assistance::authenticate(&mut x_browser, &viewer, "Viewer", &[1;32], &[2;16], None, None).await; },
+            async { let r = assistance::browser_link(&mut y_browser, &host, "Host", &[1;32], &[2;16], &viewer_id, &pairing, None).await; drop(y_browser); r },
+        );
+        assert!(web.is_err());
+        assert!(pairing.assistance_review().is_none());
+
+        let waiting = async {
+            let client = assistance::authenticate(&mut x, &viewer, "Viewer", &[1;32], &[2;16], None, None);
+            let server = assistance::authenticate(&mut y, &host, "Host", &[1;32], &[2;16], Some(&pairing), None);
+            let cancel = async {
+                loop {
+                    if let Some(prompt) = pairing.assistance_review() { break prompt.id; }
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::select! {
+                _ = client => panic!("no local approval"),
+                _ = server => panic!("no local approval"),
+                id = cancel => id
+            }
+        };
+        let id = tokio::time::timeout(Duration::from_secs(2), waiting).await.unwrap();
+        assert!(pairing.review_assistance(id, true).is_err());
+        assert!(pairing.assistance_review().is_none());
+        assert!(pairing.temporary_peer(&peer.id()).is_none());
+        assert!(host.peer(&peer.id()).unwrap().unwrap().revoked);
+    }
+
     #[tokio::test]
     async fn assistance_rejects_an_incorrect_end_to_end_key_without_granting_trust() {
         let root = std::env::temp_dir().join(format!("eclipse-assist-proof-{}", uuid::Uuid::new_v4()));
