@@ -241,6 +241,15 @@ async fn account_ownership_transfer_requires_the_original_key_and_keeps_local_pa
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn account_assistance_crosses_networks_decodes_then_retires_with_revocation() {
+    run_relayed_assistance(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revoked_assistance_relay_reports_a_decline_then_accepts_only_once() {
+    run_relayed_assistance(true).await;
+}
+
+async fn run_relayed_assistance(previously_revoked: bool) {
     crate::install_crypto_provider();
     let root =
         Directory(std::env::temp_dir().join(format!("eclipse-account-wire-{}", Uuid::new_v4())));
@@ -407,6 +416,44 @@ async fn account_assistance_crosses_networks_decodes_then_retires_with_revocatio
     assert_eq!(notice.requester, super::super::assistance_code::short_id(&viewer_service.published_name).unwrap());
     assert!(access.pairing.assistance_review().is_none());
     assert!(self_hosted::join(&guest_endpoint, host_id).await.is_err());
+    let viewer_card = TrustStore::open(helper.at("device-trust")).unwrap().card("Viewer");
+    let review = async |allow: bool| {
+        timeout(Duration::from_secs(12), async {
+            loop {
+                if let Some(prompt) = access.pairing.assistance_review() {
+                    assert_eq!(prompt.device.id(), viewer_card.id());
+                    assert!(access.sessions.sessions().is_empty());
+                    assert!(access.peer_permissions(&viewer_card.id()).unwrap().is_none());
+                    access.pairing.review_assistance(prompt.id, allow).unwrap();
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("verified assistance must reach the local owner");
+    };
+    if previously_revoked {
+        access.store.remember(viewer_card.clone()).unwrap();
+        access.store.revoke(&viewer_card.id()).unwrap();
+        let issued = assist_status(&host_gui, None).await.unwrap();
+        let file = prepare_assist(&helper, &viewer_service, &locator, issued.password.as_ref().unwrap()).unwrap();
+        let mut session: internet::Settings = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        session.path_policy = internet::PathPolicy::RelayOnly;
+        let stats = Arc::new(crate::media::MediaStats::default());
+        let (frames, _observed) = crate::media::frame_channel();
+        let (_vstop, stop) = watch::channel(false);
+        let request = internet::view(session, helper.clone(), frames, stats.clone(), stop, None);
+        let (result, ()) = tokio::join!(timeout(Duration::from_secs(15), request), review(false));
+        let error = result.unwrap().err().expect("a declined connection must close");
+        let reason = uu_i18n::text("此设备的授权已撤销，被控端未同意本次临时协助");
+        assert!(error.chain().any(|e| e.to_string() == reason), "unexpected decline: {error:#}");
+        assert_eq!(stats.decoded_total.load(Ordering::Relaxed), 0);
+        assert!(access.store.peer(&viewer_card.id()).unwrap().unwrap().revoked);
+        timeout(Duration::from_secs(5), async {
+            while assist_status(&host_gui, None).await.unwrap().busy {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        }).await.expect("the declined session should have retired");
+    }
     let issued = assist_status(&host_gui, Some(AssistanceLifetime::Once)).await.unwrap();
     let short = issued.device;
     assert_eq!(short, super::super::assistance_code::short_id(host_id).unwrap());
@@ -432,6 +479,7 @@ async fn account_assistance_crosses_networks_decodes_then_retires_with_revocatio
         vrx,
         None,
     ));
+    if previously_revoked { review(true).await; }
     timeout(Duration::from_secs(15), async {
         while stats.decoded_total.load(Ordering::Relaxed) < 8
             || !stats
@@ -469,7 +517,11 @@ async fn account_assistance_crosses_networks_decodes_then_retires_with_revocatio
         .unwrap()
         .1;
     assert!(p.control && !p.details().manage_server && !p.details().clipboard);
-    assert!(access.store.peers().unwrap().is_empty());
+    if previously_revoked {
+        assert!(access.store.peer(&viewer_card.id()).unwrap().unwrap().revoked);
+    } else {
+        assert!(access.store.peers().unwrap().is_empty());
+    }
     manage(
         &url,
         Some(&pem),
@@ -505,6 +557,10 @@ async fn account_assistance_crosses_networks_decodes_then_retires_with_revocatio
         .peers()
         .unwrap()
         .is_empty());
+    if previously_revoked {
+        assert!(access.store.peer(&viewer_card.id()).unwrap().unwrap().revoked);
+        assert!(access.claim(&viewer_card.id()).is_err());
+    }
     hstop.send_replace(true);
     hosting.await.unwrap();
     service_stop.send_replace(true);
