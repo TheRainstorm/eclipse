@@ -328,7 +328,7 @@ mod tests {
     }
     #[test]
     #[cfg(not(windows))]
-    fn extension_settings_stay_with_their_provider_between_ip_and_self_hosted_cards() {
+    fn connection_settings_keep_ip_turn_community_order_and_group_extension_controls() {
         let mut h=Harness::new();h.workspace.route.page=Page::Services;
         h.workspace.service_tab = Section::Connections;
         let info=Info{wallpaper_previous:false,wallpaper_next:false,wallpaper_bing:false,wallpaper_enabled:false,wallpaper_ready:false,wallpaper_download_ready:false,wallpaper_size:None,nearby:Vec::new(),providers:vec![uu_core::plugins::Descriptor{id:"example-addon",name:"Generated provider",version:"1"}]};
@@ -348,8 +348,9 @@ mod tests {
         assert!(y("IP 直连")<y("Generated provider"));
         assert!(y("Generated provider")<y("Generated account controls"));
         assert!(y("Generated account controls")<y("Generated independent protocol"));
+        assert!(y("IP 直连") < y("TURN 服务器"));
         assert!(y("TURN 服务器") < y("社区网络"));
-        assert!(y("社区网络") < y("IP 直连"));
+        assert!(y("社区网络") < y("Generated provider"));
     }
     struct Harness {
         workspace: Workspace,

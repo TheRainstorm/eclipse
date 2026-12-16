@@ -1127,6 +1127,20 @@ impl Manager {
                 });
             }
             Section::Connections => {
+                section_card(ui, uu_i18n::text("IP 直连"), |ui| {
+                    ui.add_enabled_ui(enabled, |ui| {
+                        let before=self.draft.clone();
+                        self.draft.ip_enabled=true;
+                        crate::connection_service_ui::ip_settings(
+                            ui,
+                            &mut self.draft.ipv6_enabled,
+                            &mut self.draft.service_port,
+                            &mut self.draft.discovery_port,
+                            &mut self.draft.stream_udp_ports,
+                        );
+                        self.dirty |= self.draft!=before;
+                    });
+                });
                 if let Some(request)=self.service_connections.show(ui,enabled,self.client_config.as_ref()) {
                     self.submit(Job::Rpc(Request::Connections{request}));
                 }
@@ -1150,20 +1164,6 @@ impl Manager {
                     let mesh = action(ui, EndpointIdentity::CommunityMesh);
                     self.dirty |= before != (self.draft.community_mesh_enabled, self.draft.community_mesh.clone());
                     if mesh { self.submit(Job::Rpc(Request::CommunityMeshContact)); }
-                });
-                section_card(ui, uu_i18n::text("IP 直连"), |ui| {
-                    ui.add_enabled_ui(enabled, |ui| {
-                        let before=self.draft.clone();
-                        self.draft.ip_enabled=true;
-                        crate::connection_service_ui::ip_settings(
-                            ui,
-                            &mut self.draft.ipv6_enabled,
-                            &mut self.draft.service_port,
-                            &mut self.draft.discovery_port,
-                            &mut self.draft.stream_udp_ports,
-                        );
-                        self.dirty |= self.draft!=before;
-                    });
                 });
                 self.plugins_ui(ui,enabled);
                 ui.add_enabled_ui(enabled,|ui| {
@@ -2280,8 +2280,10 @@ mod tests {
         assert!(!h.has("IP 直连"));
         h.click("连接服务");
         assert!(h.has("IP 直连"));
-        assert!(h.has("TURN 服务器"));
-        assert!(h.has("＋"));
+        assert!(h.has("＋ 添加服务器"));
+        let y = |name: &str| h.labels.iter().find(|(label, _)| label == name).unwrap().1.y;
+        assert!(y("IP 直连") < y("TURN 服务器"));
+        assert!(y("TURN 服务器") < y("社区网络"));
         h.click("配对设置");
         assert!(h.has("设备名称"));
         assert!(h.has("密码配对"));
