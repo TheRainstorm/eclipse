@@ -1278,8 +1278,8 @@ mod tests {
         assert_eq!(current.routes.len(), 2);
         assert!(current.is_assistance());
         h.frame(vec![]);
-        assert!(h.texts.iter().any(|(s, _)| s == "对方协助 ID"));
-        assert!(h.texts.iter().any(|(s, _)| s == "123 456 789"));
+        assert!(h.texts.iter().any(|(s, _)| s == "远程协助· signal.example.invalid:9443 (ID 123 456 789)"));
+        assert!(!h.texts.iter().any(|(s, _)| matches!(s.as_str(), "对方协助 ID" | "123 456 789" | "复制 ID")));
         assert!(h.workspace.prepare_device_launch(&profile.id, &LaunchConfig::Selected, OpenMode::CloneLocalDisplays).is_err());
         assert!(h.workspace.assistance_prompt.is_none());
         assert!(h.workspace.prepare_device_launch(&profile.id, &LaunchConfig::Selected, OpenMode::Single).unwrap().is_none());
@@ -1397,6 +1397,10 @@ mod tests {
         let fallback = h.workspace.route_label(&route(Destination::Vps { service: rows[1].id.clone(), device: target.into() }));
         assert_eq!(fallback, "TURN服务器 · wss://203.0.113.10:9443 (工作设备)");
         assert!(!fallback.contains(target));
+        let assist = route(Destination::Assistance { service: rows[0].id.clone(), device: "001234567".into() });
+        assert_eq!(h.workspace.route_label(&assist), "远程协助· 203.0.113.10:9443 (ID 001 234 567)");
+        h.workspace.book.services[0].address = format!("wss://[2001:db8::2]/v1/signal?account={}", "b".repeat(64));
+        assert_eq!(h.workspace.route_label(&assist), "远程协助· [2001:db8::2]:443 (ID 001 234 567)");
         assert_eq!(h.workspace.route_label(&route(Destination::Plugin { plugin: "generated-plugin".into(), device: target.into() })), "Generated account service");
         assert!(!h.workspace.route_visible(&route(Destination::Plugin { plugin: "missing-plugin".into(), device: target.into() })));
     }
@@ -2224,9 +2228,15 @@ impl Workspace {
             Destination::Vps { service, .. } => self.book.services.iter().find(|item| &item.id == service)
                 .map(|item| crate::connection_service_ui::route_name(self.servers.labels().names(), &item.address, &item.name))
                 .unwrap_or_else(|| uu_i18n::text("服务器已移除").into()),
-            Destination::Assistance { service, .. } => self.book.service(service)
-                .map(|item| format!("{} · {}", route.destination.label(), self.servers.labels().display_name(&item.address)))
-                .unwrap_or_else(|_| route.destination.label().into()),
+            Destination::Assistance { service, device } => {
+                // Show the public endpoint, never the account URL or its query.
+                let endpoint = self.book.service(service).ok()
+                    .and_then(|s| url::Url::parse(&s.address).ok())
+                    .and_then(|url| Some(format!("{}:{}", url.host()?, url.port_or_known_default()?)))
+                    .unwrap_or_else(|| uu_i18n::text("服务器已移除").into());
+                let id = uu_core::internet::assistance_code::display_id(device);
+                format!("{}· {endpoint} (ID {id})", route.destination.label())
+            }
             Destination::Plugin { plugin, .. } => self.providers.iter().find(|provider| provider.id == plugin)
                 .map(|provider| provider.name.to_owned())
                 .unwrap_or_else(|| uu_i18n::text("请选择可用连接方式").into()),
@@ -2287,6 +2297,9 @@ impl Workspace {
         profile.preview=Some(uu_core::device_book::Preview{id:"generated".into(),at:0,pinned:false});
         profile.routes[0].destination=Destination::Ip{address:"192.0.2.40:48998".into(),legacy_device:None};
         profile.routes.push(Route::new(Destination::Vps{service:self.book.services[0].id.clone(),device:"generated-target".into()}));
+        profile.routes.push(Route::new(Destination::Assistance {
+            service: self.book.services[0].id.clone(), device: "001234567".into(),
+        }));
         profile.client_configs.push(uu_core::client_settings::NamedClientSettings::new("办公",uu_core::client_settings::ClientSettings{fps:60,..Default::default()}));
         // Synthetic desktop thumbnail; no capture, host or real device is used.
         let mut image=egui::ColorImage::new([480,270],egui::Color32::from_rgb(208,231,248));
