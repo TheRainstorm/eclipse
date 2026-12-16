@@ -632,6 +632,20 @@ pub async fn revoke_browser_link(service: &Service, id: Option<uuid::Uuid>) -> R
     Ok(())
 }
 
+/// The signaling peer is not a source of UI text. In particular, a missing,
+/// offline or ambiguous target says nothing about the password itself.
+pub(super) fn assistance_error(code: &str) -> &'static str {
+    uu_i18n::text(match code {
+        "assistance_busy" => "对方正在进行另一场远程协助，请稍后再试",
+        "assistance_denied" => "暂时无法协助，请核对服务器、9 位 ID 和被控端当前的临时密码",
+        "device_offline" => "本机尚未在该服务器上线，请检查连接服务",
+        "rate_limited" => "请求过于频繁，请稍后再试",
+        "connection_denied" | "hosting_denied" => "此账号没有相应的远程协助权限",
+        "unsupported_version" => "请先将信令服务器和两端的 Eclipse 更新到同一版本",
+        _ => "远程协助请求被拒绝，请检查连接服务",
+    })
+}
+
 pub async fn request_assistance(service: &Service, target: &str) -> Result<()> {
     use super::server::{Event, Request};
     let device = super::assistance_code::target(target).context(uu_i18n::text("请输入 9 位协助 ID"))?;
@@ -641,8 +655,7 @@ pub async fn request_assistance(service: &Service, target: &str) -> Result<()> {
     self_hosted::send_request(&mut socket, &Request::AskAssistance { device }).await?;
     match self_hosted::receive(&mut socket).await? {
         Event::AssistanceRequested => Ok(()),
-        Event::Error { code } if code == "rate_limited" =>
-            bail!("{}", uu_i18n::text("请求过于频繁，请稍后再试")),
+        Event::Error { code } => bail!("{}", assistance_error(&code)),
         _ => bail!("{}", uu_i18n::text("未能发出协助提醒，请检查服务器和账号权限")),
     }
 }
@@ -656,7 +669,7 @@ pub async fn assist_status(service: &Service, issue: Option<AssistanceLifetime>)
     let (device, challenge, busy, lifetime, remaining_seconds) = match self_hosted::receive(&mut socket).await? {
         Event::AssistanceStatus { device, challenge, busy, lifetime, remaining_seconds } =>
             (device, challenge, busy, lifetime, remaining_seconds),
-        Event::Error { code } => bail!("远程协助请求被拒绝：{code}"),
+        Event::Error { code } => bail!("{}", assistance_error(&code)),
         _ => bail!("远程协助响应无效"),
     };
     ensure!(Some(&device) == device_id(&endpoint.url).as_ref(), "远程协助设备身份错误");

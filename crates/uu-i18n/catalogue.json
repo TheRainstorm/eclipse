@@ -1,4 +1,10 @@
 {
+  "对方正在进行另一场远程协助，请稍后再试": "An assistance session is already in progress. Try again later.",
+  "暂时无法协助，请核对服务器、9 位 ID 和被控端当前的临时密码": "Check the server, 9-digit ID, and current password on the host.",
+  "本机尚未在该服务器上线，请检查连接服务": "This device is offline on this server. Check connection services.",
+  "此账号没有相应的远程协助权限": "This account does not have the required remote assistance permission.",
+  "请先将信令服务器和两端的 Eclipse 更新到同一版本": "Update the signaling server and both Eclipse devices to the same version.",
+  "远程协助请求被拒绝，请检查连接服务": "Remote assistance was denied. Check connection services.",
   "密码不会自动发给对方。": "Your password isn't sent automatically.",
   "串流参数": "Streaming settings",
   "显示临时密码": "Show temporary password",

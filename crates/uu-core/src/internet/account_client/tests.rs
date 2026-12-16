@@ -568,6 +568,13 @@ async fn run_relayed_assistance(previously_revoked: bool) {
 }
 
 #[test]
+fn assistance_failures_do_not_echo_the_server_or_confuse_busy_and_denied() {
+    assert_ne!(assistance_error("assistance_busy"), assistance_error("assistance_denied"));
+    assert_ne!(assistance_error("rate_limited"), assistance_error("connection_denied"));
+    assert_eq!(assistance_error("untrusted <server>"), assistance_error(""));
+}
+
+#[test]
 fn account_root_cannot_be_presented_as_a_bearer_to_another_endpoint() {
     let root =
         Directory(std::env::temp_dir().join(format!("eclipse-account-root-{}", Uuid::new_v4())));

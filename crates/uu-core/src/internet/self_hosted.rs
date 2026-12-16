@@ -407,10 +407,7 @@ pub(super) async fn join_assist(config: &Config, device: &str, password: &str) -
             Event::Error { code } if code == "assistance_busy" && attempt < 4 => {
                 tokio::time::sleep(Duration::from_millis(160)).await;
             }
-            Event::Error { code } if code == "assistance_denied" => {
-                bail!("{}", uu_i18n::text("协助密码无效、已用或已到期，请向被控端获取新密码。"));
-            }
-            Event::Error { code } => bail!("远程协助请求被拒绝：{code}"),
+            Event::Error { code } => bail!("{}", super::account_client::assistance_error(&code)),
             _ => bail!("远程协助授权响应无效"),
         }
     }
