@@ -1,4 +1,6 @@
 {
+  "该服务器已在列表中，请直接编辑对应的服务器": "This server is already listed. Edit the existing server instead.",
+  "本机设备身份已改变，请重新添加服务器": "This device's identity has changed. Add the server again.",
   "隐藏临时密码": "Hide temporary password",
   "更新临时密码": "Refresh temporary password",
   "更新频率": "Refresh frequency",

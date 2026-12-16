@@ -89,18 +89,69 @@ pub(super) fn normalize_url(address: &str) -> Result<String> {
     Ok(url.into())
 }
 
+/// Both stores have their own local IDs. The account endpoint and account
+/// name identify the row the owner chose before starting a fresh login.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExistingService {
+    pub address: String,
+    pub name: String,
+}
+
+impl ExistingService {
+    /// Check before enrollment and repeat under the device-book write lock.
+    pub fn check<'a>(&self, book: &'a crate::device_book::Book, origin: &str) -> Result<&'a Service> {
+        let mut matches = book.services.iter().filter(|s| s.address == self.address);
+        let current = matches.next()
+            .filter(|s| s.name == self.name && matches.next().is_none())
+            .context(uu_i18n::text("服务器配置已被其他窗口修改，请刷新后重试"))?;
+        let target = url::Url::parse(&normalize_url(origin)?)?.origin();
+        ensure!(!book.services.iter().any(|other|
+            other.id != current.id && url::Url::parse(&other.address).is_ok_and(|v| v.origin() == target)
+        ), "{}", uu_i18n::text("该服务器已在列表中，请直接编辑对应的服务器"));
+        Ok(current)
+    }
+}
+
+/// Reauthentication cannot silently enable a disabled entrance or change the
+/// local device identity. Existing route references keep their original ID.
+pub fn replace(directory: &Path, invitation: &Enrollment, previous: &ExistingService) -> Result<Service> {
+    save(directory, invitation, false, Some(previous))
+}
+
 pub fn import(directory: &Path, invitation: &Enrollment, host_enabled: bool) -> Result<Service> {
+    save(directory, invitation, host_enabled, None)
+}
+
+fn save(
+    directory: &Path, invitation: &Enrollment, host_enabled: bool, replacing: Option<&ExistingService>,
+) -> Result<Service> {
     invitation.validate()?;
     let store = Store::open(directory)?;
     let address = normalize_url(&invitation.url)?;
     let mut created = Vec::<PathBuf>::new();
     let mut imported = None;
     let result = store.edit(|book| {
-        let previous = book
-            .services
-            .iter()
-            .find(|s| normalize_url(&s.address).ok().as_deref() == Some(&address))
-            .cloned();
+        let previous = if let Some(source) = replacing {
+            let row = source.check(book, &address)?;
+            ensure!(
+                super::account_client::device_id(&row.address) == super::account_client::device_id(&address),
+                "{}", uu_i18n::text("本机设备身份已改变，请重新添加服务器")
+            );
+            Some(row.clone())
+        } else {
+            book.services.iter()
+                .find(|s| normalize_url(&s.address).ok().as_deref() == Some(&address))
+                .cloned()
+        };
+        let host_enabled = if replacing.is_some() {
+            previous.as_ref().context("missing service to replace")?.host_enabled
+        } else {
+            host_enabled
+        };
+        // A trust anchor is scoped to the original server, even when the
+        // owner explicitly chooses to skip verification for a single run.
+        let same_endpoint = previous.as_ref().filter(|s| s.address == address);
         let id = previous
             .as_ref()
             .map(|s| s.id.clone())
@@ -108,7 +159,7 @@ pub fn import(directory: &Path, invitation: &Enrollment, host_enabled: bool) -> 
         let published_name =
             super::account_client::device_id(&address).context("无效的账号设备标识")?;
         let record = super::account_client::credential_with_delegation(&address,&invitation.token,invitation.delegation.clone())?;
-        let token_file = if let Some(service) = previous.as_ref().filter(|s| {
+        let token_file = if let Some(service) = same_endpoint.filter(|s| {
             crate::device_trust::read_private(&s.token_file)
                 .ok()
                 .as_deref()
@@ -121,9 +172,7 @@ pub fn import(directory: &Path, invitation: &Enrollment, host_enabled: bool) -> 
             path
         };
         let certificate = if let Some(pem) = &invitation.ca {
-            if let Some(path) = previous
-                .as_ref()
-                .and_then(|s| s.certificate.as_ref())
+            if let Some(path) = same_endpoint.and_then(|s| s.certificate.as_ref())
                 .filter(|path| std::fs::read_to_string(path).ok().as_deref() == Some(pem))
             {
                 Some(path.clone())
@@ -136,7 +185,7 @@ pub fn import(directory: &Path, invitation: &Enrollment, host_enabled: bool) -> 
         } else {
             // A temporary bypass during enrollment is not a request to
             // discard an already configured trust anchor.
-            previous.as_ref().and_then(|service| service.certificate.clone())
+            same_endpoint.and_then(|service| service.certificate.clone())
         };
         let service = Service {
             insecure_skip_verify: false,

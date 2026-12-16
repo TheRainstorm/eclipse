@@ -2,7 +2,7 @@
 //! only the protected host chooses paths and writes its configuration.
 use crate::device_book::{Service, Store};
 use anyhow::{ensure, Result};
-use crate::internet::enrollment::Enrollment;
+use crate::internet::enrollment::{Enrollment, ExistingService};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -12,6 +12,10 @@ use std::path::Path;
 pub enum Request {
     Inspect,
     Import {
+        enrollment: Enrollment,
+    },
+    Replace {
+        previous: ExistingService,
         enrollment: Enrollment,
     },
     SetEnabled {
@@ -101,6 +105,11 @@ pub fn execute(directory: &Path, active: &[Service], request: Request) -> Result
             imported = Some(Imported { service_id: service.id, device: service.published_name });
             Ok(())
         },
+        Request::Replace { previous, enrollment } => {
+            let service = crate::internet::enrollment::replace(directory, &enrollment, &previous)?;
+            imported = Some(Imported { service_id: service.id, device: service.published_name });
+            Ok(())
+        }
         Request::SetEnabled { revision: expected, id, enabled } => store.edit(|book| {
             ensure!(revision(&book.services)? == expected, "{}", uu_i18n::text("服务器配置已被其他窗口修改，请刷新后重试"));
             let service = book.service(&id)?.clone();
@@ -158,6 +167,52 @@ mod tests {
             None,
         ).unwrap()
     }
+    #[test]
+    fn replacing_a_turn_entrance_preserves_routes_and_requires_the_same_source() {
+        let f = Fixture::new();
+        let mut initial = enrollment();
+        initial.ca = Some(rcgen::generate_simple_self_signed(vec!["signal.example".into()]).unwrap().cert.pem());
+        let original = crate::internet::enrollment::import(&f.0, &initial, false).unwrap();
+        let saved = f.store().remember_assistance("Saved", &original.id, "001002003").unwrap();
+        let previous = ExistingService { address: original.address.clone(), name: original.name.clone() };
+        let mut changed = initial.clone();
+        changed.name = "Updated account".into();
+        changed.url = changed.url.replace("signal.example", "new.example:9443");
+        changed.ca = None;
+        changed.token = Zeroizing::new("dc".repeat(32));
+        let update = || Request::Replace { previous: previous.clone(), enrollment: changed.clone() };
+        let updated = f.request(&[], update()).unwrap();
+        assert_eq!(updated.entries.len(), 1);
+        let entry = &updated.entries[0];
+        assert_eq!(entry.id, original.id);
+        assert_eq!(entry.name, changed.name);
+        assert!(!entry.host_enabled && !entry.certificate_configured && !entry.insecure_skip_verify);
+        let service = f.store().launch(&saved).unwrap().service.unwrap();
+        assert_eq!(service.address, changed.url);
+        assert_ne!(service.token_file, original.token_file);
+        assert!(original.token_file.is_file());
+        assert!(f.request(&[], update()).is_err(), "a stale editor must not add a second row");
+        assert_eq!(f.store().read().unwrap().services.len(), 1);
+    }
+
+    #[test]
+    fn replacing_never_overwrites_another_server_or_changes_the_device_key() {
+        let f = Fixture::new();
+        let a = enrollment();
+        let mut b = a.clone();
+        b.url = b.url.replace("signal.example", "second.example");
+        for item in [&a, &b] {
+            f.request(&[], Request::Import { enrollment: item.clone() }).unwrap();
+        }
+        let previous = ExistingService { address: a.url.clone(), name: a.name.clone() };
+        let before = f.store().read().unwrap().services;
+        assert!(f.request(&[], Request::Replace { previous: previous.clone(), enrollment: b }).is_err());
+        let mut wrong = a.clone();
+        wrong.url = wrong.url.replace(&"11".repeat(32), &"12".repeat(32));
+        assert!(f.request(&[], Request::Replace { previous, enrollment: wrong }).is_err());
+        assert_eq!(f.store().read().unwrap().services, before);
+    }
+
     #[test]
     fn temporary_verification_updates_live_choice_without_a_saved_revision_or_credentials() {
         let f = Fixture::new();
