@@ -527,7 +527,7 @@ pub(super) fn run() {
                             },
                             2 => Destination::Assistance {
                                 service,
-                                device: "000 000".into(),
+                                device: "001002003".into(),
                             },
                             _ => Destination::Ip {
                                 address: format!("192.0.2.{}:48998", index + 10),

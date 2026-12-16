@@ -1123,7 +1123,11 @@ impl Store {
                 profile.selected_route = profile.routes.iter().find(|r| r.destination.same_target(&destination)).unwrap().id.clone();
                 saved = profile.id.clone();
             } else {
-                let name = if name.is_empty() { uu_i18n::format!("远程协助 · {}", &device[..8]) } else { name.into() };
+                let name = if name.is_empty() {
+                    uu_i18n::format!("远程协助 · {}", crate::internet::assistance_code::display_id(&device))
+                } else {
+                    name.into()
+                };
                 let profile = Profile::new(&name, destination);
                 saved = profile.id.clone();
                 book.devices.push(profile);
@@ -1427,6 +1431,9 @@ mod tests {
         let device = "001002003".to_owned();
         let a = store.remember_assistance("Same name", &first.id, &device).unwrap();
         assert_eq!(store.remember_assistance("", &first.id, &device).unwrap(), a);
+        assert_eq!(store.launch(&a).unwrap().name, "Same name");
+        let unnamed = store.remember_assistance("", &first.id, "001 002 004").unwrap();
+        assert_eq!(store.launch(&unnamed).unwrap().name, uu_i18n::format!("远程协助 · {}", "001 002 004"));
         let b = store.remember_assistance("Same name", &second.id, &device).unwrap();
         let ordinary = store.upsert_device("Same name", generated_ip(5), None).unwrap();
         assert_ne!(a, b);
