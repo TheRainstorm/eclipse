@@ -350,7 +350,7 @@ impl Workspace {
                 if let uu_core::device_book::Destination::Assistance { device, .. } = &route.destination {
                     ui.horizontal_wrapped(|ui| {
                         ui.weak(uu_i18n::text("对方协助 ID"));
-                        ui.add(egui::Label::new(RichText::new(device).monospace()).wrap());
+                        ui.add(egui::Label::new(RichText::new(uu_core::internet::assistance_code::display_id(device)).monospace()).wrap());
                         if ui
                             .add(theme::secondary_button(uu_i18n::text("复制 ID")).small())
                             .clicked()

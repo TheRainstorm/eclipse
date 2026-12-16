@@ -72,6 +72,7 @@ enum Rejection {
     AuthenticationFailed,
     MethodUnavailable,
     AssistanceDeclined,
+    AssistanceIncorrect,
 }
 impl std::fmt::Display for Rejection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -80,6 +81,7 @@ impl std::fmt::Display for Rejection {
             Self::Busy => uu_i18n::text("被控端正在确认另一台设备，请稍后重试"),
             Self::Declined => uu_i18n::text("被控端拒绝或取消了配对，请重新发起"),
             Self::AuthenticationFailed => uu_i18n::text("设备身份认证失败，请核对短码和被控端授权后重新连接"),
+            Self::AssistanceIncorrect => uu_i18n::text("临时密码验证失败，请核对被控端当前显示的密码后重试"),
             Self::AssistanceDeclined => uu_i18n::text("此设备的授权已撤销，被控端未同意本次临时协助"),
             Self::MethodUnavailable => uu_i18n::text("主机未启用所选配对方式，请核对密码设置或升级两端"),
         })
@@ -904,8 +906,8 @@ mod tests {
                 assert!(pairing.review_assistance(request.id, true).is_err());
             };
             let (left, right, _) = tokio::join!(
-                async { let r=assistance::authenticate(&mut x,&viewer,"Viewer",&[1;32],&[2;16],None,None).await; drop(x); r },
-                async { let r=assistance::authenticate(&mut y,&host,"Host",&[1;32],&[2;16],Some(&pairing),None).await; drop(y); r },
+                async { let r=assistance::authenticate(&mut x,&viewer,"Viewer",&[1;32],b"ABCD2345",None,None).await; drop(x); r },
+                async { let r=assistance::authenticate(&mut y,&host,"Host",&[1;32],b"ABCD2345",Some(&pairing),None).await; drop(y); r },
                 decision,
             );
             assert_eq!(left.is_ok(), allow);
@@ -923,8 +925,8 @@ mod tests {
         pairing.close();
         let (mut x, mut y) = wires();
         let (left, right) = tokio::join!(
-            assistance::authenticate(&mut x, &viewer, "Viewer", &[1;32], &[2;16], None, None),
-            assistance::authenticate(&mut y, &host, "Host", &[1;32], &[2;16], Some(&pairing), None)
+            assistance::authenticate(&mut x, &viewer, "Viewer", &[1;32], b"ABCD2345", None, None),
+            assistance::authenticate(&mut y, &host, "Host", &[1;32], b"ABCD2345", Some(&pairing), None)
         );
         assert!(left.is_err() && right.is_err());
         assert!(pairing.assistance_review().is_none());
@@ -942,25 +944,27 @@ mod tests {
         let pairing = PairingControl::new(events);
         let (mut x, mut y) = wires();
         let (client, server) = tokio::join!(
-            assistance::authenticate(&mut x, &viewer, "Viewer", &[1;32], &[2;16], None, None),
-            assistance::authenticate(&mut y, &host, "Host", &[1;32], &[3;16], Some(&pairing), None)
+            assistance::authenticate(&mut x, &viewer, "Viewer", &[1;32], b"ABCD2345", None, None),
+            assistance::authenticate(&mut y, &host, "Host", &[1;32], b"JKLM6789", Some(&pairing), None)
         );
-        assert!(client.is_err() && server.is_err());
+        for error in [client.err().unwrap(), server.err().unwrap()] {
+            assert!(matches!(error.downcast_ref::<Rejection>(), Some(Rejection::AssistanceIncorrect)));
+        }
         assert!(pairing.assistance_review().is_none());
 
         let (mut x, mut y) = wires();
         let (mut x_browser, mut y_browser) = wires();
         let viewer_id = peer.id();
         let (_, web) = tokio::join!(
-            async { let _ = assistance::authenticate(&mut x_browser, &viewer, "Viewer", &[1;32], &[2;16], None, None).await; },
+            async { let _ = assistance::authenticate(&mut x_browser, &viewer, "Viewer", &[1;32], b"ABCD2345", None, None).await; },
             async { let r = assistance::browser_link(&mut y_browser, &host, "Host", &[1;32], &[2;16], &viewer_id, &pairing, None).await; drop(y_browser); r },
         );
         assert!(web.is_err());
         assert!(pairing.assistance_review().is_none());
 
         let waiting = async {
-            let client = assistance::authenticate(&mut x, &viewer, "Viewer", &[1;32], &[2;16], None, None);
-            let server = assistance::authenticate(&mut y, &host, "Host", &[1;32], &[2;16], Some(&pairing), None);
+            let client = assistance::authenticate(&mut x, &viewer, "Viewer", &[1;32], b"ABCD2345", None, None);
+            let server = assistance::authenticate(&mut y, &host, "Host", &[1;32], b"ABCD2345", Some(&pairing), None);
             let cancel = async {
                 loop {
                     if let Some(prompt) = pairing.assistance_review() { break prompt.id; }
@@ -989,8 +993,8 @@ mod tests {
         let pairing = PairingControl::new(events);
         let (mut x, mut y) = wires();
         let (left, right) = tokio::join!(
-            async { let r=assistance::authenticate(&mut x,&viewer,"Viewer",&[1;32],&[2;16],None,None).await; drop(x); r },
-            async { let r=assistance::authenticate(&mut y,&host,"Host",&[1;32],&[3;16],Some(&pairing),None).await; drop(y); r }
+            async { let r=assistance::authenticate(&mut x,&viewer,"Viewer",&[1;32],b"ABCD2345",None,None).await; drop(x); r },
+            async { let r=assistance::authenticate(&mut y,&host,"Host",&[1;32],b"JKLM6789",Some(&pairing),None).await; drop(y); r }
         );
         assert!(left.is_err() && right.is_err());
         assert!(pairing.temporary_peer(&viewer.card("Viewer").id()).is_none());

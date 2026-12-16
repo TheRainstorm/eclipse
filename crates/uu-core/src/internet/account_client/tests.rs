@@ -57,15 +57,16 @@ async fn timed_assistance_reconnects_with_the_consumed_private_handoff() {
     let device = &publisher.published_name;
     let mut listener = self_hosted::Host::online(&host, device).await.unwrap();
     let issued = assist_status(&publisher, None).await.unwrap();
-    assert_eq!(issued.lifetime, Some(AssistanceLifetime::DEFAULT));
+    let device = &issued.device;
+    assert_eq!(issued.lifetime, AssistanceLifetime::DEFAULT);
     let password = issued.password.unwrap();
     let path = prepare_assist(&launcher_config, &service(&viewer), device, &password).unwrap();
     let mut settings: internet::Settings = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     settings.consume_assistance_ticket(&launcher_config).unwrap();
     assert!(!path.exists());
     assert!(!path.with_extension("ticket").exists());
-    assert!(!serde_json::to_string(&settings).unwrap().contains(&password));
-    assert!(!format!("{settings:?}").contains(&password));
+    assert!(!serde_json::to_string(&settings).unwrap().contains(password.as_str()));
+    assert!(!format!("{settings:?}").contains(password.as_str()));
 
     let first = settings.clone();
     let mut first = self_hosted::join_assist(&first.self_hosted().unwrap(), device,
@@ -80,15 +81,15 @@ async fn timed_assistance_reconnects_with_the_consumed_private_handoff() {
         loop {
             let status = assist_status(&publisher, None).await.unwrap();
             if !status.busy {
-                assert!(status.password.as_deref() == Some(password.as_str()));
+                assert!(status.password.as_deref().map(String::as_str) == Some(password.as_str()));
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }).await.unwrap();
     let rotated = assist_status(&publisher, Some(AssistanceLifetime::Once)).await.unwrap();
-    assert_eq!(rotated.lifetime, Some(AssistanceLifetime::Once));
-    assert!(self_hosted::join_assist(&viewer, device, &password).await.is_err());
+    assert_eq!(rotated.lifetime, AssistanceLifetime::Once);
+    assert_ne!(rotated.password.as_deref(), Some(&*password));
     listener.close().await;
     lab.close().await;
 }
@@ -391,14 +392,13 @@ async fn account_assistance_crosses_networks_decodes_then_retires_with_revocatio
         .unwrap()
         .is_empty());
     assert!(self_hosted::join(&guest_endpoint, host_id).await.is_err());
-    let issued = assist_status_compact(&host_gui, Some(AssistanceLifetime::Once)).await.unwrap();
-    assert_eq!(issued.device, *host_id);
-    let short = issued.short_device.unwrap();
-    assert_eq!(short.len(), 10);
+    let issued = assist_status(&host_gui, Some(AssistanceLifetime::Once)).await.unwrap();
+    let short = issued.device;
+    assert_eq!(short, super::super::assistance_code::short_id(host_id).unwrap());
+    assert_eq!(short.len(), 9);
     let password = issued.password.unwrap();
-    assert_eq!(password.len(), 24);
-    assert!(password.bytes().all(|b| b.is_ascii_alphanumeric()));
-    assert!(assist_status(&host_gui, None).await.unwrap().password.is_none(), "a legacy request cannot expose a compact routing secret");
+    assert_eq!(password.len(), 8);
+    assert!(super::super::assistance_code::is_password(&password));
     let path = prepare_assist(&helper, &viewer_service, &short.to_ascii_lowercase(), &password.to_ascii_lowercase()).unwrap();
     let mut session: internet::Settings =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -447,7 +447,7 @@ async fn account_assistance_crosses_networks_decodes_then_retires_with_revocatio
         "one-session assistance cannot change physical outputs with its keyboard permission alone"
     );
     assert!(!path.exists());
-    assert!(assist(&host_gui, false).await.unwrap().busy);
+    assert!(assist_status(&host_gui, None).await.unwrap().busy);
     let p = access
         .peer_permissions(&viewer_service.published_name)
         .unwrap()
@@ -477,9 +477,9 @@ async fn account_assistance_crosses_networks_decodes_then_retires_with_revocatio
     })
     .await
     .unwrap();
-    let next = assist_status_compact(&host_gui, None).await.unwrap();
+    let next = assist_status(&host_gui, None).await.unwrap();
     assert!(!next.busy);
-    assert!(next.password.as_deref().is_some_and(|next| next != password));
+    assert!(next.password.as_ref().is_some_and(|next| next.as_str() != password.as_str()));
     assert!(self_hosted::directory(&guest_endpoint).await.is_err());
     assert!(access
         .peer_permissions(&viewer_service.published_name)

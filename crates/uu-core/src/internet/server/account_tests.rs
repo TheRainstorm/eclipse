@@ -202,7 +202,7 @@ async fn account_wss_enforces_device_scope_rotates_assistance_and_revokes_active
             Request::Host {
                 instance: uuid::Uuid::new_v4(),
                 media_host: host.id.clone(),
-                version: 3,
+                version: 5,
                 device: host.id.clone(),
             },
         )
@@ -215,7 +215,7 @@ async fn account_wss_enforces_device_scope_rotates_assistance_and_revokes_active
             Request::Host {
                 instance: uuid::Uuid::new_v4(),
                 media_host: host.id.clone(),
-                version: 3,
+                version: 5,
                 device: host.id.clone(),
             },
         )
@@ -309,55 +309,25 @@ async fn account_wss_enforces_device_scope_rotates_assistance_and_revokes_active
     assert!(matches!(receive(&mut hosting).await, Event::Ended{session} if session==ordinary_id));
     let status = || async {
         let mut ws = host
-            .signal(&base, &ca, Request::Assistance { rotate: false })
+            .signal(&base, &ca, Request::AssistanceStatus { issue: None })
             .await;
         receive::<Event>(&mut ws).await
     };
-    let Event::Assistance {
-        password: Some(code),
-        busy: false,
-        ..
-    } = status().await
-    else {
-        panic!("missing assistance password")
-    };
-    let join = || {
-        viewer.signal(
-            &base,
-            &ca,
-            Request::JoinAssist {
-                version: 2,
-                device: host.id.clone(),
-                password: code.clone(),
-            },
-        )
-    };
+    let Event::AssistanceStatus { challenge: Some(original), busy: false, .. } = status().await
+        else { panic!("missing assistance challenge") };
+    let locator = crate::internet::assistance_code::short_id(&host.id).unwrap();
+    let join = || viewer.signal(&base, &ca, Request::JoinAssist { device: locator.clone() });
     let (mut first, mut second) = tokio::join!(join(), join());
     let (a, b) = tokio::join!(receive::<Event>(&mut first), receive::<Event>(&mut second));
-    let (granted, wrong, mut session_socket) = if matches!(a, Event::AssistSession { .. }) {
+    let (granted, wrong, mut session_socket) = if matches!(a, Event::Session { .. }) {
         (a, b, first)
     } else {
         (b, a, second)
     };
     assert!(matches!(wrong, Event::Error { .. }));
-    let Event::AssistSession {
-        session, password, ..
-    } = granted
-    else {
-        panic!("missing grant")
-    };
-    assert_eq!(password, code);
-    assert!(
-        matches!(receive(&mut hosting).await,Event::AssistSession{session:s,password:p,..} if session==s && code==p)
-    );
-    assert!(matches!(
-        status().await,
-        Event::Assistance {
-            password: None,
-            busy: true,
-            ..
-        }
-    ));
+    let Event::Session { session, .. } = granted else { panic!("missing provisional session") };
+    assert!(matches!(receive(&mut hosting).await,Event::AssistSession{session:s,challenge,..} if session==s && original==challenge));
+    assert!(matches!(status().await, Event::AssistanceStatus { challenge: None, busy: true, .. }));
     send(
         &mut session_socket,
         &Request::Leave {
@@ -366,38 +336,15 @@ async fn account_wss_enforces_device_scope_rotates_assistance_and_revokes_active
     )
     .await;
     assert!(matches!(receive(&mut hosting).await,Event::Ended{session:s} if s==session));
-    let Event::Assistance {
-        password: Some(rotated),
-        busy: false,
-        ..
-    } = status().await
-    else {
-        panic!("missing replacement password")
-    };
-    assert_ne!(rotated, code);
-    let mut stale = join().await;
-    assert!(matches!(receive(&mut stale).await, Event::Error { .. }));
-    let mut viewer_socket = viewer
-        .signal(
-            &base,
-            &ca,
-            Request::JoinAssist {
-                version: 2,
-                device: host.id.clone(),
-                password: rotated,
-            },
-        )
-        .await;
-    let Event::AssistSession {
-        session: new_session,
-        ..
-    } = receive(&mut viewer_socket).await
-    else {
-        panic!("replacement code rejected")
-    };
-    assert!(
-        matches!(receive(&mut hosting).await,Event::AssistSession{session:s,..} if s==new_session)
-    );
+    assert!(matches!(status().await, Event::AssistanceStatus { challenge: Some(c), busy: false, .. } if c==original));
+    let mut rotation = host.signal(&base, &ca, Request::AssistanceStatus {
+        issue: Some(crate::internet::account_client::AssistanceLifetime::Once)
+    }).await;
+    let Event::AssistanceStatus { challenge: Some(next), .. } = receive(&mut rotation).await else { panic!("missing replacement") };
+    assert_ne!(original,next);
+    let mut viewer_socket = join().await;
+    let Event::Session { session: new_session, .. } = receive(&mut viewer_socket).await else { panic!("missing reservation") };
+    assert!(matches!(receive(&mut hosting).await,Event::AssistSession{session:s,challenge,..} if s==new_session && challenge==next));
     store
         .manage(
             ADMIN,

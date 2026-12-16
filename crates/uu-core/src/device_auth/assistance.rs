@@ -3,6 +3,44 @@
 //! the native device cards to this DTLS bootstrap.
 use super::*;
 
+// A human password must never be used directly as the confirmation key.
+// Use the same balanced PAKE and roles as device pairing, then bind the
+// result to this specific DTLS connection and both authenticated cards.
+async fn exchange(
+    io: &mut dyn AuthIo,
+    host: bool,
+    password: &[u8],
+    viewer: &PublicDevice,
+    server: &PublicDevice,
+    ctx: &[u8],
+) -> Result<Zeroizing<Vec<u8>>> {
+    let a = Identity::new(viewer.id().as_bytes());
+    let b = Identity::new(server.id().as_bytes());
+    let password = Password::new(password);
+    let (state, ours) = if host {
+        Spake2::<Ed25519Group>::start_b(&password, &a, &b)
+    } else {
+        Spake2::<Ed25519Group>::start_a(&password, &a, &b)
+    };
+    let message = Message::Pake { share: hex::encode(&ours) };
+    let theirs = if host {
+        let peer = share(receive(io).await?)?;
+        send(io, message).await?;
+        peer
+    } else {
+        send(io, message).await?;
+        share(receive(io).await?)?
+    };
+    let shared = Zeroizing::new(state.finish(&theirs).map_err(|_| Rejection::AuthenticationFailed)?);
+    let (first, second) = if host { (&theirs, &ours) } else { (&ours, &theirs) };
+    let mut derive = Hmac::<Sha256>::new_from_slice(&shared)?;
+    derive.update(b"eclipse-assistance-pake-v1\0");
+    derive.update(ctx);
+    derive.update(first);
+    derive.update(second);
+    Ok(Zeroizing::new(derive.finalize().into_bytes()[..16].to_vec()))
+}
+
 fn tag(key: &[u8], ctx: &[u8], host: bool) -> Result<Hmac<Sha256>> {
     uu_proto::auth::assistance_confirmation(key, ctx, host)
 }
@@ -134,6 +172,16 @@ async fn authenticate_scoped(
     } else {
         context(binding, &card, &remote, &our_nonce, &remote_nonce)?
     };
+    let session_key;
+    let key = match (purpose, key.len()) {
+        (Purpose::Assistance, crate::internet::assistance_code::PASSWORD_LEN) => {
+            let (viewer, server) = if host { (&remote, &card) } else { (&card, &remote) };
+            session_key = exchange(io, host, key, viewer, server, &ctx).await?;
+            session_key.as_slice()
+        }
+        (Purpose::Browser { .. }, 16) => key,
+        _ => anyhow::bail!(Rejection::AuthenticationFailed),
+    };
     let payload = proof(&ctx, host, host.then_some(permissions))?;
     let signature = store.sign(&payload);
     let our_proof = if matches!(
@@ -155,13 +203,15 @@ async fn authenticate_scoped(
     if !host {
         send(io, our_tag).await?;
         send(io, our_proof).await?;
-        check_tag(receive(io).await?, tag(key, &ctx, true)?)?;
+        check_tag(receive(io).await?, tag(key, &ctx, true)?)
+            .map_err(|_| Rejection::AssistanceIncorrect)?;
         let Message::Proof { signature } = receive(io).await? else {
             anyhow::bail!("缺少协助设备签名")
         };
         remote.verify(&proof(&ctx, true, Some(permissions))?, &signature)?;
     } else {
-        check_tag(receive(io).await?, tag(key, &ctx, false)?)?;
+        check_tag(receive(io).await?, tag(key, &ctx, false)?)
+            .map_err(|_| Rejection::AssistanceIncorrect)?;
         let Message::Proof { signature } = receive(io).await? else {
             anyhow::bail!("缺少协助设备签名")
         };

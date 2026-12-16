@@ -48,14 +48,12 @@ pub(crate) enum Request {
     CreateLink {version:u32, lifetime_seconds:u32, web_origin:String,
         #[serde(default,skip_serializing_if="Option::is_none")] profile:Option<super::browser_grants::BrowserShareProfile>},
     RevokeLink {id:Option<uuid::Uuid>},
-    Assistance { rotate:bool },
     Probe { version: u32, devices: Vec<String> },
     AssistanceStatus { issue: Option<super::account_client::AssistanceLifetime> },
-    AssistanceStatusV3 { issue: Option<super::account_client::AssistanceLifetime> },
     Directory { version: u32 },
     Host { version: u32, device: String, instance:uuid::Uuid, media_host:String },
     Join { version: u32, device: String },
-    JoinAssist { version: u32, device: String, password: String },
+    JoinAssist { device: String },
     Signal { session: String, body: Value },
     Leave { session: String },
     Publish { name: String },
@@ -69,11 +67,10 @@ pub(crate) enum Event {
     HostApproval {message:String,media_host:String},
     LinkCreated {id:uuid::Uuid, target:String, secret:String},
     LinkRevoked,
-    Assistance {device:String,password:Option<String>,busy:bool},
     BrowserSession {session:String, stun:Vec<String>, turn:Vec<RTCIceServer>, viewer:String, permit:browser::HostPermit},
     AssistanceStatus {
         device: String,
-        password: Option<String>,
+        challenge: Option<uuid::Uuid>,
         busy: bool,
         lifetime: super::account_client::AssistanceLifetime,
         remaining_seconds: Option<u32>,
@@ -84,7 +81,7 @@ pub(crate) enum Event {
     Session { session: String, stun: Vec<String>, turn: Vec<RTCIceServer> },
     Signal { session: String, body: Value },
     Ended { session: String },
-    AssistSession { session: String, stun: Vec<String>, turn: Vec<RTCIceServer>, password: String },
+    AssistSession { session: String, stun: Vec<String>, turn: Vec<RTCIceServer>, challenge: uuid::Uuid },
     Error { code: String },
 }
 type Sender = mpsc::Sender<Event>;
@@ -164,12 +161,12 @@ impl State {
         devices.sort_by(|a,b|a.name.cmp(&b.name).then_with(||a.device.cmp(&b.device)));
         Ok(devices)
     }
-    fn connected(&self, session: &str, role: &str, assist: Option<&str>) -> Result<Event> {
+    fn connected(&self, session: &str, role: &str, assist: Option<uuid::Uuid>) -> Result<Event> {
         let session = session.to_owned();
         let stun = self.stun.clone();
         let turn = self.turn.as_ref().map(|provider| provider.issue(&session, role)).transpose()?.unwrap_or_default();
         Ok(match assist {
-            Some(password) => Event::AssistSession { session, stun, turn, password: password.into() },
+            Some(challenge) => Event::AssistSession { session, stun, turn, challenge },
             None => Event::Session { session, stun, turn },
         })
     }
@@ -180,20 +177,19 @@ impl State {
         Ok(devices.iter().filter(|id|rooms.hosts.get(*id).is_some_and(|host|!host.tx.is_closed())).cloned().collect())
     }
     fn register(&self, request: Request, tx: Sender, account: &account::Binding, login:&browser::Login) -> Result<Membership> {
-        let (request, password) = match request {
-            Request::JoinAssist {version, device, password} => {
-                ensure!(version == 2, "unsupported_version");
-                (Request::Join {version, device}, Some(password))
-            }
-            request => (request, None),
+        let assisted = matches!(request, Request::JoinAssist { .. });
+        let request = match request {
+            Request::JoinAssist { device } => Request::Join { version: 2, device },
+            request => request,
         };
         let mut rooms = self.rooms.lock().unwrap();
         // Serialize registered grants with the active-route reconciliation after a policy write.
-        account.authorize_registration(&request, password.is_some())?;
+        account.authorize_registration(&request, assisted)?;
         match request {
             Request::Host { version, device,instance,media_host } => {
-                let assists_compact = version == 4;
-                validate_identity(version, &device, if assists_compact { 4 } else { 3 })?;
+                // Ordinary registration does not imply support for interactive assistance.
+                ensure!(matches!(version, 4 | 5), "unsupported_version");
+                ensure!(super::account_client::valid_device(&device), "invalid_device");
                 ensure!(!rooms.hosts.contains_key(&device), "device_already_online");
                 ensure!(rooms.hosts.len() < 128, "server_full");
                 let id = uuid::Uuid::new_v4();
@@ -206,15 +202,15 @@ impl State {
                         viewers: HashMap::new(),
                         name: device.clone(),
                         account: account.clone(),
-                        assist: account::Assist::new(assists_compact),
+                        assist: account::Assist::new(version == 5),
                         links:account.link_host(login,instance,media_host)?,
                     },
                 );
                 Ok(Membership::Host { device, id })
             }
             Request::Join { version, mut device } => {
-                let unavailable = if password.is_some() {"assistance_denied"} else {"device_offline"};
-                if password.is_some() && super::assistance_code::is_short_id(&device) {
+                let unavailable = if assisted {"assistance_denied"} else {"device_offline"};
+                if assisted {
                     let target = super::assistance_code::resolve_short(&device, rooms.hosts.keys().map(String::as_str))
                         .context(unavailable)?;
                     ensure!(target != account.device, "{unavailable}");
@@ -223,23 +219,23 @@ impl State {
                 validate_identity(version, &device, 2)?;
                 let host = rooms.hosts.get_mut(&device).context(unavailable)?;
                 host.account.verify().map_err(|_| anyhow::anyhow!(unavailable))?;
-                if let Some(pass) = &password {
-                    host.assist.verify(pass, std::time::Instant::now())?;
-                    account.assistance_verified();
-                    ensure!(!host.assist.busy(), "assistance_busy");
-                }
-                self.join_room(host, device, tx, ViewerAccess::Account(account.clone()), password.as_deref())
+                let challenge = if assisted {
+                    let challenge = host.assist.available(std::time::Instant::now())?;
+                    account.assistance_attempt(&device)?;
+                    Some(challenge)
+                } else { None };
+                self.join_room(host, device, tx, ViewerAccess::Account(account.clone()), challenge)
             }
             _ => anyhow::bail!("registration_required"),
         }
     }
-    fn join_room(&self,host:&mut Host,device:String,tx:Sender,access:ViewerAccess,password:Option<&str>)->Result<Membership>{
+    fn join_room(&self,host:&mut Host,device:String,tx:Sender,access:ViewerAccess,challenge:Option<uuid::Uuid>)->Result<Membership>{
         let id=uuid::Uuid::new_v4();
         let session=uuid::Uuid::new_v4().to_string();
         let host_slot=host.tx.try_reserve()?;
         let viewer_slot=tx.try_reserve()?;
         let lease=self.turn.as_ref().map(|relay| RelayLease {relay:relay.clone(),session:session.clone()});
-        let mut to_host=self.connected(&session,"host",password)?;
+        let mut to_host=self.connected(&session,"host",challenge)?;
         if let ViewerAccess::Link{id,view}=&access {
             let Event::Session{session,stun,turn}=to_host else {anyhow::bail!("invalid guest grant")};
             let (_,permit)=host.links.as_ref().and_then(|h|h.invite.as_ref()).filter(|(_,permit)|permit.grant==*id).context("invalid host permit")?;
@@ -247,8 +243,8 @@ impl State {
                 "browser permit permissions do not match the granted scope");
             to_host=Event::BrowserSession{session,stun,turn,viewer:view.browser().into(),permit:permit.clone()};
         }
-        let to_viewer=self.connected(&session,"viewer",password)?;
-        if password.is_some(){host.assist.claim(&session);}
+        let to_viewer=self.connected(&session,"viewer",None)?;
+        if challenge.is_some(){host.assist.claim(&session);}
         host_slot.send(to_host);viewer_slot.send(to_viewer);
         host.viewers.insert(session.clone(),Viewer{id,session:session.clone(),tx,access,_lease:lease});
         Ok(Membership::Viewer{device,id,session})
@@ -475,14 +471,8 @@ async fn handle<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         ws.send(Message::Text(serde_json::to_string(&Event::Error{code:"browser_viewer_required".into()})?)).await?;
         return Ok(());
     }
-    let assistance = match &request {
-        Request::Assistance { rotate } => Some(account::AssistanceRequest::Legacy { rotate: *rotate }),
-        Request::AssistanceStatus { issue } => Some(account::AssistanceRequest::Status { issue: *issue, compact: false }),
-        Request::AssistanceStatusV3 { issue } => Some(account::AssistanceRequest::Status { issue: *issue, compact: true }),
-        _ => None,
-    };
-    if let Some(request) = assistance {
-        let reply=account.assist(&state,request).unwrap_or_else(|e|Event::Error{code:account::public_error(&e)});
+    if let Request::AssistanceStatus { issue } = request {
+        let reply=account.assist(&state,issue).unwrap_or_else(|e|Event::Error{code:account::public_error(&e)});
         ws.send(Message::Text(serde_json::to_string(&reply)?)).await?;
         return Ok(());
     }

@@ -1,4 +1,8 @@
 {
+  "临时密码验证失败，请核对被控端当前显示的密码后重试": "Temporary password verification failed. Check the password currently shown on the host and retry.",
+  "请输入 8 位临时密码，包含字母和数字": "Enter the eight-character temporary password with letters and digits",
+  "9 位协助 ID，例如 123 456 789": "9-digit assistance ID, e.g. 123 456 789",
+  "8 位字母和数字": "8 letters and digits",
   "远程协助认证中断，请核对临时密码和设备身份。如果被控端撤销过授权，请在被控端确认本次协助": "Assistance authentication was interrupted. Check the temporary password and device identity. If access was revoked, ask the host to approve this session.",
   "已验证的公钥指纹 {}": "Verified public key fingerprint {}",
   "这次协助请求已结束": "This assistance request has ended",

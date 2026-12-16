@@ -64,7 +64,7 @@ impl Prompt {
                 if !self.error.is_empty() {
                     ui.colored_label(theme::palette(ui.visuals()).danger, &self.error);
                 }
-                let ready = !self.password.trim().is_empty();
+                let ready = uu_core::internet::assistance_code::is_password(&self.password);
                 ui.horizontal(|ui| {
                     let submit = ui
                         .add_enabled(ready, theme::primary_button(text("开始远程协助")))
@@ -152,7 +152,7 @@ pub(super) fn password_field(ui: &mut egui::Ui, password: &mut String) -> egui::
     let response = ui.add(
         theme::Input::new(password)
             .password(true)
-            .hint_text(text("粘贴临时密码"))
+            .hint_text(text("8 位字母和数字"))
             .desired_width(f32::INFINITY),
     );
     crate::connection_service_ui::clear_password_history(&response);

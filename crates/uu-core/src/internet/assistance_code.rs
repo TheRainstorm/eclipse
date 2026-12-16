@@ -1,98 +1,116 @@
-//! Human-readable assistance locators and the compact half of the password.
-//! The short locator is never a device identity or a permission.
-use anyhow::{ensure, Result};
-use rand::{rngs::OsRng, RngCore};
+//! Assistance IDs only locate one online account device. They never grant access.
+use crate::internet::account_client::valid_device;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-const LOCATOR_LEN: usize = 10;
-const ROUTING_LEN: usize = 8;
-pub(super) const SEED_BYTES: usize = 10;
-const SEED_LEN: usize = SEED_BYTES * 8 / 5;
+const ID_LEN: usize = 9;
+pub const PASSWORD_LEN: usize = 8;
 
-fn digit(byte: u8) -> Option<u8> {
-    ALPHABET.iter().position(|&v| v == byte.to_ascii_uppercase()).map(|v| v as u8)
+fn number(value: u64) -> String {
+    format!("{:09}", value % 1_000_000_000)
 }
 
+/// Use the same 50 public bits on all platforms. A collision is ambiguous
+/// and must never pick the first online host.
 pub fn short_id(full_id: &str) -> Option<String> {
-    if !super::account_client::valid_device(full_id) { return None; }
-    let bytes = hex::decode(&full_id[..14]).ok()?;
-    let value = bytes.into_iter().fold(0u64, |a, b| a << 8 | b as u64) >> 6;
-    Some((0..LOCATOR_LEN).rev().map(|i| ALPHABET[((value >> (i * 5)) & 31) as usize] as char).collect())
-}
-
-pub fn is_short_id(id: &str) -> bool {
-    id.len() == LOCATOR_LEN && id.bytes().all(|b| digit(b).is_some())
+    if !valid_device(full_id) {
+        return None;
+    }
+    Some(number(u64::from_str_radix(&full_id[..14], 16).ok()? >> 6))
 }
 
 pub fn target(id: &str) -> Option<String> {
     let id = id.trim();
-    if is_short_id(id) { return Some(id.to_ascii_uppercase()); }
-    let id = id.to_ascii_lowercase();
-    super::account_client::valid_device(&id).then_some(id)
+    if id.len() > 32 || !id.bytes().all(|b| b.is_ascii_digit() || b == b' ') {
+        return None;
+    }
+    let digits = id.replace(' ', "");
+    (digits.len() == ID_LEN).then_some(digits)
+}
+
+pub fn display_id(id: &str) -> String {
+    match target(id) {
+        Some(n) => format!("{} {} {}", &n[..3], &n[3..6], &n[6..]),
+        None => id.to_owned(),
+    }
+}
+
+/// Convert only the public locator in a saved device book. The live
+/// protocol and the input form both use exactly one ID format.
+pub(crate) fn stored_id(id: &str) -> Option<String> {
+    if id.len() == 10 {
+        let mut value = 0u64;
+        for b in id.bytes() {
+            value = value << 5 | ALPHABET.iter().position(|&x| x == b)? as u64;
+        }
+        return Some(number(value));
+    }
+    short_id(id).or_else(|| target(id))
 }
 
 pub(super) fn resolve_short<'a>(id: &str, devices: impl Iterator<Item = &'a str>) -> Option<&'a str> {
-    if !is_short_id(id) { return None; }
-    let mut matches = devices.filter(|device| short_id(device).is_some_and(|short| short.eq_ignore_ascii_case(id)));
-    let only = matches.next()?;
-    matches.next().is_none().then_some(only)
+    let id = target(id)?;
+    let mut matched = devices.filter(|d| short_id(d).as_deref() == Some(id.as_str()));
+    let only = matched.next()?;
+    matched.next().is_none().then_some(only)
 }
 
-pub(super) fn routing_code() -> String {
-    let mut bytes = [0u8; ROUTING_LEN];
-    OsRng.fill_bytes(&mut bytes);
-    std::iter::once('c').chain(bytes.into_iter().map(|b| ALPHABET[(b & 31) as usize] as char)).collect()
+pub fn is_password(input: &str) -> bool {
+    let value = input.trim();
+    value.len() == PASSWORD_LEN
+        && value.bytes().all(|b| ALPHABET.contains(&b.to_ascii_uppercase()))
+        && value.bytes().any(|b| b.is_ascii_digit())
+        && value.bytes().any(|b| b.is_ascii_alphabetic())
 }
 
-pub(super) fn is_compact_code(code: &str) -> bool {
-    code.len() == 1 + ROUTING_LEN && code.starts_with('c')
-        && code.as_bytes()[1..].iter().all(|b| ALPHABET.contains(b))
-}
-
-pub(super) fn key(seed: &[u8]) -> Zeroizing<Vec<u8>> {
-    debug_assert_eq!(seed.len(), SEED_BYTES);
-    let hash = Sha256::new().chain_update(b"eclipse-assist-compact-proof-v1\0").chain_update(seed).finalize();
-    Zeroizing::new(hash[..16].to_vec())
-}
-
-pub(super) fn format(code: &str, seed: &[u8]) -> String {
-    debug_assert!(is_compact_code(code));
-    debug_assert_eq!(seed.len(), SEED_BYTES);
-    let value = seed.iter().fold(0u128, |a, &b| a << 8 | b as u128);
-    let mut password = code[1..].to_owned();
-    password.extend((0..SEED_LEN).rev().map(|i| ALPHABET[((value >> (i * 5)) & 31) as usize] as char));
-    password
-}
-
-pub(super) fn parse(password: &str) -> Result<(Zeroizing<String>, Zeroizing<Vec<u8>>)> {
-    ensure!(password.len() == ROUTING_LEN + SEED_LEN && password.bytes().all(|b| digit(b).is_some()),
-        "{}", uu_i18n::text("远程协助密码格式无效"));
-    let code = Zeroizing::new(format!("c{}", password[..ROUTING_LEN].to_ascii_uppercase()));
-    let value = password.as_bytes()[ROUTING_LEN..].iter().fold(0u128, |a, &b| a << 5 | digit(b).unwrap() as u128);
-    let mut seed = Zeroizing::new([0u8; SEED_BYTES]);
-    seed.copy_from_slice(&value.to_be_bytes()[16 - SEED_BYTES..]);
-    Ok((code, key(seed.as_slice())))
+/// Only the two local owners of the host's keyed material (launcher and
+/// serving process) can produce the password for a server challenge.
+pub(super) fn password(material: &[u8]) -> Zeroizing<Vec<u8>> {
+    for counter in 0..=u32::MAX {
+        let hash = Sha256::new()
+            .chain_update(b"eclipse-assistance-password-v1\0")
+            .chain_update(material)
+            .chain_update(counter.to_be_bytes())
+            .finalize();
+        let output: Zeroizing<Vec<u8>> = Zeroizing::new(
+            hash[..PASSWORD_LEN].iter().map(|b| ALPHABET[(b & 31) as usize]).collect()
+        );
+        if output.iter().any(u8::is_ascii_digit) && output.iter().any(u8::is_ascii_alphabetic) {
+            return output;
+        }
+    }
+    unreachable!("no mixed password in the derivation space")
 }
 
 #[test]
-fn compact_locator_and_password_roundtrip_without_special_chars() {
+fn assistance_identifiers_are_numeric_and_collision_safe() {
     let full = "0123456789abcdef".repeat(4);
     let short = short_id(&full).unwrap();
-    assert_eq!(short.len(), 10);
-    assert_eq!(target(&short.to_ascii_lowercase()), Some(short.clone()));
+    assert_eq!(short.len(), 9);
+    assert_eq!(target(&display_id(&short)), Some(short.clone()));
+    assert_eq!(display_id("001002003"), "001 002 003");
+    assert_eq!(target(" 001 002 003 ").as_deref(), Some("001002003"));
+    assert!(target("123 45A 789").is_none());
+    assert!(target("0123456789").is_none());
+    assert!(target(&full).is_none());
+    assert_eq!(stored_id(&full), Some(short.clone()));
+    assert_eq!(stored_id("0000000001").as_deref(), Some("000000001"));
     assert_eq!(resolve_short(&short, [full.as_str()].into_iter()), Some(full.as_str()));
     let collision = format!("{}{}", &full[..14], "e".repeat(50));
     assert!(resolve_short(&short, [full.as_str(), collision.as_str()].into_iter()).is_none());
-    assert_eq!(target(&full.to_ascii_uppercase()), Some(full));
-    let seed = [0, 0, 1, 2, 3, 4, 5, 6, 7, 255];
-    let code = routing_code();
-    let password = format(&code, &seed);
-    assert_eq!(password.len(), 24);
-    assert!(password.bytes().all(|b| b.is_ascii_alphanumeric()));
-    let (decoded, proof) = parse(&password.to_ascii_lowercase()).unwrap();
-    assert_eq!(decoded.as_str(), code);
-    assert_eq!(*proof, *key(&seed));
-    assert!(parse(&format!("{password}!")).is_err());
+}
+
+#[test]
+fn assistance_password_is_always_mixed_and_case_insensitive() {
+    for i in 0..100 {
+        let secret = password(&[i; 32]);
+        let text = std::str::from_utf8(&secret).unwrap();
+        assert!(is_password(text) && is_password(&text.to_ascii_lowercase()));
+        assert_eq!(text.len(), 8);
+        assert_eq!(text, text.to_ascii_uppercase());
+        assert_eq!(secret, password(&[i; 32]));
+    }
+    assert!(!is_password("12345678") && !is_password("ABCDEFGH"));
+    assert!(!is_password("A12345678") && !is_password(" A123 4567 "));
 }

@@ -1196,7 +1196,7 @@ mod tests {
     fn remote_assistance_starts_a_one_time_stream_without_saving_a_device() {
         let mut h = Harness::new();
         let local = "a".repeat(64);
-        let remote = "b".repeat(64);
+        let remote = "001234567".to_owned();
         let service=Service {id:uuid::Uuid::new_v4().to_string(),name:"owner@example.test".into(),
             address:format!("wss://signal.example.invalid:9443/v1/signal?account={local}"),
             token_file:"generated.token".into(), certificate:None,insecure_skip_verify:false,host_enabled:false,published_name:local};
@@ -1205,7 +1205,7 @@ mod tests {
         h.workspace.new_device(None,None);
         h.workspace.editor.as_mut().unwrap().kind=RouteKind::Account;
         h.click("远程协助");
-        let password=format!("example-code.{}", "A".repeat(22));
+        let password = "ABCDE234".to_owned();
         {
             let editor=h.workspace.editor.as_mut().unwrap();
             editor.assist_id=remote.clone();
@@ -1243,7 +1243,7 @@ mod tests {
         h.workspace.route.device = DeviceView::Details(profile.id.clone());
         h.click("添加地址");
         h.click("远程协助");
-        h.workspace.editor.as_mut().unwrap().assist_id = "8T6EDV5G10".into();
+        h.workspace.editor.as_mut().unwrap().assist_id = "123456789".into();
         assert!(h.click("仅保存").is_empty());
         let book = store.read().unwrap();
         let current = book.device(&profile.id).unwrap();
@@ -1251,7 +1251,7 @@ mod tests {
         assert!(current.is_assistance());
         h.frame(vec![]);
         assert!(h.texts.iter().any(|(s, _)| s == "对方协助 ID"));
-        assert!(h.texts.iter().any(|(s, _)| s == "8T6EDV5G10"));
+        assert!(h.texts.iter().any(|(s, _)| s == "123 456 789"));
         assert!(h.workspace.prepare_device_launch(&profile.id, &LaunchConfig::Selected, OpenMode::CloneLocalDisplays).is_err());
         assert!(h.workspace.assistance_prompt.is_none());
         assert!(h.workspace.prepare_device_launch(&profile.id, &LaunchConfig::Selected, OpenMode::Single).unwrap().is_none());
@@ -1263,7 +1263,7 @@ mod tests {
         let mut h = Harness::new();
         let cfg = h.workspace.service_config.clone().unwrap();
         let local = "a".repeat(64);
-        let remote = "b".repeat(64);
+        let remote = "001234567".to_owned();
         let service = Service { id: uuid::Uuid::new_v4().to_string(), name:"owner@example.test".into(),
             address:format!("wss://signal.example.invalid:9443/v1/signal?account={local}"),
             token_file:"generated.token".into(), certificate:None, insecure_skip_verify:false, host_enabled:false, published_name:local };
@@ -1291,8 +1291,8 @@ mod tests {
         assert!(h.click("开始远程协助").is_empty());
 
         h.workspace.store.as_ref().unwrap().set_temporary_verification(&service.id, true).unwrap();
-        let password = format!("new-fixture1.{}", "A".repeat(22));
-        h.click("粘贴临时密码");
+        let password = "23456XYZ".to_owned();
+        h.click("8 位字母和数字");
         h.frame(vec![egui::Event::Text(password.clone())]);
         let actions = h.click("开始远程协助");
         let [Action::OpenPrepared(target)] = actions.as_slice() else { panic!("expected one assistance launch"); };

@@ -498,7 +498,7 @@ impl Workspace {
                         ui,
                         uu_i18n::text("对方的协助 ID"),
                         &mut editor.assist_id,
-                        uu_i18n::text("10 位短 ID 或完整 ID"),
+                        uu_i18n::text("9 位协助 ID，例如 123 456 789"),
                     );
                     if before_id != editor.assist_id {
                         editor.assist_password = Default::default();
@@ -555,7 +555,7 @@ impl Workspace {
                     && uu_core::internet::assistance_code::target(&editor.assist_id).is_some();
                 if ui
                     .add_enabled(
-                        has_target && !editor.assist_password.trim().is_empty(),
+                        has_target && uu_core::internet::assistance_code::is_password(&editor.assist_password),
                         theme::primary_button(uu_i18n::text("开始远程协助")),
                     )
                     .clicked()

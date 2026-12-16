@@ -774,6 +774,16 @@ impl Store {
     pub(crate) fn decode_at(directory:&Path,format:crate::config_file::Format,bytes:&[u8])->Result<Book> {
         let mut value:Book = format.decode(bytes)
             .map_err(|_| anyhow::anyhow!("{}", uu_i18n::format!("设备连接配置损坏，原文件已保留")))?;
+        // Keep saved device names and pins. Only the public locator changes.
+        for profile in &mut value.devices {
+            for route in &mut profile.routes {
+                if let Destination::Assistance { device, .. } = &mut route.destination {
+                    if let Some(id) = crate::internet::assistance_code::stored_id(device) {
+                        *device = id;
+                    }
+                }
+            }
+        }
         if matches!(value.version, 2 | 3) {
             // Move the old default listeners away from Sunshine once. Values
             // saved by current versions, and all custom ports, remain explicit.
@@ -1414,7 +1424,7 @@ mod tests {
         let second = endpoint("two");
         store.save_service(first.clone()).unwrap();
         store.save_service(second.clone()).unwrap();
-        let device = "ab".repeat(32);
+        let device = "001002003".to_owned();
         let a = store.remember_assistance("Same name", &first.id, &device).unwrap();
         assert_eq!(store.remember_assistance("", &first.id, &device).unwrap(), a);
         let b = store.remember_assistance("Same name", &second.id, &device).unwrap();
@@ -1430,7 +1440,7 @@ mod tests {
         assert!(!raw.contains("assist_ticket") && !raw.contains("password"));
         let pinned = "cd".repeat(32);
         reopened.bind(&ordinary, &pinned).unwrap();
-        let short = crate::internet::assistance_code::short_id(&device).unwrap();
+        let short = crate::internet::assistance_code::short_id(&"ac".repeat(32)).unwrap();
         reopened.edit_assistance_route(&ordinary, None, &first.id, &short.to_ascii_lowercase()).unwrap();
         let mixed = reopened.launch(&ordinary).unwrap();
         assert_eq!(mixed.expected_peer.as_deref(), Some(pinned.as_str()));

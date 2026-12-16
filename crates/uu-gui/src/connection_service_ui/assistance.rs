@@ -8,16 +8,8 @@ use std::{
 };
 use uu_core::{device_book::Store, internet::account_client::{self, AssistanceLifetime}, Config};
 use uu_i18n::text;
-use zeroize::Zeroizing;
+use uu_core::internet::{account_client::Assistance as Status, assistance_code};
 
-struct Status {
-    device: String,
-    short_device: Option<String>,
-    password: Option<Zeroizing<String>>,
-    busy: bool,
-    lifetime: Option<AssistanceLifetime>,
-    remaining_seconds: Option<u32>,
-}
 
 #[derive(Default)]
 pub(super) struct Assistance {
@@ -40,9 +32,6 @@ impl Assistance {
         let address = self.address.clone();
         let ctx = ctx.clone();
         let (send, result) = mpsc::channel();
-        let legacy = self.status.as_ref().is_some_and(|s| s.lifetime.is_none());
-        let compact = self.status.as_ref().is_some_and(|s| s.short_device.is_some());
-        let probe = self.status.is_none() && !rotate;
         let issue = rotate.then(|| self.lifetime.unwrap_or(AssistanceLifetime::DEFAULT));
         std::thread::spawn(move || {
             let fetch = || -> anyhow::Result<Status> {
@@ -52,33 +41,7 @@ impl Assistance {
                     .into_iter()
                     .find(|s| s.address == address)
                     .ok_or_else(|| anyhow::anyhow!("{}", text("找不到本机的账号网络凭据")))?;
-                let current = runtime()?.block_on(async {
-                    if legacy {
-                        return account_client::assist(&service, rotate).await;
-                    }
-                    if compact {
-                        return account_client::assist_status_compact(&service, issue).await;
-                    }
-                    if probe {
-                        // Older servers close on an unknown status request. Probe
-                        // only, and never replay a password rotation on error.
-                        if let Ok(result) = account_client::assist_status_compact(&service, None).await {
-                            return Ok(result);
-                        }
-                    }
-                    match account_client::assist_status(&service, issue).await {
-                        Err(error) if probe => account_client::assist(&service, false).await.or(Err(error)),
-                        result => result,
-                    }
-                })?;
-                Ok(Status {
-                    device: current.device,
-                    short_device: current.short_device,
-                    password: current.password.map(Zeroizing::new),
-                    busy: current.busy,
-                    lifetime: current.lifetime,
-                    remaining_seconds: current.remaining_seconds,
-                })
+                runtime()?.block_on(account_client::assist_status(&service, issue))
             };
             let _ = send.send(fetch().map_err(|e| format!("{e:#}")));
             ctx.request_repaint();
@@ -113,7 +76,7 @@ impl Assistance {
             match reply.and_then(|r| r) {
                 Ok(result) => {
                     if self.lifetime.is_none() {
-                        self.lifetime = result.lifetime;
+                        self.lifetime = Some(result.lifetime);
                     }
                     self.status = Some(result);
                     self.error.clear();
@@ -126,22 +89,16 @@ impl Assistance {
         }
         let mut rotate = false;
         if let Some(status) = &self.status {
-            let id = status.short_device.as_deref().unwrap_or(&status.device);
+            let id = assistance_code::display_id(&status.device);
             ui.horizontal_wrapped(|ui| {
                 ui.label(text("本机协助 ID"));
-                ui.monospace(id);
+                ui.monospace(&id);
                 if ui.button(text("复制 ID")).clicked() {
                     ui.ctx().copy_text(id.to_owned());
                 }
             });
-            if status.short_device.is_some() {
-                ui.collapsing(text("完整设备 ID"), |ui| {
-                    ui.add(egui::Label::new(egui::RichText::new(&status.device).monospace()).wrap());
-                    if ui.button(text("复制完整 ID")).clicked() { ui.ctx().copy_text(status.device.clone()); }
-                });
-            }
             if status.busy {
-                ui.label(text(if matches!(status.lifetime, Some(AssistanceLifetime::Timed { .. })) {
+                ui.label(text(if matches!(status.lifetime, AssistanceLifetime::Timed { .. }) {
                     "正在远程协助，密码仍按原期限有效。"
                 } else {
                     "正在远程协助，结束后会生成新密码。"
@@ -151,8 +108,8 @@ impl Assistance {
                     let elapsed = self.refreshed.map_or(0, |t| t.elapsed().as_secs());
                     u64::from(seconds).saturating_sub(elapsed)
                 });
-                if let Some(lifetime) = status.lifetime {
-                    let selected = self.lifetime.get_or_insert(lifetime);
+                {
+                    let selected = self.lifetime.get_or_insert(status.lifetime);
                     ui.horizontal_wrapped(|ui| {
                         ui.label(text("新密码有效期"));
                         theme::Select::from_id_salt("assistance-lifetime")
@@ -179,9 +136,6 @@ impl Assistance {
                         if let Some(seconds) = remaining {
                             let clock = format!("{}:{:02}", seconds / 60, seconds % 60);
                             ui.weak(uu_i18n::format!("剩余 {}", clock));
-                        } else if status.lifetime.is_none() {
-                            rotate = ui.add_enabled(self.pending.is_none(),
-                                theme::secondary_button(text("更换临时密码"))).clicked();
                         } else {
                             ui.weak(text("一次性"));
                         }

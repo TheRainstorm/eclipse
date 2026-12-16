@@ -225,7 +225,7 @@ async fn delegated_device_proofs_are_scoped_to_service_card_bearer_and_fresh_cha
     self_hosted::send_request(
         &mut normal,
         &Request::Host {
-            version: 3,
+            version: 5,
             device: owner.published_name.clone(),
             instance: uuid::Uuid::new_v4(),
             media_host: media.id(),
