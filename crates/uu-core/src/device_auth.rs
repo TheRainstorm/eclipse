@@ -62,6 +62,7 @@ enum Message {
     Rejected {
         reason: Rejection,
     },
+    RejectionReceived,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -97,15 +98,40 @@ async fn send(io: &mut dyn AuthIo, message: Message) -> Result<()> {
         .await
         .context(uu_i18n::text("配对发送超时"))?
 }
-async fn receive(io: &mut dyn AuthIo) -> Result<Message> {
+/// A successful send only queues SCTP data. Retain the provisional transport
+/// until the remote has read the reason, left, or the short receipt wait ends.
+/// This terminal exchange cannot transition back to authentication.
+async fn reject(io: &mut dyn AuthIo, error: &anyhow::Error) {
+    // Forward only a fixed protocol code, never credentials or local I/O errors.
+    let reason = error.downcast_ref::<Rejection>().cloned().unwrap_or(Rejection::AuthenticationFailed);
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        if send(io, Message::Rejected { reason }).await.is_err() { return; }
+        // The viewer may have pipelined its signature behind a failed proof.
+        for _ in 0..2 {
+            match receive_message(io).await {
+                Ok(Message::RejectionReceived) | Err(_) => break,
+                Ok(Message::Proof { .. }) => continue,
+                _ => break,
+            }
+        }
+    }).await;
+}
+
+async fn receive_message(io: &mut dyn AuthIo) -> Result<Message> {
     let value = tokio::time::timeout(WAIT, io.receive())
         .await
         .context(uu_i18n::text("等待配对超时"))??;
     ensure!(
         serde_json::to_vec(&value)?.len() <= MAX_AUTH_MESSAGE,
         "{}", uu_i18n::format!("配对消息过大"));
-    let message = serde_json::from_value(value).map_err(|_| anyhow::anyhow!("{}", uu_i18n::format!("设备认证协议无效")))?;
+    serde_json::from_value(value).map_err(|_| anyhow::anyhow!("{}", uu_i18n::format!("设备认证协议无效")))
+}
+
+async fn receive(io: &mut dyn AuthIo) -> Result<Message> {
+    let message = receive_message(io).await?;
     if let Message::Rejected { reason } = message {
+        // Even if the acknowledgment fails, preserve the received reason.
+        let _ = tokio::time::timeout(Duration::from_millis(500), send(io, Message::RejectionReceived)).await;
         anyhow::bail!(reason);
     }
     Ok(message)
@@ -561,13 +587,7 @@ pub(crate) async fn host_with_policy(
 ) -> Result<AuthenticatedPeer> {
     let result = host_inner(io, store, name, binding, pairing, password_only).await;
     if let Err(error) = &result {
-        // Only protocol-defined reasons cross the provisional transport;
-        // local filesystem paths and secret material never enter rejection.
-        let reason = error
-            .downcast_ref::<Rejection>()
-            .cloned()
-            .unwrap_or(Rejection::AuthenticationFailed);
-        let _ = send(io, Message::Rejected { reason }).await;
+        reject(io, error).await;
     }
     result
 }
@@ -876,6 +896,23 @@ mod tests {
         let (c, d) = mpsc::channel(8);
         (Memory { tx: a, rx: d }, Memory { tx: c, rx: b })
     }
+    #[tokio::test]
+    async fn rejection_waits_for_receipt_even_with_a_proof_already_queued() {
+        let (mut viewer, mut host) = wires();
+        send(&mut viewer, Message::Proof { signature: "fixture".into() }).await.unwrap();
+        let error = anyhow::Error::new(Rejection::AssistanceIncorrect);
+        let pending = reject(&mut host, &error);
+        tokio::pin!(pending);
+        tokio::select! {
+            biased;
+            _ = &mut pending => panic!("a queued proof is not a receipt"),
+            _ = viewer.rx.recv() => {}
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(15), &mut pending).await.is_err());
+        send(&mut viewer, Message::RejectionReceived).await.unwrap();
+        tokio::time::timeout(Duration::from_millis(500), pending).await.unwrap();
+    }
+
     #[tokio::test]
     async fn revoked_assistance_requires_fresh_local_consent_and_never_restores_trust() {
         let temp = tempfile::tempdir().unwrap();

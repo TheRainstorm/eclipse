@@ -73,12 +73,7 @@ pub(crate) async fn authenticate(
     .await;
     if let Err(error) = &result {
         if host_pairing.is_some() {
-            // The viewer must not receive raw local errors or grant metadata.
-            let reason = error
-                .downcast_ref::<Rejection>()
-                .cloned()
-                .unwrap_or(Rejection::AuthenticationFailed);
-            let _ = send(io, Message::Rejected { reason }).await;
+            reject(io, error).await;
         }
     }
     if host_pairing.is_none()
