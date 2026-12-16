@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 
 pub(crate) mod assistance;
 mod assistance_inbox;
-pub use assistance_inbox::AssistanceReview;
+pub use assistance_inbox::{AssistanceNotice, AssistanceReview};
 
 pub const MAX_AUTH_MESSAGE: usize = 8 * 1024;
 const WAIT: Duration = Duration::from_secs(180);

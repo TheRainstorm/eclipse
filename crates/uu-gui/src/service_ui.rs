@@ -90,6 +90,12 @@ impl Entry {
         manager.feedback.show(ui, manager.section.scope());
         manager.current_connections(ui);
     }
+    pub fn assistance_notice(&self) -> Option<uu_core::device_auth::AssistanceNotice> {
+        let manager = self.manager.as_ref()?;
+        if manager.state != SERVICE_RUNNING || !manager.ready || !manager.owns_profile()
+            || manager.assistance_review.is_some() { return None; }
+        manager.assistance_notice.clone()
+    }
     pub fn servers_dialog_open(&self) -> bool {
         self.requested_server_dialog || self.manager.as_ref().is_some_and(|manager| manager.service_connections.servers.is_open())
     }
@@ -539,6 +545,7 @@ struct Manager {
     endpoint_status: crate::connection_service_ui::endpoint::Cache,
     pending: Vec<uu_core::service_admin::Pairing>,
     assistance_review: Option<uu_core::device_auth::AssistanceReview>,
+    assistance_notice: Option<uu_core::device_auth::AssistanceNotice>,
     draft: Sharing,
     revision: String,
     dirty: bool,
@@ -601,6 +608,7 @@ impl Manager {
             endpoint_status: Default::default(),
             pending: vec![],
             assistance_review: None,
+            assistance_notice: None,
             draft: Sharing::default(),
             revision: String::new(),
             dirty: false,
@@ -719,6 +727,7 @@ impl Manager {
                         response => response,
                     });
                     self.assistance_review = None;
+                    self.assistance_notice = None;
                     match response {
                         Ok(Response::Status {
                             ready,
@@ -726,6 +735,7 @@ impl Manager {
                             endpoints,
                             pending,
                             assistance_review,
+                            assistance_notice,
                             snapshot,
                         }) => {
                             self.connection_error.clear();
@@ -734,6 +744,7 @@ impl Manager {
                             self.endpoints = endpoints;
                             self.pending = pending;
                             self.assistance_review = assistance_review;
+                            self.assistance_notice = assistance_notice;
                             self.session_controls.retain(|session| snapshot.connections.iter().any(|connection| connection.id == session.id));
                             if snapshot.connections.is_empty() { self.session_controls_error.clear(); }
                             if !self.dirty {
@@ -1830,6 +1841,7 @@ mod tests {
                 endpoints: vec![],
                 pending: vec![],
                 assistance_review: None,
+                assistance_notice: None,
                 snapshot: host_admin::Snapshot {
                     own_permissions: Permissions::CONTROL,
                     connections: vec![],

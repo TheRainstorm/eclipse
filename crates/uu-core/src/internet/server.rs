@@ -49,6 +49,7 @@ pub(crate) enum Request {
         #[serde(default,skip_serializing_if="Option::is_none")] profile:Option<super::browser_grants::BrowserShareProfile>},
     RevokeLink {id:Option<uuid::Uuid>},
     Probe { version: u32, devices: Vec<String> },
+    AskAssistance { device: String },
     AssistanceStatus { issue: Option<super::account_client::AssistanceLifetime> },
     Directory { version: u32 },
     Host { version: u32, device: String, instance:uuid::Uuid, media_host:String },
@@ -68,6 +69,8 @@ pub(crate) enum Event {
     LinkCreated {id:uuid::Uuid, target:String, secret:String},
     LinkRevoked,
     BrowserSession {session:String, stun:Vec<String>, turn:Vec<RTCIceServer>, viewer:String, permit:browser::HostPermit},
+    AssistanceRequested,
+    AssistanceNotice { requester: String },
     AssistanceStatus {
         device: String,
         challenge: Option<uuid::Uuid>,
@@ -469,6 +472,13 @@ async fn handle<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         .map_err(|_| anyhow::anyhow!("invalid registration"))?;
     if login.web.is_some() && !matches!(&request,Request::Directory{..}|Request::Probe{..}|Request::Join{..}) {
         ws.send(Message::Text(serde_json::to_string(&Event::Error{code:"browser_viewer_required".into()})?)).await?;
+        return Ok(());
+    }
+    if let Request::AskAssistance { device } = request {
+        let reply = account.request_assistance(&state, &device)
+            .map(|()| Event::AssistanceRequested)
+            .unwrap_or_else(|e| Event::Error { code: account::public_error(&e) });
+        ws.send(Message::Text(serde_json::to_string(&reply)?)).await?;
         return Ok(());
     }
     if let Request::AssistanceStatus { issue } = request {

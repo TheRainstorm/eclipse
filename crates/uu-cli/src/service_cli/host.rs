@@ -284,6 +284,7 @@ async fn connection(
                             .collect(),
                         pending,
                         assistance_review: access.pairing.assistance_review(),
+                        assistance_notice: access.pairing.assistance_notice(),
                         snapshot: snapshot()?,
                     };
                 let response = if let Some(profile) = profile { Response::ProfileStatus { profile, response:Box::new(response) } } else { response };

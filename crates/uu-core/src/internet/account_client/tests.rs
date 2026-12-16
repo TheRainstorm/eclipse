@@ -392,6 +392,21 @@ async fn account_assistance_crosses_networks_decodes_then_retires_with_revocatio
         .unwrap()
         .is_empty());
     assert!(self_hosted::join(&guest_endpoint, host_id).await.is_err());
+    // An explicit notice reaches the owning host without reserving a session,
+    // disclosing the target's presence, or establishing trust.
+    let locator = super::super::assistance_code::short_id(host_id).unwrap();
+    assert!(request_assistance(&host_gui, &locator).await.is_err());
+    request_assistance(&viewer_service, &locator).await.unwrap();
+    let notice = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(notice) = access.pairing.assistance_notice() { break notice }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(notice.address, host_gui.address);
+    assert_eq!(notice.requester, super::super::assistance_code::short_id(&viewer_service.published_name).unwrap());
+    assert!(access.pairing.assistance_review().is_none());
+    assert!(self_hosted::join(&guest_endpoint, host_id).await.is_err());
     let issued = assist_status(&host_gui, Some(AssistanceLifetime::Once)).await.unwrap();
     let short = issued.device;
     assert_eq!(short, super::super::assistance_code::short_id(host_id).unwrap());

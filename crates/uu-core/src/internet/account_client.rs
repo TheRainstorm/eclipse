@@ -632,6 +632,21 @@ pub async fn revoke_browser_link(service: &Service, id: Option<uuid::Uuid>) -> R
     Ok(())
 }
 
+pub async fn request_assistance(service: &Service, target: &str) -> Result<()> {
+    use super::server::{Event, Request};
+    let device = super::assistance_code::target(target).context(uu_i18n::text("请输入 9 位协助 ID"))?;
+    let local = device_id(&service.address).and_then(|id| super::assistance_code::short_id(&id));
+    ensure!(local.as_deref() != Some(device.as_str()), "{}", uu_i18n::text("不能远程协助本机"));
+    let mut socket = self_hosted::authenticated(&service_endpoint(service)).await?;
+    self_hosted::send_request(&mut socket, &Request::AskAssistance { device }).await?;
+    match self_hosted::receive(&mut socket).await? {
+        Event::AssistanceRequested => Ok(()),
+        Event::Error { code } if code == "rate_limited" =>
+            bail!("{}", uu_i18n::text("请求过于频繁，请稍后再试")),
+        _ => bail!("{}", uu_i18n::text("未能发出协助提醒，请检查服务器和账号权限")),
+    }
+}
+
 pub async fn assist_status(service: &Service, issue: Option<AssistanceLifetime>) -> Result<Assistance> {
     use super::server::{Event, Request};
     let endpoint = service_endpoint(service);

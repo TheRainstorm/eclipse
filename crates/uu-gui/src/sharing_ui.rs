@@ -735,6 +735,11 @@ impl HostUi {
             }
         }
     }
+    pub fn assistance_notice(&self) -> Option<uu_core::device_auth::AssistanceNotice> {
+        let pairing = &self.access.as_ref()?.pairing;
+        if pairing.assistance_review().is_some() { return None; }
+        pairing.assistance_notice()
+    }
     pub fn dialogs(&mut self, ctx: &egui::Context) -> bool {
         if let Some(access) = &self.access {
             if let Some(review) = access.pairing.assistance_review() {

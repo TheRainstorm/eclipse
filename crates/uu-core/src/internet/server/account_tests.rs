@@ -313,9 +313,18 @@ async fn account_wss_enforces_device_scope_rotates_assistance_and_revokes_active
             .await;
         receive::<Event>(&mut ws).await
     };
+    let locator = crate::internet::assistance_code::short_id(&host.id).unwrap();
+    let knock = |device| viewer.signal(&base, &ca, Request::AskAssistance { device });
+    // Unknown and rate-suppressed destinations must be indistinguishable.
+    let unused = if locator == "000000000" { "999999999" } else { "000000000" };
+    for target in [unused, &locator, &locator, &locator] {
+        assert!(matches!(receive(&mut knock(target.into()).await).await, Event::AssistanceRequested));
+    }
+    assert!(matches!(receive(&mut knock(locator.clone()).await).await, Event::Error { code } if code=="rate_limited"));
+    let sender = crate::internet::assistance_code::short_id(&viewer.id).unwrap();
+    assert!(matches!(receive(&mut hosting).await, Event::AssistanceNotice { requester } if requester == sender));
     let Event::AssistanceStatus { challenge: Some(original), busy: false, .. } = status().await
         else { panic!("missing assistance challenge") };
-    let locator = crate::internet::assistance_code::short_id(&host.id).unwrap();
     let join = || viewer.signal(&base, &ca, Request::JoinAssist { device: locator.clone() });
     let (mut first, mut second) = tokio::join!(join(), join());
     let (a, b) = tokio::join!(receive::<Event>(&mut first), receive::<Event>(&mut second));

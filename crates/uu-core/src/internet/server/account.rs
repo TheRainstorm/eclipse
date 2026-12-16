@@ -84,6 +84,29 @@ pub(super) struct Binding {
 }
 
 impl Binding {
+    /// An authenticated request to display the owner's local panel. No password,
+    /// media allocation or information about the target comes back to the caller.
+    pub(super) fn request_assistance(&self, state: &State, target: &str) -> Result<()> {
+        use crate::internet::assistance_code;
+        let source = self.principal()?;
+        ensure!(source.permissions.connect, "connection_denied");
+        let requester = assistance_code::short_id(&source.device).context("invalid_device")?;
+        let target = assistance_code::target(target).context("invalid_device")?;
+        ensure!(target != requester, "connection_denied");
+        self.service.attempt(format!("notice:{}", source.device), 4)?;
+        let mut rooms = state.rooms.lock().unwrap();
+        let Some(device) = assistance_code::resolve_short(&target, rooms.hosts.keys().map(String::as_str))
+            .map(str::to_owned) else { return Ok(()) };
+        let Some(host) = rooms.hosts.get_mut(&device) else { return Ok(()) };
+        let now = Instant::now();
+        if host.assist.can_notify(now) && host.account.verify().is_ok()
+            && host.tx.try_send(super::Event::AssistanceNotice { requester }).is_ok()
+        {
+            host.assist.next_notice = Some(now + Duration::from_secs(30));
+        }
+        Ok(())
+    }
+
     pub(super) fn assist(&self, state: &State, issue: Option<AssistanceLifetime>) -> Result<super::Event> {
         let binding=self;
         binding.verify()?;
@@ -184,11 +207,16 @@ pub(super) struct Assist {
     session: Option<String>,
     lifetime: AssistanceLifetime,
     deadline: Option<Instant>,
+    next_notice: Option<Instant>,
 }
 
 impl Assist {
     pub(super) fn new(enabled: bool) -> Self {
-        Self { enabled, challenge: None, session: None, lifetime: AssistanceLifetime::DEFAULT, deadline: None }
+        Self { enabled, challenge: None, session: None, lifetime: AssistanceLifetime::DEFAULT, deadline: None, next_notice: None }
+    }
+
+    fn can_notify(&self, now: Instant) -> bool {
+        self.enabled && !self.busy() && self.next_notice.is_none_or(|at| now >= at)
     }
 
     fn issue(&mut self, mode: AssistanceLifetime, now: Instant) -> Result<()> {

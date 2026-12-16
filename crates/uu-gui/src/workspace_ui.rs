@@ -223,6 +223,8 @@ pub(super) struct Workspace {
     editor: Option<DeviceEditor>,
     suspended_editor: Option<DeviceEditor>,
     assistance_prompt: Option<assistance::Prompt>,
+    assistance_request: assistance::Request,
+    incoming_assistance: super::connection_service_ui::assistance::Incoming,
     device_picker: super::connection_service_ui::device_picker::DevicePicker,
     client_editor: Option<ClientEditor>,
     pub client_defaults: uu_core::client_settings::ClientSettings,
@@ -1226,6 +1228,30 @@ mod tests {
     }
 
     #[test]
+    fn assistance_combined_paste_keeps_the_password_out_of_the_locator() {
+        let mut h = Harness::new();
+        let local = "a".repeat(64);
+        let service = Service { id: uuid::Uuid::new_v4().to_string(), name: "Test".into(),
+            address: format!("wss://signal.example.invalid:9443/v1/signal?account={local}"),
+            token_file: "generated.token".into(), certificate: None, insecure_skip_verify: false,
+            host_enabled: false, published_name: local };
+        h.workspace.store.as_ref().unwrap().save_service(service).unwrap();
+        h.workspace.refresh();
+        h.workspace.new_device(None, None);
+        h.workspace.editor.as_mut().unwrap().kind = RouteKind::Account;
+        h.click("远程协助");
+        h.click("9 位协助 ID，例如 123 456 789");
+        h.frame(vec![egui::Event::Paste("001 002 003 ABCD6789".into())]);
+        let editor = h.workspace.editor.as_ref().unwrap();
+        assert_eq!(editor.assist_id, "001 002 003");
+        assert_eq!(editor.assist_password.as_str(), "ABCD6789");
+        assert!(!h.texts.iter().any(|(s, _)| s.contains("ABCD6789")));
+        h.frame(vec![egui::Event::Paste("004 005 006".into())]);
+        let editor = h.workspace.editor.as_ref().unwrap();
+        assert!(editor.assist_password.is_empty());
+    }
+
+    #[test]
     fn device_details_adds_assistance_as_a_route_and_shows_its_locator() {
         let mut h = Harness::new();
         let profile = Profile::new("Device with two routes", Destination::Ip {
@@ -1293,7 +1319,12 @@ mod tests {
         h.workspace.store.as_ref().unwrap().set_temporary_verification(&service.id, true).unwrap();
         let password = "23456XYZ".to_owned();
         h.click("8 位字母和数字");
-        h.frame(vec![egui::Event::Text(password.clone())]);
+        h.frame(vec![egui::Event::Paste(format!("999 111 111 {password}"))]);
+        h.frame(vec![]);
+        assert!(h.texts.iter().any(|(s,_)| s == "粘贴的协助 ID 与当前设备不一致"));
+        assert!(h.click("开始远程协助").is_empty());
+        h.click("8 位字母和数字");
+        h.frame(vec![egui::Event::Paste(format!("001 234 567 {password}"))]);
         let actions = h.click("开始远程协助");
         let [Action::OpenPrepared(target)] = actions.as_slice() else { panic!("expected one assistance launch"); };
         assert_eq!(target.alias, "Saved assistance");
@@ -1741,6 +1772,8 @@ impl Workspace {
             editor: None,
             suspended_editor: None,
             assistance_prompt: None,
+            assistance_request: Default::default(),
+            incoming_assistance: Default::default(),
             device_picker: Default::default(),
             client_editor: None,
             client_defaults:Default::default(),
@@ -2703,7 +2736,7 @@ impl Workspace {
     pub fn dialogs(&mut self, ctx: &egui::Context, info: &Info) -> Vec<Action> {
         let mut actions = Vec::new();
         if let Some(mut prompt) = self.assistance_prompt.take() {
-            match prompt.show(ctx) {
+            match prompt.show(ctx, &self.book.services) {
                 assistance::Response::Wait => self.assistance_prompt = Some(prompt),
                 assistance::Response::Cancel => (),
                 assistance::Response::Submit => {
@@ -2731,6 +2764,12 @@ impl Workspace {
             self.servers.dialogs(ctx, self.service_config.as_ref());
         }
         self.statistics.show(ctx,self.service_config.as_ref(),&self.book);
+        let notice = self.host.assistance_notice();
+        #[cfg(windows)]
+        let notice = if self.host.running() { notice } else { self.background_service.assistance_notice() };
+        if self.incoming_assistance.show(ctx, self.service_config.as_ref(), notice) {
+            actions.push(Action::PairingPrompt);
+        }
         if self.host.dialogs(ctx) { actions.push(Action::PairingPrompt); }
         self.device_menu_dialogs(ctx);
         self.client_editor_dialog(ctx, &mut actions);

@@ -493,18 +493,11 @@ impl Workspace {
                         editor.assist_password = Default::default();
                     }
                     editor.assist_address = active;
-                    let before_id = editor.assist_id.clone();
-                    field(
-                        ui,
-                        uu_i18n::text("对方的协助 ID"),
-                        &mut editor.assist_id,
-                        uu_i18n::text("9 位协助 ID，例如 123 456 789"),
-                    );
-                    if before_id != editor.assist_id {
-                        editor.assist_password = Default::default();
+                    assistance::destination_fields(ui, editor);
+                    if editor.assist_password.is_empty() {
+                        self.assistance_request.show(ui, selected.as_ref(), &editor.assist_id);
+                        ui.weak(uu_i18n::text("可将对方复制的 ID 和密码一起粘贴到任一输入框。"));
                     }
-                    ui.label(uu_i18n::text("临时密码"));
-                    assistance::password_field(ui, &mut editor.assist_password);
                     if editor.profile.is_none() {
                         theme::switch(
                             ui,

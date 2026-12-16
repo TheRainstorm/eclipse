@@ -190,6 +190,8 @@ pub enum Response {
         pending: Vec<Pairing>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         assistance_review: Option<crate::device_auth::AssistanceReview>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assistance_notice: Option<crate::device_auth::AssistanceNotice>,
         snapshot: host_admin::Snapshot,
     },
     Endpoints {

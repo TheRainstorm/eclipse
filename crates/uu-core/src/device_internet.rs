@@ -309,7 +309,9 @@ impl Listener {
                 if let Some(skip) = verification {
                     endpoint.insecure_skip_verify = skip;
                 }
-                Ok(Self::SelfHosted(internet::self_hosted::Listener::online_named(&endpoint,&settings.device,&access.name).await?))
+                Ok(Self::SelfHosted(internet::self_hosted::Listener::online_for_host(
+                    &endpoint, &settings.device, &access.name, Some(access.pairing.clone()),
+                ).await?))
             },
         }
     }

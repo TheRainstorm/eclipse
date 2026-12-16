@@ -362,6 +362,7 @@ impl Host {
                     return Ok(Connection {transport:Box::new(SelfTransport {assistance,browser,
                         socket:self.socket.take().unwrap(),session:session.clone(),seen:Instant::now()}),session,ice});
                 }
+                Event::AssistanceNotice { .. } => continue,
                 Event::Error { code } => bail!("signaling connection rejected: {code}"),
                 _ => bail!("unexpected signaling host event"),
             }
@@ -484,11 +485,19 @@ impl Listener {
         Self::online_named(config,device,device).await
     }
     pub async fn online_named(config:&Config,device:&str,name:&str)->Result<Self> {
+        Self::online_for_host(config, device, name, None).await
+    }
+    pub(crate) async fn online_for_host(
+        config: &Config, device: &str, name: &str,
+        pairing: Option<Arc<crate::device_auth::PairingControl>>,
+    ) -> Result<Self> {
+        let address = config.url.clone();
         let mut grants=LocalPermits::new(config)?;
         let mut socket=register(config,device,name,grants.instance,&grants.media).await?;
         let (outgoing, mut requests) = tokio::sync::mpsc::channel::<Request>(128);
         let (accepted, incoming) = tokio::sync::mpsc::channel(INCOMING_QUEUE_CAPACITY);
         let task = tokio::spawn(async move {
+            let lease = Arc::new(());
             let mut sessions = std::collections::HashMap::<String, tokio::sync::mpsc::Sender<Value>>::new();
             loop {
                 tokio::select! {
@@ -500,6 +509,11 @@ impl Listener {
                     },
                     event=receive(&mut socket)=>{
                         match event {
+                            Ok(Event::AssistanceNotice { requester }) => {
+                                if let Some(pairing) = &pairing {
+                                    pairing.notify_assistance(&address, &requester, &lease);
+                                }
+                            }
                             Ok(event @ (Event::Session{..}|Event::AssistSession{..}|Event::BrowserSession{..}))=>{
                                 let routed_id = match &event {
                                     Event::Session{session,..}|Event::AssistSession{session,..}|Event::BrowserSession{session,..} => session.clone(),
