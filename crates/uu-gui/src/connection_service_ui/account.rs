@@ -12,6 +12,7 @@ use uu_core::{
     internet::{
         account_client,
         accounts::{Action, View},
+        enrollment::ExistingService,
     },
     Config,
 };
@@ -42,6 +43,7 @@ pub(super) struct Account {
     network: Network,
     guest: bool,
     management_only: bool,
+    previous: Option<ExistingService>,
     local_id: Option<String>,
     new_password: Option<Zeroizing<String>>,
     job: Option<mpsc::Receiver<Result<Managed, String>>>,
@@ -78,6 +80,28 @@ impl Account {
             ..Default::default()
         })
     }
+    pub(super) fn for_login(
+        previous: ExistingService,
+        origin: String,
+        email: String,
+        insecure_skip_verify: bool,
+    ) -> Self {
+        Self {
+            login: Login {
+                origin,
+                email,
+                insecure_skip_verify,
+                ..Default::default()
+            },
+            previous: Some(previous),
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn replacing(&self) -> bool {
+        self.previous.is_some()
+    }
+
     pub(super) fn managing(&self) -> bool {
         self.management_only || self.view.is_some()
     }
@@ -207,7 +231,7 @@ impl Account {
                 }
                 request = self.network.show(ui, view);
             } else {
-                if self.management_only {
+                if self.management_only || self.replacing() {
                     ui.label(&self.login.origin);
                 } else {
                     ui.label(text("服务器地址"));
@@ -287,7 +311,9 @@ impl Account {
                     && !self.login.email.trim().is_empty()
                     && !self.login.password.is_empty()
                     && !self.remembered.mutating();
-                if !self.management_only {
+                if self.replacing() {
+                    ui.weak(text("更换账号须由原网络所有者先解除或转移本机归属。登录成功后保留现有连接地址。"));
+                } else if !self.management_only {
                     ui.weak(text("「登录管理网络」只验证账号。将本机加入网络还需该账号允许登记设备。"));
                 }
                 ui.separator();
@@ -296,11 +322,11 @@ impl Account {
                         enroll = ui
                             .add_enabled(
                                 ready && config.is_some(),
-                                theme::primary_button(text("登录并将本机加入网络")),
+                                theme::primary_button(text(if self.replacing() { "登录并更新服务器" } else { "登录并将本机加入网络" })),
                             )
                             .clicked();
                     }
-                    if ui
+                    if !self.replacing() && ui
                         .add_enabled(ready, theme::secondary_button(text("登录管理网络")))
                         .clicked()
                     {
@@ -332,7 +358,8 @@ impl Account {
             return None;
         }
         let config = config?.clone();
-        let login = self.login.clone();
+        let mut login = self.login.clone();
+        let previous = self.previous.clone();
         let guest = self.guest;
         let remember = if guest { None } else { self.remembered.save_request() };
         let (tx, rx) = mpsc::channel();
@@ -340,6 +367,15 @@ impl Account {
         std::thread::spawn(move || {
             let invitation = runtime()
                 .and_then(|rt| {
+                    if let Some(source) = &previous {
+                        // Only the original endpoint can use its configured CA.
+                        // Verify the row before requesting a new device registration.
+                        let book = Store::open(config.at("device-trust"))?.read()?;
+                        let current = source.check(&book, &login.origin)?;
+                        if url::Url::parse(&current.address)?.origin() == url::Url::parse(&login.origin)?.origin() {
+                            login.saved_ca = current.certificate.clone();
+                        }
+                    }
                     if guest {
                         return rt.block_on(account_client::claim_with_verification(
                             &config,
@@ -367,7 +403,7 @@ impl Account {
                     }
                 });
             let result = invitation.and_then(|invitation| {
-                enrollment::join(&config, &invitation).map_err(|error| {
+                enrollment::join(&config, &invitation, previous.as_ref()).map_err(|error| {
                     let retry = if guest {
                         "服务器已登记此设备。修复本机配置后，可在本机重新领取授权。"
                     } else {

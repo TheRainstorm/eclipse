@@ -53,13 +53,14 @@ fn assistance_dashboard_follows_live_turn_ownership_and_forgets_hidden_passwords
                     None,
                     std::slice::from_ref(endpoint),
                     &Default::default(),
+                    &mut Default::default(),
                 );
             });
         });
         panel.finish_frame();
     };
     draw(&mut panel, &endpoint);
-    assert!(panel.panels.is_empty());
+    assert!(panel.panel.status.is_none() && !panel.panel.revealed);
     let address = format!(
         "wss://signal.example.invalid/v1/signal?account={}",
         "e".repeat(64)
@@ -70,20 +71,20 @@ fn assistance_dashboard_follows_live_turn_ownership_and_forgets_hidden_passwords
     };
     endpoint.status = EndpointStatus::Stopped;
     draw(&mut panel, &endpoint);
-    assert!(panel.panels.is_empty());
+    assert!(panel.panel.status.is_none() && !panel.panel.revealed);
     endpoint.status = EndpointStatus::Ready;
     draw(&mut panel, &endpoint);
     assert_eq!(panel.selected, address);
-    assert!(!panel.panels[&address].revealed);
+    assert!(!panel.panel.revealed);
     panel.generated(&address);
     draw(&mut panel, &endpoint);
-    assert!(panel.panels[&address].status.is_some());
+    assert!(panel.panel.status.is_some());
     panel.finish_frame();
-    assert!(panel.panels.is_empty());
+    assert!(panel.panel.status.is_none() && !panel.panel.revealed);
     draw(&mut panel, &endpoint);
     endpoint.status = EndpointStatus::Error("offline".into());
     draw(&mut panel, &endpoint);
-    assert!(panel.panels.is_empty());
+    assert!(panel.panel.status.is_none() && !panel.panel.revealed);
 }
 
 #[test]

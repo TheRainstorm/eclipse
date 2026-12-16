@@ -95,7 +95,7 @@ eclipse-cli mcp --ui-preview .
 |---|---|---|
 | `devices`、`wallpaper`、`empty`、`device-menu`、`device-details`、`device-config` | 560–1240 | 1100 |
 | `service-management`、`assistance-menu`、`assistance-request`、`assistance-notice` | 560–1240 | 1100 |
-| `connections`、`add-server`、`add-device`、`settings`、`appearance`、`shortcuts`、`virtual-displays`、`transfers` | 560–1240 | 1100 |
+| `connections`、`add-server`、`edit-server`、`add-device`、`settings`、`appearance`、`shortcuts`、`virtual-displays`、`transfers` | 560–1240 | 1100 |
 | `host-sessions`、`host-send` | 360–600 | 480 |
 | `menus` | 1100–1240 | 1100 |
 

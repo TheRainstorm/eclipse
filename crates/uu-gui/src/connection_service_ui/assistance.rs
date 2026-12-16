@@ -4,7 +4,6 @@ use super::{account::runtime, received};
 use crate::theme;
 use eframe::egui;
 use std::{
-    collections::HashMap,
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -22,13 +21,14 @@ use uu_plugin_sdk::ui::{self as icons, Icon};
 #[derive(Default)]
 pub(super) struct Assistance {
     selected: String,
-    panels: HashMap<String, Panel>,
+    panel: Panel,
 }
 
 impl Assistance {
     pub(super) fn finish_frame(&mut self) {
-        self.panels
-            .retain(|_, panel| std::mem::take(&mut panel.visible));
+        if !std::mem::take(&mut self.panel.visible) && !self.selected.is_empty() {
+            self.panel = Panel::default();
+        }
     }
 
     pub(super) fn dashboard(
@@ -37,6 +37,7 @@ impl Assistance {
         config: Option<&Config>,
         endpoints: &[uu_core::host_runtime::EndpointSnapshot],
         names: &super::Names,
+        links: &mut super::browser_link::Links,
     ) {
         use uu_core::{device_internet::EndpointStatus, host_runtime::EndpointIdentity};
         let servers: Vec<_> = endpoints
@@ -67,37 +68,47 @@ impl Assistance {
             .map_or(first.as_str(), |(address, _)| address.as_str());
         theme::card(ui.visuals()).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                theme::section_title(ui, text("远程协助"));
-                theme::pill(ui, "TURN", theme::Tone::Success);
-                if servers.len() == 1 {
-                    ui.weak(&servers[0].1);
-                } else {
-                    ui.add_space(4.);
-                    for (address, name) in servers {
-                        theme::tab_value(ui, &mut active, address.as_str(), name);
+            ui.horizontal(|ui| {
+                let width = (ui.available_width() - 96.).max(130.);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(width, 34.),
+                    egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.;
+                        theme::section_title(ui, text("TURN 服务器"));
+                        if servers.len() == 1 {
+                            ui.weak(&servers[0].1);
+                        } else {
+                            for (address, name) in &servers {
+                                theme::tab_value(ui, &mut active, address.as_str(), name);
+                            }
+                        }
+                    },
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(config.is_some(), theme::secondary_button(text("分享屏幕")))
+                        .clicked()
+                    {
+                        links.open(ui.ctx(), active, super::display_name(names, active));
                     }
-                }
+                });
             });
             ui.add_space(10.);
             if self.selected != active {
                 self.selected = active.to_owned();
+                self.panel = Panel::default();
             }
-            self.show(ui, config, active);
+            self.panel.visible = true;
+            ui.push_id(active, |ui| self.panel.show(ui, config, active));
         });
         ui.add_space(12.);
     }
 
-    pub(super) fn show(&mut self, ui: &mut egui::Ui, config: Option<&Config>, address: &str) {
-        let panel = self.panels.entry(address.into()).or_default();
-        panel.visible = true;
-        ui.push_id(address, |ui| panel.show(ui, config, address));
-    }
-
     #[cfg(test)]
     pub(crate) fn generated(&mut self, address: &str) {
-        self.panels
-            .insert(address.into(), Panel::generated(address));
+        self.selected = address.to_owned();
+        self.panel = Panel::generated(address);
     }
 }
 
@@ -445,7 +456,7 @@ impl Values<'_> {
     fn id_column(&self, ui: &mut egui::Ui, size: f32, action: &mut Option<Action>) {
         ui.horizontal(|ui| {
             ui.spacing_mut().interact_size.y = 19.;
-            ui.weak(text("本机协助 ID"));
+            ui.weak(text("远程协助 ID"));
         });
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.;

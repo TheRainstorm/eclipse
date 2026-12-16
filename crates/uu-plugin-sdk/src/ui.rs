@@ -41,6 +41,7 @@ pub enum Icon {
     File,
     Copy,
     Eye { hidden: bool },
+    Edit,
 }
 pub fn icon(p: &egui::Painter, rect: Rect, kind: Icon, color: C) {
     let r = Rect::from_center_size(rect.center(), Vec2::splat(18.0));
@@ -50,6 +51,13 @@ pub fn icon(p: &egui::Painter, rect: Rect, kind: Icon, color: C) {
         p.line_segment([pt(a.0, a.1), pt(b.0, b.1)], stroke);
     };
     match kind {
+        Icon::Edit => {
+            p.add(egui::Shape::closed_line(vec![
+                pt(2., 16.), pt(3., 11.7), pt(12.5, 2.2), pt(13.5, 1.9),
+                pt(16.1, 4.5), pt(15.8, 5.5), pt(6.3, 15.),
+            ], stroke));
+            line((10.5, 4.2), (13.8, 7.5));
+        }
         Icon::Copy => {
             p.rect_stroke(Rect::from_min_max(pt(2., 5.5), pt(12.5, 16.)), 2., stroke);
             p.add(egui::Shape::line(vec![

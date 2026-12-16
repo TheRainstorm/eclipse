@@ -152,7 +152,7 @@ pub(crate) fn received<T>(job: &Option<mpsc::Receiver<T>>) -> Option<Result<T, S
 }
 
 const SKIP_CERTIFICATE: &str = "临时跳过服务器证书校验";
-const RUNTIME_CERTIFICATE: &str = "不校验服务器证书（本次运行）";
+const RUNTIME_CERTIFICATE: &str = "校验服务器证书";
 const CERTIFICATE_RISK: &str = "冒充此服务器的人可能获取你的账号密码和设备凭据。";
 
 fn certificate_choice(ui: &mut eframe::egui::Ui, skip: &mut bool) {
@@ -166,14 +166,17 @@ fn certificate_choice(ui: &mut eframe::egui::Ui, skip: &mut bool) {
 }
 
 fn runtime_certificate_choice(ui: &mut eframe::egui::Ui, skip: &mut bool, enabled: bool) -> bool {
-    let changed = ui.add_enabled_ui(enabled, |ui| ui.checkbox(skip, uu_i18n::text(RUNTIME_CERTIFICATE)))
+    let mut verify = !*skip;
+    let changed = ui.add_enabled_ui(enabled, |ui|
+        crate::theme::setting_switch(ui, &mut verify, uu_i18n::text(RUNTIME_CERTIFICATE)))
         .inner.on_hover_text(uu_i18n::text("仅影响后续实际设备连接；本机共享入口将在已有会话结束后按新策略重新上线。"))
         .changed();
+    *skip = !verify;
     if *skip {
         ui.colored_label(crate::theme::palette(ui.visuals()).danger,
-            uu_i18n::text("此服务器的后续信令连接不会验证服务器身份。"));
+            uu_i18n::text("本次运行不校验此服务器证书，重启后恢复校验。"));
     } else if enabled {
-        ui.weak(uu_i18n::text("后续设备连接会校验服务器证书。"));
+        ui.weak(uu_i18n::text("仅对本次运行生效，重启后默认校验。"));
     }
     changed
 }

@@ -8,7 +8,7 @@ use std::{sync::mpsc, time::Duration};
 use uu_core::device_book::Store;
 use uu_core::{
     device_book::Service,
-    internet::enrollment::Enrollment,
+    internet::enrollment::{Enrollment, ExistingService},
     Config,
 };
 #[cfg(test)]
@@ -67,6 +67,7 @@ pub(crate) struct Join {
     #[cfg(windows)]
     next_retry: Option<Instant>,
     changed: bool,
+    replaced: Option<String>,
 }
 impl Join {
     pub(crate) fn is_open(&self) -> bool {
@@ -98,6 +99,24 @@ impl Join {
         self.error.clear();
         self.credential_notice.clear();
     }
+    pub(super) fn open_login(
+        &mut self,
+        previous: ExistingService,
+        origin: String,
+        email: String,
+        skip: bool,
+    ) {
+        if self.pending.is_some() || self.account.busy() {
+            return;
+        }
+        self.open();
+        self.account = super::account::Account::for_login(previous, origin, email, skip);
+    }
+
+    pub(super) fn take_replaced(&mut self) -> Option<String> {
+        self.replaced.take()
+    }
+
     pub(super) fn open_account(&mut self, config: Option<&Config>, address: &str) {
         if self.pending.is_some() || self.account.busy() {
             return;
@@ -136,7 +155,10 @@ impl Join {
             self.pending = None;
             match result {
                 Ok(joined) => {
-                    let _ = joined.service;
+                    let replaced = self.account.replacing();
+                    if replaced {
+                        self.replaced = Some(joined.service.address);
+                    }
                     self.open = false;
                     self.account = Default::default();
                     self.error.clear();
@@ -149,8 +171,10 @@ impl Join {
                     }
                     self.notice = uu_i18n::text(if self.deferred {
                         WAITING
+                    } else if replaced {
+                        "服务器登录已更新。"
                     } else {
-                        "已加入连接服务，本机共享已启用。"
+                        "已加入连接服务。"
                     })
                     .into();
                     self.credential_notice = joined.credential_notice.unwrap_or_default();
@@ -251,6 +275,8 @@ impl Join {
         let mut open = true;
         let title = if self.account.managing() {
             "管理账号网络"
+        } else if self.account.replacing() {
+            "登录服务器"
         } else {
             "添加服务器"
         };
@@ -273,8 +299,14 @@ impl Join {
         }
     }
 }
-pub(super) fn join(config: &Config, invitation: &Enrollment) -> Result<Joined, String> {
+pub(super) fn join(
+    config: &Config, invitation: &Enrollment, previous: Option<&ExistingService>,
+) -> Result<Joined, String> {
     let directory = config.at("device-trust");
+    let save_client = || match previous {
+        Some(source) => uu_core::internet::enrollment::replace(&directory, invitation, source),
+        None => uu_core::internet::enrollment::import(&directory, invitation, true),
+    };
     #[cfg(windows)]
     {
         use uu_core::service_admin::{connections, Request, Response};
@@ -285,8 +317,11 @@ pub(super) fn join(config: &Config, invitation: &Enrollment) -> Result<Joined, S
         let response = runtime
             .block_on(uu_core::service_admin::windows::request_owner(
                 Request::Connections {
-                    request: connections::Request::Import {
-                        enrollment: invitation.clone(),
+                    request: match previous {
+                        Some(source) => connections::Request::Replace {
+                            previous: source.clone(), enrollment: invitation.clone(),
+                        },
+                        None => connections::Request::Import { enrollment: invitation.clone() },
                     },
                 },
             ))
@@ -307,7 +342,7 @@ pub(super) fn join(config: &Config, invitation: &Enrollment) -> Result<Joined, S
         if uu_core::internet::account_client::device_id(&invitation.url).as_deref() != Some(&imported.device) {
             return Err("主机确认的账号设备标识不一致，请刷新配置后重试。".into());
         }
-        let service = uu_core::internet::enrollment::import(&directory, invitation, true)
+        let service = save_client()
         .map_err(|error| {
             format!(
                 "{}：{error:#}",
@@ -338,7 +373,7 @@ pub(super) fn join(config: &Config, invitation: &Enrollment) -> Result<Joined, S
         let book = Store::open(&directory)
             .and_then(|store| store.read())
             .map_err(|e| e.to_string())?;
-        let service = uu_core::internet::enrollment::import(&directory, invitation, true)
+        let service = save_client()
         .map_err(|e| format!("{e:#}"))?;
         let changed = !book.services.iter().any(|old| old.same_saved_configuration(&service));
         Ok(Joined {
@@ -526,18 +561,18 @@ mod tests {
             None,
         )
         .unwrap();
-        let first = super::join(&config, &invitation).unwrap();
+        let first = super::join(&config, &invitation, None).unwrap();
         assert!(first.activation == Activation::Deferred && first.service.host_enabled);
-        let second = super::join(&config, &invitation).unwrap();
+        let second = super::join(&config, &invitation, None).unwrap();
         assert!(second.activation == Activation::Applied);
         assert_eq!(first.service.id, second.service.id);
         assert_eq!(second.service.published_name, "11".repeat(32));
         let mut restored = invitation.clone();
         restored.insecure_skip_verify = true;
-        let changed = super::join(&config, &restored).unwrap();
+        let changed = super::join(&config, &restored, None).unwrap();
         assert!(changed.service.insecure_skip_verify && changed.activation == Activation::Applied);
         assert_eq!(changed.service.id, first.service.id);
-        let strict_again = super::join(&config, &invitation).unwrap();
+        let strict_again = super::join(&config, &invitation, None).unwrap();
         assert_eq!(strict_again.service.id, first.service.id);
         assert!(
             !strict_again.service.insecure_skip_verify

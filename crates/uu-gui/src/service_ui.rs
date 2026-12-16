@@ -1028,48 +1028,51 @@ impl Manager {
                 self.service_connections.servers.assistance_dashboard(
                     ui, self.client_config.as_ref(), self.endpoint_status.values.as_deref().unwrap_or_default(),
                 );
-                section_card(ui, uu_i18n::text("连接入口"), |ui| {
-                    let mut reconnect = None;
-                    if let Some(endpoints) = &self.endpoint_status.values {
-                        for endpoint in endpoints {
-                            if crate::connection_service_ui::endpoint::account_row(ui, endpoint,
-                                self.service_connections.servers.labels().names(), enabled) {
-                                reconnect = Some(endpoint.identity.clone());
+                section_frame(ui, |ui| {
+                    let endpoints = self.endpoint_status.values.clone();
+                    crate::connection_service_ui::endpoint::overview(ui, endpoints.as_deref(), |ui| {
+                        let mut reconnect = None;
+                        if let Some(endpoints) = &self.endpoint_status.values {
+                            for endpoint in endpoints {
+                                if crate::connection_service_ui::endpoint::account_row(ui, endpoint,
+                                    self.service_connections.servers.labels().names(), enabled) {
+                                    reconnect = Some(endpoint.identity.clone());
+                                }
+                            }
+                        } else if !self.endpoints.is_empty() {
+                            for (name, _) in &self.endpoints { crate::connection_service_ui::endpoint::unknown(ui,name); }
+                            ui.weak(uu_i18n::text("连接入口状态尚未确认；若主机仍是旧版本，请更新并重启服务。"));
+                            if !self.endpoint_status.error.is_empty() {
+                                ui.collapsing(uu_i18n::text("诊断详情"),|ui|{ui.label(&self.endpoint_status.error);});
                             }
                         }
-                    } else if !self.endpoints.is_empty() {
-                        for (name, _) in &self.endpoints { crate::connection_service_ui::endpoint::unknown(ui,name); }
-                        ui.weak(uu_i18n::text("连接入口状态尚未确认；若主机仍是旧版本，请更新并重启服务。"));
-                        if !self.endpoint_status.error.is_empty() {
-                            ui.collapsing(uu_i18n::text("诊断详情"),|ui|{ui.label(&self.endpoint_status.error);});
+                        if let Some(identity) = reconnect {
+                            self.submit(Job::Rpc(Request::ReconnectAccount { identity }));
                         }
-                    }
-                    if let Some(identity) = reconnect {
-                        self.submit(Job::Rpc(Request::ReconnectAccount { identity }));
-                    }
-                    if self.endpoint_status.values.as_ref().map_or(self.endpoints.is_empty(),Vec::is_empty) {
-                        ui.weak(uu_i18n::text("当前没有可用的连接入口。"));
-                    }
-                    ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .add_enabled(
-                                enabled,
-                                crate::theme::secondary_button(uu_i18n::text("检查防火墙")),
-                            )
-                            .clicked()
-                        {
-                            self.submit(Job::Rpc(Request::Firewall { repair: false }));
+                        if self.endpoint_status.values.as_ref().map_or(self.endpoints.is_empty(),Vec::is_empty) {
+                            ui.weak(uu_i18n::text("当前没有可用的连接入口。"));
                         }
-                        if ui
-                            .add_enabled(
-                                enabled,
-                                crate::theme::secondary_button(uu_i18n::text("修复防火墙")),
-                            )
-                            .on_hover_text(uu_i18n::text("为当前程序补齐 IPv4 和 IPv6 入站规则，仅开放专用/域网络的服务、发现及串流端口。已有阻止规则和公用网络设置保持不变。"))
-                            .clicked()
-                        {
-                            self.submit(Job::Rpc(Request::Firewall { repair: true }));
-                        }
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add_enabled(
+                                    enabled,
+                                    crate::theme::secondary_button(uu_i18n::text("检查防火墙")),
+                                )
+                                .clicked()
+                            {
+                                self.submit(Job::Rpc(Request::Firewall { repair: false }));
+                            }
+                            if ui
+                                .add_enabled(
+                                    enabled,
+                                    crate::theme::secondary_button(uu_i18n::text("修复防火墙")),
+                                )
+                                .on_hover_text(uu_i18n::text("为当前程序补齐 IPv4 和 IPv6 入站规则，仅开放专用/域网络的服务、发现及串流端口。已有阻止规则和公用网络设置保持不变。"))
+                                .clicked()
+                            {
+                                self.submit(Job::Rpc(Request::Firewall { repair: true }));
+                            }
+                        });
                     });
                 });
                 section_card(ui, uu_i18n::text("会话"), |ui| self.connections(ui));
@@ -1124,20 +1127,10 @@ impl Manager {
                 });
             }
             Section::Connections => {
-                section_card(ui, uu_i18n::text("IP 直连"), |ui| {
-                    ui.add_enabled_ui(enabled, |ui| {
-                        let before=self.draft.clone();
-                        self.draft.ip_enabled=true;
-                        crate::connection_service_ui::ip_settings(
-                            ui,
-                            &mut self.draft.ipv6_enabled,
-                            &mut self.draft.service_port,
-                            &mut self.draft.discovery_port,
-                            &mut self.draft.stream_udp_ports,
-                        );
-                        self.dirty |= self.draft!=before;
-                    });
-                });
+                if let Some(request)=self.service_connections.show(ui,enabled,self.client_config.as_ref()) {
+                    self.submit(Job::Rpc(Request::Connections{request}));
+                }
+                ui.add_space(12.);
                 section_card(ui, uu_i18n::text("社区网络"), |ui| {
                     use crate::connection_service_ui::community;
                     use uu_core::host_runtime::EndpointIdentity;
@@ -1158,9 +1151,20 @@ impl Manager {
                     self.dirty |= before != (self.draft.community_mesh_enabled, self.draft.community_mesh.clone());
                     if mesh { self.submit(Job::Rpc(Request::CommunityMeshContact)); }
                 });
-                if let Some(request)=self.service_connections.show(ui,enabled,self.client_config.as_ref()) {
-                    self.submit(Job::Rpc(Request::Connections{request}));
-                }
+                section_card(ui, uu_i18n::text("IP 直连"), |ui| {
+                    ui.add_enabled_ui(enabled, |ui| {
+                        let before=self.draft.clone();
+                        self.draft.ip_enabled=true;
+                        crate::connection_service_ui::ip_settings(
+                            ui,
+                            &mut self.draft.ipv6_enabled,
+                            &mut self.draft.service_port,
+                            &mut self.draft.discovery_port,
+                            &mut self.draft.stream_udp_ports,
+                        );
+                        self.dirty |= self.draft!=before;
+                    });
+                });
                 self.plugins_ui(ui,enabled);
                 ui.add_enabled_ui(enabled,|ui| {
                     self.configuration_actions(ui);
@@ -2276,7 +2280,7 @@ mod tests {
         assert!(!h.has("IP 直连"));
         h.click("连接服务");
         assert!(h.has("IP 直连"));
-        assert!(h.has("TURN服务器"));
+        assert!(h.has("TURN 服务器"));
         assert!(h.has("＋"));
         h.click("配对设置");
         assert!(h.has("设备名称"));
@@ -2298,7 +2302,7 @@ mod tests {
         assert!(!h.has("设备名称"));
         h.click("输入");
         assert!(!h.has("密码配对"));
-        assert!(!h.has("TURN服务器"));
+        assert!(!h.has("TURN 服务器"));
         h.click("虚拟显示器");
         assert!(!h.has("虚拟显示器上限"));
         assert!(h.has("＋"));

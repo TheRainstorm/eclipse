@@ -348,8 +348,8 @@ mod tests {
         assert!(y("IP 直连")<y("Generated provider"));
         assert!(y("Generated provider")<y("Generated account controls"));
         assert!(y("Generated account controls")<y("Generated independent protocol"));
-        assert!(y("IP 直连")<y("TURN服务器"));
-        assert!(y("TURN服务器")<y("Generated provider"));
+        assert!(y("TURN 服务器") < y("社区网络"));
+        assert!(y("社区网络") < y("IP 直连"));
     }
     struct Harness {
         workspace: Workspace,
@@ -1001,10 +1001,10 @@ mod tests {
         assert!(!h.texts.iter().any(|(s,_)|s=="输入" || s=="编码器"));
         assert!(h.texts.iter().any(|(s,_)|s=="串流参数"));
         assert!(h.texts.iter().any(|(s,_)|s=="本机服务已停止"));
-        assert!(!h.texts.iter().any(|(s,_)|s=="TURN服务器"));
+        assert!(!h.texts.iter().any(|(s,_)|s=="TURN 服务器"));
         h.click("连接服务");
         assert!(!h.texts.iter().any(|(s,_)|s=="本机服务已停止"));
-        assert!(h.texts.iter().any(|(s,_)|s=="TURN服务器"));
+        assert!(h.texts.iter().any(|(s,_)|s=="TURN 服务器"));
     }
 
     #[test]
@@ -1418,7 +1418,7 @@ mod tests {
         let book=h.workspace.store.as_ref().unwrap().read().unwrap();
         assert!(!book.sharing.ipv6_enabled && !book.sharing.audio && book.sharing.ip_enabled);
         let y=|label:&str|h.texts.iter().find(|(s,_)|s==label).unwrap().1.y;
-        assert!(y("保存设置")>y("TURN服务器"));
+        assert!(y("保存设置")>y("TURN 服务器"));
         h.click("启用 IPv6");h.click("还原修改");
         assert!(!h.workspace.store.as_ref().unwrap().read().unwrap().sharing.ipv6_enabled);
     }
@@ -2314,8 +2314,15 @@ impl Workspace {
     }
     #[cfg(test)]
     pub(super) fn open_generated_connection_preview(&mut self, surface: &str) {
-        let (servers, rows) = crate::connection_service_ui::Servers::fixture();
+        let (servers, mut rows) = crate::connection_service_ui::Servers::fixture();
         self.servers = servers;
+        if matches!(surface, "connections" | "edit-server") {
+            rows[0].name = "home@example.test".into();
+            rows[1].name = "work@example.test".into();
+        }
+        if surface == "edit-server" {
+            self.servers.generated_editor(&rows[0]);
+        }
         self.book.services = rows.into_iter().map(|row| Service {
             id: row.id, name: row.name, address: row.address.clone(),
             token_file: "fixture-unused-token".into(), certificate: None, insecure_skip_verify: row.insecure_skip_verify,
@@ -2581,7 +2588,24 @@ impl Workspace {
         if self.monitors.is_empty() && self.monitor_error.is_empty() {
             self.refresh_monitors();
         }
-        self.servers.assistance_dashboard(ui, self.service_config.as_ref(), &self.host.endpoint_snapshots());
+        let endpoints = self.host.endpoint_snapshots();
+        self.servers.assistance_dashboard(ui, self.service_config.as_ref(), &endpoints);
+        if !endpoints.is_empty() {
+            card(ui, |ui| {
+                use crate::connection_service_ui::endpoint;
+                endpoint::overview(ui, Some(&endpoints), |ui| {
+                    for snapshot in &endpoints {
+                        if endpoint::account_row(ui, snapshot, self.servers.labels().names(), !self.host.stopping()) {
+                            let scope = self.service_scope();
+                            match self.host.reconnect_account(&snapshot.identity) {
+                                Ok(()) => self.feedback.success(scope, endpoint::reconnect_queued()),
+                                Err(error) => self.feedback.error(scope, error.to_string()),
+                            }
+                        }
+                    }
+                });
+            });
+        }
         let sessions=self.host.sessions();
         card(ui,|ui| {
             ui.horizontal(|ui| {

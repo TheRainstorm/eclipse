@@ -1,9 +1,12 @@
 //! One server list owns enrollment, local aliases and each endpoint's directory.
 use super::{Directory, Join, Labels};
 use eframe::egui;
-use uu_core::Config;
+use uu_core::{internet::enrollment::ExistingService, Config};
+use uu_i18n::text;
+use uu_plugin_sdk::ui::{icon_button, Icon};
+mod editor;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Server {
     pub(crate) id: String,
     pub(crate) name: String,
@@ -11,6 +14,12 @@ pub(crate) struct Server {
     pub(crate) host_enabled: bool,
     pub(crate) insecure_skip_verify: bool,
 }
+impl Server {
+    fn existing(&self) -> ExistingService {
+        ExistingService { address: self.address.clone(), name: self.name.clone() }
+    }
+}
+
 impl From<&uu_core::device_book::Service> for Server {
     fn from(service: &uu_core::device_book::Service) -> Self {
         Self {
@@ -68,13 +77,15 @@ pub(crate) struct Servers {
     browser_links:super::browser_link::Links,
     directory: Directory,
     labels: Labels,
-    drafts: std::collections::HashMap<String, AliasDraft>,
+    editor: Option<editor::Editor>,
+    editor_error: String,
+    pending_alias: Option<(String, String)>,
     open: Option<crate::sessions::StreamTarget>,
     config_changed: bool,
 }
 impl Servers {
     pub(crate) fn is_open(&self) -> bool {
-        self.join.is_open() || self.browser_links.is_open()
+        self.editor.is_some() || self.join.is_open() || self.browser_links.is_open()
     }
     #[cfg(test)]
     pub(crate) fn fixture() -> (Self, Vec<Server>) {
@@ -125,6 +136,10 @@ impl Servers {
         (state, rows)
     }
     #[cfg(test)]
+    pub(crate) fn generated_editor(&mut self, row: &Server) {
+        self.editor = Some(editor::Editor::new(row, self.labels.alias(&row.address)));
+    }
+    #[cfg(test)]
     pub(crate) fn generated_assistance(&mut self, address: &str) {
         self.assistance.generated(address);
     }
@@ -133,6 +148,20 @@ impl Servers {
         self.join.bind_config(config, ctx);
         self.join.poll(ctx);
         self.labels.poll(ctx, config);
+        if let Some(address) = self.join.take_replaced() {
+            if let Some(editor) = self.editor.take() {
+                let alias = editor.alias.value.trim().to_owned();
+                if alias != self.labels.alias(&address) {
+                    self.pending_alias = Some((address, alias));
+                }
+            }
+            self.verification_changed();
+        }
+        if let Some(config) = config.filter(|_| self.labels.ready()) {
+            if let Some((address, alias)) = self.pending_alias.take() {
+                self.labels.save(ctx, config, address, alias);
+            }
+        }
         if let Some(target) = self.directory.take_open() {
             self.open = Some(target);
         }
@@ -177,7 +206,7 @@ impl Servers {
         &mut self, ui: &mut egui::Ui, config: Option<&Config>,
         endpoints: &[uu_core::host_runtime::EndpointSnapshot],
     ) {
-        self.assistance.dashboard(ui, config, endpoints, self.labels.names());
+        self.assistance.dashboard(ui, config, endpoints, self.labels.names(), &mut self.browser_links);
     }
     pub(crate) fn show(
         &mut self,
@@ -188,15 +217,17 @@ impl Servers {
     ) -> Option<ServerAction> {
         self.poll(ui.ctx(), config);
         let mut action = None;
+        let editing = self.is_open();
+        let can_change = enabled && !editing && self.pending_alias.is_none();
         use crate::theme;
         theme::card(ui.visuals()).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                theme::section_title(ui, uu_i18n::text("TURN服务器"));
+                theme::section_title(ui, uu_i18n::text("TURN 服务器"));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .add_enabled(
-                            enabled && config.is_some(),
+                            can_change && config.is_some(),
                             crate::theme::primary_button(format!(
                                 "＋ {}",
                                 uu_i18n::text("添加服务器")
@@ -215,106 +246,156 @@ impl Servers {
                     &self.labels.error,
                 );
             }
+            if !self.editor_error.is_empty() {
+                ui.colored_label(theme::palette(ui.visuals()).danger, &self.editor_error);
+            }
             if servers.is_empty() {
                 ui.weak(uu_i18n::text(
                     "使用账号加入设备网络，按账号网络权限发现可连接设备。",
                 ));
             }
             for server in servers {
-                let key = super::address_key(&server.address);
-                let saved = self.labels.alias(&server.address).to_owned();
-                let draft = self
-                    .drafts
-                    .entry(key.clone())
-                    .or_insert_with(|| AliasDraft {
-                        value: saved.clone(),
-                        baseline: saved.clone(),
-                        saving: None,
-                    });
-                draft.sync(&saved, self.labels.saved_generation(), self.labels.ready());
-                ui.push_id(&key, |ui| {
-                    ui.add_space(6.);
+                ui.push_id(&server.id, |ui| {
+                    ui.add_space(5.);
                     ui.separator();
-                    let name = self.labels.display_name(&server.address);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.add(egui::Label::new(egui::RichText::new(&name).font(theme::bold_font(ui, 16.))).wrap());
-                        let (status, tone) = if server.host_enabled {
-                            (uu_i18n::text("本机共享已启用"), theme::Tone::Success)
-                        } else {
-                            (uu_i18n::text("本机共享已停用"), theme::Tone::Neutral)
-                        };
-                        theme::pill(ui, status, tone);
-                        if ui.add_enabled(config.is_some(),
-                            crate::theme::secondary_button(uu_i18n::text("分享屏幕")).small()).clicked()
-                        {
-                            self.browser_links.open(ui.ctx(), &server.address, name);
-                        }
-                    });
-                    egui::CollapsingHeader::new(uu_i18n::text("服务器详情"))
-                        .id_salt(("connection-server-details", &key))
-                        .default_open(false)
-                        .show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.weak("WSS");
-                                if let Some(address) = public_server_address(&server.address) {
-                                    ui.label(&address);
-                                    if ui.add(crate::theme::secondary_button(uu_i18n::text("复制")).small()).clicked() {
-                                        ui.ctx().copy_text(address);
-                                    }
-                                }
-                            });
-                            ui.horizontal_wrapped(|ui| {
-                                ui.weak(uu_i18n::text("账号网络"));
-                                ui.label(&server.name);
-                            });
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(uu_i18n::text("别名"));
-                                ui.add_enabled(enabled, crate::theme::Input::new(&mut draft.value)
-                                    .char_limit(64).desired_width((ui.available_width() - 70.0).clamp(112.0, 230.0))
-                                    .hint_text(super::display_name(&Default::default(), &server.address)))
-                                    .on_hover_text(uu_i18n::text("仅在本机显示，留空使用服务器地址。"));
-                                if ui.add_enabled(
-                                    enabled && config.is_some() && self.labels.ready()
-                                        && draft.saving.is_none() && draft.dirty(&saved),
-                                    crate::theme::secondary_button(uu_i18n::text("保存")).small(),
-                                ).clicked() {
-                                    self.labels.clear_error();
-                                    draft.saving = Some((self.labels.saved_generation(), draft.value.clone()));
-                                    self.labels.save(ui.ctx(), config.unwrap(), server.address.clone(), draft.value.clone());
-                                }
-                            });
-                            ui.horizontal_wrapped(|ui| {
-                                let mut host_enabled = server.host_enabled;
-                                let switched = ui.add_enabled_ui(enabled, |ui| {
-                                    crate::theme::switch(ui, &mut host_enabled, uu_i18n::text("启用"))
-                                }).inner;
-                                if switched.changed() {
-                                    action = Some(ServerAction::SetEnabled { id: server.id.clone(), enabled: host_enabled });
-                                }
-                                if ui.add_enabled(enabled, crate::theme::danger_button(uu_i18n::text("删除")).small())
-                                    .on_hover_text(uu_i18n::text("删除服务器及其关联地址；没有其他地址的设备也会从列表移除。"))
-                                    .clicked()
-                                {
-                                    action = Some(ServerAction::Remove { id: server.id.clone() });
-                                }
-                            });
-                            let mut skip = server.insecure_skip_verify;
-                            if super::runtime_certificate_choice(ui, &mut skip, enabled) {
-                                action = Some(ServerAction::SetVerification { id: server.id.clone(), insecure_skip_verify: skip });
-                            }
-                            if ui.add(crate::theme::secondary_button(uu_i18n::text("管理账号网络")).small()).clicked() {
-                                self.join.open_account(config, &server.address);
-                            }
-                            if server.host_enabled {
-                                self.assistance.show(ui, config, &server.address);
-                            }
-                        });
+                    if let Some(request) = self.row(ui, config, server, can_change) {
+                        action = Some(request);
+                    }
                     if let Some(target) = self.directory.show_service(ui, config, &server.address) {
                         self.open = Some(target);
                     }
                 });
             }
         });
+        self.edit_dialog(ui.ctx(), config, servers, enabled).or(action)
+    }
+
+    fn row(
+        &mut self,
+        ui: &mut egui::Ui,
+        config: Option<&Config>,
+        server: &Server,
+        enabled: bool,
+    ) -> Option<ServerAction> {
+        use crate::theme;
+        let mut action = None;
+        let alias = self.labels.display_name(&server.address);
+        let origin = public_server_address(&server.address);
+        // Lay out actions first. Long labels can only use the remaining
+        // space, with the account below the alias on narrow windows.
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), 44.),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 4.;
+                let mut host_enabled = server.host_enabled;
+                let switched = ui
+                    .add_enabled_ui(enabled, |ui| {
+                        theme::compact_switch(ui, &mut host_enabled, text("启用"))
+                    })
+                    .inner
+                    .on_hover_text(text("允许本机通过此服务器接受连接"));
+                if switched.changed() {
+                    action = Some(ServerAction::SetEnabled {
+                        id: server.id.clone(),
+                        enabled: host_enabled,
+                    });
+                }
+                let edit = ui
+                    .add_enabled_ui(enabled && self.labels.ready(), |ui| {
+                        icon_button(ui, Icon::Edit, text("编辑服务器"))
+                    })
+                    .inner;
+                let manage = ui
+                    .add_enabled_ui(enabled && config.is_some(), |ui| {
+                        icon_button(ui, Icon::Settings, text("管理账号网络"))
+                    })
+                    .inner;
+                #[cfg(test)]
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(egui::Id::new(("turn-edit", &server.id)), edit.rect);
+                    d.insert_temp(egui::Id::new(("turn-manage", &server.id)), manage.rect);
+                    d.insert_temp(egui::Id::new(("turn-enable", &server.id)), switched.rect);
+                });
+                if edit.clicked() {
+                    self.editor_error.clear();
+                    self.editor = Some(editor::Editor::new(
+                        server,
+                        self.labels.alias(&server.address),
+                    ));
+                }
+                if manage.clicked() {
+                    self.join.open_account(config, &server.address);
+                }
+                if ui
+                    .add_enabled(
+                        enabled && config.is_some() && origin.is_some(),
+                        theme::secondary_button(text("登录")).small(),
+                    )
+                    .on_hover_text(text("重新登录或更换账号"))
+                    .clicked()
+                {
+                    if let Some(origin) = &origin {
+                        self.join.open_login(
+                            server.existing(),
+                            origin.clone(),
+                            server.name.clone(),
+                            false,
+                        );
+                    }
+                }
+                ui.add_space(8.);
+                let width = ui.available_width().max(100.);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(width, 40.),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        let title = egui::RichText::new(&alias).font(theme::bold_font(ui, 15.));
+                        let name = |ui: &mut egui::Ui| {
+                            ui.add(egui::Label::new(title.clone()).truncate())
+                                .on_hover_text(origin.as_deref().unwrap_or(&alias));
+                        };
+                        let account = |ui: &mut egui::Ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&server.name)
+                                        .color(theme::palette(ui.visuals()).muted),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&server.name);
+                        };
+                        if width >= 354. {
+                            let first = (width * 0.46).clamp(148., 310.);
+                            for (w, header) in [
+                                (first, true),
+                                (width - first - ui.spacing().item_spacing.x, false),
+                            ] {
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(w, 40.),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.set_width(w);
+                                        if header {
+                                            name(ui);
+                                        } else {
+                                            account(ui);
+                                        }
+                                    },
+                                );
+                            }
+                        } else {
+                            ui.vertical(|ui| {
+                                ui.set_width(width);
+                                ui.spacing_mut().item_spacing.y = 3.;
+                                name(ui);
+                                account(ui);
+                            });
+                        }
+                    },
+                );
+            },
+        );
         action
     }
 }
@@ -330,6 +411,8 @@ mod tests {
         root: std::path::PathBuf,
         time: f64,
         painted: Vec<(String, egui::Pos2)>,
+        dashboard: bool,
+        action: Option<ServerAction>,
     }
     impl FormHarness {
         fn new() -> Self {
@@ -352,6 +435,8 @@ mod tests {
                 root,
                 time: 0.,
                 painted: Vec::new(),
+                dashboard: false,
+                action: None,
             };
             harness.frame(vec![]);
             harness.frame(vec![]);
@@ -372,7 +457,16 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        self.state.show(ui, Some(&self.config), &self.rows, true);
+                        if self.dashboard {
+                            use uu_core::{device_internet::EndpointStatus, host_runtime::{EndpointIdentity, EndpointSnapshot}};
+                            let endpoints = self.rows.iter().map(|row| EndpointSnapshot {
+                                identity: EndpointIdentity::Server { id: row.id.clone(), address: row.address.clone() },
+                                name: row.name.clone(), status: EndpointStatus::Ready,
+                            }).collect::<Vec<_>>();
+                            self.state.assistance_dashboard(ui, Some(&self.config), &endpoints);
+                        } else if let Some(action) = self.state.show(ui, Some(&self.config), &self.rows, true) {
+                            self.action = Some(action);
+                        }
                     });
                     self.state.dialogs(ctx, Some(&self.config));
                 },
@@ -404,6 +498,16 @@ mod tests {
                 .nth(index)
                 .unwrap_or_else(|| panic!("missing {text}: {:?}", self.painted))
                 .1;
+            self.press(pos);
+        }
+        fn icon(&mut self, name: &str, index: usize) {
+            let id = egui::Id::new((name, &self.rows[index].id));
+            let target = self.context.data(|d| d.get_temp::<egui::Rect>(id)).unwrap();
+            self.press(target.center());
+            self.frame(vec![]);
+            self.frame(vec![]);
+        }
+        fn press(&mut self, pos: egui::Pos2) {
             let button = |pressed| egui::Event::PointerButton {
                 pos,
                 button: egui::PointerButton::Primary,
@@ -499,9 +603,10 @@ mod tests {
         };
         assert!(index("家里的服务器") < index("笔记本电脑"));
         assert!(index("笔记本电脑") < index("办公室电脑"));
-        assert!(!labels
-            .iter()
-            .any(|label| label == "我的设备" || label == "工作设备" || label.contains("wss://")));
+        assert!(index("我的设备") < index("笔记本电脑") && index("工作设备") < index("办公室电脑"));
+        assert!(!labels.iter().any(|label| label.contains("wss://") || label.contains("?account=")
+            || matches!(label.as_str(), "本机共享已启用" | "本机共享已停用" | "服务器详情" | "分享屏幕")));
+        assert_eq!(labels.iter().filter(|s| s.as_str() == "登录").count(), 2);
         assert_eq!(
             labels
                 .iter()
@@ -606,7 +711,7 @@ mod tests {
     #[test]
     fn inline_save_requires_an_edit_and_clearing_an_alias_restores_the_default() {
         let mut harness = FormHarness::new();
-        harness.click("服务器详情", 0);
+        harness.icon("turn-edit", 0);
         harness.click("保存", 0);
         assert_eq!(harness.state.labels.saved_generation(), 0);
         assert!(!harness
@@ -620,6 +725,7 @@ mod tests {
             harness.state.labels.alias(&harness.rows[0].address),
             "新的别名"
         );
+        harness.icon("turn-edit", 0);
         harness.replace_alias("新的别名", "");
         harness.click("保存", 0);
         harness.wait_saved(2);
@@ -635,23 +741,68 @@ mod tests {
             .starts_with("203.0.113.10:9443"));
     }
     #[test]
-    fn server_details_start_collapsed_and_remember_each_servers_expansion() {
-        let mut harness = FormHarness::new();
-        let contains =
-            |h: &FormHarness, text: &str| h.painted.iter().any(|(label, _)| label == text);
-        assert!(!contains(&harness, "我的设备") && !contains(&harness, "工作设备"));
-        harness.click("服务器详情", 0);
-        harness.frame(vec![]);
-        assert!(contains(&harness, "我的设备") && !contains(&harness, "工作设备"));
-        assert!(contains(&harness, &public_server_address(&harness.rows[0].address).unwrap()));
-        assert!(!contains(&harness, &harness.rows[0].address));
-        harness.frame(vec![]);
-        assert!(contains(&harness, "我的设备") && !contains(&harness, "工作设备"));
-        harness.click("服务器详情", 1);
-        harness.frame(vec![]);
-        harness.click("服务器详情", 0);
-        harness.frame(vec![]);
-        assert!(!contains(&harness, "我的设备") && contains(&harness, "工作设备"));
+    fn server_editor_keeps_identity_private_and_confirms_before_removal() {
+        let mut h = FormHarness::new();
+        let has = |h: &FormHarness, label: &str| h.painted.iter().any(|(s, _)| s == label);
+        h.icon("turn-edit", 1);
+        for label in [
+            "编辑服务器",
+            "WSS 地址",
+            "别名",
+            "账号邮箱",
+            "校验服务器证书",
+            "删除服务器",
+        ] {
+            assert!(has(&h, label), "missing {label}");
+        }
+        assert!(has(&h, &public_server_address(&h.rows[1].address).unwrap()));
+        assert!(!has(&h, &h.rows[1].address));
+        h.click("删除服务器", 0);
+        h.frame(Vec::new());
+        assert!(has(&h, "确认删除") && h.action.is_none());
+        h.click("取消", 0);
+        h.frame(Vec::new());
+        assert!(has(&h, "编辑服务器") && h.action.is_none());
+        h.click("删除服务器", 0);
+        h.frame(Vec::new());
+        h.click("确认删除", 0);
+        assert!(matches!(h.action.take(), Some(ServerAction::Remove { id }) if id == h.rows[1].id));
+    }
+
+    #[test]
+    fn server_row_sign_in_and_enable_are_separate_operations() {
+        let mut h = FormHarness::new();
+        h.icon("turn-enable", 0);
+        assert!(
+            matches!(h.action.take(), Some(ServerAction::SetEnabled { id, enabled: false }) if id == h.rows[0].id)
+        );
+        h.click("登录", 0);
+        h.frame(vec![]);
+        h.frame(vec![]);
+        for label in ["登录服务器", "账号邮箱", "账号密码", "登录并更新服务器"]
+        {
+            assert!(h.painted.iter().any(|(s, _)| s == label), "missing {label}");
+        }
+        assert!(h.action.is_none());
+        assert!(!h.painted.iter().any(|(s, _)| s.contains("?account=")));
+    }
+
+    #[test]
+    fn editor_changes_certificate_only_after_saving_and_rejects_changed_rows() {
+        let mut h = FormHarness::new();
+        h.icon("turn-edit", 0);
+        h.click("校验服务器证书", 0);
+        h.frame(vec![]);
+        assert!(h.action.is_none());
+        h.click("保存", 0);
+        assert!(
+            matches!(h.action.take(), Some(ServerAction::SetVerification { id, insecure_skip_verify: true }) if id == h.rows[0].id)
+        );
+        h.frame(vec![]);
+        h.icon("turn-edit", 0);
+        h.rows[0].name = "other@example.invalid".into();
+        h.frame(vec![]);
+        assert!(!h.state.editor_error.is_empty() && h.state.editor.is_none() && h.action.is_none());
     }
     #[test]
     fn share_is_a_separate_form_and_technical_settings_are_hidden_by_default() {
@@ -660,6 +811,10 @@ mod tests {
             |h: &FormHarness, text: &str| h.painted.iter().any(|(label, _)| label == text);
         assert!(!contains(&harness, "别名") && !contains(&harness, "管理账号网络"));
         assert!(!contains(&harness, "创建链接") && !contains(&harness, "码率"));
+        assert!(!contains(&harness, "分享屏幕"));
+        harness.dashboard = true;
+        harness.frame(vec![]);
+        harness.frame(vec![]);
         harness.click("分享屏幕", 0);
         harness.frame(Vec::new());
         assert!(harness.state.is_open());

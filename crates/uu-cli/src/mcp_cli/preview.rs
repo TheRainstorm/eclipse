@@ -19,6 +19,7 @@ const SURFACES: &[&str] = &[
     "assistance-request",
     "assistance-notice",
     "add-server",
+    "edit-server",
     "add-device",
     "settings",
     "appearance",

@@ -97,61 +97,8 @@ impl Workspace {
                 uu_i18n::text("连接入口修改后保存，下次启动服务生效。可保存并重启服务立即应用。"),
             );
         }
-        card(ui, |ui| {
-            theme::section_title(ui, uu_i18n::text("IP 直连"));
-            muted(
-                ui,
-                uu_i18n::text("同一网络或已有路由时直接连接，默认开启。"),
-            );
-            ui.add_enabled_ui(!locked, |ui| {
-                crate::connection_service_ui::ip_settings(
-                    ui,
-                    &mut draft.ipv6_enabled,
-                    &mut draft.service_port,
-                    &mut draft.discovery_port,
-                    &mut draft.stream_udp_ports,
-                );
-            });
-            self.endpoint_state(ui, &uu_core::host_runtime::EndpointIdentity::Ip);
-            ui.collapsing(uu_i18n::text("本机地址"), |ui| {
-                if let Ok(addresses) = crate::native_interfaces::enumerate() {
-                    for address in addresses
-                        .into_iter()
-                        .filter(|a| a.ip.is_ipv4() || draft.ipv6_enabled)
-                    {
-                        let endpoint =
-                            std::net::SocketAddr::new(address.ip, draft.service_port).to_string();
-                        ui.horizontal(|ui| {
-                            ui.monospace(&endpoint);
-                            if ui
-                                .add(crate::theme::secondary_button(uu_i18n::text("复制")).small())
-                                .clicked()
-                            {
-                                ui.ctx().copy_text(endpoint);
-                            }
-                        });
-                    }
-                }
-                muted(
-                    ui,
-                    uu_i18n::text("手动输入可达地址支持跨网段；自动发现通常不跨路由。"),
-                );
-            });
-        });
         #[cfg(not(windows))]
         {
-            use crate::connection_service_ui::endpoint;
-            use uu_core::host_runtime::EndpointIdentity;
-            for snapshot in self.host.endpoint_snapshots().into_iter()
-                .filter(|entry| matches!(&entry.identity, EndpointIdentity::Server { .. })) {
-                if endpoint::account_row(ui, &snapshot, self.servers.labels().names(), !locked) {
-                    let scope = self.service_scope();
-                    match self.host.reconnect_account(&snapshot.identity) {
-                        Ok(()) => self.feedback.success(scope, endpoint::reconnect_queued()),
-                        Err(error) => self.feedback.error(scope, error.to_string()),
-                    }
-                }
-            }
             let servers: Vec<_> = self
                 .book
                 .services
@@ -205,6 +152,7 @@ impl Workspace {
                 self.refresh();
             }
         }
+        ui.add_space(14.);
         card(ui, |ui| {
             use crate::connection_service_ui::community;
             use uu_core::host_runtime::EndpointIdentity;
@@ -226,6 +174,47 @@ impl Workspace {
                 }
             };
             action(ui,EndpointIdentity::CommunityMesh,draft.mesh_enabled());
+        });
+        card(ui, |ui| {
+            theme::section_title(ui, uu_i18n::text("IP 直连"));
+            muted(
+                ui,
+                uu_i18n::text("同一网络或已有路由时直接连接，默认开启。"),
+            );
+            ui.add_enabled_ui(!locked, |ui| {
+                crate::connection_service_ui::ip_settings(
+                    ui,
+                    &mut draft.ipv6_enabled,
+                    &mut draft.service_port,
+                    &mut draft.discovery_port,
+                    &mut draft.stream_udp_ports,
+                );
+            });
+            self.endpoint_state(ui, &uu_core::host_runtime::EndpointIdentity::Ip);
+            ui.collapsing(uu_i18n::text("本机地址"), |ui| {
+                if let Ok(addresses) = crate::native_interfaces::enumerate() {
+                    for address in addresses
+                        .into_iter()
+                        .filter(|a| a.ip.is_ipv4() || draft.ipv6_enabled)
+                    {
+                        let endpoint =
+                            std::net::SocketAddr::new(address.ip, draft.service_port).to_string();
+                        ui.horizontal(|ui| {
+                            ui.monospace(&endpoint);
+                            if ui
+                                .add(crate::theme::secondary_button(uu_i18n::text("复制")).small())
+                                .clicked()
+                            {
+                                ui.ctx().copy_text(endpoint);
+                            }
+                        });
+                    }
+                }
+                muted(
+                    ui,
+                    uu_i18n::text("手动输入可达地址支持跨网段；自动发现通常不跨路由。"),
+                );
+            });
         });
         for provider in &info.providers {
             card(ui, |ui| {
