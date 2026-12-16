@@ -13,6 +13,7 @@ mod labels;
 pub(crate) mod removal;
 pub(crate) mod device_picker;
 pub(crate) mod endpoint;
+pub(crate) mod status;
 pub(crate) mod community;
 
 /// The service landing page owns live status. Rarely changed media settings
@@ -87,12 +88,18 @@ pub(crate) fn ip_settings(
                 });
             });
     }
-    theme::setting_switch(ui, ipv6, uu_i18n::text("启用 IPv6")).on_hover_text(
-        uu_i18n::text("允许通过 IPv6 地址直连，默认开启。关闭后仅监听 IPv4；保存并重启服务后生效。"),
-    );
+    ui.horizontal(|ui| {
+        theme::section_title(ui, uu_i18n::text("IP 直连"))
+            .on_hover_text(uu_i18n::text("同一网络或已有路由时直接连接，默认开启。"));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            theme::compact_switch(ui, ipv6, uu_i18n::text("启用 IPv6")).on_hover_text(
+                uu_i18n::text("允许通过 IPv6 地址直连，默认开启。关闭后仅监听 IPv4；保存并重启服务后生效。"),
+            );
+        });
+    });
     let tcp = uu_i18n::text("服务端口 · TCP");
     let udp = uu_i18n::text("发现端口 · UDP");
-    if ui.available_width() >= 500. {
+    if ui.available_width() >= 440. {
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.x = 12.;
             ui.columns(2, |cols| {

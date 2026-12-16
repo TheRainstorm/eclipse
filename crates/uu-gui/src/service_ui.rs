@@ -1,6 +1,7 @@
 //! Windows GUI manages the one installed host. All host configuration and trust
 //! mutations are service RPCs; dropping this frontend never stops the service.
 use eframe::egui;
+use crate::connection_service_ui::{endpoint, status};
 use std::{
     sync::mpsc,
     time::{Duration, Instant},
@@ -263,7 +264,36 @@ impl Entry {
         self.select_section(Section::VirtualDisplays);
     }
     pub fn online(&self) -> bool {
-        self.manager.as_ref().is_some_and(|m| m.ready && m.owns_profile())
+        self.manager
+            .as_ref()
+            .is_some_and(|m| m.state == SERVICE_RUNNING && m.ready && m.owns_profile())
+    }
+
+    pub(crate) fn service_state(&self) -> status::State {
+        use status::State;
+        use windows_sys::Win32::System::Services::{SERVICE_START_PENDING, SERVICE_STOP_PENDING};
+        if self.job.is_some() && self.deployment_stage == deployment::Stage::Applying {
+            return State::Updating;
+        }
+        let Some(manager) = self.manager.as_ref().filter(|m| m.checked) else {
+            return State::Checking;
+        };
+        match manager.state {
+            0 => State::Missing,
+            _ if manager.has_other_profile() => State::OtherProfile,
+            SERVICE_START_PENDING => State::Starting,
+            SERVICE_STOP_PENDING => State::Stopping,
+            SERVICE_STOPPED => State::Stopped,
+            SERVICE_RUNNING if manager.owns_profile() => State::running(
+                self.online(),
+                manager
+                    .endpoint_status
+                    .values
+                    .as_deref()
+                    .unwrap_or_default(),
+            ),
+            _ => State::NotReady,
+        }
     }
     pub fn toggle(&mut self) {
         if self.job.is_some() || self.deployment.is_some() { return; }
@@ -320,130 +350,137 @@ impl Entry {
     }
 
     fn show_status_card(&mut self, ui: &mut egui::Ui, available: bool) {
-        let busy = self.job.is_some() || self.manager.as_ref().is_some_and(|manager| manager.busy || manager.confirm.is_some());
-        let frame = crate::theme::card(ui.visuals());
-        let width = (ui.available_width()
-            - frame.inner_margin.sum().x
-            - frame.outer_margin.sum().x
-            - 2. * frame.stroke.width)
-            .max(1.);
-        frame.show(ui, |ui| {
-            ui.set_width(width);
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-            ui.horizontal_wrapped(|ui| {
-                ui.strong(uu_i18n::text("Eclipse 服务"));
-                let online = self.online();
-                ui.colored_label(
-                    if online {
-                        crate::theme::palette(ui.visuals()).success
-                    } else {
-                        crate::theme::palette(ui.visuals()).warning
-                    },
-                    if self.job.is_some() && self.deployment_stage==deployment::Stage::Applying {
-                        uu_i18n::text("正在更新服务")
-                    } else if online {
-                        uu_i18n::text("在线")
-                    } else if self.manager.as_ref().is_some_and(|manager|manager.checked && manager.state == 0) {
-                        uu_i18n::text("未安装")
-                    } else {
-                        uu_i18n::text("后台服务未启动或尚未就绪")
-                    },
-                );
-                if busy {ui.add(egui::Spinner::new().size(16.));}
-            });
-            if self.job.is_some() {
-                ui.weak(uu_i18n::text(if self.deployment_stage==deployment::Stage::Waiting {"正在等待另一个服务更新完成…"}else{"正在完成更新…"}));
-            }
-            ui.weak(uu_i18n::text(
-                "开机自动运行；关闭此窗口后继续提供串流。配置和配对统一保存在服务中。",
-            ));
-            if let Some(manager) = &mut self.manager {
-                let outdated = manager.update_needed();
-                let own_profile = manager.owns_profile();
-                let other_profile = manager.has_other_profile();
-                if other_profile {
-                    ui.colored_label(crate::theme::palette(ui.visuals()).warning, uu_i18n::text("本机服务正在使用其它配置；切换后才会使用本目录的服务端设置和配对。"));
-                    if !manager.switch_ready() { ui.weak(uu_i18n::text("请先结束当前服务的串流，再切换配置。")); }
-                }
-                if let Some(build) = &manager.build {
-                    let label = version_transition(build, env!("UU_BUILD_COMMIT"))
-                        .unwrap_or_else(crate::build_info::label);
-                    ui.small(label)
-                        .on_hover_ui(|ui| version_labels(ui, build));
-                }
-                ui.horizontal_wrapped(|ui| {
-                    if manager.state == 0 {
+        let state = self.service_state();
+        let Some(manager) = self.manager.as_mut() else {
+            return;
+        };
+        let busy = self.job.is_some() || manager.busy || manager.confirm.is_some();
+        let own = manager.owns_profile();
+        let active = own && manager.state == SERVICE_RUNNING && manager.snapshot.is_some();
+        let other = manager.has_other_profile();
+        let outdated = manager.update_needed();
+        let summary = status::Summary::new(
+            state,
+            manager.endpoint_status.values.as_deref().filter(|_| active),
+            manager
+                .snapshot
+                .as_ref()
+                .filter(|_| active)
+                .map(|s| s.connections.len()),
+        )
+        .current_build(
+            !outdated
+                && manager
+                    .build
+                    .as_ref()
+                    .is_some_and(|b| b.running.is_some() || b.installed.is_some()),
+        );
+        section_frame(ui, |ui| {
+            let header = summary.header(ui, |ui| {
+                if manager.state == 0 {
+                    if ui
+                        .add_enabled(
+                            available && !busy && manager.checked,
+                            crate::theme::primary_button(uu_i18n::text("启用服务")),
+                        )
+                        .clicked()
+                    {
+                        self.deployment = Some(Deployment::Install);
+                    }
+                } else {
+                    if own {
+                        ui.add_enabled_ui(active && !busy, |ui| manager.firewall_menu(ui));
+                        let stopped = manager.state == SERVICE_STOPPED;
                         if ui
                             .add_enabled(
-                                available && !busy && manager.checked,
-                                crate::theme::primary_button(uu_i18n::text("启用服务")),
-                            )
-                            .clicked()
-                        {
-                            self.deployment = Some(Deployment::Install);
-                        }
-                    } else {
-                        if ui
-                            .add_enabled(
-                                !busy && (own_profile || manager.switch_ready()),
-                                crate::theme::secondary_button(if other_profile {
-                                    uu_i18n::text("切换到此配置")
-                                } else if outdated {
-                                    uu_i18n::text("完成更新")
+                                !busy && matches!(manager.state, SERVICE_RUNNING | SERVICE_STOPPED),
+                                crate::theme::secondary_button(uu_i18n::text(if stopped {
+                                    "启动服务"
                                 } else {
-                                    uu_i18n::text("重新部署服务")
-                                }),
+                                    "停止服务"
+                                })),
                             )
                             .clicked()
                         {
-                            manager.request_action(Confirmation::Update);
-                        }
-                        if ui
-                            .add_enabled(
-                                !busy
-                                    && own_profile
-                                    && !manager.busy
-                                    && matches!(manager.state, SERVICE_RUNNING | SERVICE_STOPPED),
-                                crate::theme::secondary_button(
-                                    if manager.state == SERVICE_STOPPED {
-                                        uu_i18n::text("启动服务")
-                                    } else {
-                                        uu_i18n::text("停止服务")
-                                    },
-                                ),
-                            )
-                            .clicked()
-                        {
-                            if manager.state == SERVICE_STOPPED {
+                            if stopped {
                                 manager.submit(Job::Start);
                             } else {
                                 manager.request_action(Confirmation::Stop);
                             }
                         }
                     }
-                });
-                if outdated && own_profile && self.job.is_none() {
-                    ui.colored_label(
-                        crate::theme::palette(ui.visuals()).warning,
-                        uu_i18n::text(if self.automatic_sync_enabled && !self.automatic_update_attempted && deployment::automatic_update_needed(manager.build.as_ref(), deployment::package()) {
-                            "Eclipse 更新尚未完成；空闲时会自动继续，Windows 可能请求系统授权。"
-                        }else if self.automatic_sync_enabled {"后台服务与当前窗口版本不同；已保留正在使用的服务，需要切换时请手动部署。"
-                        }else {"本机服务与当前程序版本不同，可在服务管理中手动更新。"}),
-                    );
+                    let label = uu_i18n::text(if other {
+                        "切换到此配置"
+                    } else if outdated {
+                        "完成更新"
+                    } else {
+                        "重新部署服务"
+                    });
+                    if ui
+                        .add_enabled(
+                            !busy && (own || manager.switch_ready()),
+                            crate::theme::secondary_button(label),
+                        )
+                        .clicked()
+                    {
+                        manager.request_action(Confirmation::Update);
+                    }
                 }
+            });
+            header.on_hover_ui(|ui| {
+                ui.label(uu_i18n::text(
+                    "开机自动运行；关闭此窗口后继续提供串流。配置和配对统一保存在服务中。",
+                ));
+                if let Some(build) = &manager.build {
+                    version_labels(ui, build);
+                }
+            });
+            if self.job.is_some() {
+                ui.weak(uu_i18n::text(
+                    if self.deployment_stage == deployment::Stage::Waiting {
+                        "正在等待另一个服务更新完成…"
+                    } else {
+                        "正在完成更新…"
+                    },
+                ));
+            }
+            if other {
+                ui.colored_label(
+                    crate::theme::palette(ui.visuals()).warning,
+                    uu_i18n::text(
+                        "本机服务正在使用其它配置；切换后才会使用本目录的服务端设置和配对。",
+                    ),
+                );
+                if !manager.switch_ready() {
+                    ui.weak(uu_i18n::text("请先结束当前服务的串流，再切换配置。"));
+                }
+            }
+            if let Some(build) = &manager.build {
+                if let Some(label) = version_transition(build, env!("UU_BUILD_COMMIT")) {
+                    ui.small(label).on_hover_ui(|ui| version_labels(ui, build));
+                }
+            }
+            if outdated && own && self.job.is_none() {
+                ui.colored_label(
+                    crate::theme::palette(ui.visuals()).warning,
+                    uu_i18n::text(if self.automatic_sync_enabled && !self.automatic_update_attempted && deployment::automatic_update_needed(manager.build.as_ref(), deployment::package()) {
+                        "Eclipse 更新尚未完成；空闲时会自动继续，Windows 可能请求系统授权。"
+                    }else if self.automatic_sync_enabled {"后台服务与当前窗口版本不同；已保留正在使用的服务，需要切换时请手动部署。"
+                    }else {"本机服务与当前程序版本不同，可在服务管理中手动更新。"}),
+                );
+            }
+            if active {
+                manager.status_entrances(ui, !busy && !manager.busy && manager.confirm.is_none());
             }
             self.feedback
                 .show(ui, super::ui_feedback::Scope::Services(0));
-            if let Some(manager) = &self.manager {
-                if !manager.connection_error.is_empty() && self.job.is_none() {
-                    ui.colored_label(
-                        crate::theme::palette(ui.visuals()).danger,
-                        &manager.connection_error,
-                    );
-                }
+            if !manager.connection_error.is_empty() && self.job.is_none() {
+                ui.colored_label(
+                    crate::theme::palette(ui.visuals()).danger,
+                    &manager.connection_error,
+                );
             }
         });
-        ui.add_space(12.);
     }
 }
 fn section_card(ui: &mut egui::Ui, title: &str, contents: impl FnOnce(&mut egui::Ui)) {
@@ -999,6 +1036,52 @@ impl Manager {
             });
         }
     }
+    fn status_entrances(&mut self, ui: &mut egui::Ui, enabled: bool) {
+        match self.endpoint_status.values.as_deref() {
+            Some(entries) if !entries.is_empty() => {
+                if let Some(identity) = status::entrances(
+                    ui,
+                    entries,
+                    self.service_connections.servers.labels().names(),
+                    enabled,
+                ) {
+                    self.submit(Job::Rpc(Request::ReconnectAccount { identity }));
+                }
+            }
+            None if !self.endpoints.is_empty() => {
+                ui.horizontal_wrapped(|ui| {
+                    for (name, _) in &self.endpoints {
+                        endpoint::unknown(ui, name);
+                    }
+                });
+                if !self.endpoint_status.error.is_empty() {
+                    ui.collapsing(uu_i18n::text("诊断详情"), |ui| {
+                        ui.label(&self.endpoint_status.error);
+                    });
+                }
+            }
+            _ => {
+                ui.weak(uu_i18n::text("当前没有可用的连接入口。"));
+            }
+        }
+    }
+
+    fn firewall_menu(&mut self, ui: &mut egui::Ui) {
+        use uu_plugin_sdk::ui::{icon_menu, Icon};
+        icon_menu(ui, Icon::More, uu_i18n::text("防火墙工具"), |ui| {
+            crate::theme::compact_menu_style(ui);
+            ui.set_width(158.);
+            let check = crate::theme::menu_action(ui, true, uu_i18n::text("检查防火墙")).clicked();
+            let repair = crate::theme::menu_action(ui, true, uu_i18n::text("修复防火墙"))
+                .on_hover_text(uu_i18n::text("为当前程序补齐 IPv4 和 IPv6 入站规则，仅开放专用/域网络的服务、发现及串流端口。已有阻止规则和公用网络设置保持不变。"))
+                .clicked();
+            if check || repair {
+                self.submit(Job::Rpc(Request::Firewall { repair }));
+                ui.close_menu();
+            }
+        });
+    }
+
     fn show_tabs(&mut self, ui: &mut egui::Ui) {
         self.virtual_display.poll(None);
         ui.add_space(10.);
@@ -1028,53 +1111,6 @@ impl Manager {
                 self.service_connections.servers.assistance_dashboard(
                     ui, self.client_config.as_ref(), self.endpoint_status.values.as_deref().unwrap_or_default(),
                 );
-                section_frame(ui, |ui| {
-                    let endpoints = self.endpoint_status.values.clone();
-                    crate::connection_service_ui::endpoint::overview(ui, endpoints.as_deref(), |ui| {
-                        let mut reconnect = None;
-                        if let Some(endpoints) = &self.endpoint_status.values {
-                            for endpoint in endpoints {
-                                if crate::connection_service_ui::endpoint::account_row(ui, endpoint,
-                                    self.service_connections.servers.labels().names(), enabled) {
-                                    reconnect = Some(endpoint.identity.clone());
-                                }
-                            }
-                        } else if !self.endpoints.is_empty() {
-                            for (name, _) in &self.endpoints { crate::connection_service_ui::endpoint::unknown(ui,name); }
-                            ui.weak(uu_i18n::text("连接入口状态尚未确认；若主机仍是旧版本，请更新并重启服务。"));
-                            if !self.endpoint_status.error.is_empty() {
-                                ui.collapsing(uu_i18n::text("诊断详情"),|ui|{ui.label(&self.endpoint_status.error);});
-                            }
-                        }
-                        if let Some(identity) = reconnect {
-                            self.submit(Job::Rpc(Request::ReconnectAccount { identity }));
-                        }
-                        if self.endpoint_status.values.as_ref().map_or(self.endpoints.is_empty(),Vec::is_empty) {
-                            ui.weak(uu_i18n::text("当前没有可用的连接入口。"));
-                        }
-                        ui.horizontal_wrapped(|ui| {
-                            if ui
-                                .add_enabled(
-                                    enabled,
-                                    crate::theme::secondary_button(uu_i18n::text("检查防火墙")),
-                                )
-                                .clicked()
-                            {
-                                self.submit(Job::Rpc(Request::Firewall { repair: false }));
-                            }
-                            if ui
-                                .add_enabled(
-                                    enabled,
-                                    crate::theme::secondary_button(uu_i18n::text("修复防火墙")),
-                                )
-                                .on_hover_text(uu_i18n::text("为当前程序补齐 IPv4 和 IPv6 入站规则，仅开放专用/域网络的服务、发现及串流端口。已有阻止规则和公用网络设置保持不变。"))
-                                .clicked()
-                            {
-                                self.submit(Job::Rpc(Request::Firewall { repair: true }));
-                            }
-                        });
-                    });
-                });
                 section_card(ui, uu_i18n::text("会话"), |ui| self.connections(ui));
             }
             Section::Input | Section::AudioVideo | Section::Encoder | Section::Pairing => {
@@ -1127,7 +1163,7 @@ impl Manager {
                 });
             }
             Section::Connections => {
-                section_card(ui, uu_i18n::text("IP 直连"), |ui| {
+                section_frame(ui, |ui| {
                     ui.add_enabled_ui(enabled, |ui| {
                         let before=self.draft.clone();
                         self.draft.ip_enabled=true;
@@ -2159,12 +2195,12 @@ mod tests {
         crate::theme::apply(&ctx);
         let service = draw_service(&mut entry, &mut host, &ctx);
         assert!(service.contains(uu_i18n::text("Eclipse 服务")));
-        assert!(service.contains(uu_i18n::text("后台服务未启动或尚未就绪")));
+        assert!(service.contains(uu_i18n::text("未就绪")));
         entry.manager.as_mut().unwrap().section = Section::Input;
         let input = draw_service(&mut entry, &mut host, &ctx);
         assert!(input.contains(uu_i18n::text("服务管理")));
         assert!(!input.contains(uu_i18n::text("Eclipse 服务")));
-        assert!(!input.contains(uu_i18n::text("后台服务未启动或尚未就绪")));
+        assert!(!input.contains(uu_i18n::text("未就绪")));
     }
 
     struct Harness {

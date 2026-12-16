@@ -98,11 +98,6 @@ impl Workspace {
             );
         }
         card(ui, |ui| {
-            theme::section_title(ui, uu_i18n::text("IP 直连"));
-            muted(
-                ui,
-                uu_i18n::text("同一网络或已有路由时直接连接，默认开启。"),
-            );
             ui.add_enabled_ui(!locked, |ui| {
                 crate::connection_service_ui::ip_settings(
                     ui,

@@ -1001,10 +1001,11 @@ mod tests {
         assert!(!h.texts.iter().any(|(s,_)|s=="远程协助" || s=="IP 直连"));
         assert!(!h.texts.iter().any(|(s,_)|s=="输入" || s=="编码器"));
         assert!(h.texts.iter().any(|(s,_)|s=="串流参数"));
-        assert!(h.texts.iter().any(|(s,_)|s=="本机服务已停止"));
+        assert!(h.texts.iter().any(|(s,_)|s=="Eclipse 服务"));
+        assert!(h.texts.iter().any(|(s,_)|s=="已停止"));
         assert!(!h.texts.iter().any(|(s,_)|s=="TURN 服务器"));
         h.click("连接服务");
-        assert!(!h.texts.iter().any(|(s,_)|s=="本机服务已停止"));
+        assert!(!h.texts.iter().any(|(s,_)|s=="已停止"));
         assert!(h.texts.iter().any(|(s,_)|s=="TURN 服务器"));
     }
 
@@ -2337,7 +2338,7 @@ impl Workspace {
         self.route.page = Page::Services;
         if surface == "add-server" {
             self.servers.join_mut().open();
-        } else if matches!(surface, "service-management" | "assistance-notice" | "assistance-menu") {
+        } else if matches!(surface, "service-management" | "service-degraded" | "assistance-notice" | "assistance-menu") {
             self.service_tab = Section::Management;
             let service = &mut self.book.services[0];
             service.published_name = format!("{:014x}{}", 123456789_u64 << 6, "0".repeat(50));
@@ -2347,7 +2348,7 @@ impl Workspace {
             });
             if let Some(ref n) = notice { self.incoming_assistance.generated(n); }
             self.servers.generated_assistance(&service.address);
-            self.host.generated_assistance(&self.book.services, notice);
+            self.host.generated_assistance(&self.book.services, notice, surface == "service-degraded");
         } else if surface == "assistance-request" {
             self.route.page = Page::Devices;
             self.new_device(None, None);
@@ -2524,32 +2525,39 @@ impl Workspace {
             self.book.sharing.auto_start=false;
             self.draft.auto_start=false;
         }
+        let endpoints = self.host.endpoint_snapshots();
+        let sessions = self.host.sessions();
+        let running = self.host.running();
+        let stopping = self.host.stopping();
+        use crate::connection_service_ui::{endpoint, status};
+        let state = status::State::foreground(running, stopping, &endpoints);
+        let summary = status::Summary::new(
+            state,
+            running.then_some(endpoints.as_slice()),
+            running.then_some(sessions.len()),
+        );
         card(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(if self.host.running() {
-                        if self.host.stopping() {
-                            uu_i18n::text("正在停止服务…")
-                        } else {
-                            uu_i18n::text("本机服务运行中")
-                        }
-                    } else {
-                        uu_i18n::text("本机服务已停止")
-                    })
-                    .size(18.)
-                    .strong(),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if self.host.running() {
-                        if ui.add_enabled(!self.host.stopping(),crate::theme::secondary_button(uu_i18n::text("停止服务"))).clicked(){self.host.stop();}
-                        if ui.add_enabled(!self.host.stopping(),crate::theme::secondary_button(uu_i18n::text("保存并重启服务"))).clicked() {
-                            if !self.server_dirty() || self.save_sharing() {actions.push(Action::RestartSharing);}
-                        }
-                    } else if ui.add_enabled(self.store.is_some(),theme::primary_button(uu_i18n::text("启动服务"))).clicked() {
-                        if !self.server_dirty() || self.save_sharing() { actions.push(Action::StartSharing); }
+            summary.header(ui, |ui| {
+                if running {
+                    if ui.add_enabled(!stopping, theme::secondary_button(uu_i18n::text("停止服务"))).clicked() {
+                        self.host.stop();
                     }
-                });
-            });
+                    if ui.add_enabled(!stopping, theme::secondary_button(uu_i18n::text("保存并重启服务"))).clicked() {
+                        if !self.server_dirty() || self.save_sharing() { actions.push(Action::RestartSharing); }
+                    }
+                } else if ui.add_enabled(self.store.is_some(), theme::primary_button(uu_i18n::text("启动服务"))).clicked() {
+                    if !self.server_dirty() || self.save_sharing() { actions.push(Action::StartSharing); }
+                }
+            }).on_hover_text(uu_i18n::text("仅在本软件运行时共享；退出软件后停止。"));
+            if running {
+                if let Some(identity) = status::entrances(ui, &endpoints, self.servers.labels().names(), !self.host.stopping()) {
+                    let scope = self.service_scope();
+                    match self.host.reconnect_account(&identity) {
+                        Ok(()) => self.feedback.success(scope, endpoint::reconnect_queued()),
+                        Err(error) => self.feedback.error(scope, error.to_string()),
+                    }
+                }
+            }
             if !self.host.notice.is_empty() {
                 let error = self.host.notice_is_error();
                 let mut dismiss = false;
@@ -2569,45 +2577,13 @@ impl Workspace {
                     self.host.clear_notice();
                 }
             }
-            muted(ui,uu_i18n::text("仅在本软件运行时共享；退出软件后停止。"));
-            if self.host.running() {
-                ui.add_space(12.);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(uu_i18n::text("新设备可直接发起配对")).color(theme::palette(ui.visuals()).success));
-                    if self
-                        .host
-                        .access
-                        .as_ref()
-                        .is_some_and(|a| a.sessions.active_peer().is_some())
-                        && ui.add(crate::theme::secondary_button(uu_i18n::text("断开全部串流"))).clicked()
-                    {
-                        self.host.disconnect();
-                    }
-                });
-            }
         });
         if self.monitors.is_empty() && self.monitor_error.is_empty() {
             self.refresh_monitors();
         }
-        let endpoints = self.host.endpoint_snapshots();
-        self.servers.assistance_dashboard(ui, self.service_config.as_ref(), &endpoints);
-        if !endpoints.is_empty() {
-            card(ui, |ui| {
-                use crate::connection_service_ui::endpoint;
-                endpoint::overview(ui, Some(&endpoints), |ui| {
-                    for snapshot in &endpoints {
-                        if endpoint::account_row(ui, snapshot, self.servers.labels().names(), !self.host.stopping()) {
-                            let scope = self.service_scope();
-                            match self.host.reconnect_account(&snapshot.identity) {
-                                Ok(()) => self.feedback.success(scope, endpoint::reconnect_queued()),
-                                Err(error) => self.feedback.error(scope, error.to_string()),
-                            }
-                        }
-                    }
-                });
-            });
+        if running && !stopping {
+            self.servers.assistance_dashboard(ui, self.service_config.as_ref(), &endpoints);
         }
-        let sessions=self.host.sessions();
         card(ui,|ui| {
             ui.horizontal(|ui| {
                 ui.strong(uu_i18n::text("会话"));
@@ -2620,7 +2596,13 @@ impl Workspace {
                 muted(ui,uu_i18n::text("会话为空"));
                 return;
             }
-            ui.label(uu_i18n::format!("已连接 {} 个会话",sessions.len()));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(uu_i18n::format!("已连接 {} 个会话",sessions.len()));
+                if self.host.access.as_ref().is_some_and(|a| a.sessions.active_peer().is_some())
+                    && ui.add(theme::secondary_button(uu_i18n::text("断开全部串流"))).clicked() {
+                    self.host.disconnect();
+                }
+            });
             muted(ui,uu_i18n::text("多台设备可同时观看同一屏幕；每台会话由本机单独控制键盘、鼠标、手柄、显示器和画质，键鼠仍由当前取得控制权的一台设备操作。"));
             for session in sessions {
                     ui.horizontal_wrapped(|ui| {

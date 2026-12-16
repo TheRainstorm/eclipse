@@ -257,25 +257,19 @@ impl App {
             Surface::Panel
         };
         #[cfg(windows)]
-        let running = self.workspace.background_service.online();
+        let health = self.workspace.background_service.service_state();
         #[cfg(not(windows))]
-        let running = self.workspace.host.running();
-        let failed = self.workspace.host.statuses().iter().any(|(_, status)| {
-            matches!(status, uu_core::device_internet::EndpointStatus::Error(_))
-        });
+        let health = crate::connection_service_ui::status::State::foreground(
+            self.workspace.host.running(), self.workspace.host.stopping(),
+            &self.workspace.host.endpoint_snapshots(),
+        );
         let plugins = self.plugins.pages(uu_plugin_sdk::Placement::Navigation);
         let update = self
             .software_updates
             .version()
             .map(|tag| uu_i18n::format!("有新版本 {}", tag));
         let p = theme::palette(&ctx.style().visuals);
-        let status = if failed {
-            p.danger
-        } else if running {
-            p.success
-        } else {
-            p.muted
-        };
+        let status = p.status(health.tone()).0;
         let items = [
             Destination {
                 label: uu_i18n::text("设备列表"),
@@ -362,16 +356,9 @@ impl App {
                     if items[0].show(ui, mode, surface).clicked() {
                         self.select_workspace_page(Page::Devices);
                     }
-                    let service = if failed {
-                        "服务管理 · 部分入口异常"
-                    } else if running {
-                        "服务管理 · 运行中"
-                    } else {
-                        "服务管理 · 已停止"
-                    };
                     if items[1]
                         .show(ui, mode, surface)
-                        .on_hover_text(uu_i18n::text(service))
+                        .on_hover_text(format!("{} · {}", uu_i18n::text("服务管理"), health.label()))
                         .clicked()
                     {
                         self.select_workspace_page(Page::Services);

@@ -112,20 +112,6 @@ impl Poll {
     }
 }
 
-/// Healthy entrances are already represented by the dashboard. Keep
-/// diagnostics close at hand and surface problems without an extra click.
-pub(crate) fn overview(ui: &mut egui::Ui, endpoints: Option<&[EndpointSnapshot]>, body: impl FnOnce(&mut egui::Ui)) {
-    let title = uu_i18n::text("连接入口");
-    if endpoints.is_some_and(|list| !list.is_empty() && list.iter().all(|e|
-        matches!(e.status, EndpointStatus::Ready | EndpointStatus::Authenticating | EndpointStatus::Streaming))) {
-        egui::CollapsingHeader::new(title).id_salt("live-entrances").show(ui, body);
-    } else {
-        crate::theme::section_title(ui, title);
-        ui.add_space(8.);
-        body(ui);
-    }
-}
-
 pub(crate) fn tone(status: &EndpointStatus) -> crate::theme::Tone {
     use crate::theme::Tone;
     match status {
@@ -165,21 +151,6 @@ pub(crate) fn show(
         EndpointStatus::Error(message) => response.on_hover_text(message),
         _ => response,
     }
-}
-
-pub(crate) fn account_row(ui: &mut egui::Ui, snapshot: &EndpointSnapshot, names: &Names, enabled: bool) -> bool {
-    let mut reconnect = false;
-    ui.horizontal_wrapped(|ui| {
-        show(ui, snapshot, names);
-        if matches!(&snapshot.identity, EndpointIdentity::Server { .. }) {
-            let available = !matches!(snapshot.status, EndpointStatus::Starting | EndpointStatus::Stopped);
-            reconnect = ui.add_enabled(enabled && available,
-                crate::theme::secondary_button(uu_i18n::text("重新上线")).small())
-                .on_hover_text(uu_i18n::text("仅重连这个 TURN 入口。正在使用它的串流结束后生效。"))
-                .clicked();
-        }
-    });
-    reconnect
 }
 
 pub(crate) fn reconnect_queued() -> &'static str {

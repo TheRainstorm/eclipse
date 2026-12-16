@@ -405,14 +405,27 @@ impl HostUi {
             .collect()
     }
     #[cfg(test)]
-    pub fn generated_assistance(&mut self, services: &[uu_core::device_book::Service], notice: Option<uu_core::device_auth::AssistanceNotice>) {
+    pub fn generated_assistance(
+        &mut self,
+        services: &[uu_core::device_book::Service],
+        notice: Option<uu_core::device_auth::AssistanceNotice>,
+        degraded: bool,
+    ) {
         use uu_core::host_runtime::{EndpointIdentity, EndpointSnapshot};
         self.worker = Some(Worker { stop: watch::channel(false).0, task: None });
-        self.generated_servers = services.iter().map(|service| EndpointSnapshot {
+        self.generated_servers = vec![
+            EndpointSnapshot { identity: EndpointIdentity::Ip, name: "IP".into(), status: EndpointStatus::Ready },
+            EndpointSnapshot { identity: EndpointIdentity::CommunityMesh, name: "DHT".into(), status: EndpointStatus::Ready },
+        ];
+        self.generated_servers.extend(services.iter().enumerate().map(|(i, service)| EndpointSnapshot {
             identity: EndpointIdentity::Server { id: service.id.clone(), address: service.address.clone() },
             name: service.name.clone(),
-            status: EndpointStatus::Ready,
-        }).collect();
+            status: if degraded && i == 1 {
+                EndpointStatus::Error(uu_i18n::text("连接超时").into())
+            } else {
+                EndpointStatus::Ready
+            },
+        }));
         self.generated_notice = notice;
     }
 
