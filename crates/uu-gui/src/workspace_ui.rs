@@ -2329,16 +2329,17 @@ impl Workspace {
         self.route.page = Page::Services;
         if surface == "add-server" {
             self.servers.join_mut().open();
-        } else if matches!(surface, "service-management" | "assistance-notice") {
+        } else if matches!(surface, "service-management" | "assistance-notice" | "assistance-menu") {
             self.service_tab = Section::Management;
             let service = &mut self.book.services[0];
             service.published_name = format!("{:014x}{}", 123456789_u64 << 6, "0".repeat(50));
-            service.address = format!("wss://signal.example.invalid:9443/v1/signal?account={}", service.published_name);
+            service.address = format!("wss://192.0.2.10:9443/v1/signal?account={}", service.published_name);
             let notice = (surface == "assistance-notice").then(|| uu_core::device_auth::AssistanceNotice {
                 id: uuid::Uuid::new_v4(), address: service.address.clone(), requester: "789123456".into(),
             });
             if let Some(ref n) = notice { self.incoming_assistance.generated(n); }
-            self.host.generated_assistance(service, notice);
+            self.servers.generated_assistance(&service.address);
+            self.host.generated_assistance(&self.book.services, notice);
         } else if surface == "assistance-request" {
             self.route.page = Page::Devices;
             self.new_device(None, None);

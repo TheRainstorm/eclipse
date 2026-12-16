@@ -341,7 +341,7 @@ pub(super) struct HostUi {
     pub access: Option<Arc<Access>>,
     endpoints: Vec<uu_core::host_runtime::Endpoint>,
     #[cfg(test)]
-    generated_server: Option<uu_core::host_runtime::EndpointSnapshot>,
+    generated_servers: Vec<uu_core::host_runtime::EndpointSnapshot>,
     #[cfg(test)]
     generated_notice: Option<uu_core::device_auth::AssistanceNotice>,
     pending: Vec<Pending>,
@@ -405,20 +405,20 @@ impl HostUi {
             .collect()
     }
     #[cfg(test)]
-    pub fn generated_assistance(&mut self, service: &uu_core::device_book::Service, notice: Option<uu_core::device_auth::AssistanceNotice>) {
+    pub fn generated_assistance(&mut self, services: &[uu_core::device_book::Service], notice: Option<uu_core::device_auth::AssistanceNotice>) {
         use uu_core::host_runtime::{EndpointIdentity, EndpointSnapshot};
         self.worker = Some(Worker { stop: watch::channel(false).0, task: None });
-        self.generated_server = Some(EndpointSnapshot {
+        self.generated_servers = services.iter().map(|service| EndpointSnapshot {
             identity: EndpointIdentity::Server { id: service.id.clone(), address: service.address.clone() },
             name: service.name.clone(),
             status: EndpointStatus::Ready,
-        });
+        }).collect();
         self.generated_notice = notice;
     }
 
     pub fn endpoint_snapshots(&self) -> Vec<uu_core::host_runtime::EndpointSnapshot> {
         #[cfg(test)]
-        if let Some(endpoint) = &self.generated_server { return vec![endpoint.clone()]; }
+        if !self.generated_servers.is_empty() { return self.generated_servers.clone(); }
         self.endpoints.iter().map(uu_core::host_runtime::Endpoint::snapshot).collect()
     }
     pub fn reconnect_account(&self, identity: &uu_core::host_runtime::EndpointIdentity) -> anyhow::Result<()> {

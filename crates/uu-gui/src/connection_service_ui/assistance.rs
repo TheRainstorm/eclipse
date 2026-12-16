@@ -1,40 +1,36 @@
-//! Show the live local assistance password only while its server panel is open.
+//! The server owns password rotation. A visible panel owns only its current
+//! read, clipboard feedback and the local decision to reveal the password.
 use super::{account::runtime, received};
 use crate::theme;
 use eframe::egui;
 use std::{
+    collections::HashMap,
     sync::mpsc,
     time::{Duration, Instant},
 };
-use uu_core::internet::{account_client::Assistance as Status, assistance_code};
 use uu_core::{
     device_book::Store,
-    internet::account_client::{self, AssistanceLifetime},
+    internet::{
+        account_client::{self, Assistance as Status, AssistanceLifetime},
+        assistance_code,
+    },
     Config,
 };
 use uu_i18n::text;
+use uu_plugin_sdk::ui::{self as icons, Icon};
 
 #[derive(Default)]
 pub(super) struct Assistance {
-    address: String,
-    pending: Option<mpsc::Receiver<Result<Status, String>>>,
-    refreshed: Option<Instant>,
-    status: Option<Status>,
-    lifetime: Option<AssistanceLifetime>,
-    error: String,
-    copied: Option<Instant>,
-    expanded: bool,
-    visible: bool,
+    selected: String,
+    panels: HashMap<String, Panel>,
 }
+
 impl Assistance {
     pub(super) fn finish_frame(&mut self) {
-        if !std::mem::take(&mut self.visible) && !self.address.is_empty() {
-            *self = Self::default();
-        }
+        self.panels
+            .retain(|_, panel| std::mem::take(&mut panel.visible));
     }
 
-    /// Use only live account entrances. Local settings can describe disabled
-    /// or staged accounts whose protected host has never been online.
     pub(super) fn dashboard(
         &mut self,
         ui: &mut egui::Ui,
@@ -57,105 +53,130 @@ impl Assistance {
                 ) {
                     return None;
                 }
-                let id = assistance_code::short_id(&account_client::device_id(address)?)?;
-                Some((
-                    address.as_str(),
-                    assistance_code::display_id(&id),
-                    super::display_name(names, address),
-                ))
+                account_client::device_id(address)?;
+                Some((address, super::display_name(names, address)))
             })
             .collect();
-        let Some((first, ..)) = servers.first() else {
+        let Some((first, _)) = servers.first() else {
             *self = Self::default();
             return;
         };
-        if !servers.iter().any(|(address, ..)| *address == self.address) {
-            *self = Self {
-                address: (*first).into(),
-                ..Self::default()
-            };
-        }
-        let p = *theme::palette(ui.visuals());
+        let mut active = servers
+            .iter()
+            .find(|(address, _)| **address == self.selected)
+            .map_or(first.as_str(), |(address, _)| address.as_str());
         theme::card(ui.visuals()).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 theme::section_title(ui, text("远程协助"));
                 theme::pill(ui, "TURN", theme::Tone::Success);
                 if servers.len() == 1 {
-                    ui.weak(&servers[0].2);
+                    ui.weak(&servers[0].1);
                 } else {
                     ui.add_space(4.);
-                    for (address, _, name) in &servers {
-                        if ui
-                            .selectable_label(self.address == *address, name)
-                            .clicked()
-                            && self.address != *address
-                        {
-                            *self = Self {
-                                address: (*address).into(),
-                                ..Self::default()
-                            };
-                        }
+                    for (address, name) in servers {
+                        theme::tab_value(ui, &mut active, address.as_str(), name);
                     }
                 }
             });
-            ui.add_space(8.);
-            let (address, id, _) = servers
-                .iter()
-                .find(|(addr, ..)| *addr == self.address)
-                .unwrap();
-            self.visible = true;
-            let expanded = self.expanded;
-            if expanded {
-                if ui
-                    .add(theme::secondary_button(text("收起本机协助信息")).small())
-                    .clicked()
-                {
-                    *self = Self {
-                        address: (*address).to_owned(),
-                        ..Self::default()
-                    };
-                } else {
-                    self.panel(ui, config, address);
-                }
-            } else {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(text("本机协助 ID"));
-                    ui.label(
-                        egui::RichText::new(id)
-                            .size(22.)
-                            .monospace()
-                            .strong()
-                            .color(p.accent),
-                    );
-                    if ui.add(theme::secondary_button(text("复制 ID"))).clicked() {
-                        ui.ctx().copy_text(id.clone());
-                    }
-                    if ui
-                        .add(theme::primary_button(text("显示临时密码")))
-                        .clicked()
-                    {
-                        self.expanded = true;
-                        ui.ctx().request_repaint();
-                    }
-                });
+            ui.add_space(10.);
+            if self.selected != active {
+                self.selected = active.to_owned();
             }
+            self.show(ui, config, active);
         });
         ui.add_space(12.);
     }
 
-    pub(super) fn hide_if(&mut self, address: &str) {
-        if self.address == address {
-            *self = Self::default();
+    pub(super) fn show(&mut self, ui: &mut egui::Ui, config: Option<&Config>, address: &str) {
+        let panel = self.panels.entry(address.into()).or_default();
+        panel.visible = true;
+        ui.push_id(address, |ui| panel.show(ui, config, address));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn generated(&mut self, address: &str) {
+        self.panels
+            .insert(address.into(), Panel::generated(address));
+    }
+}
+
+const POLL: Duration = Duration::from_secs(3);
+const FEEDBACK: Duration = Duration::from_secs(2);
+const MASK: &str = "••••••••";
+type Reply = Result<(Status, Instant), String>;
+
+#[derive(Default)]
+struct Panel {
+    visible: bool,
+    revealed: bool,
+    pending: Option<mpsc::Receiver<Reply>>,
+    refreshed: Option<Instant>,
+    status: Option<Status>,
+    error: String,
+    copied: Option<(Copy, Instant)>,
+}
+
+#[derive(Clone, Copy)]
+enum Copy {
+    Id,
+    Password,
+    Both,
+}
+
+#[derive(Clone, Copy)]
+enum Action {
+    Copy(Copy),
+    Toggle,
+    Issue(AssistanceLifetime),
+}
+
+fn lifetime_label(mode: AssistanceLifetime) -> String {
+    match mode {
+        AssistanceLifetime::Once => text("每次远程后").into(),
+        AssistanceLifetime::Manual => text("手动").into(),
+        AssistanceLifetime::Timed { seconds } if seconds % 3600 == 0 => {
+            uu_i18n::format!("{} 小时", seconds / 3600)
+        }
+        AssistanceLifetime::Timed { seconds } => uu_i18n::format!("{} 分钟", seconds / 60),
+    }
+}
+
+fn countdown(seconds: Option<u32>) -> String {
+    match seconds {
+        None => "∞".into(),
+        Some(n) if n >= 3600 => format!("{}:{:02}:{:02}", n / 3600, n / 60 % 60, n % 60),
+        Some(n) => format!("{}:{:02}", n / 60, n % 60),
+    }
+}
+
+impl Panel {
+    #[cfg(test)]
+    fn generated(address: &str) -> Self {
+        let device = account_client::device_id(address).unwrap();
+        Self {
+            status: Some(Status {
+                device: assistance_code::short_id(&device).unwrap(),
+                password: Some(zeroize::Zeroizing::new("TEST5928".into())),
+                busy: false,
+                lifetime: AssistanceLifetime::DEFAULT,
+                remaining_seconds: Some(416),
+            }),
+            ..Default::default()
         }
     }
 
-    fn query(&mut self, ctx: &egui::Context, config: &Config, rotate: bool) {
+    fn query(
+        &mut self,
+        ctx: &egui::Context,
+        config: &Config,
+        address: &str,
+        issue: Option<AssistanceLifetime>,
+    ) {
         let config = config.clone();
-        let address = self.address.clone();
+        let address = address.to_owned();
         let ctx = ctx.clone();
         let (send, result) = mpsc::channel();
-        let issue = rotate.then(|| self.lifetime.unwrap_or(AssistanceLifetime::DEFAULT));
         std::thread::spawn(move || {
             let fetch = || -> anyhow::Result<Status> {
                 let service = Store::open(config.at("device-trust"))?
@@ -173,193 +194,339 @@ impl Assistance {
                     .map_err(|_| anyhow::anyhow!("{}", text("读取临时密码超时")))?
                 })
             };
-            let _ = send.send(fetch().map_err(|e| format!("{e:#}")));
+            let _ = send.send(
+                fetch()
+                    .map(|s| (s, Instant::now()))
+                    .map_err(|e| e.to_string()),
+            );
             ctx.request_repaint();
         });
-        if rotate {
-            self.status = None;
-            self.copied = None;
+        if issue.is_some() {
+            self.forget();
         }
+        // A deliberate rotation supersedes any read that is still in flight.
         self.pending = Some(result);
     }
 
-    pub(super) fn show(&mut self, ui: &mut egui::Ui, config: Option<&Config>, address: &str) {
-        let expanded = self.expanded && self.address == address;
-        if ui
-            .button(text(if expanded {
-                "收起本机协助信息"
-            } else {
-                "本机远程协助"
-            }))
-            .clicked()
-        {
-            *self = Self::default();
-            if !expanded {
-                self.address = address.into();
-                self.expanded = true;
-            }
-        }
-        if !self.expanded || self.address != address {
+    fn forget(&mut self) {
+        self.status = None;
+        self.revealed = false;
+        self.copied = None;
+    }
+
+    fn poll(&mut self) {
+        let Some(reply) = received(&self.pending) else {
             return;
+        };
+        self.pending = None;
+        match reply.and_then(|r| r) {
+            Ok((result, at)) => {
+                if self.status.as_ref().is_none_or(|previous| {
+                    previous.password != result.password
+                        || previous.device != result.device
+                        || previous.lifetime != result.lifetime
+                        || previous.busy != result.busy
+                }) {
+                    self.forget();
+                }
+                self.refreshed = Some(at);
+                self.status = Some(result);
+                self.error.clear();
+            }
+            Err(error) => {
+                self.forget();
+                self.refreshed = Some(Instant::now());
+                self.error = error;
+            }
         }
-        self.visible = true;
-        self.panel(ui, config, address);
     }
 
-    fn credential(ui: &mut egui::Ui, label: &str, value: &str, copy: &str) {
-        let palette = *theme::palette(ui.visuals());
-        ui.horizontal_wrapped(|ui| {
-            ui.allocate_ui_with_layout(
-                egui::vec2(86., 32.),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.set_min_width(86.);
-                    ui.weak(label);
-                },
-            );
-            ui.allocate_ui_with_layout(
-                egui::vec2(156., 32.),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.set_min_width(156.);
-                    ui.label(
-                        egui::RichText::new(value)
-                            .monospace()
-                            .size(22.)
-                            .strong()
-                            .color(palette.accent),
-                    );
-                },
-            );
-            if ui.add(theme::secondary_button(copy).small()).clicked() {
-                ui.ctx().copy_text(value.to_owned());
-            }
-        });
-    }
-
-    pub(super) fn panel(&mut self, ui: &mut egui::Ui, config: Option<&Config>, address: &str) {
-        if self.address != address {
-            *self = Self {
-                address: address.to_owned(),
-                ..Self::default()
-            };
+    fn show(&mut self, ui: &mut egui::Ui, config: Option<&Config>, address: &str) {
+        let Some(id) =
+            account_client::device_id(address).and_then(|v| assistance_code::short_id(&v))
+        else {
+            return;
+        };
+        let id = assistance_code::display_id(&id);
+        self.poll();
+        if !ui.input(|i| i.focused) {
+            self.revealed = false;
         }
-        if let Some(reply) = received(&self.pending) {
-            self.pending = None;
-            self.refreshed = Some(Instant::now());
-            match reply.and_then(|r| r) {
-                Ok(result) => {
-                    if self.lifetime.is_none() {
-                        self.lifetime = Some(result.lifetime);
-                    }
-                    self.status = Some(result);
-                    self.error.clear();
-                }
-                Err(error) => {
-                    self.status = None;
-                    self.error = error;
-                }
-            }
+        let status = self.status.as_ref();
+        let elapsed = self.refreshed.map_or(0, |time| time.elapsed().as_secs());
+        let remaining = status
+            .and_then(|s| s.remaining_seconds)
+            .map(|n| u64::from(n).saturating_sub(elapsed) as u32);
+        let busy = status.is_some_and(|s| s.busy);
+        let password = status
+            .filter(|_| !busy && remaining != Some(0))
+            .and_then(|s| s.password.as_ref())
+            .map(|p| p.as_str());
+        if password.is_none() {
+            self.revealed = false;
         }
-        let mut rotate = false;
-        if let Some(status) = &self.status {
-            let id = assistance_code::display_id(&status.device);
-            Self::credential(ui, text("本机协助 ID"), &id, text("复制 ID"));
-            if status.busy {
-                ui.label(text(
-                    if status.lifetime != AssistanceLifetime::Once {
-                        "正在远程协助，密码仍按原期限有效。"
-                    } else {
-                        "正在远程协助，结束后会生成新密码。"
-                    },
-                ));
-            } else {
-                let remaining = status.remaining_seconds.map(|seconds| {
-                    let elapsed = self.refreshed.map_or(0, |t| t.elapsed().as_secs());
-                    u64::from(seconds).saturating_sub(elapsed)
-                });
-                if let Some(password) = status.password.as_ref().filter(|_| remaining != Some(0)) {
-                    Self::credential(ui, text("临时密码"), password.as_str(), text("复制密码"));
-                    ui.add_space(6.);
-                    ui.horizontal_wrapped(|ui| {
-                        let copied = self
-                            .copied
-                            .is_some_and(|at| at.elapsed() < Duration::from_secs(2));
-                        if ui
-                            .add(theme::primary_button(text(if copied {
-                                "已复制 ID 和密码"
-                            } else {
-                                "复制 ID 和密码"
-                            })))
-                            .clicked()
-                        {
-                            ui.ctx().copy_text(format!("{id} {}", password.as_str()));
-                            self.copied = Some(Instant::now());
-                            ui.ctx().request_repaint_after(Duration::from_secs(2));
-                        }
-                        if let Some(seconds) = remaining {
-                            let clock = format!("{}:{:02}", seconds / 60, seconds % 60);
-                            ui.weak(uu_i18n::format!("剩余 {}", clock));
-                        } else {
-                            ui.weak(text("一次性"));
-                        }
-                    });
-                } else {
-                    ui.weak(text(if remaining == Some(0) {
-                        "协助密码已到期，请生成新密码。"
-                    } else {
-                        "临时密码暂不可用，请确认本机共享在线。"
-                    }));
-                }
-                ui.add_space(6.);
-                ui.separator();
-                {
-                    let selected = self.lifetime.get_or_insert(status.lifetime);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(text("新密码有效期"));
-                        theme::Select::from_id_salt("assistance-lifetime")
-                            .selected_text(lifetime_label(*selected))
-                            .show_ui(ui, |ui| {
-                                for mode in AssistanceLifetime::CHOICES {
-                                    theme::selectable_value(ui, selected, mode, lifetime_label(mode));
-                                }
-                            });
-                        rotate = ui
-                            .add_enabled(
-                                self.pending.is_none(),
-                                theme::secondary_button(text("更换临时密码")),
-                            )
-                            .clicked();
-                    });
+        let info = Values {
+            id: &id,
+            password,
+            revealed: self.revealed,
+            busy,
+            lifetime: status.map(|s| s.lifetime),
+            loading: status.is_none() && self.error.is_empty(),
+            remaining,
+            copied: self
+                .copied
+                .filter(|(_, time)| time.elapsed() < FEEDBACK)
+                .map(|(kind, _)| kind),
+        };
+        let mut issue = None;
+        match info.draw(ui) {
+            Some(Action::Toggle) if password.is_some() => self.revealed = !self.revealed,
+            Some(Action::Copy(kind)) => {
+                let value = match kind {
+                    Copy::Id => Some(id.clone()),
+                    Copy::Password => password.map(str::to_owned),
+                    Copy::Both => password.map(|p| format!("{id} {p}")),
+                };
+                if let Some(value) = value {
+                    ui.ctx().copy_text(value);
+                    self.copied = Some((kind, Instant::now()));
+                    ui.ctx().request_repaint_after(FEEDBACK);
                 }
             }
+            Some(Action::Issue(mode)) if !busy => issue = Some(mode),
+            _ => {}
         }
         if !self.error.is_empty() {
             ui.colored_label(theme::palette(ui.visuals()).danger, &self.error);
         }
-        if self.status.is_none() && self.pending.is_some() {
-            ui.spinner();
-        }
-        let delay = Duration::from_secs(3);
         if let Some(config) = config {
-            if self.pending.is_none()
-                && (rotate || self.refreshed.is_none_or(|t| t.elapsed() >= delay))
-            {
-                self.query(ui.ctx(), config, rotate);
+            let due = self.refreshed.is_none_or(|t| t.elapsed() >= POLL) || remaining == Some(0);
+            if issue.is_some() || (self.pending.is_none() && due) {
+                self.query(ui.ctx(), config, address, issue);
             }
             ui.ctx().request_repaint_after(Duration::from_secs(1));
         }
     }
 }
 
-fn lifetime_label(mode: AssistanceLifetime) -> String {
-    match mode {
-        AssistanceLifetime::Once => text("每次远程后").into(),
-        AssistanceLifetime::Manual => text("手动").into(),
-        AssistanceLifetime::Timed { seconds } if seconds % 3600 == 0 => {
-            uu_i18n::format!("{} 小时", seconds / 3600)
+struct Values<'a> {
+    id: &'a str,
+    password: Option<&'a str>,
+    revealed: bool,
+    busy: bool,
+    lifetime: Option<AssistanceLifetime>,
+    loading: bool,
+    remaining: Option<u32>,
+    copied: Option<Copy>,
+}
+
+// Compact icon faces share the menu affordance and native button focus.
+fn icon_button(ui: &mut egui::Ui, icon: Icon, tip: &str) -> egui::Response {
+    let r = ui.add(
+        egui::Button::new("")
+            .frame(false)
+            .min_size(egui::Vec2::splat(28.)),
+    );
+    icons::ghost_background(ui, &r, false);
+    let p = theme::palette(ui.visuals());
+    icons::icon(
+        ui.painter(),
+        r.rect,
+        icon,
+        if r.hovered() || r.has_focus() {
+            p.accent
+        } else {
+            p.muted
+        },
+    );
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tip));
+    #[cfg(test)]
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(egui::Id::new(("assist-icon", tip)), r.rect));
+    r.on_hover_text(tip)
+}
+
+fn copy_icon(ui: &mut egui::Ui, copied: bool, tip: &str) -> egui::Response {
+    let icon = if copied { Icon::SelectAll } else { Icon::Copy };
+    icon_button(ui, icon, tip)
+}
+
+fn rotation_menu(ui: &mut egui::Ui, current: AssistanceLifetime, action: &mut Option<Action>) {
+    let menu = icons::icon_menu(ui, Icon::Refresh, text("更新临时密码"), |ui| {
+        theme::compact_menu_style(ui);
+        ui.set_width(182.);
+        if theme::menu_command(ui, true, text("更新临时密码"), Icon::Refresh, None).clicked()
+        {
+            *action = Some(Action::Issue(current));
+            ui.close_menu();
         }
-        AssistanceLifetime::Timed { seconds } => uu_i18n::format!("{} 分钟", seconds / 60),
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.add_space(10.);
+            ui.weak(text("更新频率"));
+        });
+        for mode in AssistanceLifetime::CHOICES {
+            if theme::menu_row(ui, current == mode, lifetime_label(mode))
+                .on_hover_text(text("切换更新频率会立即更换临时密码。"))
+                .clicked()
+            {
+                if current != mode {
+                    *action = Some(Action::Issue(mode));
+                }
+                ui.close_menu();
+            }
+        }
+    });
+    #[cfg(test)]
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(egui::Id::new("assist-rotation"), menu.response.rect));
+    let _ = menu;
+}
+
+impl Values<'_> {
+    fn draw(&self, ui: &mut egui::Ui) -> Option<Action> {
+        let p = *theme::palette(ui.visuals());
+        let mut action = None;
+        let wide = ui.available_width() >= 610.;
+        egui::Frame::none()
+            .fill(p.base)
+            .rounding(10.)
+            .inner_margin(egui::Margin::symmetric(14., 10.))
+            .show(ui, |ui| {
+                let width = ui.available_width();
+                ui.set_width(width);
+                let fields = if wide { width - 152. } else { width };
+                let font_size = if fields < 430. {
+                    19.
+                } else if fields < 500. {
+                    21.
+                } else {
+                    24.
+                };
+                let left = (fields * 0.46).floor();
+                if fields >= 380. {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.;
+                        ui.vertical(|ui| {
+                            ui.set_width(left);
+                            self.id_column(ui, font_size, &mut action);
+                        });
+                        let x = ui.cursor().min.x;
+                        ui.add_space(16.);
+                        let second = ui.vertical(|ui| {
+                            ui.set_width(fields - left - 16.);
+                            self.password_column(ui, font_size, &mut action);
+                        });
+                        ui.painter().vline(
+                            x,
+                            second.response.rect.y_range(),
+                            egui::Stroke::new(1., p.border),
+                        );
+                        if wide {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| self.copy_both(ui, &mut action),
+                            );
+                        }
+                    });
+                } else {
+                    self.id_column(ui, font_size, &mut action);
+                    ui.separator();
+                    self.password_column(ui, font_size, &mut action);
+                }
+                if !wide {
+                    ui.add_space(6.);
+                    theme::dialog_actions(ui, |ui| self.copy_both(ui, &mut action));
+                }
+            });
+        action
+    }
+
+    fn id_column(&self, ui: &mut egui::Ui, size: f32, action: &mut Option<Action>) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().interact_size.y = 19.;
+            ui.weak(text("本机协助 ID"));
+        });
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.;
+            ui.label(egui::RichText::new(self.id).monospace().strong().size(size));
+            if copy_icon(ui, matches!(self.copied, Some(Copy::Id)), text("复制 ID")).clicked() {
+                *action = Some(Action::Copy(Copy::Id));
+            }
+        });
+    }
+
+    fn password_column(&self, ui: &mut egui::Ui, size: f32, action: &mut Option<Action>) {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().interact_size.y = 19.;
+            ui.spacing_mut().item_spacing.x = 10.;
+            ui.weak(text("临时密码"));
+            if let Some(mode) = self.lifetime {
+                ui.weak(uu_i18n::format!("剩余 {}", countdown(self.remaining)))
+                    .on_hover_text(lifetime_label(mode));
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.;
+            if self.busy {
+                ui.label(text("协助进行中"));
+                return;
+            }
+            // Never submit the underlying password to a label or tooltip
+            // unless the local owner has explicitly opened the eye.
+            let value = if self.revealed {
+                self.password.unwrap_or(MASK)
+            } else {
+                MASK
+            };
+            ui.label(egui::RichText::new(value).monospace().strong().size(size));
+            ui.add_enabled_ui(self.password.is_some(), |ui| {
+                let tip = text(if self.revealed {
+                    "隐藏临时密码"
+                } else {
+                    "显示临时密码"
+                });
+                if icon_button(
+                    ui,
+                    Icon::Eye {
+                        hidden: !self.revealed,
+                    },
+                    tip,
+                )
+                .clicked()
+                {
+                    *action = Some(Action::Toggle);
+                }
+                if copy_icon(
+                    ui,
+                    matches!(self.copied, Some(Copy::Password)),
+                    text("复制密码"),
+                )
+                .clicked()
+                {
+                    *action = Some(Action::Copy(Copy::Password));
+                }
+            });
+            if let Some(mode) = self.lifetime {
+                rotation_menu(ui, mode, action);
+            } else if self.loading {
+                ui.spinner();
+            }
+        });
+    }
+
+    fn copy_both(&self, ui: &mut egui::Ui, action: &mut Option<Action>) {
+        let label = text(if matches!(self.copied, Some(Copy::Both)) {
+            "已复制 ID 和密码"
+        } else {
+            "复制 ID 和密码"
+        });
+        if ui
+            .add_enabled(self.password.is_some(), theme::primary_button(label))
+            .clicked()
+        {
+            *action = Some(Action::Copy(Copy::Both));
+        }
     }
 }
 
@@ -368,26 +535,14 @@ fn lifetime_label(mode: AssistanceLifetime) -> String {
 #[derive(Default)]
 pub(crate) struct Incoming {
     seen: Option<uuid::Uuid>,
-    panel: Option<Assistance>,
+    panel: Option<Panel>,
 }
 
 impl Incoming {
     #[cfg(test)]
     pub(crate) fn generated(&mut self, notice: &uu_core::device_auth::AssistanceNotice) {
-        let device = account_client::device_id(&notice.address).unwrap();
         self.seen = Some(notice.id);
-        self.panel = Some(Assistance {
-            address: notice.address.clone(),
-            lifetime: Some(AssistanceLifetime::DEFAULT),
-            status: Some(Status {
-                device: assistance_code::short_id(&device).unwrap(),
-                password: Some(zeroize::Zeroizing::new("TEST5928".into())),
-                busy: false,
-                lifetime: AssistanceLifetime::DEFAULT,
-                remaining_seconds: Some(890),
-            }),
-            ..Default::default()
-        });
+        self.panel = Some(Panel::generated(&notice.address));
     }
 
     pub(crate) fn show(
@@ -406,7 +561,7 @@ impl Incoming {
         let announce = self.seen != Some(notice.id);
         if announce {
             self.seen = Some(notice.id);
-            self.panel = Some(Assistance::default());
+            self.panel = Some(Panel::default());
         }
         let Some(panel) = self.panel.as_mut() else {
             return false;
@@ -418,7 +573,7 @@ impl Incoming {
             "incoming-assistance",
             &mut open,
             text("收到远程协助请求"),
-            egui::vec2(432., 388.),
+            egui::vec2(502., 352.),
         )
         .order(egui::Order::Foreground)
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
@@ -434,10 +589,7 @@ impl Incoming {
                 ui.add_space(6.);
                 ui.label(text("请先与对方核对身份。仅在你要接受帮助时才分享密码。"));
                 ui.add_space(8.);
-                theme::card(ui.visuals()).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    panel.panel(ui, config, &notice.address);
-                });
+                panel.show(ui, config, &notice.address);
                 ui.add_space(8.);
                 ui.horizontal_wrapped(|ui| {
                     ui.weak(text("密码不会自动发给对方。"));
@@ -454,95 +606,5 @@ impl Incoming {
     }
 }
 
-#[test]
-fn assistance_reminders_are_announced_once_and_release_the_password_panel() {
-    let ctx = egui::Context::default();
-    let mut incoming = Incoming::default();
-    let mut notice = uu_core::device_auth::AssistanceNotice {
-        id: uuid::Uuid::new_v4(),
-        address: format!(
-            "wss://signal.example.invalid/v1/signal?account={}",
-            "a".repeat(64)
-        ),
-        requester: "001234567".into(),
-    };
-    let frame = |incoming: &mut Incoming,
-                 notice: Option<uu_core::device_auth::AssistanceNotice>| {
-        let mut announce = false;
-        let _ = ctx.run(Default::default(), |ctx| {
-            announce |= incoming.show(ctx, None, notice.clone());
-        });
-        announce
-    };
-    assert!(frame(&mut incoming, Some(notice.clone())));
-    assert!(incoming.panel.is_some());
-    assert!(!frame(&mut incoming, Some(notice.clone())));
-    incoming.panel = None;
-    assert!(!frame(&mut incoming, Some(notice.clone())));
-    assert!(incoming.panel.is_none());
-    notice.id = uuid::Uuid::new_v4();
-    assert!(frame(&mut incoming, Some(notice)));
-    assert!(!frame(&mut incoming, None));
-    assert!(incoming.panel.is_none());
-}
-
-#[test]
-fn assistance_dashboard_follows_live_turn_ownership_and_forgets_hidden_passwords() {
-    use uu_core::{
-        device_internet::EndpointStatus,
-        host_runtime::{EndpointIdentity, EndpointSnapshot},
-    };
-    let ctx = egui::Context::default();
-    let mut panel = Assistance::default();
-    let mut endpoint = EndpointSnapshot {
-        identity: EndpointIdentity::Ip,
-        name: "Test".into(),
-        status: EndpointStatus::Ready,
-    };
-    let draw = |panel: &mut Assistance, endpoint: &EndpointSnapshot| {
-        let _ = ctx.run(Default::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                panel.dashboard(
-                    ui,
-                    None,
-                    std::slice::from_ref(endpoint),
-                    &Default::default(),
-                );
-            });
-        });
-        panel.finish_frame();
-    };
-    draw(&mut panel, &endpoint);
-    assert!(panel.address.is_empty());
-    let address = format!(
-        "wss://signal.example.invalid/v1/signal?account={}",
-        "e".repeat(64)
-    );
-    endpoint.identity = EndpointIdentity::Server {
-        id: "fixture".into(),
-        address: address.clone(),
-    };
-    endpoint.status = EndpointStatus::Stopped;
-    draw(&mut panel, &endpoint);
-    assert!(panel.address.is_empty());
-    endpoint.status = EndpointStatus::Ready;
-    draw(&mut panel, &endpoint);
-    assert_eq!(panel.address, address);
-    assert!(panel.status.is_none() && panel.pending.is_none() && !panel.expanded);
-    panel.expanded = true;
-    panel.status = Some(Status {
-        device: "001002003".into(),
-        password: Some(zeroize::Zeroizing::new("ABCD6789".into())),
-        lifetime: AssistanceLifetime::DEFAULT,
-        busy: false,
-        remaining_seconds: Some(120),
-    });
-    draw(&mut panel, &endpoint);
-    assert!(panel.status.is_some());
-    panel.finish_frame();
-    assert!(panel.address.is_empty() && panel.status.is_none());
-    draw(&mut panel, &endpoint);
-    endpoint.status = EndpointStatus::Error("offline".into());
-    draw(&mut panel, &endpoint);
-    assert!(panel.address.is_empty());
-}
+#[cfg(test)]
+mod tests;

@@ -39,6 +39,8 @@ pub enum Icon {
     More,
     Wrench,
     File,
+    Copy,
+    Eye { hidden: bool },
 }
 pub fn icon(p: &egui::Painter, rect: Rect, kind: Icon, color: C) {
     let r = Rect::from_center_size(rect.center(), Vec2::splat(18.0));
@@ -48,6 +50,25 @@ pub fn icon(p: &egui::Painter, rect: Rect, kind: Icon, color: C) {
         p.line_segment([pt(a.0, a.1), pt(b.0, b.1)], stroke);
     };
     match kind {
+        Icon::Copy => {
+            p.rect_stroke(Rect::from_min_max(pt(2., 5.5), pt(12.5, 16.)), 2., stroke);
+            p.add(egui::Shape::line(vec![
+                pt(5.5, 3.5), pt(5.8, 2.6), pt(6.8, 2.), pt(14., 2.),
+                pt(15.4, 2.6), pt(16., 4.), pt(16., 11.), pt(15.5, 12.), pt(14.5, 12.5),
+            ], stroke));
+        }
+        Icon::Eye { hidden } => {
+            let outline = |side: f32| {
+                p.add(egui::epaint::CubicBezierShape::from_points_stroke(
+                    [pt(1., 9.), pt(5., 9. + side * 7.6), pt(13., 9. + side * 7.6), pt(17., 9.)],
+                    false, C::TRANSPARENT, stroke,
+                ));
+            };
+            outline(-1.);
+            outline(1.);
+            p.circle_stroke(r.center(), 2.6, stroke);
+            if hidden { line((2., 2.), (16., 16.)); }
+        }
         Icon::More => {
             for x in [4., 9., 14.] { p.circle_filled(pt(x, 9.), 1.3, color); }
         }
@@ -226,9 +247,16 @@ pub fn icon(p: &egui::Painter, rect: Rect, kind: Icon, color: C) {
             p.circle_stroke(r.center(), 2.6, stroke);
         }
         Icon::Refresh => {
-            p.circle_stroke(r.center(), 6.0, stroke);
-            line((15.0, 2.0), (15.0, 7.0));
-            line((15.0, 7.0), (10.0, 7.0));
+            for side in [1., -1.] {
+                let point = |x: f32, y: f32| pt(9. + side * x, 9. + side * y);
+                p.add(egui::epaint::CubicBezierShape::from_points_stroke(
+                    [point(-6.7, -1.3), point(-5., -8.8), point(3.5, -8.2), point(6.6, -2.5)],
+                    false, C::TRANSPARENT, stroke,
+                ));
+                p.add(egui::Shape::line(vec![
+                    point(6.6, -6.8), point(6.6, -2.5), point(2.3, -2.5),
+                ], stroke));
+            }
         }
         Icon::Close => {
             line((3.0, 3.0), (15.0, 15.0));

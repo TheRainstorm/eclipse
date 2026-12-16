@@ -124,6 +124,10 @@ impl Servers {
         state.labels = Labels::fixture(names);
         (state, rows)
     }
+    #[cfg(test)]
+    pub(crate) fn generated_assistance(&mut self, address: &str) {
+        self.assistance.generated(address);
+    }
     pub(crate) fn poll(&mut self, ctx: &egui::Context, config: Option<&Config>) {
         #[cfg(windows)]
         self.join.bind_config(config, ctx);
@@ -246,7 +250,7 @@ impl Servers {
                             self.browser_links.open(ui.ctx(), &server.address, name);
                         }
                     });
-                    let details = egui::CollapsingHeader::new(uu_i18n::text("服务器详情"))
+                    egui::CollapsingHeader::new(uu_i18n::text("服务器详情"))
                         .id_salt(("connection-server-details", &key))
                         .default_open(false)
                         .show(ui, |ui| {
@@ -305,9 +309,6 @@ impl Servers {
                                 self.assistance.show(ui, config, &server.address);
                             }
                         });
-                    if details.body_response.is_none() {
-                        self.assistance.hide_if(&server.address);
-                    }
                     if let Some(target) = self.directory.show_service(ui, config, &server.address) {
                         self.open = Some(target);
                     }

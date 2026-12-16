@@ -158,7 +158,7 @@ pub(super) fn run() {
             | "virtual-displays"
             | "transfers"
             | "connections"
-            | "service-management"
+            | "service-management" | "assistance-menu"
             | "assistance-request"
             | "assistance-notice"
             | "add-server"
@@ -252,7 +252,7 @@ pub(super) fn run() {
                     | "device-config"
                     | "device-details"
                     | "connections"
-                    | "service-management"
+                    | "service-management" | "assistance-menu"
                     | "assistance-request"
                     | "assistance-notice"
                     | "add-server"
@@ -342,6 +342,11 @@ pub(super) fn run() {
                     });
             }
             self.frames += 1;
+            if self.frames == 3 && self.surface == "assistance-menu" {
+                let rect = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("assist-rotation")))
+                    .expect("generated assistance has a refresh menu");
+                self.click = Some((rect.center(), egui::PointerButton::Primary));
+            }
             if self.frames == 3 && matches!(self.surface.as_str(), "device-menu" | "host-send") {
                 let (label, button) = if self.surface == "host-send" {
                     (uu_i18n::text("发送…"), egui::PointerButton::Primary)
@@ -369,6 +374,7 @@ pub(super) fn run() {
                     let expected = match self.surface.as_str() {
                         "device-menu" => Some("设备详情…"),
                         "host-send" => Some("发送文件夹…"),
+                        "assistance-menu" => Some("更新频率"),
                         _ => None,
                     };
                     if let Some(label) = expected {
@@ -487,7 +493,7 @@ pub(super) fn run() {
             if matches!(
                 surface.as_str(),
                 "connections" | "add-server" | "add-device"
-                    | "service-management" | "assistance-request" | "assistance-notice"
+                    | "service-management" | "assistance-menu" | "assistance-request" | "assistance-notice"
             ) {
                 app.workspace.open_generated_connection_preview(&surface);
             } else if matches!(surface.as_str(), "settings" | "appearance" | "shortcuts") {
