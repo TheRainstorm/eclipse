@@ -107,6 +107,39 @@ async fn timed_assistance_reconnects_with_the_consumed_private_handoff() {
     lab.close().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replacing_account_server_reauthenticates_both_stores_without_moving_the_route() {
+    use internet::test_support::{AccountLab, EMAIL, PASSWORD};
+    let root = tempfile::tempdir().unwrap();
+    let a = AccountLab::start(&root.path().join("one"), None).await.unwrap();
+    let b = AccountLab::start(&root.path().join("two"), None).await.unwrap();
+    let client = Directory(root.path().join("local"));
+    let config = client.config("client");
+    let local = config.at("device-trust");
+    let protected = root.path().join("protected");
+    let invite = enroll(&config, &a.base, Some(&a.ca), EMAIL, PASSWORD).await.unwrap();
+    let original = enrollment::import(&local, &invite, false).unwrap();
+    let old_host = enrollment::import(&protected, &invite, true).unwrap();
+    let store = Store::open(&local).unwrap();
+    let profile = store.remember_assistance("Helper", &original.id, "001002003").unwrap();
+    let source = enrollment::ExistingService { address: original.address.clone(), name: original.name.clone() };
+    source.check(&store.read().unwrap(), &b.base).unwrap();
+    let next = enroll(&config, &b.base, Some(&b.ca), EMAIL, PASSWORD).await.unwrap();
+    let host = enrollment::replace(&protected, &next, &source).unwrap();
+    let replacement = enrollment::replace(&local, &next, &source).unwrap();
+    assert_eq!(old_host.id, host.id);
+    assert_eq!(original.id, replacement.id);
+    assert_ne!(replacement.id, host.id);
+    assert!(host.host_enabled && !replacement.host_enabled);
+    assert_eq!(store.launch(&profile).unwrap().service.unwrap(), replacement);
+    assert_ne!(original.certificate, replacement.certificate);
+    let mut listener = self_hosted::Host::online(&service_endpoint(&host), &host.published_name).await.unwrap();
+    assert!(assist_status(&replacement, None).await.unwrap().password.is_some());
+    listener.close().await;
+    b.close().await;
+    a.close().await;
+}
+
 #[tokio::test]
 async fn account_ownership_transfer_requires_the_original_key_and_keeps_local_pairing() {
     use crate::device_trust::{Permissions, TrustStore};
