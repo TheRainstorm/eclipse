@@ -165,8 +165,15 @@ impl Servers {
         &mut self.labels
     }
     pub(crate) fn dialogs(&mut self, ctx: &egui::Context, config: Option<&Config>) {
+        self.assistance.finish_frame();
         self.join.show(ctx, config);
         self.browser_links.show(ctx, config);
+    }
+    pub(crate) fn assistance_dashboard(
+        &mut self, ui: &mut egui::Ui, config: Option<&Config>,
+        endpoints: &[uu_core::host_runtime::EndpointSnapshot],
+    ) {
+        self.assistance.dashboard(ui, config, endpoints, self.labels.names());
     }
     pub(crate) fn show(
         &mut self,
@@ -294,7 +301,9 @@ impl Servers {
                             if ui.add(crate::theme::secondary_button(uu_i18n::text("管理账号网络")).small()).clicked() {
                                 self.join.open_account(config, &server.address);
                             }
-                            self.assistance.show(ui, config, &server.address);
+                            if server.host_enabled {
+                                self.assistance.show(ui, config, &server.address);
+                            }
                         });
                     if details.body_response.is_none() {
                         self.assistance.hide_if(&server.address);

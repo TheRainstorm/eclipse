@@ -15,6 +15,55 @@ pub(crate) mod device_picker;
 pub(crate) mod endpoint;
 pub(crate) mod community;
 
+/// The service landing page owns live status. Rarely changed media settings
+/// share one secondary group without changing their per-section draft scopes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Section {
+    #[default]
+    Management = 0,
+    Input = 1,
+    AudioVideo = 2,
+    Encoder = 3,
+    Pairing = 4,
+    Connections = 5,
+    #[cfg(windows)]
+    VirtualDisplays = 6,
+}
+
+impl Section {
+    pub(crate) fn scope(self) -> crate::ui_feedback::Scope {
+        crate::ui_feedback::Scope::Services(self as u8)
+    }
+
+    pub(crate) fn navigation(&mut self, ui: &mut egui::Ui) {
+        use crate::theme;
+        use uu_i18n::text;
+        let media = |s| matches!(s, Self::AudioVideo | Self::Input | Self::Encoder);
+        let active = if media(*self) { *self } else { Self::AudioVideo };
+        theme::section_tabs(ui, self, [
+            (Self::Management, text("服务管理")),
+            (Self::Connections, text("连接服务")),
+            #[cfg(windows)]
+            (Self::VirtualDisplays, text("虚拟显示器")),
+            (Self::Pairing, text("配对设置")),
+            (active, text("串流参数")),
+        ]);
+        if media(*self) {
+            ui.add_space(8.);
+            ui.horizontal_wrapped(|ui| {
+                for (tab, label) in [
+                    (Self::AudioVideo, text("音频 / 视频")),
+                    (Self::Input, text("输入")),
+                    (Self::Encoder, text("编码器")),
+                ] {
+                    theme::tab_value(ui, self, tab, label);
+                }
+            });
+        }
+    }
+}
+
 /// The installed and foreground hosts edit the same listener settings.
 /// The caller owns the draft, save boundary, and enabled state.
 pub(crate) fn ip_settings(

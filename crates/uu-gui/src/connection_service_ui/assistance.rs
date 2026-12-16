@@ -23,8 +23,127 @@ pub(super) struct Assistance {
     lifetime: Option<AssistanceLifetime>,
     error: String,
     copied: Option<Instant>,
+    expanded: bool,
+    visible: bool,
 }
 impl Assistance {
+    pub(super) fn finish_frame(&mut self) {
+        if !std::mem::take(&mut self.visible) && !self.address.is_empty() {
+            *self = Self::default();
+        }
+    }
+
+    /// Use only live account entrances. Local settings can describe disabled
+    /// or staged accounts whose protected host has never been online.
+    pub(super) fn dashboard(
+        &mut self,
+        ui: &mut egui::Ui,
+        config: Option<&Config>,
+        endpoints: &[uu_core::host_runtime::EndpointSnapshot],
+        names: &super::Names,
+    ) {
+        use uu_core::{device_internet::EndpointStatus, host_runtime::EndpointIdentity};
+        let servers: Vec<_> = endpoints
+            .iter()
+            .filter_map(|e| {
+                let EndpointIdentity::Server { address, .. } = &e.identity else {
+                    return None;
+                };
+                if !matches!(
+                    e.status,
+                    EndpointStatus::Ready
+                        | EndpointStatus::Authenticating
+                        | EndpointStatus::Streaming
+                ) {
+                    return None;
+                }
+                let id = assistance_code::short_id(&account_client::device_id(address)?)?;
+                Some((
+                    address.as_str(),
+                    assistance_code::display_id(&id),
+                    super::display_name(names, address),
+                ))
+            })
+            .collect();
+        let Some((first, ..)) = servers.first() else {
+            *self = Self::default();
+            return;
+        };
+        if !servers.iter().any(|(address, ..)| *address == self.address) {
+            *self = Self {
+                address: (*first).into(),
+                ..Self::default()
+            };
+        }
+        let p = *theme::palette(ui.visuals());
+        theme::card(ui.visuals()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                theme::section_title(ui, text("远程协助"));
+                theme::pill(ui, "TURN", theme::Tone::Success);
+                if servers.len() == 1 {
+                    ui.weak(&servers[0].2);
+                } else {
+                    ui.add_space(4.);
+                    for (address, _, name) in &servers {
+                        if ui
+                            .selectable_label(self.address == *address, name)
+                            .clicked()
+                            && self.address != *address
+                        {
+                            *self = Self {
+                                address: (*address).into(),
+                                ..Self::default()
+                            };
+                        }
+                    }
+                }
+            });
+            ui.add_space(8.);
+            let (address, id, _) = servers
+                .iter()
+                .find(|(addr, ..)| *addr == self.address)
+                .unwrap();
+            self.visible = true;
+            let expanded = self.expanded;
+            if expanded {
+                if ui
+                    .add(theme::secondary_button(text("收起本机协助信息")).small())
+                    .clicked()
+                {
+                    *self = Self {
+                        address: (*address).to_owned(),
+                        ..Self::default()
+                    };
+                } else {
+                    self.panel(ui, config, address);
+                }
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(text("本机协助 ID"));
+                    ui.label(
+                        egui::RichText::new(id)
+                            .size(22.)
+                            .monospace()
+                            .strong()
+                            .color(p.accent),
+                    );
+                    if ui.add(theme::secondary_button(text("复制 ID"))).clicked() {
+                        ui.ctx().copy_text(id.clone());
+                    }
+                    if ui
+                        .add(theme::primary_button(text("显示临时密码")))
+                        .clicked()
+                    {
+                        self.expanded = true;
+                        ui.ctx().request_repaint();
+                    }
+                });
+            }
+        });
+        ui.add_space(12.);
+    }
+
     pub(super) fn hide_if(&mut self, address: &str) {
         if self.address == address {
             *self = Self::default();
@@ -65,7 +184,7 @@ impl Assistance {
     }
 
     pub(super) fn show(&mut self, ui: &mut egui::Ui, config: Option<&Config>, address: &str) {
-        let expanded = self.address == address;
+        let expanded = self.expanded && self.address == address;
         if ui
             .button(text(if expanded {
                 "收起本机协助信息"
@@ -77,11 +196,13 @@ impl Assistance {
             *self = Self::default();
             if !expanded {
                 self.address = address.into();
+                self.expanded = true;
             }
         }
-        if self.address != address {
+        if !self.expanded || self.address != address {
             return;
         }
+        self.visible = true;
         self.panel(ui, config, address);
     }
 
@@ -328,4 +449,65 @@ fn assistance_reminders_are_announced_once_and_release_the_password_panel() {
     assert!(frame(&mut incoming, Some(notice)));
     assert!(!frame(&mut incoming, None));
     assert!(incoming.panel.is_none());
+}
+
+#[test]
+fn assistance_dashboard_follows_live_turn_ownership_and_forgets_hidden_passwords() {
+    use uu_core::{
+        device_internet::EndpointStatus,
+        host_runtime::{EndpointIdentity, EndpointSnapshot},
+    };
+    let ctx = egui::Context::default();
+    let mut panel = Assistance::default();
+    let mut endpoint = EndpointSnapshot {
+        identity: EndpointIdentity::Ip,
+        name: "Test".into(),
+        status: EndpointStatus::Ready,
+    };
+    let draw = |panel: &mut Assistance, endpoint: &EndpointSnapshot| {
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                panel.dashboard(
+                    ui,
+                    None,
+                    std::slice::from_ref(endpoint),
+                    &Default::default(),
+                );
+            });
+        });
+        panel.finish_frame();
+    };
+    draw(&mut panel, &endpoint);
+    assert!(panel.address.is_empty());
+    let address = format!(
+        "wss://signal.example.invalid/v1/signal?account={}",
+        "e".repeat(64)
+    );
+    endpoint.identity = EndpointIdentity::Server {
+        id: "fixture".into(),
+        address: address.clone(),
+    };
+    endpoint.status = EndpointStatus::Stopped;
+    draw(&mut panel, &endpoint);
+    assert!(panel.address.is_empty());
+    endpoint.status = EndpointStatus::Ready;
+    draw(&mut panel, &endpoint);
+    assert_eq!(panel.address, address);
+    assert!(panel.status.is_none() && panel.pending.is_none() && !panel.expanded);
+    panel.expanded = true;
+    panel.status = Some(Status {
+        device: "001002003".into(),
+        password: Some(zeroize::Zeroizing::new("ABCD6789".into())),
+        lifetime: AssistanceLifetime::DEFAULT,
+        busy: false,
+        remaining_seconds: Some(120),
+    });
+    draw(&mut panel, &endpoint);
+    assert!(panel.status.is_some());
+    panel.finish_frame();
+    assert!(panel.address.is_empty() && panel.status.is_none());
+    draw(&mut panel, &endpoint);
+    endpoint.status = EndpointStatus::Error("offline".into());
+    draw(&mut panel, &endpoint);
+    assert!(panel.address.is_empty());
 }

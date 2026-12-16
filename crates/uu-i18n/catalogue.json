@@ -1,4 +1,6 @@
 {
+  "串流参数": "Streaming settings",
+  "显示临时密码": "Show temporary password",
   "读取临时密码超时": "Timed out while loading the temporary password",
   "已发出提醒，请向对方索取临时密码。{} 秒后可重发": "Notice sent. Ask for the temporary password. Retry in {} seconds.",
   "正在发送协助提醒…": "Sending an assistance request…",

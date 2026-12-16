@@ -23,21 +23,7 @@ use deployment::automatic_restart_safe;
 use worker::{Event, Job};
 pub(super) fn enrollment_restart_ready() -> anyhow::Result<bool> { deployment::automatic_restart_ready() }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[repr(u8)]
-enum Section {
-    #[default]
-    Management = 0,
-    Input = 1,
-    AudioVideo = 2,
-    Encoder = 3,
-    Pairing = 4,
-    Connections = 5,
-    VirtualDisplays = 6,
-}
-impl Section {
-    fn scope(self) -> crate::ui_feedback::Scope { crate::ui_feedback::Scope::Services(self as u8) }
-}
+use crate::connection_service_ui::Section;
 
 #[derive(Default)]
 pub(super) struct Entry {
@@ -1017,15 +1003,7 @@ impl Manager {
         self.virtual_display.poll(None);
         ui.add_space(10.);
         ui.add_enabled_ui(self.confirm.is_none(), |ui| {
-            crate::theme::section_tabs(ui, &mut self.section, [
-                (Section::Management, uu_i18n::text("服务管理")),
-                (Section::Connections, uu_i18n::text("连接服务")),
-                (Section::Input, uu_i18n::text("输入")),
-                (Section::AudioVideo, uu_i18n::text("音频 / 视频")),
-                (Section::Encoder, uu_i18n::text("编码器")),
-                (Section::Pairing, uu_i18n::text("配对设置")),
-                (Section::VirtualDisplays, uu_i18n::text("虚拟显示器")),
-            ]);
+            self.section.navigation(ui);
         });
         ui.add_space(10.);
     }
@@ -1047,6 +1025,9 @@ impl Manager {
                     if self.connection_history.show(ui,source) {self.submit(Job::HistoryRefresh);}
                     return;
                 }
+                self.service_connections.servers.assistance_dashboard(
+                    ui, self.client_config.as_ref(), self.endpoint_status.values.as_deref().unwrap_or_default(),
+                );
                 section_card(ui, uu_i18n::text("连接入口"), |ui| {
                     let mut reconnect = None;
                     if let Some(endpoints) = &self.endpoint_status.values {
@@ -2312,6 +2293,7 @@ mod tests {
         h.click("临时 PIN 码");
         assert!(h.has("选择临时配对会撤销该控制端此前的长期授权。"));
         assert_eq!(&*h.manager.pairing.password, "generated-password");
+        h.click("串流参数");
         h.click("音频 / 视频");
         assert!(!h.has("设备名称"));
         h.click("输入");

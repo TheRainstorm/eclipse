@@ -1,6 +1,6 @@
 //! Devices are the primary object. Sharing settings and connection services
 //! have their own pages and never ask for a per-device shared key file.
-use super::{sessions::OpenMode, theme};
+use super::{connection_service_ui::Section, sessions::OpenMode, theme};
 mod device_grid;
 mod editors;
 mod device_management;
@@ -218,7 +218,7 @@ pub(super) struct Workspace {
     monitors: Vec<CaptureMonitor>,
     monitor_error: String,
     host_section:u8,
-    service_tab:u8,
+    service_tab: Section,
     encoder_vendor_tab:u8,
     editor: Option<DeviceEditor>,
     suspended_editor: Option<DeviceEditor>,
@@ -330,6 +330,7 @@ mod tests {
     #[cfg(not(windows))]
     fn extension_settings_stay_with_their_provider_between_ip_and_self_hosted_cards() {
         let mut h=Harness::new();h.workspace.route.page=Page::Services;
+        h.workspace.service_tab = Section::Connections;
         let info=Info{wallpaper_previous:false,wallpaper_next:false,wallpaper_bing:false,wallpaper_enabled:false,wallpaper_ready:false,wallpaper_download_ready:false,wallpaper_size:None,nearby:Vec::new(),providers:vec![uu_core::plugins::Descriptor{id:"example-addon",name:"Generated provider",version:"1"}]};
         let draw=|ctx:&egui::Context,workspace:&mut Workspace| {
             egui::CentralPanel::default().show(ctx,|ui| {
@@ -996,9 +997,9 @@ mod tests {
     fn service_management_is_separate_from_connection_routes() {
         let mut h=Harness::new();h.workspace.route.page=Page::Services;
         h.frame(vec![]);
-        assert!(!h.texts.iter().any(|(s,_)|s=="本机服务已停止"));
-        assert!(h.texts.iter().any(|(s,_)|s=="IP 直连"));
-        h.click("服务管理");
+        assert!(!h.texts.iter().any(|(s,_)|s=="远程协助" || s=="IP 直连"));
+        assert!(!h.texts.iter().any(|(s,_)|s=="输入" || s=="编码器"));
+        assert!(h.texts.iter().any(|(s,_)|s=="串流参数"));
         assert!(h.texts.iter().any(|(s,_)|s=="本机服务已停止"));
         assert!(!h.texts.iter().any(|(s,_)|s=="TURN服务器"));
         h.click("连接服务");
@@ -1028,6 +1029,7 @@ mod tests {
         h.click("公钥配对");
         assert!(h.texts.iter().any(|(s,_)|s=="添加授权公钥"));
         assert!(!h.texts.iter().any(|(s,_)|s=="保存配对密码"));
+        h.click("串流参数");
         h.click("输入");
         assert!(!h.texts.iter().any(|(s,_)|s=="密码配对"));
         h.click("音频 / 视频");
@@ -1402,6 +1404,7 @@ mod tests {
     #[cfg(not(windows))]
     fn connection_cards_save_at_the_bottom_and_keep_concurrent_media_settings() {
         let mut h=Harness::new();h.workspace.route.page=Page::Services;
+        h.click("连接服务");
         h.frame(vec![]);h.frame(vec![]);
         assert_eq!(h.texts.iter().filter(|(s,_)|s=="IP 直连").count(),1);
         h.click("启用 IPv6");
@@ -1420,6 +1423,7 @@ mod tests {
     fn server_addition_uses_account_form_without_exposing_manual_credentials() {
         let mut h = Harness::new();
         h.workspace.route.page = Page::Services;
+        h.click("连接服务");
         h.click("＋ 添加服务器");
         h.frame(Vec::new());
         assert!(h.workspace.servers.join_mut().is_open());
@@ -1767,7 +1771,7 @@ impl Workspace {
             monitors: Vec::new(),
             monitor_error: String::new(),
             host_section:0,
-            service_tab:0,
+            service_tab: Section::Management,
             encoder_vendor_tab:0,
             editor: None,
             suspended_editor: None,
@@ -1815,7 +1819,7 @@ impl Workspace {
                             Ok(()) => self.servers.join_mut().activation_started(),
                             Err(error) => {
                                 if let Some(Ok((access, token))) = reserved { let _ = access.sessions.reserve_configuration_switch(&token, true); }
-                                self.feedback.error(super::ui_feedback::Scope::Services(0), error.to_string());
+                                self.feedback.error(Section::Connections.scope(), error.to_string());
                             }
                         }
                     }
@@ -1884,7 +1888,7 @@ impl Workspace {
     }
 
     fn service_scope(&self) -> super::ui_feedback::Scope {
-        super::ui_feedback::Scope::Services(self.service_tab)
+        self.service_tab.scope()
     }
 
     fn refresh(&mut self) {
@@ -1924,7 +1928,7 @@ impl Workspace {
             .and_then(|store| store.edit(|book| { edit(&mut book.sharing); Ok(()) }));
         if let Err(error) = result {
             self.feedback.error(
-                super::ui_feedback::Scope::Services(self.service_tab),
+                self.service_tab.scope(),
                 uu_i18n::format!("无法保存连接服务：{error:#}"),
             );
         }
@@ -1952,11 +1956,11 @@ impl Workspace {
         let saved = result.is_ok();
         match result {
             Ok(()) => self.feedback.success(
-                super::ui_feedback::Scope::Services(self.service_tab),
+                self.service_tab.scope(),
                 if self.host.running() {uu_i18n::text("服务端设置已保存，下次启动生效")}else{uu_i18n::text("服务端设置已保存")},
             ),
             Err(e) => self.feedback.error(
-                super::ui_feedback::Scope::Services(self.service_tab),
+                self.service_tab.scope(),
                 uu_i18n::format!("无法保存：{e:#}"),
             ),
         }
@@ -2308,7 +2312,7 @@ impl Workspace {
         // the user's configuration or opens a signaling endpoint.
         self.service_config = None;
         self.last_read = Instant::now();
-        self.service_tab = 0;
+        self.service_tab = Section::Connections;
         self.route.page = Page::Services;
         if surface == "add-server" {
             self.servers.join_mut().open();
@@ -2425,20 +2429,13 @@ impl Workspace {
     }
     #[cfg(not(windows))]
     fn service_workspace(&mut self, ui:&mut egui::Ui, info:&Info, actions:&mut Vec<Action>, connection:&mut dyn FnMut(&mut egui::Ui,Option<&str>)) {
-        theme::section_tabs(ui, &mut self.service_tab, [
-            (5, uu_i18n::text("服务管理")),
-            (0, uu_i18n::text("连接服务")),
-            (1, uu_i18n::text("输入")),
-            (2, uu_i18n::text("音频 / 视频")),
-            (3, uu_i18n::text("编码器")),
-            (4, uu_i18n::text("配对设置")),
-        ]);
+        self.service_tab.navigation(ui);
         ui.add_space(12.);
         let scope = self.service_scope();
         self.feedback.show(ui, scope);
-        if self.service_tab==5 {
+        if self.service_tab == Section::Management {
             self.service_control(ui,actions);
-        } else if self.service_tab==0 {
+        } else if self.service_tab == Section::Connections {
             self.services(ui,info,actions,connection);
         } else {
             ui.horizontal(|ui| {
@@ -2451,8 +2448,8 @@ impl Workspace {
                 muted(ui,if self.server_dirty(){uu_i18n::text("有未保存的修改")}else if self.host.changes_pending(&self.book.sharing){uu_i18n::text("已保存，下次启动生效")}else{uu_i18n::text("已保存")});
             });
             ui.add_space(12.);
-            self.host_section=match self.service_tab {1=>2,2=>0,_=>1};
-            if self.service_tab==3 {
+            self.host_section = match self.service_tab { Section::Input => 2, Section::AudioVideo => 0, _ => 1 };
+            if self.service_tab == Section::Encoder {
                 ui.horizontal_wrapped(|ui| {
                     for (vendor,label) in [(0,uu_i18n::text("自动")),(1,"NVIDIA"),(2,"Intel"),(3,"AMD")] {
                         crate::theme::tab_value(ui,&mut self.encoder_vendor_tab,vendor,label);
@@ -2553,6 +2550,7 @@ impl Workspace {
         if self.monitors.is_empty() && self.monitor_error.is_empty() {
             self.refresh_monitors();
         }
+        self.servers.assistance_dashboard(ui, self.service_config.as_ref(), &self.host.endpoint_snapshots());
         let sessions=self.host.sessions();
         card(ui,|ui| {
             ui.horizontal(|ui| {
@@ -2575,11 +2573,11 @@ impl Workspace {
                         if super::sharing_ui::input_permissions(ui,&mut input,session.max_input) {
                             match self.host.set_session_input(&session.id,input) {
                                 Ok(())=>self.feedback.success(
-                                    super::ui_feedback::Scope::Services(5),
+                                    Section::Management.scope(),
                                     uu_i18n::text("已更新此会话的键盘、鼠标和手柄权限"),
                                 ),
                                 Err(error)=>self.feedback.error(
-                                    super::ui_feedback::Scope::Services(5),
+                                    Section::Management.scope(),
                                     uu_i18n::format!("无法更新会话输入权限：{error:#}"),
                                 ),
                             }
@@ -2599,7 +2597,7 @@ impl Workspace {
                                 if selected!=session.display {
                                     if let Some(id)=selected {
                                         if let Err(error)=self.host.set_session_display(&session.id,id) {
-                                            self.feedback.error(super::ui_feedback::Scope::Services(5),uu_i18n::format!("无法切换显示器：{error:#}"));
+                                            self.feedback.error(Section::Management.scope(),uu_i18n::format!("无法切换显示器：{error:#}"));
                                         }
                                     }
                                 }
@@ -2617,8 +2615,8 @@ impl Workspace {
                                     ui.data_mut(|data|data.insert_temp(draft_id,(fps,bitrate)));
                                     let update=uu_core::native_quality::Update{fps,bitrate_kbps:Some(bitrate),rate_control:None};
                                     match self.host.set_session_quality(&session.id,update) {
-                                        Ok(())=>self.feedback.success(super::ui_feedback::Scope::Services(5),uu_i18n::text("已提交此会话画质更新")),
-                                        Err(error)=>self.feedback.error(super::ui_feedback::Scope::Services(5),uu_i18n::format!("无法更新会话画质：{error:#}")),
+                                        Ok(())=>self.feedback.success(Section::Management.scope(),uu_i18n::text("已提交此会话画质更新")),
+                                        Err(error)=>self.feedback.error(Section::Management.scope(),uu_i18n::format!("无法更新会话画质：{error:#}")),
                                     }
                                 }
                             });
@@ -2634,7 +2632,7 @@ impl Workspace {
         });
     }
     pub(super) fn server_settings(&mut self, ui: &mut egui::Ui, info: &Info, _actions: &mut Vec<Action>) {
-        if self.service_tab==4 {
+        if self.service_tab == Section::Pairing {
             card(ui,|ui| {
                 ui.strong(uu_i18n::text("设备身份"));
                 super::server_config_ui::device_name(ui,&mut self.draft,true);
@@ -2701,11 +2699,11 @@ impl Workspace {
                             }
                             match result {
                                 Ok(()) => self.feedback.success(
-                                    super::ui_feedback::Scope::Services(self.service_tab),
+                                    self.service_tab.scope(),
                                     uu_i18n::text("权限已保存，重新连接后生效"),
                                 ),
                                 Err(e) => self.feedback.error(
-                                    super::ui_feedback::Scope::Services(self.service_tab),
+                                    self.service_tab.scope(),
                                     uu_i18n::format!("无法修改权限：{e}"),
                                 ),
                             }
@@ -2718,11 +2716,11 @@ impl Workspace {
                             };
                             match result {
                                 Ok(()) => self.feedback.success(
-                                    super::ui_feedback::Scope::Services(self.service_tab),
+                                    self.service_tab.scope(),
                                     uu_i18n::text("已撤销设备授权"),
                                 ),
                                 Err(e) => self.feedback.error(
-                                    super::ui_feedback::Scope::Services(self.service_tab),
+                                    self.service_tab.scope(),
                                     uu_i18n::format!("撤销失败：{e}"),
                                 ),
                             }
@@ -2881,7 +2879,7 @@ impl super::App {
                     if self.workspace.suspended_editor.is_none() { self.workspace.suspended_editor = self.workspace.editor.take(); }
                     self.workspace.device_picker.reset();
                     self.workspace.route.page = Page::Services;
-                    self.workspace.service_tab = 0;
+                    self.workspace.service_tab = Section::Connections;
                     #[cfg(windows)] self.workspace.background_service.open_servers();
                     #[cfg(not(windows))] self.workspace.servers.join_mut().open();
                     ctx.request_repaint();
@@ -2965,7 +2963,7 @@ impl super::App {
                     })();
                     if let Err(e) = result {
                         self.workspace.feedback.error(
-                            super::ui_feedback::Scope::Services(0),
+                            self.workspace.service_scope(),
                             uu_i18n::format!("无法开始共享：{e:#}"),
                         );
                     }
