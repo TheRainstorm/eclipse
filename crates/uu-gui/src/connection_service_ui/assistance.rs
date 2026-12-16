@@ -362,6 +362,22 @@ pub(crate) struct Incoming {
 }
 
 impl Incoming {
+    #[cfg(test)]
+    pub(crate) fn generated(&mut self, notice: &uu_core::device_auth::AssistanceNotice) {
+        let device = account_client::device_id(&notice.address).unwrap();
+        self.seen = Some(notice.id);
+        self.panel = Some(Assistance {
+            address: notice.address.clone(),
+            lifetime: Some(AssistanceLifetime::DEFAULT),
+            status: Some(Status {
+                device: assistance_code::short_id(&device).unwrap(),
+                password: Some(zeroize::Zeroizing::new("TEST5928".into())),
+                busy: false, lifetime: AssistanceLifetime::DEFAULT, remaining_seconds: Some(890),
+            }),
+            ..Default::default()
+        });
+    }
+
     pub(crate) fn show(
         &mut self,
         ctx: &egui::Context,

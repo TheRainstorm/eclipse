@@ -158,6 +158,9 @@ pub(super) fn run() {
             | "virtual-displays"
             | "transfers"
             | "connections"
+            | "service-management"
+            | "assistance-request"
+            | "assistance-notice"
             | "add-server"
             | "add-device"
             | "host-sessions"
@@ -249,6 +252,9 @@ pub(super) fn run() {
                     | "device-config"
                     | "device-details"
                     | "connections"
+                    | "service-management"
+                    | "assistance-request"
+                    | "assistance-notice"
                     | "add-server"
                     | "add-device"
             ) {
@@ -481,6 +487,7 @@ pub(super) fn run() {
             if matches!(
                 surface.as_str(),
                 "connections" | "add-server" | "add-device"
+                    | "service-management" | "assistance-request" | "assistance-notice"
             ) {
                 app.workspace.open_generated_connection_preview(&surface);
             } else if matches!(surface.as_str(), "settings" | "appearance" | "shortcuts") {
