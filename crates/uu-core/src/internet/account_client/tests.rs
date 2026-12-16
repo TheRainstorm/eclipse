@@ -87,6 +87,19 @@ async fn timed_assistance_reconnects_with_the_consumed_private_handoff() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }).await.unwrap();
+    for mode in AssistanceLifetime::CHOICES {
+        let changed = assist_status(&publisher, Some(mode)).await.unwrap();
+        assert_eq!(changed.lifetime, mode);
+        let read = assist_status(&publisher, None).await.unwrap();
+        assert_eq!(read.lifetime, mode);
+        assert!(read.password.is_some() && read.password == changed.password);
+        match mode {
+            AssistanceLifetime::Once | AssistanceLifetime::Manual => assert_eq!(read.remaining_seconds, None),
+            AssistanceLifetime::Timed { seconds } => {
+                assert!(read.remaining_seconds.is_some_and(|n| n > 0 && n <= seconds));
+            }
+        }
+    }
     let rotated = assist_status(&publisher, Some(AssistanceLifetime::Once)).await.unwrap();
     assert_eq!(rotated.lifetime, AssistanceLifetime::Once);
     assert_ne!(rotated.password.as_deref(), Some(&*password));

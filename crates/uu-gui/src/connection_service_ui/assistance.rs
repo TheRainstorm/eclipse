@@ -267,7 +267,7 @@ impl Assistance {
             Self::credential(ui, text("本机协助 ID"), &id, text("复制 ID"));
             if status.busy {
                 ui.label(text(
-                    if matches!(status.lifetime, AssistanceLifetime::Timed { .. }) {
+                    if status.lifetime != AssistanceLifetime::Once {
                         "正在远程协助，密码仍按原期限有效。"
                     } else {
                         "正在远程协助，结束后会生成新密码。"
@@ -320,21 +320,9 @@ impl Assistance {
                         theme::Select::from_id_salt("assistance-lifetime")
                             .selected_text(lifetime_label(*selected))
                             .show_ui(ui, |ui| {
-                                for seconds in [3600, 1800, 900, 300, 60] {
-                                    let mode = AssistanceLifetime::Timed { seconds };
-                                    theme::selectable_value(
-                                        ui,
-                                        selected,
-                                        mode,
-                                        lifetime_label(mode),
-                                    );
+                                for mode in AssistanceLifetime::CHOICES {
+                                    theme::selectable_value(ui, selected, mode, lifetime_label(mode));
                                 }
-                                theme::selectable_value(
-                                    ui,
-                                    selected,
-                                    AssistanceLifetime::Once,
-                                    lifetime_label(AssistanceLifetime::Once),
-                                );
                             });
                         rotate = ui
                             .add_enabled(
@@ -366,8 +354,11 @@ impl Assistance {
 
 fn lifetime_label(mode: AssistanceLifetime) -> String {
     match mode {
-        AssistanceLifetime::Once => text("一次性").into(),
-        AssistanceLifetime::Timed { seconds: 3600 } => text("1 小时").into(),
+        AssistanceLifetime::Once => text("每次远程后").into(),
+        AssistanceLifetime::Manual => text("手动").into(),
+        AssistanceLifetime::Timed { seconds } if seconds % 3600 == 0 => {
+            uu_i18n::format!("{} 小时", seconds / 3600)
+        }
         AssistanceLifetime::Timed { seconds } => uu_i18n::format!("{} 分钟", seconds / 60),
     }
 }

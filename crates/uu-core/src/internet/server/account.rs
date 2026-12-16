@@ -221,16 +221,26 @@ impl Assist {
 
     fn issue(&mut self, mode: AssistanceLifetime, now: Instant) -> Result<()> {
         ensure!(!self.busy(), "assistance_busy");
+        ensure!(AssistanceLifetime::CHOICES.contains(&mode), "invalid_assistance_lifetime");
         self.deadline = match mode {
-            AssistanceLifetime::Once => None,
-            AssistanceLifetime::Timed { seconds } => {
-                ensure!((1..=3600).contains(&seconds), "invalid_assistance_lifetime");
-                Some(now + Duration::from_secs(seconds.into()))
-            }
+            AssistanceLifetime::Once | AssistanceLifetime::Manual => None,
+            AssistanceLifetime::Timed { seconds } => Some(now + Duration::from_secs(seconds.into())),
         };
         self.lifetime = mode;
         self.challenge = Some(uuid::Uuid::new_v4());
         Ok(())
+    }
+
+    /// Read and admission share the same clock. Skipping several intervals
+    /// never prolongs the old code or shifts the owner's chosen cadence.
+    fn advance(&mut self, now: Instant) {
+        let (AssistanceLifetime::Timed { seconds }, Some(deadline)) = (self.lifetime, self.deadline)
+            else { return };
+        if now < deadline { return; }
+        let late = now.duration_since(deadline);
+        let elapsed = Duration::new(late.as_secs() % u64::from(seconds), late.subsec_nanos());
+        self.deadline = Some(now + (Duration::from_secs(seconds.into()) - elapsed));
+        self.challenge = Some(uuid::Uuid::new_v4());
     }
 
     fn status(&mut self, issue: Option<AssistanceLifetime>, device: &str, now: Instant) -> Result<super::Event> {
@@ -240,13 +250,14 @@ impl Assist {
         } else if self.challenge.is_none() {
             self.issue(AssistanceLifetime::DEFAULT, now)?;
         }
+        let challenge = self.available(now).ok();
         let remaining_seconds = self.deadline.map(|deadline| {
             let left = deadline.saturating_duration_since(now);
             left.as_secs() as u32 + u32::from(left.subsec_nanos() != 0)
         });
         Ok(super::Event::AssistanceStatus {
             device: device.to_owned(),
-            challenge: self.available(now).ok(),
+            challenge,
             busy: self.busy(),
             lifetime: self.lifetime,
             remaining_seconds,
@@ -255,8 +266,9 @@ impl Assist {
 
     pub(super) fn busy(&self) -> bool { self.session.is_some() }
 
-    pub(super) fn available(&self, now: Instant) -> Result<uuid::Uuid> {
-        ensure!(self.enabled && self.deadline.is_none_or(|d| now < d), "assistance_denied");
+    pub(super) fn available(&mut self, now: Instant) -> Result<uuid::Uuid> {
+        ensure!(self.enabled, "assistance_denied");
+        self.advance(now);
         ensure!(!self.busy(), "assistance_busy");
         self.challenge.context("assistance_denied")
     }
@@ -280,24 +292,67 @@ mod assistance_tests {
     use super::*;
 
     #[test]
-    fn timed_assistance_expires_without_rolling_the_deadline() {
+    fn timed_assistance_rotates_at_the_boundary_without_drift_or_polling() {
+        let now = Instant::now();
+        for seconds in [3600, 43_200, 86_400] {
+            let mut a = Assist::new(true);
+            let mode = AssistanceLifetime::Timed { seconds };
+            let period = Duration::from_secs(seconds.into());
+            assert!(a.available(now).is_err());
+            a.status(Some(mode), "device", now).unwrap();
+            let original = a.available(now).unwrap();
+            assert!(matches!(
+                a.status(None, "device", now + period - Duration::from_millis(1)).unwrap(),
+                super::super::Event::AssistanceStatus { challenge: Some(c), remaining_seconds: Some(1), .. }
+                    if c == original
+            ));
+            // No owner UI is open at the boundary. Admission must rotate first.
+            let next = a.available(now + period).unwrap();
+            assert_ne!(original, next);
+            assert_eq!(a.available(now + period).unwrap(), next);
+            let later = now + period * 5 + Duration::from_millis(2150);
+            assert!(matches!(a.status(None, "device", later).unwrap(),
+                super::super::Event::AssistanceStatus { challenge: Some(c), remaining_seconds: Some(left), .. }
+                    if c != next && left == seconds - 2));
+            assert_eq!(a.deadline, Some(now + period * 6));
+        }
+    }
+
+    #[test]
+    fn expiry_preserves_live_assistance_and_invalid_requests_do_not_change_the_code() {
         let now = Instant::now();
         let mut a = Assist::new(true);
-        assert!(a.available(now).is_err());
         a.status(None, "device", now).unwrap();
-        let challenge = a.available(now).unwrap();
-        let expiry = now + Duration::from_secs(900);
+        let original = a.available(now).unwrap();
+        for seconds in [0, 3601, 86_401, u32::MAX] {
+            assert!(a.status(Some(AssistanceLifetime::Timed { seconds }), "device", now).is_err());
+            assert_eq!(a.available(now).unwrap(), original);
+        }
         a.claim("current");
-        assert!(a.available(now).is_err());
-        assert!(a.status(Some(AssistanceLifetime::Once), "device", now).is_err());
+        let next = now + Duration::from_secs(3600);
+        assert!(a.status(Some(AssistanceLifetime::Manual), "device", next).is_err());
+        assert!(matches!(a.status(None, "device", next).unwrap(),
+            super::super::Event::AssistanceStatus { busy: true, challenge: None, remaining_seconds: Some(3600), .. }));
+        assert!(a.available(next).is_err());
         a.ended("current");
-        assert_eq!(a.available(expiry - Duration::from_millis(1)).unwrap(), challenge);
-        assert!(matches!(a.status(None, "device", expiry).unwrap(),
-            super::super::Event::AssistanceStatus { challenge: None, remaining_seconds: Some(0), .. }));
-        assert!(a.status(Some(AssistanceLifetime::Timed{seconds:3601}), "device", expiry).is_err());
-        assert!(a.available(expiry).is_err());
-        a.status(Some(AssistanceLifetime::DEFAULT), "device", expiry).unwrap();
-        assert_ne!(a.available(expiry).unwrap(), challenge);
+        assert_ne!(a.available(next).unwrap(), original);
+    }
+
+    #[test]
+    fn manual_assistance_has_no_deadline_and_only_explicit_updates_rotate() {
+        let now = Instant::now();
+        let mut a = Assist::new(true);
+        let mode = AssistanceLifetime::Manual;
+        assert!(matches!(a.status(Some(mode), "device", now).unwrap(),
+            super::super::Event::AssistanceStatus { remaining_seconds: None, .. }));
+        let original = a.available(now).unwrap();
+        a.claim("ours");
+        a.ended("ours");
+        let later = now + Duration::from_secs(7 * 86_400);
+        assert_eq!(a.available(later).unwrap(), original);
+        a.status(Some(mode), "device", later).unwrap();
+        assert_ne!(a.available(later).unwrap(), original);
+        assert!(a.deadline.is_none());
     }
 
     #[test]

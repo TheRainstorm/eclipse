@@ -1,4 +1,7 @@
 {
+  "每次远程后": "After each session",
+  "手动": "Manual",
+  "{} 小时": "{} hr",
   "对方正在进行另一场远程协助，请稍后再试": "An assistance session is already in progress. Try again later.",
   "暂时无法协助，请核对服务器、9 位 ID 和被控端当前的临时密码": "Check the server, 9-digit ID, and current password on the host.",
   "本机尚未在该服务器上线，请检查连接服务": "This device is offline on this server. Check connection services.",

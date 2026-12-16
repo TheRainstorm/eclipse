@@ -427,10 +427,18 @@ async fn register(
 pub enum AssistanceLifetime {
     Once,
     Timed { seconds: u32 },
+    Manual,
 }
 
 impl AssistanceLifetime {
-    pub const DEFAULT: Self = Self::Timed { seconds: 15 * 60 };
+    pub const DEFAULT: Self = Self::Timed { seconds: 3600 };
+    pub const CHOICES: [Self; 5] = [
+        Self::Once,
+        Self::DEFAULT,
+        Self::Timed { seconds: 12 * 3600 },
+        Self::Timed { seconds: 24 * 3600 },
+        Self::Manual,
+    ];
 }
 
 pub struct Assistance {
