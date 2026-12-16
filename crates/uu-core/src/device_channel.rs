@@ -456,7 +456,7 @@ mod tests {
                 false,
                 &display
             ),
-            device_auth::host(&mut host.io, &b, "B", &host.binding, &pairing, None),
+            device_auth::host(&mut host.io, &b, "B", &host.binding, &pairing),
             approve
         );
         client.unwrap();

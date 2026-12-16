@@ -2660,7 +2660,6 @@ impl Workspace {
                             let result = self.trust.as_ref().unwrap().authorize(
                                 peer.device.clone(),
                                 permission,
-                                None,
                             );
                             if result.is_ok() {
                                 if let Some(access) = &self.host.access {

@@ -1399,7 +1399,7 @@ mod tests {
         let client=TrustStore::open(root.join("client")).unwrap().card("Generated client");
         let mut details=Permissions::CONTROL.details();details.manage_server=true;
         let permissions=Permissions::CONTROL.with_details(details);
-        trust.authorize(client.clone(),permissions,None).unwrap();
+        trust.authorize(client.clone(),permissions).unwrap();
         let store=crate::device_book::Store::open(root.join("host")).unwrap();
         let (sender,_)=mpsc::unbounded_channel();
         let access=Arc::new(Access{store:trust,name:"Generated host".into(),pairing:Arc::new(PairingControl::new(sender)),sessions:Arc::new(SessionGate::with_host_reports(&paths,&paths.data_dir))});

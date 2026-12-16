@@ -282,7 +282,7 @@ mod tests {
         let root=std::env::temp_dir().join(format!("eclipse-host-admin-{}",uuid::Uuid::new_v4()));
         let trust=TrustStore::open(root.join("host")).unwrap();
         let client=TrustStore::open(root.join("client")).unwrap().card("Generated client");
-        trust.authorize(client.clone(),Permissions::VIEW,None).unwrap();
+        trust.authorize(client.clone(),Permissions::VIEW).unwrap();
         let store=Store::open(root.join("host")).unwrap();
         let (sender,_)=mpsc::unbounded_channel();
         let access=Arc::new(Access {store:trust.clone(),name:"Generated host".into(),pairing:Arc::new(PairingControl::new(sender)),sessions:Arc::new(SessionGate::default())});
@@ -292,7 +292,7 @@ mod tests {
         assert!(snapshot.server.is_none());
         assert!(service.execute(&context,Request::Save{revision:"0".repeat(64),settings:Sharing::default(),restart:true}).is_err());
         let manager=Permissions::VIEW.with_details(PermissionDetails{manage_server:true,..Default::default()});
-        trust.authorize(client.clone(),manager,None).unwrap();
+        trust.authorize(client.clone(),manager).unwrap();
         let Response::Snapshot{snapshot}=service.execute(&context,Request::Inspect).unwrap() else{panic!()};
         let server=snapshot.server.unwrap();
         assert!(service.execute(&context,Request::Save{revision:server.revision.clone(),settings:Sharing::default(),restart:false}).is_err(),"remote clients must not mutate host settings");

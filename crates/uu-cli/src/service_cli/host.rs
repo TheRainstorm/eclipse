@@ -365,7 +365,7 @@ async fn connection(
                         } else { access.store.clear_pairing_password()?; }
                     },
                     TrustRequest::Authorize { device, permissions } => {
-                        access.store.authorize(device.clone(), permissions, None)?;
+                        access.store.authorize(device.clone(), permissions)?;
                         access.sessions.revoke(&device.id());
                     },
                     TrustRequest::Revoke { peer } => { access.revoke(&peer)?; },

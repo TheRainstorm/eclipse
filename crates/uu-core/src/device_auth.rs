@@ -545,9 +545,8 @@ pub async fn host(
     name: &str,
     binding: &[u8],
     pairing: &PairingControl,
-    legacy: Option<&str>,
 ) -> Result<AuthenticatedPeer> {
-    host_with_policy(io, store, name, binding, pairing, legacy, false).await
+    host_with_policy(io, store, name, binding, pairing, false).await
 }
 
 pub(crate) async fn host_with_policy(
@@ -556,10 +555,9 @@ pub(crate) async fn host_with_policy(
     name: &str,
     binding: &[u8],
     pairing: &PairingControl,
-    legacy: Option<&str>,
     password_only: bool,
 ) -> Result<AuthenticatedPeer> {
-    let result = host_inner(io, store, name, binding, pairing, legacy, password_only).await;
+    let result = host_inner(io, store, name, binding, pairing, password_only).await;
     if let Err(error) = &result {
         // Only protocol-defined reasons cross the provisional transport;
         // local filesystem paths and secret material never enter rejection.
@@ -577,7 +575,6 @@ async fn host_inner(
     name: &str,
     binding: &[u8],
     pairing: &PairingControl,
-    legacy: Option<&str>,
     password_only: bool,
 ) -> Result<AuthenticatedPeer> {
     let (remote, a, _) = hello(receive(io).await?, false)?;
@@ -587,15 +584,7 @@ async fn host_inner(
         remote.id() != local.id(),
         "{}", uu_i18n::format!("控制端与本机使用了相同的原生设备身份"));
     let old = store.peer(&remote.id())?;
-    if let Some(alias) = legacy {
-        ensure!(
-            store.legacy_migratable(alias, &remote.id())?,
-            "{}", uu_i18n::format!("旧配对授权已经撤销或迁移到其它身份"));
-    }
-    let permission = old
-        .as_ref()
-        .and_then(|p| p.inbound)
-        .or(legacy.map(|_| Permissions::CONTROL));
+    let permission = old.as_ref().and_then(|p| p.inbound);
     let b = nonce();
     send(
         io,
@@ -691,7 +680,7 @@ async fn host_inner(
         if old.as_ref().is_some_and(|p|p.inbound.is_some()) {store.revoke(&remote.id())?;}
         Some(pairing.grant_temporary(remote.clone(),permission))
     }else{
-        if pair || legacy.is_some() {store.authorize(remote.clone(),permission,legacy)?;}
+        if pair {store.authorize(remote.clone(),permission)?;}
         ensure!(store.peer(&remote.id())?.and_then(|p|p.inbound)==Some(permission),"{}", uu_i18n::format!("设备授权已被撤销或更改"));
         None
     };
@@ -748,7 +737,7 @@ mod tests {
         let (events,mut requests)=mpsc::unbounded_channel();let pairing=PairingControl::new(events);
         let display=PairingDisplay::default();display.enable_choices();let (x,mut y)=wires();let mut x=Downgrade(x);
         let (left,right,_)=tokio::join!(
-            client(&mut x,&a,"A",&[3;32],None,false,&display),host(&mut y,&b,"B",&[3;32],&pairing,None),
+            client(&mut x,&a,"A",&[3;32],None,false,&display),host(&mut y,&b,"B",&[3;32],&pairing),
             async {
                 choose(&display,PairingMethod::TemporaryCode,"").await;
                 requests.recv().await.unwrap().respond.send(Some(PairApproval::new(&display.code().unwrap(),Permissions::CONTROL).unwrap())).ok().unwrap();
@@ -761,12 +750,12 @@ mod tests {
     async fn temporary_code_replaces_an_older_permanent_grant_after_host_approval() {
         let root=std::env::temp_dir().join(format!("eclipse-temporary-replace-{}",uuid::Uuid::new_v4()));
         let a=TrustStore::open(root.join("a")).unwrap();let b=TrustStore::open(root.join("b")).unwrap();
-        let id=a.card("A").id();b.authorize(a.card("A"),Permissions::CONTROL,None).unwrap();
+        let id=a.card("A").id();b.authorize(a.card("A"),Permissions::CONTROL).unwrap();
         let (events,mut requests)=mpsc::unbounded_channel();let pairing=PairingControl::new(events);
         let display=PairingDisplay::default();display.enable_choices();let (mut x,mut y)=wires();
         let (left,right,_)=tokio::join!(
             client(&mut x,&a,"A",&[3;32],None,false,&display),
-            host(&mut y,&b,"B",&[3;32],&pairing,None),
+            host(&mut y,&b,"B",&[3;32],&pairing),
             async {
                 choose(&display,PairingMethod::TemporaryCode,"").await;
                 let request=requests.recv().await.unwrap();
@@ -791,7 +780,7 @@ mod tests {
             let (mut x,mut y)=wires();
             let (left,right,_)=tokio::join!(
                 client(&mut x,&a,"A",&[3;32],None,false,&display),
-                host(&mut y,&b,"B",&[3;32],&pairing,None),
+                host(&mut y,&b,"B",&[3;32],&pairing),
                 choose(&display,PairingMethod::Password,password),
             );
             if password.starts_with("wrong") {
@@ -812,7 +801,7 @@ mod tests {
         let display=PairingDisplay::default();display.enable_choices();let (mut x,mut y)=wires();
         let (left,right,_)=tokio::join!(
             client(&mut x,&a,"A",&[3;32],None,false,&display),
-            host(&mut y,&b,"B",&[3;32],&pairing,None),
+            host(&mut y,&b,"B",&[3;32],&pairing),
             async {
                 choose(&display,PairingMethod::TemporaryCode,"").await;
                 let request=requests.recv().await.unwrap();assert_eq!(request.method,PairingMethod::TemporaryCode);
@@ -830,7 +819,7 @@ mod tests {
         let display=PairingDisplay::default();let (mut x,mut y)=wires();
         let (left,right,_)=tokio::join!(
             client(&mut x,&a,"A",&[4;32],None,false,&display),
-            host(&mut y,&b,"B",&[4;32],&pairing,None),
+            host(&mut y,&b,"B",&[4;32],&pairing),
             async {requests.recv().await.unwrap().respond.send(None).ok().unwrap();},
         );
         assert!(left.is_err()&&right.is_err());
@@ -841,12 +830,12 @@ mod tests {
         let root=std::env::temp_dir().join(format!("eclipse-key-auth-{}",uuid::Uuid::new_v4()));
         let a=TrustStore::open(root.join("a")).unwrap();let b=TrustStore::open(root.join("b")).unwrap();
         let imported=PublicDevice::from_public_key(&a.card("A").export_public_key(),"Preauthorized client").unwrap();
-        b.authorize(imported,Permissions::VIEW,None).unwrap();
+        b.authorize(imported,Permissions::VIEW).unwrap();
         let (events,mut requests)=mpsc::unbounded_channel();let pairing=PairingControl::new(events);pairing.close();
         let display=PairingDisplay::default();display.enable_choices();let (mut x,mut y)=wires();
         let (left,right,_)=tokio::join!(
             client(&mut x,&a,"A",&[3;32],None,false,&display),
-            host(&mut y,&b,"B",&[3;32],&pairing,None),
+            host(&mut y,&b,"B",&[3;32],&pairing),
             choose(&display,PairingMethod::PublicKey,""),
         );
         assert_eq!(left.unwrap().permissions,Permissions::VIEW);assert_eq!(right.unwrap().permissions,Permissions::VIEW);
@@ -1021,7 +1010,7 @@ mod tests {
         let display = PairingDisplay::default();
         let (left, right) = tokio::join!(
             client(&mut x, &a, "A", &[3; 32], None, false, &display),
-            host(&mut y, &b, "B", &[3; 32], &pairing, None)
+            host(&mut y, &b, "B", &[3; 32], &pairing)
         );
         assert!(left
             .err()
@@ -1051,7 +1040,7 @@ mod tests {
                 client(&mut x, &a, "A", &[3; 32], None, false, &shown).await
             });
             let right =
-                tokio::spawn(async move { host(&mut y, &b, "B", &[3; 32], &control, None).await });
+                tokio::spawn(async move { host(&mut y, &b, "B", &[3; 32], &control).await });
             let mut request = tokio::time::timeout(Duration::from_secs(2), requests.recv())
                 .await
                 .unwrap()
@@ -1100,7 +1089,7 @@ mod tests {
         };
         let (left, right, _) = tokio::join!(
             client(&mut x, &a, "A", &[3; 32], None, false, &display),
-            host(&mut y, &b, "B", &[3; 32], &pairing, None),
+            host(&mut y, &b, "B", &[3; 32], &pairing),
             approval
         );
         assert_eq!(left.unwrap().permissions, Permissions::VIEW);
@@ -1117,7 +1106,7 @@ mod tests {
         let expected = b.card("B").id();
         let (left, right) = tokio::join!(
             client(&mut x, &a, "A", &[4; 32], Some(&expected), false, &display),
-            host(&mut y, &b, "B", &[4; 32], &pairing, None)
+            host(&mut y, &b, "B", &[4; 32], &pairing)
         );
         left.unwrap();
         right.unwrap();
@@ -1155,7 +1144,7 @@ mod tests {
                 r
             };
             let right = async {
-                let r = host(&mut y, &b, "B", &binding, &pairing, None).await;
+                let r = host(&mut y, &b, "B", &binding, &pairing).await;
                 drop(y);
                 r
             };

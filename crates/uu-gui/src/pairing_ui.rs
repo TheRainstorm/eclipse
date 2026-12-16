@@ -264,7 +264,7 @@ impl HostUi {
             ui.horizontal_wrapped(|ui|{super::sharing_ui::permissions(ui,&mut self.key_permissions);});
             if ui.add(crate::theme::secondary_button(uu_i18n::text("添加授权公钥"))).clicked() {
                 let result=PublicDevice::from_public_key(&self.public_key,&self.name).and_then(|device| {
-                    store.authorize(device.clone(),self.key_permissions,None)?;
+                    store.authorize(device.clone(),self.key_permissions)?;
                     if let Some(access)=access{access.sessions.revoke(&device.id());}
                     Ok(())
                 });

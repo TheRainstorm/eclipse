@@ -205,9 +205,10 @@ pub struct Peer {
     pub inbound: Option<Permissions>,
     #[serde(default)]
     pub revoked: bool,
-    /// Old bearer authorizations already migrated to this public identity.
-    #[serde(default)]
-    pub legacy_ids: Vec<String>,
+    // Existing v2 files contain this field even when it is empty. Discard
+    // it on read. There is no credential-based authorization path.
+    #[serde(default, rename = "legacy_ids", skip_serializing)]
+    _discarded: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -230,11 +231,10 @@ impl Book {
             self.version == 2 && self.peers.len() <= 256,
             "{}", uu_i18n::format!("设备授权配置无效，原文件已保留"));
         let mut ids = std::collections::HashSet::new();
-        let mut aliases = std::collections::HashSet::new();
         for peer in &self.peers {
             peer.device.validate()?;
             ensure!(
-                ids.insert(peer.device.id()) && peer.legacy_ids.len() <= 64,
+                ids.insert(peer.device.id()),
                 "{}", uu_i18n::format!("设备授权记录重复"));
             if let Some(grant) = peer.inbound {
                 grant.validate()?;
@@ -242,11 +242,6 @@ impl Book {
             ensure!(
                 !peer.revoked || peer.inbound.is_none(),
                 "{}", uu_i18n::format!("撤销的设备仍有访问权限"));
-            for alias in &peer.legacy_ids {
-                ensure!(
-                    alias.len() <= 128 && !alias.is_empty() && aliases.insert(alias),
-                    "{}", uu_i18n::format!("旧设备授权映射重复"));
-            }
         }
         Ok(())
     }
@@ -346,52 +341,22 @@ impl TrustStore {
                     device,
                     inbound: None,
                     revoked: false,
-                    legacy_ids: Vec::new(),
+                    _discarded: None,
                 });
             }
             Ok(())
         })
     }
-    pub fn authorize(
-        &self,
-        device: PublicDevice,
-        permissions: Permissions,
-        legacy: Option<&str>,
-    ) -> Result<()> {
+    pub fn authorize(&self, device: PublicDevice, permissions: Permissions) -> Result<()> {
         device.validate()?;
         permissions.validate()?;
-        self.update(|b| {
-            if let Some(alias) = legacy {
-                if let Some(existing) = b
-                    .peers
-                    .iter()
-                    .find(|p| p.legacy_ids.iter().any(|id| id == alias))
-                {
-                    ensure!(
-                        existing.device.id() == device.id() && !existing.revoked,
-                        "{}", uu_i18n::format!("旧授权已迁移或撤销，不能用旧凭据重新授权"));
-                }
-            }
-            if !b.peers.iter().any(|p| p.device.id() == device.id()) {
-                b.peers.push(Peer {
-                    device: device.clone(),
-                    inbound: None,
-                    revoked: false,
-                    legacy_ids: Vec::new(),
-                });
-            }
-            let peer = b
-                .peers
-                .iter_mut()
-                .find(|p| p.device.id() == device.id())
-                .unwrap();
-            peer.device = device;
-            peer.inbound = Some(permissions);
-            peer.revoked = false;
-            if let Some(alias) = legacy {
-                if !peer.legacy_ids.iter().any(|id| id == alias) {
-                    peer.legacy_ids.push(alias.into());
-                }
+        self.update(|book| {
+            let id = device.id();
+            let grant = Peer { device, inbound: Some(permissions), revoked: false, _discarded: None };
+            if let Some(entry) = book.peers.iter_mut().find(|p| p.device.id() == id) {
+                *entry = grant;
+            } else {
+                book.peers.push(grant);
             }
             Ok(())
         })
@@ -407,14 +372,6 @@ impl TrustStore {
             peer.revoked = true;
             Ok(())
         })
-    }
-    pub fn legacy_migratable(&self, alias: &str, peer_id: &str) -> Result<bool> {
-        Ok(self
-            .load()?
-            .peers
-            .iter()
-            .find(|p| p.legacy_ids.iter().any(|id| id == alias))
-            .is_none_or(|p| p.device.id() == peer_id && !p.revoked && p.inbound.is_some()))
     }
 }
 
@@ -494,10 +451,10 @@ mod tests {
         let cc = c_card.clone();
         std::thread::scope(|s| {
             s.spawn(|| {
-                host.authorize(ac, Permissions::CONTROL, Some("old-a"))
+                host.authorize(ac, Permissions::CONTROL)
                     .unwrap()
             });
-            s.spawn(|| copy.authorize(cc, Permissions::VIEW, None).unwrap());
+            s.spawn(|| copy.authorize(cc, Permissions::VIEW).unwrap());
         });
         assert_eq!(host.peers().unwrap().len(), 2);
         let proof = a.sign(b"new session");
@@ -510,9 +467,10 @@ mod tests {
             host.peer(&c_card.id()).unwrap().unwrap().inbound,
             Some(Permissions::VIEW)
         );
-        assert!(host
-            .authorize(a_card.clone(), Permissions::CONTROL, Some("old-a"))
-            .is_err());
+        host.remember(a_card.clone()).unwrap();
+        let record = host.peer(&a_card.id()).unwrap().unwrap();
+        assert!(record.revoked && record.inbound.is_none());
+        assert!(!std::fs::read_to_string(host.directory().join("peers.json")).unwrap().contains("legacy_ids"));
         assert!(
             a.peer(&public.id()).unwrap().is_none(),
             "inbound grant is not reverse authorization"

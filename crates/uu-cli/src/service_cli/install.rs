@@ -1197,7 +1197,7 @@ mod tests {
             .unwrap()
             .card("Generated controller");
         trust
-            .authorize(controller.clone(), Permissions::VIEW, None)
+            .authorize(controller.clone(), Permissions::VIEW)
             .unwrap();
         let identity = trust.card("Generated host").id();
         let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

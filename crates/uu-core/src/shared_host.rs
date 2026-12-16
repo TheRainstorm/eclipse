@@ -347,7 +347,7 @@ impl Access {
         }
         let record=self.store.peer(peer)?.context(uu_i18n::text("设备授权不存在"))?;
         ensure!(!record.revoked && record.inbound.is_some(),"{}", uu_i18n::format!("设备授权已撤销"));
-        self.store.authorize(record.device,permissions,None)?;
+        self.store.authorize(record.device,permissions)?;
         self.sessions.revoke(peer);
         Ok(())
     }

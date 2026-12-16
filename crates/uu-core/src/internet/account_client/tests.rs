@@ -109,7 +109,7 @@ async fn account_ownership_transfer_requires_the_original_key_and_keeps_local_pa
     let peer = TrustStore::open(other_config.at("device-trust"))
         .unwrap()
         .card("paired peer");
-    trust.authorize(peer, Permissions::VIEW, None).unwrap();
+    trust.authorize(peer, Permissions::VIEW).unwrap();
     let key_before = std::fs::read(trust_dir.join("identity.pk8")).unwrap();
     let pairing_before = std::fs::read(trust_dir.join("peers.json")).unwrap();
 

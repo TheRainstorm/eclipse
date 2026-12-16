@@ -37,8 +37,8 @@ async fn dual_stack_host_authenticates_and_streams_both_families_on_one_service_
     let (access, _) = access(&root);
     let mut connected_notices = access.sessions.history.subscribe();
     let client = TrustStore::open(root.join("viewer")).unwrap();
-    access.store.authorize(client.card("Generated viewer"), Permissions::VIEW, None).unwrap();
-    client.authorize(access.store.card("Generated host"), Permissions::VIEW, None).unwrap();
+    access.store.authorize(client.card("Generated viewer"), Permissions::VIEW).unwrap();
+    client.authorize(access.store.card("Generated host"), Permissions::VIEW).unwrap();
     let expected = access.store.card("Generated host").id();
     let mut config = config(&root);
     config.bind = "0.0.0.0:0".parse().unwrap();
@@ -110,7 +110,7 @@ async fn password_public_key_and_temporary_code_authenticate_real_tls_and_genera
     for (index,method) in [PairingMethod::PublicKey,PairingMethod::Password,PairingMethod::TemporaryCode].into_iter().enumerate() {
         let client=TrustStore::open(root.join(format!("viewer-{index}"))).unwrap();
         let card=client.card("Generated viewer");
-        if method==PairingMethod::PublicKey {access.store.authorize(card.clone(),Permissions::VIEW,None).unwrap();}
+        if method==PairingMethod::PublicKey {access.store.authorize(card.clone(),Permissions::VIEW).unwrap();}
         let display=PairingDisplay::default();display.enable_choices();
         let choose=async {
             tokio::time::timeout(Duration::from_secs(4),async {
@@ -365,8 +365,8 @@ async fn unified_device_wss_listener_republishes_and_reconnects_with_the_same_gr
             let target = ip_access.store.card("IP target");
             let ip_client = TrustStore::open(cfg("host").at("device-trust")).unwrap();
             let viewer = ip_client.card("IP viewer");
-            ip_access.store.authorize(viewer, Permissions::VIEW, None).unwrap();
-            ip_client.authorize(target.clone(), Permissions::VIEW, None).unwrap();
+            ip_access.store.authorize(viewer, Permissions::VIEW).unwrap();
+            ip_client.authorize(target.clone(), Permissions::VIEW).unwrap();
             let (ip_stop, ip_rx) = watch::channel(false);
             let (ip_events, _receive) = mpsc::unbounded_channel();
             let (ip_host, _) = lan::Server::bind_with_access(
