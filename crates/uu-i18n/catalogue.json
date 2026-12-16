@@ -1,4 +1,5 @@
 {
+  "密码不会自动发给对方。": "Your password isn't sent automatically.",
   "串流参数": "Streaming settings",
   "显示临时密码": "Show temporary password",
   "读取临时密码超时": "Timed out while loading the temporary password",

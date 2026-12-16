@@ -206,6 +206,37 @@ impl Assistance {
         self.panel(ui, config, address);
     }
 
+    fn credential(ui: &mut egui::Ui, label: &str, value: &str, copy: &str) {
+        let palette = *theme::palette(ui.visuals());
+        ui.horizontal_wrapped(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(86., 32.),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_min_width(86.);
+                    ui.weak(label);
+                },
+            );
+            ui.allocate_ui_with_layout(
+                egui::vec2(156., 32.),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_min_width(156.);
+                    ui.label(
+                        egui::RichText::new(value)
+                            .monospace()
+                            .size(22.)
+                            .strong()
+                            .color(palette.accent),
+                    );
+                },
+            );
+            if ui.add(theme::secondary_button(copy).small()).clicked() {
+                ui.ctx().copy_text(value.to_owned());
+            }
+        });
+    }
+
     pub(super) fn panel(&mut self, ui: &mut egui::Ui, config: Option<&Config>, address: &str) {
         if self.address != address {
             *self = Self {
@@ -233,13 +264,7 @@ impl Assistance {
         let mut rotate = false;
         if let Some(status) = &self.status {
             let id = assistance_code::display_id(&status.device);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(text("本机协助 ID"));
-                ui.label(egui::RichText::new(&id).monospace().size(22.).strong());
-                if ui.button(text("复制 ID")).clicked() {
-                    ui.ctx().copy_text(id.to_owned());
-                }
-            });
+            Self::credential(ui, text("本机协助 ID"), &id, text("复制 ID"));
             if status.busy {
                 ui.label(text(
                     if matches!(status.lifetime, AssistanceLifetime::Timed { .. }) {
@@ -253,6 +278,41 @@ impl Assistance {
                     let elapsed = self.refreshed.map_or(0, |t| t.elapsed().as_secs());
                     u64::from(seconds).saturating_sub(elapsed)
                 });
+                if let Some(password) = status.password.as_ref().filter(|_| remaining != Some(0)) {
+                    Self::credential(ui, text("临时密码"), password.as_str(), text("复制密码"));
+                    ui.add_space(6.);
+                    ui.horizontal_wrapped(|ui| {
+                        let copied = self
+                            .copied
+                            .is_some_and(|at| at.elapsed() < Duration::from_secs(2));
+                        if ui
+                            .add(theme::primary_button(text(if copied {
+                                "已复制 ID 和密码"
+                            } else {
+                                "复制 ID 和密码"
+                            })))
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(format!("{id} {}", password.as_str()));
+                            self.copied = Some(Instant::now());
+                            ui.ctx().request_repaint_after(Duration::from_secs(2));
+                        }
+                        if let Some(seconds) = remaining {
+                            let clock = format!("{}:{:02}", seconds / 60, seconds % 60);
+                            ui.weak(uu_i18n::format!("剩余 {}", clock));
+                        } else {
+                            ui.weak(text("一次性"));
+                        }
+                    });
+                } else {
+                    ui.weak(text(if remaining == Some(0) {
+                        "协助密码已到期，请生成新密码。"
+                    } else {
+                        "临时密码暂不可用，请确认本机共享在线。"
+                    }));
+                }
+                ui.add_space(6.);
+                ui.separator();
                 {
                     let selected = self.lifetime.get_or_insert(status.lifetime);
                     ui.horizontal_wrapped(|ui| {
@@ -283,47 +343,6 @@ impl Assistance {
                             )
                             .clicked();
                     });
-                }
-                if let Some(password) = status.password.as_ref().filter(|_| remaining != Some(0)) {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(text("临时密码"));
-                        ui.label(
-                            egui::RichText::new(password.as_str())
-                                .monospace()
-                                .size(22.)
-                                .strong(),
-                        );
-                        if ui.button(text("复制密码")).clicked() {
-                            ui.ctx().copy_text(password.to_string());
-                        }
-                        if let Some(seconds) = remaining {
-                            let clock = format!("{}:{:02}", seconds / 60, seconds % 60);
-                            ui.weak(uu_i18n::format!("剩余 {}", clock));
-                        } else {
-                            ui.weak(text("一次性"));
-                        }
-                    });
-                    let copied = self
-                        .copied
-                        .is_some_and(|at| at.elapsed() < Duration::from_secs(2));
-                    if ui
-                        .add(theme::primary_button(text(if copied {
-                            "已复制 ID 和密码"
-                        } else {
-                            "复制 ID 和密码"
-                        })))
-                        .clicked()
-                    {
-                        ui.ctx().copy_text(format!("{id} {}", password.as_str()));
-                        self.copied = Some(Instant::now());
-                        ui.ctx().request_repaint_after(Duration::from_secs(2));
-                    }
-                } else {
-                    ui.weak(text(if remaining == Some(0) {
-                        "协助密码已到期，请生成新密码。"
-                    } else {
-                        "临时密码暂不可用，请确认本机共享在线。"
-                    }));
                 }
             }
         }
@@ -372,7 +391,9 @@ impl Incoming {
             status: Some(Status {
                 device: assistance_code::short_id(&device).unwrap(),
                 password: Some(zeroize::Zeroizing::new("TEST5928".into())),
-                busy: false, lifetime: AssistanceLifetime::DEFAULT, remaining_seconds: Some(890),
+                busy: false,
+                lifetime: AssistanceLifetime::DEFAULT,
+                remaining_seconds: Some(890),
             }),
             ..Default::default()
         });
@@ -401,32 +422,39 @@ impl Incoming {
         };
         let mut open = true;
         let mut dismiss = false;
-        crate::ui::back::window(
+        theme::dialog(
             ctx,
-            egui::Id::new(("incoming-assistance", notice.id)),
-            text("收到远程协助请求"),
+            "incoming-assistance",
             &mut open,
+            text("收到远程协助请求"),
+            egui::vec2(432., 388.),
         )
         .order(egui::Order::Foreground)
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        .default_width(430.)
-        .collapsible(false)
         .resizable(false)
+        .default_height(0.)
         .show(ctx, |ui| {
-            ui.strong(uu_i18n::format!(
-                "对方的协助 ID 为 {}",
-                assistance_code::display_id(&notice.requester)
-            ));
-            ui.weak(super::display_name(&Default::default(), &notice.address));
-            ui.label(text("请先与对方核对身份。仅在你要接受帮助时才分享密码。"));
-            ui.add_space(8.);
-            theme::card(ui.visuals()).show(ui, |ui| {
-                panel.panel(ui, config, &notice.address);
+            theme::dialog_body(ui, |ui| {
+                ui.strong(uu_i18n::format!(
+                    "对方的协助 ID 为 {}",
+                    assistance_code::display_id(&notice.requester)
+                ));
+                ui.weak(super::display_name(&Default::default(), &notice.address));
+                ui.add_space(6.);
+                ui.label(text("请先与对方核对身份。仅在你要接受帮助时才分享密码。"));
+                ui.add_space(8.);
+                theme::card(ui.visuals()).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    panel.panel(ui, config, &notice.address);
+                });
+                ui.add_space(8.);
+                ui.horizontal_wrapped(|ui| {
+                    ui.weak(text("密码不会自动发给对方。"));
+                    dismiss = ui
+                        .add(theme::secondary_button(text("忽略本次请求")))
+                        .clicked();
+                });
             });
-            ui.weak(text("密码只在本机显示，不会自动发给对方。"));
-            dismiss = ui
-                .add(theme::secondary_button(text("忽略本次请求")))
-                .clicked();
         });
         if !open || dismiss {
             self.panel = None;
