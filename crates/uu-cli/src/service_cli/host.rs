@@ -280,7 +280,7 @@ async fn connection(
                         keep_virtual_displays: uu_core::virtual_display::Manager::shared().keep_after_stream().ok(),
                         endpoints: endpoints
                             .iter()
-                            .map(|e| (e.name.clone(), e.state.borrow().label()))
+                            .map(|e| (e.snapshot().name, e.state.borrow().label()))
                             .collect(),
                         pending,
                         assistance_review: access.pairing.assistance_review(),
@@ -387,7 +387,24 @@ async fn connection(
             },
             Request::Connections { request } => {
                 let directory = Paths::discover()?.runtime_config()?.at("device-trust");
-                let snapshot = service_admin::connections::execute(&directory, &active_services, request)?;
+                let mut live = active_services.as_ref().clone();
+                for service in endpoints.iter().filter_map(|entry| entry.active_service()) {
+                    if let Some(row) = live.iter_mut().find(|s| s.id == service.id) { *row = service; }
+                }
+                let replacing = matches!(&request, service_admin::connections::Request::Replace { .. });
+                let snapshot = service_admin::connections::execute(&directory, &live, request)?;
+                if replacing && snapshot.restart_required {
+                    if let Some(imported) = &snapshot.imported {
+                        if let Some(row) = snapshot.entries.iter().find(|s| s.id == imported.service_id && s.host_enabled) {
+                            // A changed URL needs the existing restart transaction and a
+                            // new TLS subscription. Same-address rotations can drain just this listener.
+                            let _ = uu_core::host_runtime::reconnect_account(&endpoints,
+                                &uu_core::host_runtime::EndpointIdentity::Server {
+                                    id: row.id.clone(), address: row.address.clone(),
+                                });
+                        }
+                    }
+                }
                 Ok((Response::Connections { snapshot }, false))
             },
             Request::Plugins{request}=>{

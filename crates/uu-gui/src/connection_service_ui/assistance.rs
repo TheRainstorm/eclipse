@@ -21,6 +21,7 @@ use uu_plugin_sdk::ui::{self as icons, Icon};
 #[derive(Default)]
 pub(super) struct Assistance {
     selected: String,
+    account: String,
     panel: Panel,
 }
 
@@ -95,10 +96,19 @@ impl Assistance {
                 });
             });
             ui.add_space(10.);
-            if self.selected != active {
+            let account = endpoints.iter().find_map(|endpoint| match &endpoint.identity {
+                EndpointIdentity::Server { address, .. } if address == active => Some(endpoint.name.as_str()),
+                _ => None,
+            }).unwrap_or_default();
+            if !account.is_empty() && account != active {
+                ui.weak(account);
+                ui.add_space(6.);
+            }
+            if self.selected != active || (!self.account.is_empty() && self.account != account) {
                 self.selected = active.to_owned();
                 self.panel = Panel::default();
             }
+            self.account = account.to_owned();
             self.panel.visible = true;
             ui.push_id(active, |ui| self.panel.show(ui, config, active));
         });

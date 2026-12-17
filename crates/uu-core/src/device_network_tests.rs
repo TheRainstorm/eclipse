@@ -266,7 +266,7 @@ async fn unified_device_wss_listener_republishes_and_reconnects_with_the_same_gr
         status,
         progress,
         None,
-        crate::device_internet::EntranceUpdates { verification: Some(verification_rx), reconnect: Some(reconnect_rx) },
+        crate::device_internet::EntranceUpdates { account: None, verification: Some(verification_rx), reconnect: Some(reconnect_rx) },
     ));
     for attempt in 0..2 {
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -481,7 +481,7 @@ async fn temporary_verification_retries_only_the_selected_host_entrance() {
     let task = tokio::spawn(crate::device_internet::listen_with_updates(
         settings, config, crate::device_book::Sharing::default().native(), access,
         receive, status, progress, None,
-        crate::device_internet::EntranceUpdates { verification: Some(choice_rx), reconnect: None },
+        crate::device_internet::EntranceUpdates { account: None, verification: Some(choice_rx), reconnect: None },
     ));
     tokio::time::timeout(Duration::from_secs(8),
         state.wait_for(|s| matches!(s, EndpointStatus::Error(_)))).await.unwrap().unwrap();

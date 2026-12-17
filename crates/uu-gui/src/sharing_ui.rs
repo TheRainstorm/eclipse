@@ -401,7 +401,7 @@ impl HostUi {
     pub fn statuses(&self) -> Vec<(String, EndpointStatus)> {
         self.endpoints
             .iter()
-            .map(|e| (e.name.clone(), e.state.borrow().clone()))
+            .map(|e| (e.snapshot().name, e.state.borrow().clone()))
             .collect()
     }
     #[cfg(test)]

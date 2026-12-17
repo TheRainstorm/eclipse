@@ -27,6 +27,7 @@ pub struct Endpoint {
     pub identity: EndpointIdentity,
     pub state: watch::Receiver<EndpointStatus>,
     reconnect: Option<watch::Sender<u64>>,
+    account: Option<watch::Receiver<crate::device_book::Service>>,
 }
 /// Runtime identity is independent of labels and local aliases. No credential
 /// paths or settings are exposed in the read-only management snapshot.
@@ -47,7 +48,15 @@ pub struct EndpointSnapshot {
 }
 impl Endpoint {
     pub fn snapshot(&self) -> EndpointSnapshot {
-        EndpointSnapshot { identity:self.identity.clone(),name:self.name.clone(),status:self.state.borrow().clone() }
+        let status = self.state.borrow().clone();
+        let name = self.account.as_ref().map(|account| account.borrow().name.clone())
+            .unwrap_or_else(|| self.name.clone());
+        EndpointSnapshot { identity: self.identity.clone(), name, status }
+    }
+
+    /// Used only inside the host. Never serialize account file locations into endpoint IPC.
+    pub fn active_service(&self) -> Option<crate::device_book::Service> {
+        self.account.as_ref().map(|row| row.borrow().clone())
     }
 }
 
@@ -168,21 +177,25 @@ fn prepare_inner(
             provider:None,
             identity: EndpointIdentity::Ip,
             state,
-            reconnect: None,
+            reconnect: None, account: None,
         });
     }
     let mut services = Vec::new();
     let mut add = |name: String, identity: EndpointIdentity, settings: Settings| {
         let (status, state) = watch::channel(EndpointStatus::Starting);
         let provider=match &settings.provider {Provider::Plugin(id)=>Some(id.clone()),Provider::SelfHosted=>None};
-        let (reconnect, updates) = if matches!(&identity, EndpointIdentity::Server { .. }) {
+        let (reconnect, account, updates) = if let EndpointIdentity::Server { id, .. } = &identity {
+            // Server entries below always originate in this exact book.
+            let service = book.services.iter().find(|s| &s.id == id).expect("prepared account");
+            let (current, account) = watch::channel(service.clone());
             let (reconnect, requests) = watch::channel(0);
-            (Some(reconnect), EntranceUpdates {
+            (Some(reconnect), Some(account), EntranceUpdates {
+                account: Some((store.clone(), current)),
                 verification: Some(store.subscribe_verification(&settings.server)),
                 reconnect: Some(requests),
             })
-        } else { (None, EntranceUpdates::default()) };
-        endpoints.push(Endpoint { name, state, provider, identity, reconnect });
+        } else { (None, None, EntranceUpdates::default()) };
+        endpoints.push(Endpoint { name, state, provider, identity, reconnect, account });
         services.push((settings, status, updates));
     };
     for (id,name) in providers {
@@ -218,7 +231,7 @@ fn prepare_inner(
         let (status, state) = watch::channel(EndpointStatus::Starting);
         endpoints.push(Endpoint {
             name: uu_i18n::text("社区网络").into(), state, provider: None,
-            identity: EndpointIdentity::CommunityMesh, reconnect: None,
+            identity: EndpointIdentity::CommunityMesh, reconnect: None, account: None,
         });
         Some(status)
     };
@@ -568,7 +581,7 @@ mod tests {
             let (tx, rx) = watch::channel(0);
             (Endpoint { name: name.into(), provider: None,
                 identity: EndpointIdentity::Server { id: name.into(), address: server },
-                state, reconnect: Some(tx) }, rx)
+                state, reconnect: Some(tx), account: None }, rx)
         };
         let (one, mut first) = make_account("One", "wss://one.example".into());
         let (two, second) = make_account("Two", "wss://two.example".into());
