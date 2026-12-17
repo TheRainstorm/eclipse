@@ -553,19 +553,19 @@ impl super::App {
                                 );
                                 if section == super::settings_page::SoftwareSection::General {
                                     let launcher = self.stream_target.is_none() && self.workspace_tabs.is_none();
+                                    if launcher {
+                                        super::theme::card(ui.visuals()).show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            self.storage.show(ui);
+                                        });
+                                        ui.add_space(10.);
+                                    }
                                     ui.horizontal_wrapped(|ui| {
                                         super::settings_page::tutorial_button(ui, &mut actions);
                                         if launcher {
                                             self.workspace.global_client_config_entry(ui);
                                         }
                                     });
-                                    if launcher {
-                                        ui.add_space(10.);
-                                        super::theme::card(ui.visuals()).show(ui, |ui| {
-                                            ui.set_width(ui.available_width());
-                                            self.storage.show(ui);
-                                        });
-                                    }
                                 }
                                 if section == super::settings_page::SoftwareSection::Appearance {
                                     if self.background.favorites_editor(ui,&mut self.settings_draft) {

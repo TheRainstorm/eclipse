@@ -205,7 +205,7 @@ impl Storage {
             ui.label(uu_i18n::text("当前配置不可用"));
             return;
         };
-        ui.add_space(6.);
+        ui.spacing_mut().item_spacing.y = 5.;
         for (folder, title, description, live) in [
             (
                 Folder::Data,
@@ -221,37 +221,60 @@ impl Storage {
             ),
         ] {
             ui.push_id(title, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong(title);
-                    ui.weak(description);
-                });
-                ui.add_enabled_ui(!self.busy(), |ui| {
-                    let value = match folder {
-                        Folder::Data => &mut self.data,
-                        Folder::State => &mut self.state,
-                    };
-                    let browse = theme::field_with_action(
-                        ui,
-                        uu_i18n::text("浏览…"),
-                        true,
-                        |ui, width| {
-                            if ui
-                                .add(theme::Input::new(value).desired_width(width))
-                                .changed()
-                            {
-                                self.notice.clear();
-                            }
-                        },
-                    );
-                    if Path::new(value.trim()) != live {
-                        ui.weak(uu_i18n::format!("当前：{}", live.display()));
-                    }
-                    if browse.clicked() {
-                        self.browse(ui.ctx(), folder);
-                    }
-                });
+                let mut editor = |ui: &mut egui::Ui| {
+                    ui.add_enabled_ui(!self.busy(), |ui| {
+                        let value = match folder {
+                            Folder::Data => &mut self.data,
+                            Folder::State => &mut self.state,
+                        };
+                        let browse = theme::field_with_action(
+                            ui,
+                            uu_i18n::text("浏览…"),
+                            true,
+                            |ui, width| {
+                                if ui
+                                    .add(theme::Input::new(value).desired_width(width))
+                                    .changed()
+                                {
+                                    self.notice.clear();
+                                }
+                            },
+                        );
+                        if Path::new(value.trim()) != live {
+                            ui.weak(uu_i18n::format!("当前：{}", live.display()));
+                        }
+                        if browse.clicked() {
+                            self.browse(ui.ctx(), folder);
+                        }
+                    });
+                };
+                if ui.available_width() >= 450. {
+                    ui.horizontal(|ui| {
+                        let detail = ui.available_width() >= 635.;
+                        let width = if detail { 174. } else { 116. };
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(width, 36.),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_width(width);
+                                ui.spacing_mut().item_spacing.y = 2.;
+                                if !detail {
+                                    ui.add_space(7.);
+                                }
+                                ui.strong(title).on_hover_text(description);
+                                if detail {
+                                    ui.small(description);
+                                }
+                            },
+                        );
+                        ui.vertical(&mut editor);
+                    });
+                } else {
+                    ui.strong(title).on_hover_text(description);
+                    editor(ui);
+                }
             });
-            ui.add_space(8.);
+            ui.add_space(4.);
         }
         if self.dirty() && self.notice.is_empty() {
             ui.label(
