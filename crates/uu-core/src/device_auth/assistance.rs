@@ -177,20 +177,11 @@ async fn authenticate_scoped(
         (Purpose::Browser { .. }, 16) => key,
         _ => anyhow::bail!(Rejection::AuthenticationFailed),
     };
-    let payload = proof(&ctx, host, host.then_some(permissions))?;
-    let signature = store.sign(&payload);
-    let our_proof = if matches!(
-        purpose,
-        Purpose::Browser {
-            describe_permissions: true
-        }
-    ) {
-        Message::Granted {
-            signature,
-            permissions,
-        }
+    let our_proof = if matches!(purpose, Purpose::Browser { describe_permissions: true }) {
+        signed_grant(store, &ctx, permissions)?
     } else {
-        Message::Proof { signature }
+        let payload = proof(&ctx, host, host.then_some(permissions))?;
+        Message::Proof { signature: store.sign(&payload) }
     };
     let our_tag = Message::Confirm {
         tag: hex::encode(tag(key, &ctx, host)?.finalize().into_bytes()),

@@ -56,7 +56,8 @@ enum Message {
     },
     Granted {
         signature: String,
-        permissions: Permissions,
+        // The signature covers the transmitted field set, not this build's defaults.
+        permissions: serde_json::Value,
     },
     Finished,
     Rejected {
@@ -170,6 +171,11 @@ fn method_context(base:Vec<u8>,method:PairingMethod,salt:Option<&str>)->Result<V
 fn proof(context: &[u8], host: bool, permissions: Option<Permissions>) -> Result<Vec<u8>> {
     let permissions=permissions.map(serde_json::to_value).transpose()?;
     uu_proto::auth::device_proof(context,host,permissions.as_ref())
+}
+fn signed_grant(store: &TrustStore, ctx: &[u8], permissions: Permissions) -> Result<Message> {
+    let permissions = serde_json::to_value(permissions)?;
+    let signature = store.sign(&uu_proto::auth::device_proof(ctx, true, Some(&permissions))?);
+    Ok(Message::Granted { signature, permissions })
 }
 fn confirmation(
     key: &[u8], context: &[u8], a: &[u8], b: &[u8], host: bool,
@@ -556,8 +562,16 @@ pub async fn client(
     else {
         anyhow::bail!("{}", uu_i18n::format!("未收到设备授权确认"));
     };
+    // Older hosts omit newer permission flags. Never add or remove fields for
+    // verification, even if decoding them would yield the same permissions.
+    ensure!(
+        permissions.is_object() && permissions.get("details").is_none_or(serde_json::Value::is_object),
+        "{}", uu_i18n::format!("设备认证协议无效")
+    );
+    remote.verify(&uu_proto::auth::device_proof(&ctx, true, Some(&permissions))?, &signature)?;
+    let permissions: Permissions = serde_json::from_value(permissions)
+        .map_err(|_| anyhow::anyhow!("{}", uu_i18n::format!("设备认证协议无效")))?;
     permissions.validate()?;
-    remote.verify(&proof(&ctx, true, Some(permissions))?, &signature)?;
     store.remember(remote.clone())?;
     send(io, Message::Finished).await?;
     Ok(AuthenticatedPeer {
@@ -706,14 +720,7 @@ async fn host_inner(
         ensure!(store.peer(&remote.id())?.and_then(|p|p.inbound)==Some(permission),"{}", uu_i18n::format!("设备授权已被撤销或更改"));
         None
     };
-    send(
-        io,
-        Message::Granted {
-            signature: store.sign(&proof(&ctx, true, Some(permission))?),
-            permissions: permission,
-        },
-    )
-    .await?;
+    send(io, signed_grant(store, &ctx, permission)?).await?;
     ensure!(
         matches!(receive(io).await?, Message::Finished),
         "{}", uu_i18n::format!("控制端未完成设备配对保存"));
@@ -896,6 +903,68 @@ mod tests {
         let (c, d) = mpsc::channel(8);
         (Memory { tx: a, rx: d }, Memory { tx: c, rx: b })
     }
+    #[tokio::test]
+    async fn resume_verifies_the_signed_permission_fields_before_applying_defaults() {
+        let temp = tempfile::tempdir().unwrap();
+        let viewer = TrustStore::open(temp.path().join("viewer")).unwrap();
+        let host = TrustStore::open(temp.path().join("host")).unwrap();
+        let card = host.card("Host");
+        viewer.remember(card.clone()).unwrap();
+        let id = card.id();
+        let display = PairingDisplay::default();
+        let binding = [4; 32];
+        // v0.25.4 signed these five explicit details, before transfer and forwarding existed.
+        let legacy = serde_json::json!({"view":true, "control":true, "details":{
+            "keyboard":false, "mouse":true, "gamepad":false, "clipboard":true, "manage_server":false
+        }});
+        let mut extended = legacy.clone();
+        extended["details"]["file_transfer"] = false.into();
+        extended["details"]["port_forward"] = false.into();
+        let mut elevated = extended.clone();
+        elevated["details"]["port_forward"] = true.into();
+        let mut unknown = extended.clone();
+        unknown["details"]["unknown"] = true.into();
+        let mut invalid = legacy.clone();
+        invalid["control"] = false.into();
+        let mut null_details = legacy.clone();
+        null_details["details"] = serde_json::Value::Null;
+        for (signed, sent, accept) in [
+            (&legacy, &legacy, true), (&extended, &extended, true), (&elevated, &elevated, true),
+            (&legacy, &extended, false), (&extended, &legacy, false), (&extended, &elevated, false),
+            (&unknown, &unknown, false), (&invalid, &invalid, false), (&null_details, &null_details, false),
+        ] {
+            let (mut x, mut y) = wires();
+            let peer = async {
+                let (remote, a, _) = hello(receive(&mut y).await.unwrap(), false).unwrap();
+                let b = nonce();
+                let ctx = context(&binding, &remote, &card, &a, &b).unwrap();
+                send(&mut y, Message::Hello {
+                    version: 2, host: true, device: card.clone(), nonce: b, resumable: true,
+                }).await.unwrap();
+                assert!(matches!(receive(&mut y).await.unwrap(), Message::Select { pair: false }));
+                send(&mut y, Message::Ready { pair: false }).await.unwrap();
+                let Message::Proof { signature } = receive(&mut y).await.unwrap() else { panic!() };
+                remote.verify(&proof(&ctx, false, None).unwrap(), &signature).unwrap();
+                let signature = host.sign(&uu_proto::auth::device_proof(&ctx, true, Some(signed)).unwrap());
+                y.send(serde_json::json!({"type":"granted", "signature":signature, "permissions":sent})).await.unwrap();
+            };
+            let (result, ()) = tokio::join!(
+                client(&mut x, &viewer, "Viewer", &binding, Some(&id), false, &display), peer
+            );
+            if accept {
+                let permissions = result.unwrap().permissions;
+                assert_eq!(permissions, serde_json::from_value::<Permissions>(sent.clone()).unwrap());
+                let details = permissions.details();
+                assert!(!details.keyboard && details.mouse && !details.file_transfer);
+                assert_eq!(details.port_forward, sent == &elevated);
+                assert!(matches!(receive(&mut y).await.unwrap(), Message::Finished));
+            } else {
+                assert!(result.is_err(), "unexpectedly accepted {sent}");
+                assert!(y.rx.try_recv().is_err(), "must not acknowledge a rejected grant");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn rejection_waits_for_receipt_even_with_a_proof_already_queued() {
         let (mut viewer, mut host) = wires();
