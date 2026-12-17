@@ -1,13 +1,13 @@
 {
   "version": 1,
   "created_at": "2026-10-27T21:14:34Z",
-  "updated_at": "2026-12-16T19:15:14Z",
+  "updated_at": "2026-12-17T06:11:55Z",
   "files": {
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "a00cc5223c8bf26aed6a3c8372032c32ed9dfe4efcad2aeb6d5692bc382bf486",
-      "size": 214789,
-      "normalized_sha256": "a00cc5223c8bf26aed6a3c8372032c32ed9dfe4efcad2aeb6d5692bc382bf486"
+      "sha256": "429ee1ec9879d6fabdc6976cedb4a70374aec0223ecbc1ae8479b60c92640ab6",
+      "size": 214909,
+      "normalized_sha256": "429ee1ec9879d6fabdc6976cedb4a70374aec0223ecbc1ae8479b60c92640ab6"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -383,15 +383,15 @@
     },
     "crates/uu-core/src/device_auth.rs": {
       "role": "index",
-      "sha256": "a5c8a6eb33aa044e7b466295c4e6ccb8596d398bab9ecd78f021a8e0fbb70353",
-      "size": 51606,
-      "normalized_sha256": "a5c8a6eb33aa044e7b466295c4e6ccb8596d398bab9ecd78f021a8e0fbb70353"
+      "sha256": "ef3753f77ff293f8315f101f70281d21a30359d12cb987692fb951a790d79e55",
+      "size": 56018,
+      "normalized_sha256": "ef3753f77ff293f8315f101f70281d21a30359d12cb987692fb951a790d79e55"
     },
     "crates/uu-core/src/device_auth/assistance.rs": {
       "role": "index",
-      "sha256": "a337203c28d071f1d0ee45f0f5b1065ec96d69268278216233331c89d3f73eb6",
-      "size": 7691,
-      "normalized_sha256": "a337203c28d071f1d0ee45f0f5b1065ec96d69268278216233331c89d3f73eb6"
+      "sha256": "2e9170d9f98264b2e61eb9936e310f4d744e64035373d1944bafa606e3bd6a67",
+      "size": 7596,
+      "normalized_sha256": "2e9170d9f98264b2e61eb9936e310f4d744e64035373d1944bafa606e3bd6a67"
     },
     "crates/uu-core/src/device_auth/assistance_inbox.rs": {
       "role": "index",
