@@ -13,6 +13,7 @@ pub const SUPERSEDED: i32 = 12;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Package {
     pub revision: String,
+    pub service_version: Option<String>,
     pub build: String,
     pub built_at_utc: Option<String>,
 }
@@ -29,15 +30,34 @@ impl Package {
         ensure!(manifest["sha256"].is_object(), "missing package payload identity");
         Ok(Self {
             revision: revision.into(),
+            service_version: manifest["service_version"].as_str()
+                .filter(|value| version_key(value).is_some()).map(str::to_owned),
             build: hex::encode(Sha256::digest(serde_json::to_vec(&manifest["sha256"])?)),
             built_at_utc: manifest["built_at_utc"].as_str().filter(|s| utc_key(s).is_some()).map(str::to_owned),
         })
+    }
+    /// A desktop build stamp is never a reason by itself to restart the host.
+    /// A legacy/unreadable host can still be redeployed explicitly.
+    pub fn upgrades_service(&self, installed: Option<&str>) -> bool {
+        self.service_version.as_deref().and_then(version_key)
+            .zip(installed.and_then(version_key)).is_some_and(|(new, old)| new > old)
     }
     pub fn is_later_than(&self, installed_revision: &str, installed_time: Option<&str>) -> bool {
         self.revision != installed_revision
             && self.built_at_utc.as_deref().and_then(utc_key)
                 .zip(installed_time.and_then(utc_key)).is_some_and(|(new, old)| new > old)
     }
+}
+
+fn version_key(value: &str) -> Option<[u32; 3]> {
+    let mut parts = value.split('.');
+    let mut version = [0; 3];
+    for number in &mut version {
+        let part = parts.next()?;
+        if !part.bytes().all(|b| b.is_ascii_digit()) { return None; }
+        *number = part.parse().ok()?;
+    }
+    parts.next().is_none().then_some(version)
 }
 
 /// Normalize the existing packager's UTC ISO-8601 timestamp, including omitted
@@ -62,8 +82,21 @@ fn utc_key(value: &str) -> Option<[u8; 29]> {
 mod tests {
     use super::*;
     fn package(revision: &str, time: Option<&str>) -> Package {
-        Package { revision: revision.repeat(40), build: "c".repeat(64), built_at_utc: time.map(str::to_owned) }
+        Package { service_version: Some("0.25.10".into()), revision: revision.repeat(40), build: "c".repeat(64), built_at_utc: time.map(str::to_owned) }
     }
+    #[test]
+    fn only_a_newer_known_service_version_allows_automatic_deployment() {
+        let candidate = package("a", Some("2026-11-12T10:01:02Z"));
+        assert!(candidate.upgrades_service(Some("0.25.9")));
+        for current in [None, Some(""), Some("0.25.10"), Some("0.26.0"), Some("0.1"), Some("0.25.8-dev")] {
+            assert!(!candidate.upgrades_service(current));
+        }
+        let legacy = Package::from_manifest(&serde_json::json!({
+            "source_commit": "b".repeat(40), "sha256": {}
+        })).unwrap();
+        assert!(!legacy.upgrades_service(Some("0.25.8")));
+    }
+
     #[test]
     fn automatic_updates_are_monotonic_and_matching_sources_are_noops() {
         let earlier = package("a", Some("2026-11-12T10:01:02.100+00:00"));

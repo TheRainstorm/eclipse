@@ -103,6 +103,8 @@ try {
     Assert-Test ([IO.File]::ReadAllText((Join-Path $target 'user-config.json')) -eq 'preserved user settings') 'User settings changed'
     Assert-Test ([IO.File]::ReadAllText((Join-Path $profile 'gui-settings.json')) -eq 'preserved portable settings') 'Portable settings changed'
     # This path must not invoke UAC or touch a real service, even if one exists.
+    $desktopOnly = (& $Installer -SourceDir $new -InstallDir (Join-Path $root 'desktop-only') -ArchiveRoot $archive -NoShortcut) | ConvertFrom-Json
+    Assert-Test ($desktopOnly.ServiceUpdate -eq 'kept-current-service') 'Desktop install attempted to replace the service'
     $portableUpgrade = (& $Installer -SourceDir $new -InstallDir $target -ArchiveRoot $archive -NoShortcut) | ConvertFrom-Json
     Assert-Test ($portableUpgrade.ServiceUpdate -eq 'manual-update-for-profile') 'Portable upgrade attempted a machine-wide service update'
     Assert-Test ([IO.File]::ReadAllText((Join-Path $profile 'gui-settings.json')) -eq 'preserved portable settings') 'Portable upgrade changed settings'

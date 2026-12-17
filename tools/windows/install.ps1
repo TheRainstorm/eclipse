@@ -4,6 +4,7 @@ param(
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'Programs\Eclipse'),
     [string]$ArchiveRoot = '',
     [switch]$NoShortcut,
+    [switch]$UpdateService,
     [switch]$SkipServiceUpdate
 )
 $ErrorActionPreference = 'Stop'
@@ -243,12 +244,14 @@ foreach ($name in $required) {
 $serviceUpdate = 'not-installed'
 $independentProfile = (Test-Path -LiteralPath (Join-Path $InstallDir 'eclipse-data')) -or
     ![string]::IsNullOrWhiteSpace($env:ECLIPSE_PROFILE_DIR)
-if (!$SkipServiceUpdate -and $independentProfile) {
-    # Updating a portable/test copy must not replace the machine-wide host.
-    # Explicit service management in that GUI remains available.
+if ($independentProfile) {
     $serviceUpdate = 'manual-update-for-profile'
 }
-elseif (!$SkipServiceUpdate -and (Test-Path -LiteralPath (Join-Path $env:ProgramData 'EclipseRemoteHost\service.json') -PathType Leaf)) {
+elseif (!$UpdateService -or $SkipServiceUpdate) {
+    # The launcher evaluates the independent host version without elevation.
+    $serviceUpdate = 'kept-current-service'
+}
+elseif ((Test-Path -LiteralPath (Join-Path $env:ProgramData 'EclipseRemoteHost\service.json') -PathType Leaf)) {
     $sourceData = if ([string]::IsNullOrWhiteSpace($env:XDG_DATA_HOME)) { Join-Path $env:LOCALAPPDATA 'Eclipse' } else { Join-Path $env:XDG_DATA_HOME 'eclipse' }
     try {
         $arguments = '--background-service-action install --source-data "' + $sourceData.Replace('"','""') + '" --defer-if-busy'

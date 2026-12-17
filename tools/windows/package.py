@@ -205,7 +205,11 @@ def build_package(output, vpl_archive=None, rebuild=False):
             shutil.copy2(ROOT / filename, staging / filename)
         for binary in staging.iterdir():
             if binary.suffix.lower() in ('.exe', '.dll'): plugin_sdk.strip_windows_binary(binary)
-        manifest = {'format_version': 5, 'service_profiles': 1, 'community_bootstrap': 'community.yaml', 'source_commit': revision, 'built_at_utc': datetime.now(timezone.utc).isoformat(),
+        # Advance this separately when the bundled Windows host needs replacing.
+        service_version = (ROOT / 'tools/windows/service-version.txt').read_text(encoding='ascii').strip()
+        if len(service_version.split('.')) != 3 or not all(v.isdecimal() and int(v) <= 0xffffffff for v in service_version.split('.')):
+            raise ValueError('invalid Windows service version')
+        manifest = {'format_version': 5, 'service_version': service_version, 'service_profiles': 1, 'community_bootstrap': 'community.yaml', 'source_commit': revision, 'built_at_utc': datetime.now(timezone.utc).isoformat(),
                     'target': TARGET,
                     'plugin_sdk_id': sdk_metadata['sdk_id'], 'plugin_runtime': [sdk.name, standard.name],
                     'runtime_sources': {'intel_vpl': vpl_runtime.COMMIT,'pyrowave':pyrowave_runtime.LOCK},

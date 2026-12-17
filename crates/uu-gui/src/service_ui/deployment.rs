@@ -33,6 +33,7 @@ pub(super) fn automatic_update_needed(build: Option<&BuildStatus>, package: Opti
     let mut differs = false;
     for version in build.installed.iter().chain(build.running.iter()) {
         if version.revision != package.revision {
+            if !package.upgrades_service(version.service_version.as_deref()) { return false; }
             // Ordinary clients may not read protected version.json. Unknown
             // installed time permits one candidate; the elevated owner repeats
             // the strict check using protected metadata before any replacement.

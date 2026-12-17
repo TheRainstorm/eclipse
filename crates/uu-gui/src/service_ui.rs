@@ -225,13 +225,16 @@ impl Entry {
         if manager.busy || manager.confirm.is_some() || manager.dirty || manager.state==0 {return;}
         let idle=manager.state==SERVICE_STOPPED || manager.snapshot.as_ref().is_some_and(|s|s.connections.is_empty());
         if !idle {return;}
-        if manager.update_needed() {
-            if !deployment::automatic_update_needed(manager.build.as_ref(), package) { return; }
+        if deployment::automatic_update_needed(manager.build.as_ref(), package) {
             if !self.automatic_update_attempted {
                 self.automatic_update_attempted=true;
                 self.automatic_job=true;
                 self.deployment=Some(Deployment::Install);
             }
+        } else if manager.build.as_ref().is_some_and(|b| b.installed.iter().chain(b.running.iter())
+            .any(|version| version.revision != env!("UU_BUILD_COMMIT"))) {
+            // The native plugin ABI is tied to the actual host build.
+            return;
         } else if let (Some(snapshot),Some(preferences))=(&manager.plugins,&self.plugin_preferences) {
             let missing=manager.loaded_plugins.iter().filter(|loaded|!snapshot.plugins.iter().any(|p|p.id==loaded.id&&p.enabled&&p.compatible&&p.version==loaded.version)).collect::<Vec<_>>();
             let changed=snapshot.plugins.iter().find(|p| {
@@ -368,13 +371,8 @@ impl Entry {
                 .filter(|_| active)
                 .map(|s| s.connections.len()),
         )
-        .current_build(
-            !outdated
-                && manager
-                    .build
-                    .as_ref()
-                    .is_some_and(|b| b.running.is_some() || b.installed.is_some()),
-        );
+        .service_label(manager.build.as_ref().and_then(|b| b.running.as_ref().or(b.installed.as_ref()))
+            .map(|v| v.service_version.as_ref().map(|s| format!("v{s}")).unwrap_or_else(|| v.label())));
         section_frame(ui, |ui| {
             let header = summary.header(ui, |ui| {
                 if manager.state == 0 {
@@ -456,7 +454,7 @@ impl Entry {
                 }
             }
             if let Some(build) = &manager.build {
-                if let Some(label) = version_transition(build, env!("UU_BUILD_COMMIT")) {
+                if let Some(label) = version_transition(build, env!("UU_BUILD_COMMIT")).filter(|_| outdated && own) {
                     ui.small(label).on_hover_ui(|ui| version_labels(ui, build));
                 }
             }
@@ -937,11 +935,8 @@ impl Manager {
             self.confirm=Some(action);
         }
     }
-    fn update_needed(&self)->bool {
-        !self.owns_profile() || self.build.as_ref().is_some_and(|build| {
-            build.installed.as_ref().is_some_and(|version|version.revision!=env!("UU_BUILD_COMMIT"))
-                || build.running.as_ref().is_some_and(|version|version.revision!=env!("UU_BUILD_COMMIT"))
-        })
+    fn update_needed(&self) -> bool {
+        !self.owns_profile() || deployment::automatic_update_needed(self.build.as_ref(), deployment::package())
     }
     fn owns_profile(&self) -> bool {
         let Some(expected) = &self.expected_profile else { return true; };
@@ -2436,9 +2431,23 @@ mod tests {
         h.manager.loaded_plugins.clear();h.frame(vec![]);assert!(!h.has("Generated extension"));
     }
     #[test]
+    fn client_only_update_keeps_the_service_and_its_plugins() {
+        let (mut manager, send, jobs, _stop) = fixture();
+        send.send(state(true, Sharing::default())).unwrap();
+        manager.poll();
+        let candidate = update_package();
+        manager.build = Some(BuildStatus { state:SERVICE_RUNNING, process_id:42,
+            installed:Some(BuildVersion { revision:"a".repeat(40), service_version:candidate.service_version.clone(),
+                built_at_utc:Some("2000-01-01T00:00:00Z".into()) }), running:None, running_error:None, profile:None });
+        let mut entry = Entry { manager:Some(manager), automatic_sync_enabled:true, ..Default::default() };
+        entry.schedule_automatic_sync_for(Some(&candidate));
+        assert!(entry.deployment.is_none() && jobs.try_recv().is_err());
+    }
+
+    #[test]
     fn automatic_update_waits_for_idle_and_never_repeats_an_authorization_attempt() {
         let (mut manager,send,_jobs,_stop)=fixture();send.send(state(true,Sharing::default())).unwrap();manager.poll();
-        manager.build=Some(BuildStatus{state:SERVICE_RUNNING,process_id:42,installed:Some(BuildVersion{revision:"a".repeat(40),built_at_utc:Some("2000-01-01T00:00:00Z".into())}),running:None,running_error:None,profile:None});
+        manager.build=Some(BuildStatus{state:SERVICE_RUNNING,process_id:42,installed:Some(BuildVersion{revision:"a".repeat(40), service_version:Some("0.25.7".into()),built_at_utc:Some("2000-01-01T00:00:00Z".into())}),running:None,running_error:None,profile:None});
         active_stream(&mut manager);
         let mut entry=Entry{manager:Some(manager),automatic_sync_enabled:true,..Default::default()};
         let package=update_package();
@@ -2565,7 +2574,7 @@ mod tests {
         send.send(state(true, Sharing::default())).unwrap();
         manager.poll();
         manager.build = Some(BuildStatus { state:SERVICE_RUNNING, process_id:42,
-            installed:Some(BuildVersion { revision:"a".repeat(40), built_at_utc:Some("2000-01-01T00:00:00Z".into()) }), running:None, running_error:None, profile:None });
+            installed:Some(BuildVersion { revision:"a".repeat(40), service_version:Some("0.25.7".into()), built_at_utc:Some("2000-01-01T00:00:00Z".into()) }), running:None, running_error:None, profile:None });
         let mut entry = Entry { manager:Some(manager), ..Default::default() };
         entry.set_loaded_plugins(vec![generated_plugin()], Some(Default::default()), false);
         entry.schedule_automatic_sync_for(Some(&update_package()));
@@ -2577,12 +2586,12 @@ mod tests {
     }
 
     fn update_package() -> uu_core::service_admin::deployment::Package {
-        uu_core::service_admin::deployment::Package { revision:env!("UU_BUILD_COMMIT").into(), build:"f".repeat(64), built_at_utc:Some("2099-01-01T00:00:00Z".into()) }
+        uu_core::service_admin::deployment::Package { service_version:Some("0.25.8".into()), revision:env!("UU_BUILD_COMMIT").into(), build:"f".repeat(64), built_at_utc:Some("2099-01-01T00:00:00Z".into()) }
     }
     #[test]
     fn version_transition_prioritizes_the_running_service_commit() {
-        let running = BuildVersion { revision: "a".repeat(40), built_at_utc: None };
-        let installed = BuildVersion { revision: "b".repeat(40), built_at_utc: None };
+        let running = BuildVersion { revision: "a".repeat(40), service_version:Some("0.25.7".into()), built_at_utc: None };
+        let installed = BuildVersion { revision: "b".repeat(40), service_version:Some("0.25.7".into()), built_at_utc: None };
         let mut build = BuildStatus { state: SERVICE_RUNNING, process_id: 42,
             installed: Some(installed), running: Some(running), running_error: None, profile: None };
         let next = "c".repeat(40);
@@ -2600,7 +2609,7 @@ mod tests {
         let (mut manager, send, _jobs, _stop)=fixture();
         send.send(state(true, Sharing::default())).unwrap(); manager.poll();
         manager.build=Some(BuildStatus { state:SERVICE_RUNNING, process_id:42,
-            installed:Some(BuildVersion { revision:"a".repeat(40),built_at_utc:Some("2099-02-01T00:00:00Z".into()) }),
+            installed:Some(BuildVersion { revision:"a".repeat(40), service_version:Some("0.25.7".into()),built_at_utc:Some("2099-02-01T00:00:00Z".into()) }),
             running:None,running_error:None,profile:None });
         let mut entry=Entry { manager:Some(manager),automatic_sync_enabled:true,..Default::default() };
         let package=update_package();

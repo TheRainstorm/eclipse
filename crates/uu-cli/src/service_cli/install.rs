@@ -519,7 +519,8 @@ fn install_from_profile_locked(source: PathBuf, package: PathBuf, require_intera
             let observed = if before.is_some() { Some(build_status()?) } else { None };
             if before == Some(SERVICE_RUNNING) && observed.as_ref().is_none_or(|b|b.running.is_none()) { return Err(Superseded.into()); }
             for version in observed.iter().flat_map(|b|b.installed.iter().chain(b.running.iter())) {
-                if version.revision != installed.revision && !candidate.is_later_than(&version.revision, version.built_at_utc.as_deref()) {
+                if version.revision != installed.revision && (!candidate.upgrades_service(version.service_version.as_deref())
+                    || !candidate.is_later_than(&version.revision, version.built_at_utc.as_deref())) {
                     return Err(Superseded.into());
                 }
             }
@@ -530,7 +531,8 @@ fn install_from_profile_locked(source: PathBuf, package: PathBuf, require_intera
             } else {
                 let current = uu_core::service_admin::deployment::Package::read(&paths.binary_directory(previous)).ok()
                     .filter(|package| package.revision == previous.revision && package.build == previous.build);
-                if !candidate.is_later_than(&previous.revision, current.as_ref().and_then(|p| p.built_at_utc.as_deref())) {
+                if !candidate.upgrades_service(current.as_ref().and_then(|p| p.service_version.as_deref()))
+                    || !candidate.is_later_than(&previous.revision, current.as_ref().and_then(|p| p.built_at_utc.as_deref())) {
                     return Err(Superseded.into());
                 }
             }

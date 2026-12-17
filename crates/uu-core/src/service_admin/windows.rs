@@ -524,6 +524,7 @@ pub fn require_data_profile(data: &std::path::Path) -> Result<()> {
 #[derive(Clone, Default, serde::Serialize)]
 pub struct BuildVersion {
     pub revision:String,
+    pub service_version:Option<String>,
     pub built_at_utc:Option<String>,
 }
 impl BuildVersion {
@@ -550,7 +551,11 @@ fn image_build(paths:&Paths,image:&Path)->Option<BuildVersion> {
     if revision.len()!=40 || build.len()!=64 || !revision.bytes().chain(build.bytes()).all(|c|c.is_ascii_hexdigit()) {return None;}
     let metadata = super::deployment::Package::read(directory).ok()
         .filter(|package| package.revision == revision && package.build == build);
-    Some(BuildVersion{revision:revision.into(), built_at_utc:metadata.and_then(|package|package.built_at_utc)})
+    Some(BuildVersion {
+        revision: revision.into(),
+        service_version: metadata.as_ref().and_then(|package| package.service_version.clone()),
+        built_at_utc: metadata.and_then(|package| package.built_at_utc),
+    })
 }
 fn service_process(service:SC_HANDLE)->Result<SERVICE_STATUS_PROCESS> {
     let mut value:SERVICE_STATUS_PROCESS=unsafe{std::mem::zeroed()};

@@ -108,7 +108,7 @@ pub(crate) struct Summary {
     pub state: State,
     available: Option<(usize, usize)>,
     sessions: Option<usize>,
-    current_build: bool,
+    service_label: Option<String>,
 }
 
 impl Summary {
@@ -127,13 +127,13 @@ impl Summary {
             state,
             available,
             sessions,
-            current_build: true,
+            service_label: Some(concat!("v", env!("CARGO_PKG_VERSION")).into()),
         }
     }
 
     #[cfg(windows)]
-    pub(crate) fn current_build(mut self, matches: bool) -> Self {
-        self.current_build = matches;
+    pub(crate) fn service_label(mut self, label: Option<String>) -> Self {
+        self.service_label = label;
         self
     }
 
@@ -187,8 +187,8 @@ impl Summary {
                             .color(palette.text),
                     );
                     theme::pill(ui, self.state.label(), self.state.tone());
-                    if self.current_build && ui.available_rect_before_wrap().width() >= 96. {
-                        ui.weak(concat!("v", env!("CARGO_PKG_VERSION")));
+                    if let Some(label) = self.service_label.as_deref().filter(|_| ui.available_rect_before_wrap().width() >= 96.) {
+                        ui.weak(label);
                     }
                 });
                 ui.label(
