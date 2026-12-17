@@ -290,7 +290,7 @@ impl Workspace {
         if routes.is_empty() {
             ui.weak(uu_i18n::text("请选择可用连接方式"));
         }
-        for route in routes {
+        for (index, &route) in routes.iter().enumerate() {
             ui.push_id(&route.id, |ui| {
                 ui.horizontal(|ui| {
                     let label = self.route_label(route);
@@ -328,6 +328,23 @@ impl Workspace {
                         if theme::menu_action(ui, true, uu_i18n::text("编辑")).clicked() {
                             self.new_device(Some(profile.id.clone()), Some(route.id.clone()));
                             ui.close_menu();
+                        }
+                        if routes.len() > 1 {
+                            for (label, neighbor) in [
+                                (uu_i18n::text("上移"), index.checked_sub(1).and_then(|i| routes.get(i))),
+                                (uu_i18n::text("下移"), routes.get(index + 1)),
+                            ] {
+                                if theme::menu_action(ui, neighbor.is_some() && self.store.is_some(), label).clicked() {
+                                    if let (Some(store), Some(other)) = (&self.store, neighbor) {
+                                        if let Err(error) = store.swap_routes(&profile.id, &route.id, &other.id) {
+                                            self.feedback.error(self.device_scope(),
+                                                uu_i18n::format!("无法保存连接方式：{e:#}", e = error));
+                                        }
+                                        self.refresh();
+                                    }
+                                    ui.close_menu();
+                                }
+                            }
                         }
                         if theme::menu_action(ui, profile.routes.len() > 1, uu_i18n::text("移除")).clicked() {
                             let mut updated = profile.clone();

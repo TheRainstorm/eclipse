@@ -2994,5 +2994,7 @@
   "插件管理": "Plugins",
   "明暗模式": "Appearance mode",
   "更改配置目录": "Change configuration folder",
-  "清除已结束": "Clear finished"
+  "清除已结束": "Clear finished",
+  "上移": "Move up",
+  "下移": "Move down"
 }

@@ -1166,6 +1166,20 @@ impl Store {
         })
     }
 
+    /// Reorder by stable identity, without replacing concurrent profile edits or
+    /// changing the selected route. Hidden plugin routes retain their slots.
+    pub fn swap_routes(&self, profile: &str, route: &str, neighbor: &str) -> Result<()> {
+        self.edit(|book| {
+            let id = book.device(profile)?.id.clone();
+            let device = book.devices.iter_mut().find(|p| p.id == id).unwrap();
+            let index = |key: &str| device.routes.iter().position(|item| item.id == key)
+                .context(uu_i18n::text("连接地址已移除"));
+            let (a, b) = (index(route)?, index(neighbor)?);
+            device.routes.swap(a, b);
+            Ok(())
+        })
+    }
+
     pub fn select_route(&self, profile: &str, route: &str) -> Result<()> {
         self.edit(|book| {
             let id = book.device(profile)?.id.clone();
@@ -1632,6 +1646,22 @@ mod tests {
         assert_eq!(store.upsert_device("",generated_ip(1),None).unwrap(),first);
         assert_eq!(store.read().unwrap().devices.len(),2);
         std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn moving_routes_preserves_selection_hidden_slots_and_fresh_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut profile = Profile::new("Laptop", generated_ip(1));
+        profile.routes.extend([Route::new(generated_ip(2)), Route::new(generated_ip(3))]);
+        let ids = profile.routes.iter().map(|r|r.id.clone()).collect::<Vec<_>>();
+        store.save_device(profile.clone()).unwrap();
+        store.select_route(&profile.id, &ids[2]).unwrap();
+        store.swap_routes(&profile.id, &ids[2], &ids[0]).unwrap();
+        assert!(store.swap_routes(&profile.id, &ids[0], "removed").is_err());
+        let book = Store::open(dir.path()).unwrap().read().unwrap();
+        let fresh = book.device(&profile.id).unwrap();
+        assert_eq!(fresh.selected_route, ids[2]);
+        assert_eq!(fresh.routes.iter().map(|r|&r.id).collect::<Vec<_>>(), vec![&ids[2], &ids[1], &ids[0]]);
     }
     #[test]
     fn device_reorder_and_batch_forget_preserve_fresh_records_and_apply_atomically() {
