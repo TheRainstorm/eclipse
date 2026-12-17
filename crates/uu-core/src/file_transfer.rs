@@ -140,6 +140,9 @@ impl TransferSnapshot {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ControlMessage {
+    /// The receiver has attached its file worker but cannot offer TCP.
+    DataChannelReady,
+    Unavailable,
     DirectReady {
         port: u16,
         key_b64: String,
@@ -968,6 +971,18 @@ impl Client {
         self.direct_active.load(Ordering::Acquire)
     }
 
+    fn unavailable(&self, reason: &str) {
+        self.available.store(false, Ordering::Release);
+        self.direct_active.store(false, Ordering::Release);
+        self.pending_queue.lock().unwrap().clear();
+        for transfer in self.transfers.lock().unwrap().iter_mut() {
+            if !transfer.status.is_terminal() {
+                transfer.status = TransferStatus::Failed { reason: reason.to_string() };
+            }
+        }
+        self.queue_notify.notify_waiters();
+    }
+
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
         self.available.store(false, Ordering::Release);
@@ -1766,7 +1781,31 @@ pub(crate) fn host_channel(
     channel: Arc<RTCDataChannel>,
     receive_dir: PathBuf,
     tasks: Arc<crate::native_tasks::Tasks>,
+    push_rx: mpsc::UnboundedReceiver<HostPushJob>,
+) {
+    serve_channel(channel, receive_dir, tasks, push_rx, true);
+}
+
+// The WebRTC callback runs *before* handle_open. Closing a connecting
+// channel here cannot reset its not-yet-attached SCTP stream.
+pub(crate) fn reject_channel(channel: Arc<RTCDataChannel>) {
+    let weak = Arc::downgrade(&channel);
+    channel.on_open(Box::new(move || Box::pin(async move {
+        if let Some(channel) = weak.upgrade() {
+            if let Ok(frame) = encode_control(&ControlMessage::Unavailable) {
+                let _ = channel.send(&Bytes::from(frame)).await;
+            }
+            let _ = channel.close().await;
+        }
+    })));
+}
+
+fn serve_channel(
+    channel: Arc<RTCDataChannel>,
+    receive_dir: PathBuf,
+    tasks: Arc<crate::native_tasks::Tasks>,
     mut push_rx: mpsc::UnboundedReceiver<HostPushJob>,
+    offer_tcp: bool,
 ) {
     let (dc_rx_tx, mut dc_rx_rx) = mpsc::channel::<Vec<u8>>(256);
     channel.on_message(Box::new(move |msg| {
@@ -1798,7 +1837,7 @@ pub(crate) fn host_channel(
         let mut session_key = [0u8; 32];
         let mut session_token = [0u8; 16];
         let rng = SystemRandom::new();
-        let direct_listener = if rng.fill(&mut session_key).is_ok()
+        let direct_listener = if offer_tcp && rng.fill(&mut session_key).is_ok()
             && rng.fill(&mut session_token).is_ok()
         {
             match TcpListener::bind("0.0.0.0:0").await {
@@ -1827,6 +1866,11 @@ pub(crate) fn host_channel(
         } else {
             None
         };
+
+        if direct_listener.is_none() {
+            let Ok(frame) = encode_control(&ControlMessage::DataChannelReady) else { return; };
+            if channel.send(&Bytes::from(frame)).await.is_err() { return; }
+        }
 
         // Spawn direct listener task if bound.
         let direct_receive_dir = receive_dir.clone();
@@ -1857,7 +1901,14 @@ pub(crate) fn host_channel(
         let reply_dc = channel.clone();
         let reply_task = tokio::spawn(async move {
             while let Some(frame) = reply_rx.recv().await {
-                if reply_dc.send(&Bytes::from(frame)).await.is_err() {
+                // File downloads must respect the same SCTP queue budget as uploads.
+                while reply_dc.buffered_amount().await >= DC_WINDOW_BYTES as usize {
+                    if reply_dc.ready_state() != RTCDataChannelState::Open { return; }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                if let Err(error) = reply_dc.send(&Bytes::from(frame)).await {
+                    tracing::warn!(%error, "file transfer reply failed");
+                    let _ = reply_dc.close().await;
                     break;
                 }
             }
@@ -1903,6 +1954,32 @@ pub(crate) fn host_channel(
                         true,
                         DC_CHUNK_SIZE,
                     ).await {
+                        // A failed open, write, flush or rename must answer the outstanding
+                        // request. Just logging it leaves the sender waiting at 0 bytes.
+                        let id = match decode_frame(&raw) {
+                            Ok(WireFrame::Control(ControlMessage::Offer { transfer_id, .. }
+                                | ControlMessage::Finish { transfer_id, .. }
+                                | ControlMessage::PullRequest { transfer_id, .. }))
+                            | Ok(WireFrame::Chunk { transfer_id, .. }) => Some(transfer_id),
+                            _ => None,
+                        };
+                        if let Some(transfer_id) = id {
+                            if let Some(mut partial) = active.remove(&transfer_id) {
+                                let _ = partial.file.flush().await;
+                            }
+                            let kind = e.downcast_ref::<std::io::Error>().map(|e| e.kind());
+                            let reason = match kind {
+                                Some(std::io::ErrorKind::PermissionDenied) => "远端没有接收目录的写入权限",
+                                Some(std::io::ErrorKind::StorageFull) => "远端磁盘空间不足",
+                                Some(std::io::ErrorKind::NotADirectory) => "远端接收路径不是目录",
+                                _ => "远端文件读写失败，请检查接收目录、文件占用和磁盘空间",
+                            };
+                            if let Ok(frame) = encode_control(&ControlMessage::Cancel {
+                                transfer_id, reason: reason.into(),
+                            }) {
+                                if reply_tx.send(frame).await.is_err() { break; }
+                            }
+                        }
                         tracing::warn!(error = %e, "file transfer DataChannel frame error");
                     }
                 }
@@ -2058,9 +2135,11 @@ pub(crate) async fn viewer_channel(
     }));
 
     let close_client = client.clone();
+    let closed = Arc::new(Notify::new());
+    let on_close = closed.clone();
     channel.on_close(Box::new(move || {
-        close_client.available.store(false, Ordering::Release);
-        close_client.direct_active.store(false, Ordering::Release);
+        close_client.unavailable("文件传输通道已关闭，请确认远端版本和文件传输权限");
+        on_close.notify_one();
         Box::pin(async {})
     }));
 
@@ -2076,24 +2155,35 @@ pub(crate) async fn viewer_channel(
         if dc.ready_state() != RTCDataChannelState::Open {
             return;
         }
+        // DCEP opening is local transport state, not proof that the peer
+        // accepted this capability. Only a reply from its file worker is.
+        let mut buffered_ctrl = VecDeque::new();
+        let ready = tokio::select! {
+            _ = stop.changed() => return,
+            _ = closed.notified() => return,
+            first = tokio::time::timeout(Duration::from_secs(10), dc_rx_rx.recv()) => first,
+        };
+        let mut direct = match ready {
+            Ok(Some(raw)) => match decode_frame(&raw) {
+                Ok(WireFrame::Control(offer @ ControlMessage::DirectReady { .. })) =>
+                    connect_direct_offer(offer, lan_peer, &pc_weak).await,
+                Ok(WireFrame::Control(ControlMessage::DataChannelReady)) => None,
+                _ => {
+                    client.unavailable("远端未授权文件传输，请在被控端检查文件传输权限");
+                    return;
+                }
+            },
+            _ => {
+                client.unavailable("远端未确认文件传输，请检查后台服务版本和文件传输权限");
+                let _ = dc.close().await;
+                return;
+            }
+        };
+        if dc.ready_state() != RTCDataChannelState::Open { return; }
+        client.direct_active.store(direct.is_some(), Ordering::Release);
         client.available.store(true, Ordering::Release);
         client.queue_notify.notify_waiters();
-        tracing::debug!("viewer file-transfer channel open");
-
-        // Wait briefly for a direct offer before falling back to SCTP.
-        let mut buffered_ctrl = VecDeque::new();
-        let mut direct = None;
-        if let Ok(Some(raw)) = tokio::time::timeout(Duration::from_millis(600), dc_rx_rx.recv()).await {
-            if let Ok(WireFrame::Control(control)) = decode_frame(&raw) {
-                match control {
-                    offer @ ControlMessage::DirectReady { .. } => {
-                        direct = connect_direct_offer(offer, lan_peer, &pc_weak).await;
-                    }
-                    other => buffered_ctrl.push_back(other),
-                }
-            }
-        }
-        client.direct_active.store(direct.is_some(), Ordering::Release);
+        tracing::debug!("viewer file-transfer channel ready");
 
         // Main loop: process directory listing requests and queued Upload/Download jobs.
         loop {
@@ -2120,6 +2210,7 @@ pub(crate) async fn viewer_channel(
             let Some(job) = next else {
                 tokio::select! {
                     _ = stop.changed() => break,
+                    _ = closed.notified() => break,
                     _ = client.queue_notify.notified() => continue,
                     msg = dc_rx_rx.recv() => {
                         match msg {
@@ -3096,6 +3187,57 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn datachannel_upload_resumes_the_part_from_an_interrupted_direct_stream() {
         datachannel_upload(true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn fallback_worker_reports_disk_failure_and_then_sends_past_two_windows() {
+        use crate::native_media::NativePeer;
+        let ip = "127.0.0.1".parse().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let dest = root.path().join("receive");
+        let source = root.path().join("generated.bin");
+        std::fs::write(&dest, b"not a directory").unwrap();
+        let bytes = (0..(DC_WINDOW_BYTES * 2 + 131_073)).map(|i| (i % 241) as u8).collect::<Vec<_>>();
+        std::fs::write(&source, &bytes).unwrap();
+        let mut host = NativePeer::new(ip, None, true).await.unwrap();
+        let mut viewer = NativePeer::new(ip, None, false).await.unwrap();
+        let (_hold, push) = mpsc::unbounded_channel();
+        let mut push = Some(push);
+        let receive = dest.clone();
+        let tasks = host.tasks.clone();
+        host.pc.on_data_channel(Box::new(move |channel| {
+            let receive = receive.clone();
+            let tasks = tasks.clone();
+            let push = push.take().unwrap();
+            Box::pin(async move { serve_channel(channel, receive, tasks, push, false); })
+        }));
+        let client = Arc::new(Client::new());
+        let _channel = viewer_channel(&viewer.pc, client.clone(), None, viewer.tasks.clone()).await.unwrap();
+        host.remote(viewer.description(true).await.unwrap(), ip).await.unwrap();
+        viewer.remote(host.description(false).await.unwrap(), ip).await.unwrap();
+        tokio::try_join!(host.connected(), viewer.connected()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !client.available() { tokio::time::sleep(Duration::from_millis(5)).await; }
+        }).await.unwrap();
+        assert!(!client.direct_active());
+        let send = || async {
+            let id = client.send_file(source.clone()).unwrap();
+            loop {
+                let current = client.snapshot().into_iter().find(|r|r.transfer_id == id).unwrap();
+                if current.status.is_terminal() { return current; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let rejected = tokio::time::timeout(Duration::from_secs(5), send()).await.unwrap();
+        assert!(matches!(rejected.status, TransferStatus::Failed { reason } if reason.contains("远端") && !reason.contains("超时")));
+        std::fs::remove_file(&dest).unwrap();
+        let sent = tokio::time::timeout(Duration::from_secs(18), send()).await.unwrap();
+        assert_eq!(sent.mode, TransportMode::DataChannel);
+        assert!(matches!(sent.status, TransferStatus::Completed { .. }), "{:?}",sent.status);
+        assert_eq!(sent.transferred_bytes, bytes.len() as u64);
+        assert_eq!(Sha256::digest(std::fs::read(dest.join("generated.bin")).unwrap()), Sha256::digest(&bytes));
+        host.close().await;
+        viewer.close().await;
     }
 
     async fn datachannel_upload(resume: bool) {

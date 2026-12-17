@@ -1033,10 +1033,13 @@ impl HostControl {
                     crate::native_clipboard::host(channel, host.clipboard.clone(),tasks);
                     return;
                 }
-                if crate::file_transfer::accepts(&channel)
-                    && host.file_transfer_allowed.load(Ordering::Acquire)
-                    && !host.file_transfer_registered.swap(true, Ordering::AcqRel)
-                {
+                if crate::file_transfer::accepts(&channel) {
+                    if !host.file_transfer_allowed.load(Ordering::Acquire)
+                        || host.file_transfer_registered.swap(true, Ordering::AcqRel)
+                    {
+                        crate::file_transfer::reject_channel(channel);
+                        return;
+                    }
                     let (push_tx,push_rx)=mpsc::unbounded_channel();
                     *host.file_transfer_push.lock().unwrap()=Some(push_tx);
                     let closed_host=host.clone();

@@ -263,6 +263,15 @@ impl App {
         }
 
         if !dropped.is_empty() {
+            if !handle.stats.file_transfer.available() {
+                self.native_ui.feedback.report(
+                    super::ui_feedback::Scope::Stream,
+                    super::ui_feedback::Kind::Error,
+                    uu_i18n::text("文件传输尚未就绪，请检查远端服务版本和文件传输权限").to_owned(),
+                );
+                ctx.request_repaint();
+                return;
+            }
             let mut failed = Vec::new();
             for path in dropped {
                 if let Err(err) = handle.stats.file_transfer.send_file(path) {

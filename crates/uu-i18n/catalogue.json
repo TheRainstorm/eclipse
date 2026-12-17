@@ -2996,5 +2996,6 @@
   "更改配置目录": "Change configuration folder",
   "清除已结束": "Clear finished",
   "上移": "Move up",
-  "下移": "Move down"
+  "下移": "Move down",
+  "文件传输尚未就绪，请检查远端服务版本和文件传输权限": "File transfer is not ready. Check the remote service version and file transfer permission."
 }
