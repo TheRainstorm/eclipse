@@ -99,6 +99,11 @@ impl Join {
         self.error.clear();
         self.credential_notice.clear();
     }
+    #[cfg(test)]
+    pub(crate) fn generated_management(&mut self, signed_in: bool) {
+        self.open();
+        self.account = super::account::Account::generated_management(signed_in);
+    }
     pub(super) fn open_login(
         &mut self,
         previous: ExistingService,
@@ -280,7 +285,12 @@ impl Join {
         } else {
             "添加服务器"
         };
-        crate::theme::dialog(ctx, "connection-service-enrollment", &mut open, uu_i18n::text(title), egui::vec2(540., 472.))
+        let (id, size) = if self.account.signed_in() {
+            ("connection-service-network", egui::vec2(740., 545.))
+        } else {
+            ("connection-service-enrollment", egui::vec2(500., 456.))
+        };
+        crate::theme::dialog(ctx, id, &mut open, uu_i18n::text(title), size)
             .default_height(0.)
             .show(ctx, |ui| crate::theme::dialog_body(ui, |ui| {
                 if let Some(job) = self.account.show(ui, config, self.pending.is_some()) {

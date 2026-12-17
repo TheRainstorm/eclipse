@@ -680,14 +680,32 @@ mod tests {
         let mut network=super::super::account_network::Network::default();
         let mut view=View {email:"owner@example.test".into(),role:Role::Member,accounts:vec![],devices:vec![],zones:vec![],zone_rules:vec![],grants:vec![]};
         let ctx=egui::Context::default();
-        let mut render=|view:&View| texts(ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1000.,950.))),..Default::default()},|ctx|{
-            egui::CentralPanel::default().show(ctx,|ui|{network.show(ui,view);});
-        }));
-        let member=render(&view);
-        assert!(member.iter().any(|s|s=="跨区域放行"));
+        let mut render = |view: &View, events: Vec<egui::Event>| ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1000.,950.))),
+            events, ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| { network.show(ui,view); });
+        });
+        let mut tab = |view: &View, label: &str| {
+            let output = render(view, vec![]);
+            let pos = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => Some(t.visual_bounding_rect().center()),
+                _ => None,
+            }).unwrap_or_else(|| panic!("missing tab {label}"));
+            for pressed in [true, false] {
+                render(view, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+            texts(render(view, vec![]))
+        };
+        assert!(tab(&view, "区域与互联").iter().any(|s|s=="跨区域放行"));
+        assert!(tab(&view, "设备例外").iter().any(|s|s=="设备例外规则"));
+        let member = tab(&view, "账号");
+        assert!(member.iter().any(|s|s=="修改密码"));
         assert!(!member.iter().any(|s|s=="新建账号"));
         view.role=Role::Admin;
-        assert!(render(&view).iter().any(|s|s=="新建账号"));
+        assert!(tab(&view, "账号").iter().any(|s|s=="新建账号"));
     }
     #[test]
     fn inline_alias_drafts_keep_unsaved_edits_across_refresh_and_confirm_only_a_successful_save() {

@@ -102,6 +102,33 @@ impl Account {
         self.previous.is_some()
     }
 
+    #[cfg(test)]
+    pub(super) fn generated_management(signed_in: bool) -> Self {
+        use uu_core::internet::accounts::{AccountView, DeviceView, Role, ZoneView};
+        let email = "home@example.test".to_owned();
+        let mut account = Self {
+            management_only: true,
+            login: Login { email: email.clone(), origin: "wss://192.0.2.10:9443".into(), ..Default::default() },
+            ..Default::default()
+        };
+        if signed_in {
+            let devices = ["工作站", "笔记本电脑", "客厅主机"].iter().enumerate().map(|(i, name)| DeviceView {
+                device: format!("{i:064x}"), name: name.to_string(), zone: "lan".into(),
+                email: email.clone(), revoked: false, pending: i == 2,
+            }).collect();
+            account.view = Some(View {
+                email: email.clone(), role: Role::Admin,
+                accounts: vec![AccountView { email: email.clone(), role: Role::Admin, enabled: true, permissions: Default::default() }],
+                devices, zones:vec![ZoneView { email, zone:"lan".into(), within:true }],
+                zone_rules:vec![], grants:vec![],
+            });
+        }
+        account
+    }
+
+    pub(super) fn signed_in(&self) -> bool {
+        self.view.is_some()
+    }
     pub(super) fn managing(&self) -> bool {
         self.management_only || self.view.is_some()
     }
@@ -216,25 +243,56 @@ impl Account {
         let mut request = None;
         let mut logout = false;
         let busy = joining || self.busy();
+        ui.spacing_mut().item_spacing.y = 9.;
         ui.add_enabled_ui(!busy, |ui| {
             if let Some(view) = &self.view {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(&view.email);
+                let palette = *theme::palette(ui.visuals());
+                egui::Frame::none().fill(palette.tint).rounding(12.).inner_margin(14.).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new(&view.email).strong().size(16.).color(palette.text));
+                        let role = if matches!(view.role, uu_core::internet::accounts::Role::Admin) {
+                            text("管理员")
+                        } else { text("成员") };
+                        theme::pill(ui, role, theme::Tone::Info);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            logout = ui.add(theme::ghost_button(text("退出登录")).small()).clicked();
+                        });
+                    });
                     ui.weak(&self.login.origin);
-                    logout = ui.add(theme::secondary_button(text("退出登录"))).clicked();
                 });
-                super::certificate_choice(ui, &mut self.login.insecure_skip_verify);
-                self.remembered.show(ui, true, &mut self.login.password);
-                ui.separator();
+                let security = egui::CollapsingHeader::new(text("登录与安全"))
+                    .default_open(self.login.insecure_skip_verify)
+                    .show(ui, |ui| {
+                        super::certificate_choice(ui, &mut self.login.insecure_skip_verify);
+                        self.remembered.show(ui, true, &mut self.login.password);
+                    });
+                if self.login.insecure_skip_verify && security.body_returned.is_none() {
+                    ui.colored_label(palette.danger, text(super::CERTIFICATE_RISK));
+                }
                 if let Some(notice) = &self.notice {
                     ui.label(notice);
                 }
                 request = self.network.show(ui, view);
             } else {
-                if self.management_only || self.replacing() {
-                    ui.label(&self.login.origin);
-                } else {
-                    ui.label(text("服务器地址"));
+                let palette = *theme::palette(ui.visuals());
+                egui::Frame::none().fill(palette.tint).rounding(12.).inner_margin(14.).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(24.), egui::Sense::hover());
+                        uu_plugin_sdk::ui::icon(ui.painter(), rect, uu_plugin_sdk::ui::Icon::Globe, palette.accent);
+                        ui.label(egui::RichText::new(text(if self.management_only {
+                            "登录管理网络"
+                        } else if self.replacing() { "更换登录账号" } else { "连接 TURN 服务器" })).strong().size(16.));
+                    });
+                    if self.management_only || self.replacing() {
+                        ui.add(egui::Label::new(egui::RichText::new(&self.login.origin).color(palette.muted)).wrap());
+                    } else {
+                        ui.weak(text("使用服务器地址和账号将本机加入网络。"));
+                    }
+                });
+                if !self.management_only && !self.replacing() {
+                    ui.strong(text("服务器地址"));
                     if ui
                         .add(
                             theme::Input::new(&mut self.login.origin)
@@ -247,20 +305,20 @@ impl Account {
                     }
                 }
                 super::certificate_choice(ui, &mut self.login.insecure_skip_verify);
+                ui.add_space(3.);
                 if !self.management_only {
-                    ui.separator();
                     ui.horizontal_wrapped(|ui| {
                         theme::tab_value(ui, &mut self.guest, false, text("账号登录"));
                         theme::tab_value(ui, &mut self.guest, true, text("已获设备授权"));
                     });
                     ui.add_space(2.);
                 }
-                ui.label(text(if self.guest {
+                ui.strong(text(if self.guest {
                     "网络所有者邮箱"
                 } else {
                     "账号邮箱"
                 }));
-                ui.add(theme::Input::new(&mut self.login.email).desired_width(f32::INFINITY));
+                ui.add(theme::Input::new(&mut self.login.email).hint_text("name@example.com").desired_width(f32::INFINITY));
                 self.remembered.sync(config, &self.login.origin, &self.login.email,
                     self.guest, &mut self.login.password, ui.ctx());
                 if self.guest {
@@ -296,7 +354,7 @@ impl Account {
                         .clicked();
                     return;
                 }
-                ui.label(text("账号密码"));
+                ui.strong(text("账号密码"));
                 let response = ui.add(
                     theme::Input::new(&mut *self.login.password)
                         .password(true)
@@ -314,7 +372,7 @@ impl Account {
                 if self.replacing() {
                     ui.weak(text("更换账号须由原网络所有者先解除或转移本机归属。登录成功后保留现有连接地址。"));
                 } else if !self.management_only {
-                    ui.weak(text("「登录管理网络」只验证账号。将本机加入网络还需该账号允许登记设备。"));
+                    ui.weak(text("仅管理网络时，不会更改本机的登录账号。"));
                 }
                 ui.separator();
                 theme::dialog_actions(ui, |ui| {
@@ -327,7 +385,9 @@ impl Account {
                             .clicked();
                     }
                     if !self.replacing() && ui
-                        .add_enabled(ready, theme::secondary_button(text("登录管理网络")))
+                        .add_enabled(ready, if self.management_only {
+                            theme::primary_button(text("登录管理网络"))
+                        } else { theme::secondary_button(text("登录管理网络")) })
                         .clicked()
                     {
                         request = Some(Action::List);

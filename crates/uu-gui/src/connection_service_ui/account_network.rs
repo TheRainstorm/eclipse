@@ -8,8 +8,18 @@ use uu_core::internet::accounts::{
 use uu_i18n::text;
 use zeroize::Zeroizing;
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Page {
+    #[default]
+    Devices,
+    Zones,
+    Exceptions,
+    Account,
+}
+
 #[derive(Default)]
 pub(super) struct Network {
+    page: Page,
     owner: String,
     new_zone: String,
     within: bool,
@@ -210,7 +220,7 @@ fn pick(
         .find(|(key, _)| key == value)
         .map(|(_, name)| name.clone())
         .unwrap_or_else(|| text("请选择").to_owned());
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(text(label));
         theme::Select::from_id_salt(id)
             .selected_text(selected)
@@ -231,14 +241,14 @@ impl Network {
     }
 
     pub(super) fn show(&mut self, ui: &mut egui::Ui, view: &View) -> Option<Action> {
-        if !view.accounts.iter().any(|a| a.email == self.owner) {
+        if self.owner != view.email && !view.accounts.iter().any(|a| a.email == self.owner) {
             self.select_owner(view.email.clone());
         }
         let admin = matches!(view.role, Role::Admin);
         let mut action = ui
             .add_enabled_ui(self.confirm.is_none() && self.transfer.is_none(), |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    if admin {
+                if admin && view.accounts.len() > 1 {
+                    ui.horizontal_wrapped(|ui| {
                         let previous = self.owner.clone();
                         pick(
                             ui,
@@ -252,16 +262,32 @@ impl Network {
                         if self.owner != previous {
                             self.select_owner(self.owner.clone());
                         }
-                    } else {
-                        ui.strong(text("设备网络"));
-                        ui.label(&self.owner);
+                    });
+                }
+                let mut action = None;
+                let count = view.devices.iter().filter(|d| d.email == self.owner && !d.revoked).count();
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.;
+                    theme::tab_value(ui, &mut self.page, Page::Devices, format!("{}  {count}", text("设备")));
+                    theme::tab_value(ui, &mut self.page, Page::Zones, text("区域与互联"));
+                    theme::tab_value(ui, &mut self.page, Page::Exceptions, text("设备例外"));
+                    theme::tab_value(ui, &mut self.page, Page::Account, text("账号"));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if uu_plugin_sdk::ui::icon_button(ui, uu_plugin_sdk::ui::Icon::Refresh, text("刷新")).clicked() {
+                            action = Some(Action::List);
+                        }
+                    });
+                });
+                ui.add_space(3.);
+                theme::card(ui.visuals()).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    match self.page {
+                        Page::Devices => self.devices(ui, view, admin, &mut action),
+                        Page::Zones => self.zones(ui, view, &mut action),
+                        Page::Exceptions => self.grants(ui, view, &mut action),
+                        Page::Account => self.account_controls(ui, view, admin, &mut action),
                     }
                 });
-                let mut action = None;
-                self.account_controls(ui, view, admin, &mut action);
-                self.devices(ui, view, admin, &mut action);
-                self.zones(ui, view, &mut action);
-                self.grants(ui, view, &mut action);
                 action
             })
             .inner;
@@ -376,11 +402,20 @@ impl Network {
         admin: bool,
         action: &mut Option<Action>,
     ) {
-        ui.horizontal(|ui| {
-            if ui.button(text("刷新")).clicked() {
-                *action = Some(Action::List);
-            }
-            if admin && ui.button(text("新建账号")).clicked() {
+        theme::section_title(ui, text("账号设置"));
+        if let Some(account) = view.accounts.iter().find(|a| a.email == self.owner) {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(&account.email);
+                if account.enabled {
+                    theme::pill(ui, text("已启用"), theme::Tone::Success);
+                } else {
+                    theme::pill(ui, text("已停用"), theme::Tone::Neutral);
+                }
+                if matches!(account.role, Role::Admin) { theme::pill(ui, text("管理员"), theme::Tone::Info); }
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
+            if admin && ui.add(theme::primary_button(text("新建账号"))).clicked() {
                 self.account = Some(AccountForm {
                     email: String::new(),
                     create: true,
@@ -391,11 +426,11 @@ impl Network {
                 });
             }
             if ui
-                .button(text(if admin {
+                .add(theme::secondary_button(text(if admin {
                     "账号设置"
                 } else {
                     "修改密码"
-                }))
+                })))
                 .clicked()
             {
                 if let Some(a) = view.accounts.iter().find(|a| a.email == self.owner) {
@@ -412,29 +447,29 @@ impl Network {
         });
         if let Some(form) = self.account.as_mut() {
             let mut close = false;
-            ui.group(|ui| {
+            theme::card(ui.visuals()).show(ui, |ui| {
                 if form.create {
                     ui.label(text("新账号邮箱"));
-                    ui.text_edit_singleline(&mut form.email);
+                    ui.add(theme::Input::new(&mut form.email).desired_width(f32::INFINITY));
                 } else {
                     ui.strong(&form.email);
                 }
                 ui.label(text("新密码"));
-                let response = ui.add(egui::TextEdit::singleline(&mut *form.password).password(true));
+                let response = ui.add(theme::Input::new(&mut *form.password).password(true).desired_width(f32::INFINITY));
                 super::clear_password_history(&response);
                 let valid_password = valid_new_password(&form.password);
                 if !valid_password {
                     ui.weak(text(PASSWORD_LENGTH_HELP));
                 }
                 if admin {
-                    ui.checkbox(&mut form.admin, text("管理员"));
+                    theme::compact_switch(ui, &mut form.admin, text("管理员"));
                     if !form.create {
-                        ui.checkbox(&mut form.enabled, text("启用账号"));
+                        theme::compact_switch(ui, &mut form.enabled, text("启用账号"));
                     }
                     ui.horizontal_wrapped(|ui| {
-                        ui.checkbox(&mut form.permissions.enroll, text("允许设备入网"));
-                        ui.checkbox(&mut form.permissions.connect, text("允许连接其它设备"));
-                        ui.checkbox(&mut form.permissions.host, text("允许被连接"));
+                        theme::compact_switch(ui, &mut form.permissions.enroll, text("允许设备入网"));
+                        theme::compact_switch(ui, &mut form.permissions.connect, text("允许连接其它设备"));
+                        theme::compact_switch(ui, &mut form.permissions.host, text("允许被连接"));
                     });
                 }
                 let role = if form.admin {
@@ -460,7 +495,7 @@ impl Network {
                             close = true;
                         }
                     } else {
-                        if admin && ui.button(text("保存权限")).clicked() {
+                        if admin && ui.add(theme::primary_button(text("保存权限")).small()).clicked() {
                             *action = Some(Action::SetAccount {
                                 email: form.email.clone(),
                                 role,
@@ -484,7 +519,7 @@ impl Network {
                         }
                         if admin
                             && form.email != view.email
-                            && ui.button(text("删除账号及网络")).clicked()
+                            && ui.add(theme::danger_button(text("删除账号及网络")).small()).clicked()
                         {
                             self.confirm = Some((
                                 format!("{} · {}", text("删除账号及网络"), form.email),
@@ -495,7 +530,7 @@ impl Network {
                             close = true;
                         }
                     }
-                    if ui.button(text("取消")).clicked() {
+                    if ui.add(theme::secondary_button(text("取消")).small()).clicked() {
                         close = true;
                     }
                 });
@@ -512,9 +547,11 @@ impl Network {
         admin: bool,
         action: &mut Option<Action>,
     ) {
-        ui.separator();
         let email = &self.owner;
-        ui.strong(text("设备"));
+        theme::section_title(ui, text("网络设备"));
+        if !view.devices.iter().any(|d| &d.email == email && !d.revoked) {
+            ui.weak(text("当前账号下还没有设备，可在下方预先批准设备入网。"));
+        }
         let zones = || view.zones.iter().filter(|z| &z.email == email);
         for device in view
             .devices
@@ -522,41 +559,58 @@ impl Network {
             .filter(|d| &d.email == email && !d.revoked)
         {
             ui.push_id(&device.device, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(&device.name).on_hover_text(&device.device);
-                    if device.pending {
-                        ui.weak(text("等待设备领取"));
-                    }
-                    if ui.small_button(text("复制 ID")).clicked() {
+                use uu_plugin_sdk::ui::{self as icons, Icon};
+                let wide = ui.available_width() >= 410.;
+                let name = |ui: &mut egui::Ui| {
+                    let palette = *theme::palette(ui.visuals());
+                    let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(22.), egui::Sense::hover());
+                    icons::icon(ui.painter(), rect, Icon::Desktop, palette.accent);
+                    let name_width = (ui.available_width() - 36.).max(32.);
+                    ui.allocate_ui_with_layout(egui::vec2(name_width, 30.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.set_width(name_width);
+                        ui.add(egui::Label::new(egui::RichText::new(&device.name).strong()).truncate())
+                            .on_hover_text(&device.device);
+                    });
+                    if icons::icon_button(ui, Icon::Copy, text("复制 ID")).clicked() {
                         ui.ctx().copy_text(device.device.clone());
                     }
-                    let mut zone = device.zone.clone();
+                };
+                let mut actions = |ui: &mut egui::Ui| {
                     if device.pending {
-                        ui.weak(format!("{} · {}", text("区域"), zone));
+                        theme::pill(ui, text("等待设备领取"), theme::Tone::Warning);
+                        ui.weak(&device.zone);
                     } else {
-                        pick(
-                            ui,
-                            "device-zone",
-                            "区域",
-                            &mut zone,
-                            zones().map(|z| (z.zone.clone(), z.zone.clone())),
-                        );
+                        let mut zone = device.zone.clone();
+                        pick(ui, "device-zone", "区域", &mut zone, zones().map(|z| (z.zone.clone(), z.zone.clone())));
                         if zone != device.zone {
-                            *action = Some(Action::MoveDevice {
-                                device: device.device.clone(),
-                                zone,
-                            });
+                            *action = Some(Action::MoveDevice { device: device.device.clone(), zone });
                         }
                     }
-                    if ui.button(text("撤销设备")).clicked() {
-                        self.confirm = Some((
-                            format!("{} · {}", text("撤销设备"), device.name),
-                            Action::RevokeDevice {
-                                device: device.device.clone(),
-                            },
-                        ));
-                    }
-                });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        icons::icon_menu(ui, Icon::More, text("更多"), |ui| {
+                            if theme::menu_action(ui, true, text("撤销设备")).clicked() {
+                                self.confirm = Some((
+                                    format!("{} · {}", text("撤销设备"), device.name),
+                                    Action::RevokeDevice { device: device.device.clone() },
+                                ));
+                                ui.close_menu();
+                            }
+                        });
+                    });
+                };
+                if wide {
+                    ui.horizontal(|ui| {
+                        let width = (ui.available_width() - 224.).max(136.);
+                        ui.allocate_ui_with_layout(egui::vec2(width, 36.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.set_width(width);
+                            name(ui);
+                        });
+                        actions(ui);
+                    });
+                } else {
+                    ui.horizontal(name);
+                    ui.horizontal(&mut actions);
+                }
             });
         }
         ui.separator();
@@ -610,16 +664,16 @@ impl Network {
             .show(ui, |ui| {
                 ui.weak(text("撤销后保留原归属，防止设备自动重新入网。"));
                 for device in devices {
-                    ui.group(|ui| {
+                    theme::card(ui.visuals()).show(ui, |ui| {
                         if orphaned(device) {
                             ui.label(uu_i18n::format!("原账号 {}（已删除）", device.email));
                         }
                         ui.add(egui::Label::new(egui::RichText::new(&device.device).monospace()).wrap());
                         ui.horizontal_wrapped(|ui| {
-                            if ui.small_button(text("复制 ID")).clicked() {
+                            if ui.add(theme::ghost_button(text("复制 ID")).small()).clicked() {
                                 ui.ctx().copy_text(device.device.clone());
                             }
-                            if admin && ui.button(text("解除归属")).clicked() {
+                            if admin && ui.add(theme::secondary_button(text("解除归属")).small()).clicked() {
                                 self.confirm = Some((
                                     uu_i18n::format!("解除 {} 下设备 {} 的归属？\n此设备可凭原公钥重新入网，旧凭据仍然无效。", device.email, device.device),
                                     Action::ReleaseDevice {
@@ -649,14 +703,14 @@ impl Network {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(&z.zone);
                     let mut within = z.within;
-                    if ui.checkbox(&mut within, text("允许区内互联")).changed() {
+                    if theme::compact_switch(ui, &mut within, text("允许区内互联")).changed() {
                         *action = Some(Action::SetZone {
                             email: email.clone(),
                             zone: z.zone.clone(),
                             within,
                         });
                     }
-                    if z.zone != "lan" && ui.button(text("删除区域")).clicked() {
+                    if z.zone != "lan" && ui.add(theme::danger_button(text("删除区域")).small()).clicked() {
                         self.confirm = Some((
                             format!("{} · {}", text("删除区域"), z.zone),
                             Action::DeleteZone {
@@ -670,11 +724,11 @@ impl Network {
         }
         ui.horizontal_wrapped(|ui| {
             ui.add(
-                egui::TextEdit::singleline(&mut self.new_zone)
+                theme::Input::new(&mut self.new_zone)
                     .hint_text(text("新区域名称"))
                     .desired_width(140.),
             );
-            ui.checkbox(&mut self.within, text("允许区内互联"));
+            theme::compact_switch(ui, &mut self.within, text("允许区内互联"));
             if ui
                 .add_enabled(
                     !self.new_zone.trim().is_empty(),
@@ -695,7 +749,7 @@ impl Network {
         for rule in view.zone_rules.iter().filter(|r| &r.email == email) {
             ui.horizontal(|ui| {
                 ui.label(format!("{} → {}", rule.source, rule.target));
-                if ui.button(text("移除")).clicked() {
+                if ui.add(theme::ghost_button(text("移除")).small()).clicked() {
                     *action = Some(Action::SetZoneRule {
                         email: email.clone(),
                         source: rule.source.clone(),
@@ -762,7 +816,7 @@ impl Network {
                     label(&grant.source),
                     label(&grant.target)
                 ));
-                if ui.button(text("移除")).clicked() {
+                if ui.add(theme::ghost_button(text("移除")).small()).clicked() {
                     *action = Some(Action::SetDeviceGrant {
                         source: grant.source.clone(),
                         target: grant.target.clone(),
@@ -773,7 +827,7 @@ impl Network {
         }
         ui.horizontal_wrapped(|ui| {
             ui.label(text("发起设备 ID"));
-            ui.add(egui::TextEdit::singleline(&mut self.device_source).desired_width(150.));
+            ui.add(theme::Input::new(&mut self.device_source).desired_width(150.));
             pick(
                 ui,
                 "grant-target",

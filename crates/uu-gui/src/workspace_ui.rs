@@ -2318,7 +2318,7 @@ impl Workspace {
     pub(super) fn open_generated_connection_preview(&mut self, surface: &str) {
         let (servers, mut rows) = crate::connection_service_ui::Servers::fixture();
         self.servers = servers;
-        if matches!(surface, "connections" | "edit-server") {
+        if matches!(surface, "connections" | "edit-server" | "service-management" | "service-degraded" | "account-network" | "account-login") {
             rows[0].name = "home@example.test".into();
             rows[1].name = "work@example.test".into();
         }
@@ -2336,7 +2336,9 @@ impl Workspace {
         self.last_read = Instant::now();
         self.service_tab = Section::Connections;
         self.route.page = Page::Services;
-        if surface == "add-server" {
+        if matches!(surface, "account-login" | "account-network") {
+            self.servers.join_mut().generated_management(surface == "account-network");
+        } else if surface == "add-server" {
             self.servers.join_mut().open();
         } else if matches!(surface, "service-management" | "service-degraded" | "assistance-notice" | "assistance-menu") {
             self.service_tab = Section::Management;

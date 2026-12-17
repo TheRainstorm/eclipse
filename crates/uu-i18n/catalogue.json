@@ -3007,5 +3007,16 @@
   "数据和状态目录必须分开，不能相同或嵌套": "Data and state folders must be separate and cannot overlap",
   "当前：{}": "Current: {}",
   "正在检查目录，后台服务空闲后将迁移并重启。": "Checking the folders. Migration and restart will proceed when the service is idle.",
-  "只复制更改的目录，请选择空目录。迁移后保留原文件。": "Choose empty folders. Only changed locations are copied. Original files are retained."
+  "只复制更改的目录，请选择空目录。迁移后保留原文件。": "Choose empty folders. Only changed locations are copied. Original files are retained.",
+  "当前账号下还没有设备，可在下方预先批准设备入网。": "No devices yet. You can pre-approve devices below.",
+  "区域与互联": "Zones and access",
+  "设备例外": "Exceptions",
+  "账号": "Account",
+  "已停用": "Disabled",
+  "成员": "Member",
+  "登录与安全": "Sign-in and security",
+  "更换登录账号": "Change account",
+  "连接 TURN 服务器": "Connect to a TURN server",
+  "使用服务器地址和账号将本机加入网络。": "Use your server address and account to join this device to the network.",
+  "仅管理网络时，不会更改本机的登录账号。": "Managing the network alone does not change this device’s account."
 }

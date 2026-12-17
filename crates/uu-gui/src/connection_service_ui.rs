@@ -163,12 +163,10 @@ const RUNTIME_CERTIFICATE: &str = "校验服务器证书";
 const CERTIFICATE_RISK: &str = "冒充此服务器的人可能获取你的账号密码和设备凭据。";
 
 fn certificate_choice(ui: &mut eframe::egui::Ui, skip: &mut bool) {
-    ui.checkbox(skip, uu_i18n::text(SKIP_CERTIFICATE))
+    crate::theme::compact_switch(ui, skip, uu_i18n::text(SKIP_CERTIFICATE))
         .on_hover_text(uu_i18n::text("仅用于当前账号登录窗口的后续请求，不保存证书校验选择。"));
     if *skip {
         ui.colored_label(crate::theme::palette(ui.visuals()).danger, uu_i18n::text(CERTIFICATE_RISK));
-    } else {
-        ui.weak(uu_i18n::text("此窗口将验证服务器证书。证书受信任且与所填 IP 或域名一致时，可以正常登录。"));
     }
 }
 
