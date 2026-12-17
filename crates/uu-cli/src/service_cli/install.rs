@@ -394,17 +394,21 @@ pub(super) fn relocate_profile(request: uu_core::config::ProfileRelocation, appl
     winok(unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) })?;
     ensure!(interactive_owner(session)? == installed.owner_sid, "后台服务属于另一位 Windows 用户");
     let package = application.parent().context("application directory unavailable")?;
-    uu_core::service_admin::package::verify(package, &installed.revision)?;
-    let manifest: serde_json::Value = serde_json::from_slice(&regular(&package.join("version.json"), 64*1024)?)?;
-    ensure!(hex::encode(Sha256::digest(serde_json::to_vec(&manifest["sha256"])?)) == installed.build,
-        "请先更新后台服务，再迁移配置目录");
+    let desktop = uu_core::service_admin::deployment::Package::read(package)?;
+    ensure!(std::env::current_exe()?.canonicalize()? == package.join("eclipse-cli.exe").canonicalize()?
+        && application.canonicalize()? == package.join("eclipse.exe").canonicalize()?,
+        "迁移助手必须与当前启动器来自同一完整包");
+    uu_core::service_admin::package::verify(package, &desktop.revision)?;
+    let host = uu_core::service_admin::deployment::Package::read(&paths.binary_directory(&installed))?;
+    ensure!(host.revision == installed.revision && host.build == installed.build
+        && original.matches_build(&host.revision, &host.build), "后台安装记录与当前配置不匹配");
     let _lease = as_source_user(&installed.owner_sid, || {
         request.validate()?;
         request.exclusive_lease()
     })?;
     let before = service_state()?.context("后台服务未注册")?;
     ensure!(matches!(before, SERVICE_RUNNING | SERVICE_STOPPED), "后台服务正在切换状态，请稍后再迁移");
-    let moved = original.relocated(request.destination.join("data"))?;
+    let moved = original.relocated(request.destination.data_dir.clone())?;
     ensure!(moved.config(&paths.root).data_dir == original.config(&paths.root).data_dir,
         "迁移不能改变后台运行目录");
     let mut idle = if before == SERVICE_RUNNING { Some(IdleReservation::acquire(Some(&original))?) } else { None };
@@ -427,7 +431,7 @@ pub(super) fn relocate_profile(request: uu_core::config::ProfileRelocation, appl
         protect(&paths.root.join("profiles").join(moved.storage_id()).join("profile-binding.json"))?;
         let _ = registration(&paths, &installed)?;
         if before == SERVICE_RUNNING { super::start_registered()?; }
-        as_source_user(&installed.owner_sid, || Config::save_profile_selection(&application, &request.destination))?;
+        as_source_user(&installed.owner_sid, || Config::save_config_selection(&application, &request.destination))?;
         Ok(())
     })();
     if let Err(error) = result {

@@ -16,58 +16,8 @@ static RESTART_ERROR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
-    change: Change,
+    change: ProfileRelocation,
     parent_pid: u32,
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
-enum Change {
-    Relocate { request: ProfileRelocation },
-    Select { source: Config, destination: Config },
-}
-impl Change {
-    fn source(&self) -> &Config {
-        match self {
-            Self::Relocate { request } => &request.source,
-            Self::Select { source, .. } => source,
-        }
-    }
-    fn validate(&self) -> Result<()> {
-        match self {
-            Self::Relocate { request } => request.validate(),
-            Self::Select {
-                source,
-                destination,
-            } => {
-                anyhow::ensure!(
-                    source.data_dir.is_absolute() && source.state_dir.is_absolute(),
-                    "当前配置路径无效"
-                );
-                let existing = Config::existing_flat_profile(&destination.data_dir)?;
-                anyhow::ensure!(
-                    existing.state_dir == destination.state_dir,
-                    "旧版配置状态目录不匹配"
-                );
-                Ok(())
-            }
-        }
-    }
-    fn execute(&self, executable: &std::path::Path) -> Result<Config> {
-        self.validate()?;
-        match self {
-            Self::Relocate { request } => request.execute(executable),
-            Self::Select {
-                source,
-                destination,
-            } => {
-                // No data is copied or merged. Retire the source launcher first,
-                // then publish only this installation's explicit selection.
-                source.select_existing_profile(executable, destination)?;
-                Ok(destination.clone())
-            }
-        }
-    }
 }
 
 /// Until the UI receives READY, dropping this guard cancels only its own helper.
@@ -88,21 +38,8 @@ impl Drop for Prepared {
     }
 }
 
-pub(super) fn prepare(source: &Config, destination: &std::path::Path) -> Result<Prepared> {
-    prepare_change(Change::Relocate {
-        request: ProfileRelocation::prepare(source, destination)?,
-    })
-}
-
-pub(super) fn prepare_selection(source: &Config, destination: &Config) -> Result<Prepared> {
-    source.prepare_existing_selection()?;
-    prepare_change(Change::Select {
-        source: source.clone(),
-        destination: destination.clone(),
-    })
-}
-
-fn prepare_change(change: Change) -> Result<Prepared> {
+pub(super) fn prepare(source: &Config, destination: &Config) -> Result<Prepared> {
+    let change = ProfileRelocation::prepare_paths(source, destination)?;
     change.validate()?;
     let payload = serde_json::to_vec(&Request {
         change,
@@ -210,7 +147,7 @@ fn helper() -> Result<()> {
                 .env_remove(ERROR_ENV);
         }
         Err(error) => {
-            request.change.source().apply_to_command(&mut command);
+            request.change.source.apply_to_command(&mut command);
             command.env(
                 ERROR_ENV,
                 format!("配置迁移未完成，已重新打开原配置：{error:#}"),
@@ -361,11 +298,9 @@ mod tests {
             signaling_host: String::new(),
         };
         let bytes = serde_json::to_vec(&Request {
-            change: Change::Relocate {
-                request: ProfileRelocation {
-                    source: config,
-                    destination: "new".into(),
-                },
+            change: ProfileRelocation {
+                source: config,
+                destination: Config::in_profile(std::path::Path::new("new")),
             },
             parent_pid: std::process::id(),
         })
@@ -376,36 +311,5 @@ mod tests {
     fn a_live_parent_handle_does_not_report_process_exit() {
         let parent = Parent::open(std::process::id()).unwrap();
         assert!(parent.wait(Duration::ZERO).is_err());
-    }
-    #[test]
-    fn existing_selection_rejects_a_mismatched_state_before_ready_or_publication() {
-        let root =
-            std::env::temp_dir().join(format!("eclipse-existing-choice-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&root).unwrap();
-        std::fs::write(root.join("gui-settings.json"), b"existing").unwrap();
-        let destination = Config::existing_flat_profile(&root).unwrap();
-        let source = Config::in_profile(&root.join("portable"));
-        let request = Request {
-            change: Change::Select {
-                source: source.clone(),
-                destination: destination.clone(),
-            },
-            parent_pid: u32::MAX,
-        };
-        let valid = serde_json::to_vec(&request).unwrap();
-        assert!(read_request(valid.as_slice()).is_ok());
-        let mut wrong = destination;
-        wrong.state_dir = root.join("wrong-state");
-        let request = Request {
-            change: Change::Select {
-                source,
-                destination: wrong,
-            },
-            parent_pid: u32::MAX,
-        };
-        let invalid = serde_json::to_vec(&request).unwrap();
-        assert!(read_request(invalid.as_slice()).is_err());
-        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

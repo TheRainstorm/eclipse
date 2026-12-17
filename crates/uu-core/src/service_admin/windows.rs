@@ -709,24 +709,21 @@ pub fn relocate_selected_profile(request: &crate::config::ProfileRelocation, exe
     let source = crate::service_profile::directory_key(&request.source.data_dir)?;
     if status.profile.as_deref() != Some(source.as_str()) { return Ok(false); }
     let directory = executable.parent().context("application directory unavailable")?;
-    let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(directory.join("version.json"))?)?;
-    // Protected package metadata can be unreadable to the ordinary GUI. The
-    // elevated helper always repeats the exact build check before stopping.
-    if let Some(installed) = status.installed.as_ref() {
-        ensure!(manifest["source_commit"].as_str() == Some(installed.revision.as_str()),
-            "请先在服务管理中更新后台服务，再迁移这份配置目录");
-    }
+    // The migration helper belongs to the desktop package. Its job is to
+    // change the binding, never to replace the installed host executable.
+    let package = super::deployment::Package::read(directory)?;
+    super::package::verify(directory, &package.revision)?;
     fn quoted(path: &Path) -> Result<String> {
         let text = path.to_str().context("profile path must be valid Unicode")?;
         ensure!(!text.contains(['\"', '\n', '\r']) && !text.ends_with('\\'), "profile path cannot be represented as a helper argument");
         Ok(format!("\"{text}\""))
     }
-    let arguments = format!("service relocate-profile --source-data {} --source-state {} --destination {} --application {}",
-        quoted(&request.source.data_dir)?, quoted(&request.source.state_dir)?, quoted(&request.destination)?, quoted(executable)?);
+    let arguments = format!("service relocate-profile --source-data {} --source-state {} --destination-data {} --destination-state {} --application {}",
+        quoted(&request.source.data_dir)?, quoted(&request.source.state_dir)?, quoted(&request.destination.data_dir)?, quoted(&request.destination.state_dir)?, quoted(executable)?);
     // Relocation has a single final result. Do not reopen the old profile while
     // an accepted helper is still copying or changing the protected binding.
     let code = elevated_exit_code_wait(&directory.join("eclipse-cli.exe"), &arguments, u32::MAX)?;
-    ensure!(code == 0, "配置迁移助手未成功（退出码 {code}），请确认后台已更新并处于空闲状态");
+    ensure!(code == 0, "配置迁移助手未成功（退出码 {code}），请确认后台空闲并已同意管理员授权");
     Ok(true)
 }
 /// Some fixed local helpers return a small status in their exit code. They

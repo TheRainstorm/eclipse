@@ -130,6 +130,18 @@ impl Config {
         let state_dir = if std::env::var_os("XDG_STATE_HOME").is_some() { state_home.join("eclipse") } else { default_data.join("state") };
         #[cfg(not(windows))]
         let state_dir = state_home.join("eclipse");
+        // Never silently move an existing Unix profile, nor write inside a
+        // managed release directory (the installer replaces it on upgrade).
+        #[cfg(not(windows))]
+        if std::env::var_os("XDG_DATA_HOME").is_none() && std::env::var_os("XDG_STATE_HOME").is_none()
+            && !data_dir.try_exists()? && !state_dir.try_exists()?
+            && !data_home.join("uu-remote").try_exists()? && !state_home.join("uu-remote").try_exists()?
+        {
+            let exe = std::env::current_exe()?;
+            if let Some(parent) = exe.parent().filter(|p| p.starts_with(&home) && !p.join("version.json").is_file()) {
+                return Self::in_profile(&parent.join("eclipse-data")).with_process_lease();
+            }
+        }
         crate::profile_storage::migrate(&data_home.join("uu-remote"), &data_dir)?;
         crate::profile_storage::migrate(&state_home.join("uu-remote"), &state_dir)?;
         Self {
@@ -160,9 +172,7 @@ impl Config {
         Ok(self)
     }
 
-    /// The portable default is a Windows product choice. Linux keeps XDG data
-    /// and state directories and therefore has no single default profile root.
-    #[cfg(windows)]
+    /// A portable profile always uses sibling data and state folders.
     pub fn default_profile_directory(executable: &Path) -> anyhow::Result<PathBuf> {
         Ok(executable.parent().ok_or_else(||anyhow::anyhow!("application directory unavailable"))?.join("eclipse-data"))
     }
@@ -386,19 +396,24 @@ fn read_profile_selection(path: &Path) -> anyhow::Result<Option<Config>> {
 #[serde(deny_unknown_fields)]
 pub struct ProfileRelocation {
     pub source: Config,
-    pub destination: PathBuf,
+    pub destination: Config,
 }
 
 impl ProfileRelocation {
     pub fn prepare(source: &Config, destination: &Path) -> anyhow::Result<Self> {
-        let value = Self { source: source.clone(), destination: destination.to_path_buf() };
+        crate::profile_storage::validate_relocation(source, destination)?;
+        Self::prepare_paths(source, &Config::in_profile(destination))
+    }
+
+    pub fn prepare_paths(source: &Config, destination: &Config) -> anyhow::Result<Self> {
+        let value = Self { source: source.clone(), destination: destination.clone() };
         value.validate()?;
         crate::profile_storage::no_other_processes(&source.data_dir)?;
         Ok(value)
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
-        crate::profile_storage::validate_relocation(&self.source, &self.destination)
+        crate::profile_storage::validate_paths(&self.source, &self.destination)
     }
 
     /// Call only after the original GUI exits. Other live processes keep a
@@ -406,12 +421,13 @@ impl ProfileRelocation {
     pub fn execute(&self, executable: &Path) -> anyhow::Result<Config> {
         self.validate()?;
         #[cfg(windows)]
-        if crate::service_admin::windows::relocate_selected_profile(self, executable)? {
-            return Ok(Config::in_profile(&self.destination));
+        if self.source.data_dir != self.destination.data_dir
+            && crate::service_admin::windows::relocate_selected_profile(self, executable)? {
+            return Ok(self.destination.clone());
         }
         let _lease = self.exclusive_lease()?;
         let config = self.copy()?;
-        Config::save_profile_selection(executable, &self.destination)?;
+        Config::save_config_selection(executable, &config)?;
         Ok(config)
     }
 
@@ -422,8 +438,8 @@ impl ProfileRelocation {
     }
 
     pub fn copy(&self) -> anyhow::Result<Config> {
-        crate::profile_storage::relocate(&self.source, &self.destination)?;
-        Ok(Config::in_profile(&self.destination))
+        crate::profile_storage::relocate_paths(&self.source, &self.destination)?;
+        Ok(self.destination.clone())
     }
 }
 

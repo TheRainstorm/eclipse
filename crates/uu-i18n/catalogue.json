@@ -2997,5 +2997,15 @@
   "清除已结束": "Clear finished",
   "上移": "Move up",
   "下移": "Move down",
-  "文件传输尚未就绪，请检查远端服务版本和文件传输权限": "File transfer is not ready. Check the remote service version and file transfer permission."
+  "文件传输尚未就绪，请检查远端服务版本和文件传输权限": "File transfer is not ready. Check the remote service version and file transfer permission.",
+  "数据目录 · data": "Data directory · data",
+  "状态目录 · state": "State directory · state",
+  "设置、设备、配对与插件": "Settings, devices, pairing and plugins",
+  "日志、缓存和运行记录": "Logs, cache and runtime history",
+  "取消迁移": "Cancel migration",
+  "迁移并重启": "Migrate and restart",
+  "数据和状态目录必须分开，不能相同或嵌套": "Data and state folders must be separate and cannot overlap",
+  "当前：{}": "Current: {}",
+  "正在检查目录，后台服务空闲后将迁移并重启。": "Checking the folders. Migration and restart will proceed when the service is idle.",
+  "只复制更改的目录，请选择空目录。迁移后保留原文件。": "Choose empty folders. Only changed locations are copied. Original files are retained."
 }

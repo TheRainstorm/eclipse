@@ -133,47 +133,75 @@ pub(crate) fn validate_relocation(source: &crate::Config, destination: &Path) ->
     Ok(())
 }
 
-/// Relocation copies caches and logs as well as persistent data. Only lock/IPC
-/// artifacts are omitted; the original tree is retained as the user's backup.
-pub(crate) fn relocate(source: &crate::Config, destination: &Path) -> anyhow::Result<()> {
-    validate_relocation(source, destination)?;
-    let parent = destination.parent().ok_or_else(||anyhow::anyhow!("profile parent unavailable"))?;
-    fs::create_dir_all(parent)?;
-    let temporary = parent.join(format!(".eclipse-relocate-{}", uuid::Uuid::new_v4()));
-    fs::create_dir(&temporary)?;
-    let result = (|| -> anyhow::Result<()> {
-        let data = absolute_path(&source.data_dir)?;
-        let state = absolute_path(&source.state_dir)?;
-        // A flat Windows profile owns its nested state tree separately. Walk it
-        // only as the state root, where the normal runtime exclusions apply.
-        for (original, name, nested) in [
-            (&source.data_dir, "data", state.strip_prefix(&data).ok()),
-            (&source.state_dir, "state", data.strip_prefix(&state).ok()),
-        ] {
-            let copied = temporary.join(name);
-            fs::create_dir(&copied)?;
-            if !original.try_exists()? { continue; }
-            let files = snapshot_with_cache(original, true, nested)?;
-            for (relative, expected) in &files {
-                let bytes = fs::read(original.join(relative))?;
-                anyhow::ensure!(<[u8;32]>::from(Sha256::digest(&bytes)) == *expected, "配置在复制期间发生变化，原目录已保留");
-                crate::private_file::write_atomic(&copied.join(relative), &bytes)?;
+pub(crate) fn validate_paths(source: &crate::Config, target: &crate::Config) -> anyhow::Result<()> {
+    let data = absolute_path(&target.data_dir)?;
+    let state = absolute_path(&target.state_dir)?;
+    anyhow::ensure!(!data.starts_with(&state) && !state.starts_with(&data),
+        "数据和状态目录必须分开，不能相同或嵌套");
+    anyhow::ensure!(source.data_dir != target.data_dir || source.state_dir != target.state_dir,
+        "配置目录没有变化");
+    for (old, new) in [(&source.data_dir, &target.data_dir), (&source.state_dir, &target.state_dir)] {
+        if old != new {
+            anyhow::ensure!(!new.components().any(|part| matches!(part, std::path::Component::ParentDir)),
+                "新目录不能包含上级路径");
+            validate_relocation(source, new)?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_tree(original: &Path, staged: &Path, nested: Option<&Path>) -> anyhow::Result<()> {
+    if !original.try_exists()? { return Ok(()); }
+    let files = snapshot_with_cache(original, true, nested)?;
+    for (relative, expected) in &files {
+        let bytes = fs::read(original.join(relative))?;
+        anyhow::ensure!(<[u8;32]>::from(Sha256::digest(&bytes)) == *expected, "配置在复制期间发生变化，原目录已保留");
+        crate::private_file::write_atomic(&staged.join(relative), &bytes)?;
+    }
+    anyhow::ensure!(snapshot_with_cache(original, true, nested)? == files, "配置在复制期间发生变化，原目录已保留");
+    Ok(())
+}
+
+/// Stage next to each destination so each rename stays on one filesystem.
+/// Only after all trees are verified may the caller publish the new selector.
+/// An unchanged tree never participates in the copy, including its locks.
+pub(crate) fn relocate_paths(source: &crate::Config, target: &crate::Config) -> anyhow::Result<()> {
+    validate_paths(source, target)?;
+    let data = absolute_path(&source.data_dir)?;
+    let state = absolute_path(&source.state_dir)?;
+    let mut staged = Vec::new();
+    for (original, destination, nested, persistent) in [
+        (&source.data_dir, &target.data_dir, state.strip_prefix(&data).ok(), true),
+        (&source.state_dir, &target.state_dir, data.strip_prefix(&state).ok(), false),
+    ] {
+        if original == destination { continue; }
+        let parent = destination.parent().ok_or_else(||anyhow::anyhow!("profile parent unavailable"))?;
+        fs::create_dir_all(parent)?;
+        let temporary = tempfile::Builder::new().prefix(".eclipse-relocate-").tempdir_in(parent)?;
+        copy_tree(original, temporary.path(), nested)?;
+        if persistent {
+            for suffix in [Path::new(""), Path::new("server")] {
+                crate::service_profile::rebase_copied_connections(
+                    &original.join(suffix), &temporary.path().join(suffix), &destination.join(suffix))?;
             }
-            anyhow::ensure!(snapshot_with_cache(original, true, nested)? == files, "配置在复制期间发生变化，原目录已保留");
         }
-        for suffix in [Path::new(""), Path::new("server")] {
-            crate::service_profile::rebase_copied_connections(&source.data_dir.join(suffix), &temporary.join("data").join(suffix), &destination.join("data").join(suffix))?;
-        }
-        // Do not replace a directory that became nonempty while copying.
+        staged.push((temporary, destination));
+    }
+    validate_paths(source, target)?;
+    for (temporary, destination) in staged {
         if destination.try_exists()? {
-            anyhow::ensure!(fs::read_dir(destination)?.next().is_none(), "新配置目录在迁移期间发生变化，未覆盖");
+            // Fails on a concurrent writer rather than removing any contents.
             fs::remove_dir(destination)?;
         }
-        fs::rename(&temporary, destination)?;
-        Ok(())
-    })();
-    if temporary.exists() { let _ = fs::remove_dir_all(&temporary); }
-    result
+        fs::rename(temporary.path(), destination)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn relocate(source: &crate::Config, destination: &Path) -> anyhow::Result<()> {
+    validate_relocation(source, destination)?;
+    relocate_paths(source, &crate::Config::in_profile(destination))
 }
 
 pub(crate) fn migrate(legacy: &Path, destination: &Path) -> io::Result<()> {
@@ -265,6 +293,38 @@ mod tests {
         assert_eq!(fs::read(source.at("settings.json")).unwrap(),b"settings");
         assert!(request.copy().is_err(),"an existing destination must never be overwritten");
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn split_migration_can_move_either_tree_and_rejects_overlap_or_partial_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let source = crate::Config::in_profile(&root.join("app"));
+        fs::create_dir_all(&source.data_dir).unwrap();
+        fs::create_dir_all(&source.state_dir).unwrap();
+        fs::write(source.data_dir.join("settings"), b"identity").unwrap();
+        fs::write(source.state_dir.join("state"), b"history").unwrap();
+        let mut target = source.clone();
+        target.state_dir = root.join("state-only");
+        relocate_paths(&source, &target).unwrap();
+        assert_eq!(fs::read(target.state_dir.join("state")).unwrap(), b"history");
+        assert_eq!(fs::read(source.state_dir.join("state")).unwrap(), b"history");
+        let mut data_only = target.clone();
+        data_only.data_dir = root.join("separate/data-files");
+        relocate_paths(&target, &data_only).unwrap();
+        assert_eq!(fs::read(data_only.data_dir.join("settings")).unwrap(), b"identity");
+        let mut bad = data_only.clone();
+        bad.data_dir = root.join("should-not-exist");
+        assert!(relocate_paths(&source, &bad).is_err());
+        assert!(!bad.data_dir.exists());
+        bad.state_dir = bad.data_dir.join("nested");
+        assert!(relocate_paths(&source, &bad).is_err());
+        bad.state_dir = bad.data_dir.clone();
+        assert!(relocate_paths(&source, &bad).is_err());
+        bad.state_dir = root.join("other-volume/logs");
+        relocate_paths(&source, &bad).unwrap();
+        assert_eq!(fs::read(bad.state_dir.join("state")).unwrap(), b"history");
+        assert_eq!(fs::read(bad.data_dir.join("settings")).unwrap(), b"identity");
     }
 
     #[test]

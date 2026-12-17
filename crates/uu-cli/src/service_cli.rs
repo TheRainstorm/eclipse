@@ -114,7 +114,8 @@ pub enum Command {
     RelocateProfile {
         #[arg(long)] source_data: PathBuf,
         #[arg(long)] source_state: PathBuf,
-        #[arg(long)] destination: PathBuf,
+        #[arg(long)] destination_data: PathBuf,
+        #[arg(long)] destination_state: PathBuf,
         #[arg(long)] application: PathBuf,
     },
     /// Inspect or repair rules for the actual protected service executable.
@@ -238,11 +239,12 @@ pub async fn run(command: Command, config: Config) -> Result<()> {
 /// This path must precede Config::from_env: the relocation process must not
 /// take the ordinary shared source lease which it is about to acquire alone.
 pub async fn relocate(command: Command) -> Result<()> {
-    let Command::RelocateProfile { source_data, source_state, destination, application } = command else {
+    let Command::RelocateProfile { source_data, source_state, destination_data, destination_state, application } = command else {
         anyhow::bail!("not a profile relocation command");
     };
     let request = uu_core::config::ProfileRelocation {
-        source: Config { data_dir:source_data, state_dir:source_state, signaling_host:String::new() }, destination,
+        source: Config { data_dir:source_data, state_dir:source_state, signaling_host:String::new() },
+        destination: Config { data_dir:destination_data, state_dir:destination_state, signaling_host:String::new() },
     };
     tokio::task::spawn_blocking(move || install::relocate_profile(request, application)).await?
 }

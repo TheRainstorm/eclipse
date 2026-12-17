@@ -9,16 +9,20 @@ use std::{
 };
 
 type Choice = Result<Option<PathBuf>, String>;
-#[derive(Clone)]
-pub(super) enum Destination {
-    Relocate(PathBuf),
-    Existing(uu_core::Config),
+#[derive(Clone, Copy, Default)]
+enum Folder {
+    #[default]
+    Data,
+    State,
 }
+
 #[derive(Default)]
 pub(super) struct Storage {
     source: Option<uu_core::Config>,
-    draft: String,
-    existing: Option<uu_core::Config>,
+    data: String,
+    state: String,
+    picking: Folder,
+    cancel: Option<mpsc::Sender<()>>,
     picker: Option<mpsc::Receiver<Choice>>,
     helper: Option<mpsc::Receiver<Result<Prepared, String>>>,
     notice: String,
@@ -34,75 +38,49 @@ impl Storage {
         value
     }
     pub fn dirty(&self) -> bool {
-        if let Some(existing) = &self.existing {
-            return self.source.as_ref().is_none_or(|source| {
-                source.data_dir != existing.data_dir || source.state_dir != existing.state_dir
-            });
-        }
-        let current = self.source.as_ref().and_then(|c| c.profile_dir());
-        match current {
-            Some(path) => Path::new(self.draft.trim()) != path,
-            None => !self.draft.trim().is_empty(),
-        }
+        self.source.as_ref().is_some_and(|c| {
+            Path::new(self.data.trim()) != c.data_dir || Path::new(self.state.trim()) != c.state_dir
+        })
     }
     pub fn busy(&self) -> bool {
         self.picker.is_some() || self.helper.is_some() || self.restarting
     }
     pub fn saving_label(&self) -> &'static str {
-        uu_i18n::text(if self.existing.is_some() && self.dirty() {
-            "使用已有配置并重启"
-        } else if self.dirty() {
-            "保存、迁移并重启"
+        if self.dirty() {
+            uu_i18n::text("迁移并重启")
         } else {
-            "保存并应用"
-        })
+            uu_i18n::text("保存并应用")
+        }
     }
     pub fn discard(&mut self) {
         if self.busy() {
             return;
         }
-        self.existing = None;
-        self.draft = self
-            .source
-            .as_ref()
-            .and_then(|c| c.profile_dir())
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
+        if let Some(source) = &self.source {
+            self.data = source.data_dir.display().to_string();
+            self.state = source.state_dir.display().to_string();
+        }
         self.notice.clear();
     }
-    pub fn reset(&mut self) {
-        if self.busy() {
-            return;
-        }
-        #[cfg(windows)]
-        match std::env::current_exe()
-            .map_err(anyhow::Error::from)
-            .and_then(|exe| uu_core::Config::default_profile_directory(&exe))
-        {
-            Ok(path) => {
-                self.existing = None;
-                self.draft = path.display().to_string();
-                self.notice.clear();
-            }
-            Err(error) => self.notice = format!("{error:#}"),
-        }
-        #[cfg(not(windows))]
-        self.discard();
-    }
-    pub fn destination(&self) -> Result<Option<Destination>, String> {
+    pub fn destination(&self) -> Result<Option<uu_core::Config>, String> {
         if !self.dirty() {
             return Ok(None);
         }
-        if let Some(existing) = &self.existing {
-            return Ok(Some(Destination::Existing(existing.clone())));
-        }
-        let path = PathBuf::from(self.draft.trim());
-        if !path.is_absolute() {
+        let data_dir = PathBuf::from(self.data.trim());
+        let state_dir = PathBuf::from(self.state.trim());
+        if !data_dir.is_absolute() || !state_dir.is_absolute() {
             return Err(uu_i18n::text("配置目录必须是完整的绝对路径").into());
         }
-        Ok(Some(Destination::Relocate(path)))
+        if data_dir.starts_with(&state_dir) || state_dir.starts_with(&data_dir) {
+            return Err(uu_i18n::text("数据和状态目录必须分开，不能相同或嵌套").into());
+        }
+        Ok(Some(uu_core::Config {
+            data_dir,
+            state_dir,
+            signaling_host: String::new(),
+        }))
     }
-    pub fn begin(&mut self, destination: Destination, ctx: &egui::Context) {
+    pub fn begin(&mut self, destination: uu_core::Config, ctx: &egui::Context) {
         if self.busy() {
             return;
         }
@@ -112,25 +90,19 @@ impl Storage {
         };
         let (tx, rx) = mpsc::channel();
         let context = ctx.clone();
+        let (cancel, cancelled) = mpsc::channel();
         match std::thread::Builder::new()
             .name("eclipse-profile-prepare".into())
             .spawn(move || {
-                let result = match destination {
-                    Destination::Relocate(path) => {
-                        super::storage_relocation::prepare(&source, &path)
-                    }
-                    Destination::Existing(config) => {
-                        super::storage_relocation::prepare_selection(&source, &config)
-                    }
-                }
-                .map_err(|e| format!("{e:#}"));
+                let result = prepare_when_idle(&source, &destination, cancelled)
+                    .map_err(|e| format!("{e:#}"));
                 let _ = tx.send(result);
                 context.request_repaint();
             }) {
             Ok(_) => {
                 self.helper = Some(rx);
-                self.notice =
-                    uu_i18n::text("正在检查配置迁移，助手就绪后将关闭并重新打开 Eclipse…").into();
+                self.cancel = Some(cancel);
+                self.notice = uu_i18n::text("正在检查目录，后台服务空闲后将迁移并重启。").into();
             }
             Err(error) => self.notice = error.to_string(),
         }
@@ -141,8 +113,11 @@ impl Storage {
             self.picker = None;
             match result {
                 Ok(Some(path)) => {
-                    self.existing = None;
-                    self.draft = path.display().to_string();
+                    let field = match self.picking {
+                        Folder::Data => &mut self.data,
+                        Folder::State => &mut self.state,
+                    };
+                    *field = path.display().to_string();
                     self.notice.clear();
                 }
                 Ok(None) => {}
@@ -151,6 +126,7 @@ impl Storage {
         }
         if let Some(result) = self.helper.as_ref().and_then(receive) {
             self.helper = None;
+            self.cancel = None;
             match result {
                 Ok(prepared) => {
                     prepared.release();
@@ -167,17 +143,22 @@ impl Storage {
         }
         false
     }
-    fn browse(&mut self, ctx: &egui::Context) {
+    fn browse(&mut self, ctx: &egui::Context, folder: Folder) {
         if self.busy() {
             return;
         }
         let parent = eframe::viewport_window(ctx);
-        let mut dialog = rfd::AsyncFileDialog::new().set_title(uu_i18n::text("选择配置根目录"));
+        self.picking = folder;
+        let (title, draft) = match folder {
+            Folder::Data => (uu_i18n::text("数据目录 · data"), &self.data),
+            Folder::State => (uu_i18n::text("状态目录 · state"), &self.state),
+        };
+        let mut dialog = rfd::AsyncFileDialog::new().set_title(title);
         if let Some(window) = &parent {
             dialog = dialog.set_parent(window.as_ref());
         }
-        if !self.draft.is_empty() {
-            dialog = dialog.set_directory(&self.draft);
+        if !draft.is_empty() {
+            dialog = dialog.set_directory(draft);
         }
         let (tx, rx) = mpsc::channel();
         let context = ctx.clone();
@@ -224,118 +205,111 @@ impl Storage {
             ui.label(uu_i18n::text("当前配置不可用"));
             return;
         };
-        let paths = [
-            (uu_i18n::text("当前设置、设备和插件数据"), &source.data_dir),
-            (uu_i18n::text("当前日志和运行状态"), &source.state_dir),
-        ];
-        let show_path = |ui: &mut egui::Ui, (title, path): (&str, &std::path::PathBuf)| {
-            ui.label(
-                egui::RichText::new(title)
-                    .size(theme::FONT_META)
-                    .color(theme::palette(ui.visuals()).muted),
-            );
-            ui.add(egui::Label::new(path.display().to_string()).wrap());
-        };
-        if ui.available_width() >= 640. {
-            ui.columns(2, |columns| {
-                for (column, path) in columns.iter_mut().zip(paths) {
-                    show_path(column, path);
-                }
+        ui.add_space(6.);
+        for (folder, title, description, live) in [
+            (
+                Folder::Data,
+                uu_i18n::text("数据目录 · data"),
+                uu_i18n::text("设置、设备、配对与插件"),
+                &source.data_dir,
+            ),
+            (
+                Folder::State,
+                uu_i18n::text("状态目录 · state"),
+                uu_i18n::text("日志、缓存和运行记录"),
+                &source.state_dir,
+            ),
+        ] {
+            ui.push_id(title, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(title);
+                    ui.weak(description);
+                });
+                ui.add_enabled_ui(!self.busy(), |ui| {
+                    let value = match folder {
+                        Folder::Data => &mut self.data,
+                        Folder::State => &mut self.state,
+                    };
+                    let browse = theme::field_with_action(
+                        ui,
+                        uu_i18n::text("浏览…"),
+                        true,
+                        |ui, width| {
+                            if ui
+                                .add(theme::Input::new(value).desired_width(width))
+                                .changed()
+                            {
+                                self.notice.clear();
+                            }
+                        },
+                    );
+                    if Path::new(value.trim()) != live {
+                        ui.weak(uu_i18n::format!("当前：{}", live.display()));
+                    }
+                    if browse.clicked() {
+                        self.browse(ui.ctx(), folder);
+                    }
+                });
             });
-        } else {
-            for path in paths {
-                show_path(ui, path);
-            }
+            ui.add_space(8.);
         }
-        ui.add_space(4.0);
-        egui::CollapsingHeader::new(uu_i18n::text("更改配置目录"))
-            .id_salt("storage-migration")
-            .open((self.dirty() || self.busy()).then_some(true))
-            .show(ui, |ui| self.migration_controls(ui));
-        self.show_notice(ui);
-    }
-
-    fn migration_controls(&mut self, ui: &mut egui::Ui) {
-        ui.label(uu_i18n::text("新的配置根目录"));
-        ui.add_enabled_ui(!self.busy(), |ui| {
-            let browse = super::theme::field_with_action(
-                ui,
-                uu_i18n::text("浏览…"),
-                true,
-                |ui, width| {
-                    if ui
-                        .add(
-                            super::theme::Input::new(&mut self.draft)
-                                .desired_width(width)
-                                .hint_text(uu_i18n::text("选择绝对目录，内含 data 和 state")),
-                        )
-                        .changed()
-                    {
-                        self.existing = None;
-                    }
-                },
-            );
-            if browse.clicked() {
-                self.browse(ui.ctx());
-            }
-            #[cfg(windows)]
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add(super::theme::secondary_button(uu_i18n::text(
-                        "恢复默认目录",
-                    )))
-                    .clicked()
-                {
-                    self.reset();
-                }
-                if ui
-                    .add(super::theme::secondary_button(uu_i18n::text(
-                        "使用旧版用户配置",
-                    )))
-                    .clicked()
-                {
-                    match uu_core::Config::legacy_user_profile() {
-                        Ok(config) => {
-                            self.draft = config.data_dir.display().to_string();
-                            self.existing = Some(config);
-                            self.notice.clear();
-                        }
-                        Err(error) => self.notice = format!("{error:#}"),
-                    }
-                }
-            });
-        });
-        ui.add(egui::Label::new(uu_i18n::text("修改目录后，点击下方“保存、迁移并重启”。设置、设备配对、插件数据和日志会一起迁移，原目录保留。请先退出使用同一配置的其它串流窗口。")).wrap());
-        #[cfg(windows)]
-        ui.add(egui::Label::new(uu_i18n::text("默认目录为程序旁的 eclipse-data。后台服务正在使用时，须等待串流和显示器操作结束；迁移服务可能需要管理员确认，不会直接断开现有会话。")).wrap());
-    }
-
-    fn show_notice(&self, ui: &mut egui::Ui) {
-        if let Some(existing) = &self.existing {
-            ui.add(
-                egui::Label::new(uu_i18n::format!(
-                    "重启后使用已有配置：{directory}",
-                    directory = existing.data_dir.display()
+        if self.dirty() && self.notice.is_empty() {
+            ui.label(
+                egui::RichText::new(uu_i18n::text(
+                    "只复制更改的目录，请选择空目录。迁移后保留原文件。",
                 ))
-                .wrap(),
-            );
-            ui.add(
-                egui::Label::new(uu_i18n::text(
-                    "只切换本程序的配置位置，不复制或合并数据，现有目录和后台服务配置均保留。",
-                ))
-                .wrap(),
+                .color(theme::palette(ui.visuals()).muted),
             );
         }
         if !self.notice.is_empty() {
-            let color = if self.busy() {
-                super::theme::palette(ui.visuals()).muted
-            } else {
-                super::theme::palette(ui.visuals()).danger
-            };
-            ui.add(egui::Label::new(egui::RichText::new(&self.notice).color(color)).wrap());
+            ui.label(&self.notice);
+        }
+        if self.cancel.is_some()
+            && ui
+                .add(theme::ghost_button(uu_i18n::text("取消迁移")))
+                .clicked()
+        {
+            self.cancel_wait();
         }
     }
+
+    fn cancel_wait(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            let _ = cancel.send(());
+        }
+        // A prepared assistant is still guarded. Dropping the receiver cancels
+        // even a READY result that raced this click, without exiting the app.
+        self.helper = None;
+        self.notice.clear();
+    }
 }
+
+fn prepare_when_idle(
+    source: &uu_core::Config,
+    target: &uu_core::Config,
+    cancelled: mpsc::Receiver<()>,
+) -> anyhow::Result<Prepared> {
+    #[cfg(windows)]
+    if source.data_dir != target.data_dir {
+        use uu_core::service_admin::windows::build_status;
+        let owner = uu_core::service_profile::directory_key(&source.data_dir)?;
+        while build_status().is_ok_and(|b| b.profile.as_deref() == Some(&owner))
+            && !crate::service_ui::enrollment_restart_ready()?
+        {
+            if !matches!(
+                cancelled.recv_timeout(std::time::Duration::from_secs(2)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ) {
+                anyhow::bail!("迁移已取消");
+            }
+        }
+    }
+    if !matches!(cancelled.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+        anyhow::bail!("迁移已取消");
+    }
+    super::storage_relocation::prepare(source, target)
+}
+
 fn receive<T>(rx: &mpsc::Receiver<Result<T, String>>) -> Option<Result<T, String>> {
     match rx.try_recv() {
         Ok(value) => Some(value),
@@ -372,73 +346,39 @@ mod tests {
         }
     }
     #[test]
-    fn storage_draft_is_separate_from_live_config_and_cancel_restores_it() {
-        let source = config();
-        let mut state = Storage::new(Some(&source));
-        assert!(!state.dirty());
-        assert!(state.destination().unwrap().is_none());
-        let destination = std::env::temp_dir().join("eclipse-storage-ui-new");
-        state.draft = destination.display().to_string();
-        assert!(state.dirty());
-        assert!(
-            matches!(state.destination().unwrap(), Some(Destination::Relocate(path)) if path == destination)
-        );
-        assert_eq!(state.source.as_ref().unwrap().data_dir, source.data_dir);
-        state.discard();
-        assert!(!state.dirty());
+    fn data_and_state_are_independent_and_cancelling_does_not_switch_the_live_profile() {
+        let live = config();
+        let mut ui = Storage::new(Some(&live));
+        assert!(!ui.dirty());
+        ui.data = std::env::temp_dir().join("new-data").display().to_string();
+        let new = ui.destination().unwrap().unwrap();
+        assert_eq!(new.state_dir, live.state_dir);
+        assert_ne!(new.data_dir, live.data_dir);
+        ui.discard();
+        ui.state = std::env::temp_dir().join("new-state").display().to_string();
+        let new = ui.destination().unwrap().unwrap();
+        assert_eq!(new.data_dir, live.data_dir);
+        assert_ne!(new.state_dir, live.state_dir);
+        ui.data = ui.state.clone();
+        assert!(ui.destination().is_err());
+        ui.data = "relative-data".into();
+        assert!(ui.destination().is_err());
+        ui.discard();
+        assert!(!ui.dirty());
+        assert_eq!(ui.saving_label(), uu_i18n::text("保存并应用"));
     }
+
     #[test]
-    fn folder_cancel_and_failed_helper_keep_the_launcher_and_current_profile() {
-        let source = config();
-        let mut state = Storage::new(Some(&source));
-        let old = state.draft.clone();
+    fn cancelling_the_wait_cannot_publish_a_late_helper_or_close_the_window() {
+        let mut state = Storage::new(Some(&config()));
         let (tx, rx) = mpsc::channel();
-        tx.send(Ok(None)).unwrap();
-        state.picker = Some(rx);
-        let ctx = egui::Context::default();
-        assert!(!state.poll(&ctx));
-        assert_eq!(state.draft, old);
-        let (tx, rx) = mpsc::channel();
-        tx.send(Err("other stream remains".into())).unwrap();
+        let (cancel, cancelled) = mpsc::channel();
+        state.cancel = Some(cancel);
         state.helper = Some(rx);
-        assert!(!state.poll(&ctx));
-        assert!(!state.restarting);
+        state.cancel_wait();
+        assert!(cancelled.try_recv().is_ok());
+        assert!(tx.send(Err("late".into())).is_err());
+        assert!(!state.poll(&egui::Context::default()));
         assert!(!state.busy());
-        assert!(state.notice.contains("other stream remains"));
-        assert_eq!(state.source.unwrap().data_dir, source.data_dir);
-    }
-    #[test]
-    fn legacy_storage_only_changes_when_a_new_absolute_root_is_chosen() {
-        let source = uu_core::Config {
-            data_dir: "user-data".into(),
-            state_dir: "user-state".into(),
-            signaling_host: String::new(),
-        };
-        let mut state = Storage::new(Some(&source));
-        assert!(!state.dirty());
-        state.draft = "relative-profile".into();
-        assert!(state.destination().is_err());
-    }
-    #[test]
-    fn existing_profile_choice_is_a_draft_and_cancel_never_migrates_or_changes_live_paths() {
-        let source = config();
-        let existing = uu_core::Config {
-            data_dir: std::env::temp_dir().join("eclipse-storage-ui-legacy"),
-            state_dir: std::env::temp_dir().join("eclipse-storage-ui-legacy/state"),
-            signaling_host: String::new(),
-        };
-        let mut state = Storage::new(Some(&source));
-        state.existing = Some(existing.clone());
-        state.draft = existing.data_dir.display().to_string();
-        assert!(state.dirty());
-        assert!(
-            matches!(state.destination().unwrap(), Some(Destination::Existing(value))
-            if value.data_dir == existing.data_dir && value.state_dir == existing.state_dir)
-        );
-        assert_eq!(state.source.as_ref().unwrap().data_dir, source.data_dir);
-        state.discard();
-        assert!(state.destination().unwrap().is_none());
-        assert!(state.existing.is_none());
-        assert_eq!(state.source.as_ref().unwrap().data_dir, source.data_dir);
     }
 }
