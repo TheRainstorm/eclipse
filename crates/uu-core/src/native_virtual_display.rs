@@ -101,7 +101,11 @@ fn snapshot(manager: &Manager, visibility: SlotVisibility) -> Result<Response> {
 pub fn error_message(error: &anyhow::Error) -> String {
     use crate::virtual_display::Error;
     match error.downcast_ref::<Error>() {
-        Some(Error::Unsupported) => uu_i18n::text("虚拟显示器仅支持 Windows").into(),
+        Some(Error::Unsupported) => uu_i18n::text(if cfg!(target_os = "linux") {
+            "当前 Linux 环境不支持虚拟显示器；请安装 Sway 并在 Sway 会话中运行，或在无物理显示器的机器上使用 Eclipse 无头桌面"
+        } else {
+            "虚拟显示器仅支持 Windows"
+        }).into(),
         Some(Error::DriverMissing) => uu_i18n::text("源机尚未安装支持的签名虚拟显示器驱动").into(),
         Some(Error::Preparation(status))=>{
             let message=preparation_message(status);
@@ -276,8 +280,8 @@ impl Availability {
             Self::Ready => return None,
             Self::Connecting => "正在连接远端虚拟显示器管理通道，请稍候。",
             Self::PermissionRequired => "远端支持虚拟显示器，但未授予本设备管理权限。请在远端“服务管理 → 配对设置 → 已授权设备”中开启本设备的“管理服务和连接权限”，然后重新连接。",
-            Self::Unsupported => "此远端未提供 Windows 桌面虚拟显示器管理。",
-            Self::Unknown => "远端未报告虚拟显示器管理状态。请检查远端是否为 Windows 桌面主机、后台版本及本设备的管理授权。",
+            Self::Unsupported => "此远端未提供虚拟显示器管理（需要 Windows 或支持 Sway 的 Linux 主机）。",
+            Self::Unknown => "远端未报告虚拟显示器管理状态。请检查远端是否为 Windows 或 Linux Sway 主机、后台版本及本设备的管理授权。",
             Self::Disconnected => "虚拟显示器管理通道已断开，请重新连接串流后重试。",
         }))
     }
@@ -595,7 +599,9 @@ pub(crate) struct Lifetime {
 }
 impl Lifetime {
     pub fn new(context: Option<SessionContext>, desktop: bool) -> Self {
-        if !cfg!(windows) || !desktop {
+        let platform_supported = cfg!(windows)
+            || (cfg!(target_os = "linux") && !uu_capture::uses_desktop_portal());
+        if !platform_supported || !desktop {
             return Self {
                 host: None,
                 guard: None,

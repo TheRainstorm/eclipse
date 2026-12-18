@@ -7,6 +7,7 @@ use std::{
     ffi::CStr,
     io::{Read, Write},
     os::fd::{AsFd, AsRawFd, FromRawFd},
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc,
@@ -409,6 +410,13 @@ pub struct WlrootsInjector {
 }
 impl WlrootsInjector {
     pub fn connect(pixels: (u32, u32), target: OutputTarget) -> Result<Self, InputError> {
+        Self::connect_with_socket(pixels, target, None)
+    }
+    pub fn connect_with_socket(
+        pixels: (u32, u32),
+        target: OutputTarget,
+        socket: Option<PathBuf>,
+    ) -> Result<Self, InputError> {
         if pixels.0 == 0 || pixels.1 == 0 {
             return Err(unavailable("共享屏幕尺寸无效"));
         }
@@ -419,7 +427,7 @@ impl WlrootsInjector {
         let worker = std::thread::Builder::new()
             .name("wayland-input".into())
             .spawn(move || {
-                let result = Worker::open(pixels, &target, &cancelled);
+                let result = Worker::open(pixels, &target, socket.as_deref(), &cancelled);
                 match result {
                     Ok(mut worker) => {
                         if ready.send(Ok(())).is_ok() {
@@ -495,9 +503,16 @@ impl Worker {
     fn open(
         pixels: (u32, u32),
         target: &OutputTarget,
+        socket: Option<&std::path::Path>,
         stop: &AtomicBool,
     ) -> Result<Self, InputError> {
-        let conn = Connection::connect_to_env().map_err(backend)?;
+        let conn = match socket {
+            Some(path) => {
+                let stream = std::os::unix::net::UnixStream::connect(path).map_err(backend)?;
+                Connection::from_socket(stream).map_err(backend)?
+            }
+            None => Connection::connect_to_env().map_err(backend)?,
+        };
         let mut queue = conn.new_event_queue();
         let q = queue.handle();
         let mut state = State::default();

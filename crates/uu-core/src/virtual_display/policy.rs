@@ -142,7 +142,8 @@ impl Manager {
         saved: &SavedDisplay,
     ) -> Result<Option<Display>> {
         let id = LeaseId(saved.id);
-        let Some((target, claim)) = self.backend.adopt_existing(id)? else { return Ok(None); };
+        let position = saved.restore_layout.then_some(saved.position).flatten();
+        let Some((target, claim)) = self.backend.adopt_saved(id, &saved.target, saved.spec, position)? else { return Ok(None); };
         if saved.target != target.key {
             let mut record = saved.clone();
             record.target = target.key.clone();

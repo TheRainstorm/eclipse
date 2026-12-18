@@ -4,10 +4,8 @@ use crate::{backend::Monitor, Capture, CaptureError, CaptureSource, DesktopMappi
 use std::{
     fs::File,
     os::fd::{AsFd, AsRawFd, FromRawFd},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        OnceLock,
-    },
+    path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 use uu_media::{frame::PixelFormat, RawFrame, Timestamp};
@@ -26,6 +24,20 @@ use wayland_protocols_wlr::screencopy::v1::client::{
 
 fn error(e: impl std::fmt::Display) -> CaptureError {
     CaptureError::Backend(format!("Wayland 原生采集：{e}"))
+}
+fn connect_display() -> Result<(Connection, Option<PathBuf>), CaptureError> {
+    if let Some(path) = crate::wayland_socket() {
+        let stream = std::os::unix::net::UnixStream::connect(&path).map_err(|e| {
+            error(format!(
+                "连接 Eclipse 无头 Wayland 桌面失败（{}）：{e}",
+                path.display()
+            ))
+        })?;
+        let connection = Connection::from_socket(stream).map_err(error)?;
+        Ok((connection, Some(path)))
+    } else {
+        Ok((Connection::connect_to_env().map_err(error)?, None))
+    }
 }
 #[derive(Default)]
 struct Output {
@@ -102,7 +114,6 @@ struct State {
     ready: bool,
     failed: bool,
     inverted: bool,
-    released: bool,
 }
 impl Dispatch<wl_registry::WlRegistry, ()> for State {
     fn event(
@@ -254,20 +265,11 @@ impl Dispatch<wl_callback::WlCallback, ()> for State {
         s.sync_done = true;
     }
 }
-impl Dispatch<wl_buffer::WlBuffer, ()> for State {
-    fn event(
-        s: &mut Self,
-        _: &wl_buffer::WlBuffer,
-        e: wl_buffer::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        if matches!(e, wl_buffer::Event::Release) {
-            s.released = true;
-        }
-    }
-}
+// wlroots' zwlr_screencopy implementation writes directly into client shm
+// buffers and signals completion with `ready`; it does not send
+// wl_buffer.release for those readback buffers. The ready event is therefore
+// the ownership boundary for our reusable capture buffer.
+wayland_client::delegate_noop!(State: ignore wl_buffer::WlBuffer);
 wayland_client::delegate_noop!(State: ignore OutputManager);
 wayland_client::delegate_noop!(State: ignore CopyManager);
 wayland_client::delegate_noop!(State: ignore wl_shm::WlShm);
@@ -277,16 +279,18 @@ struct Session {
     connection: Connection,
     queue: EventQueue<State>,
     state: State,
+    display: Option<PathBuf>,
 }
 impl Session {
     fn discover(stop: &AtomicBool) -> Result<Self, CaptureError> {
-        let connection = Connection::connect_to_env().map_err(error)?;
+        let (connection, display) = connect_display()?;
         let queue = connection.new_event_queue();
         connection.display().get_registry(&queue.handle(), ());
         let mut this = Self {
             connection,
             queue,
             state: State::default(),
+            display,
         };
         this.sync(stop)?;
         if let Some(manager) = &this.state.output_manager {
@@ -295,9 +299,11 @@ impl Session {
             }
         }
         this.sync(stop)?;
-        this.state
-            .outputs
-            .retain(|o| o.pixels.0 > 0 && o.pixels.1 > 0);
+        // Sway 1.7 cannot unplug headless outputs; Eclipse hides disabled
+        // displays as 1x1 with logical size 0. Never expose those as capturable.
+        this.state.outputs.retain(|o| {
+            o.pixels.0 > 1 && o.pixels.1 > 1 && o.logical != Some((0, 0))
+        });
         for o in &mut this.state.outputs {
             if o.name.is_empty() {
                 o.name = format!("Wayland Output {}", o.global);
@@ -362,9 +368,15 @@ pub fn available() -> bool {
     if std::env::var("UU_WAYLAND_CAPTURE").as_deref() == Ok("portal") {
         return false;
     }
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    if let Some(available) = AVAILABLE.get() {
-        return *available;
+    static AVAILABLE: std::sync::Mutex<Option<(Option<PathBuf>, bool)>> =
+        std::sync::Mutex::new(None);
+    let socket = crate::wayland_socket();
+    if let Ok(cached) = AVAILABLE.lock() {
+        if let Some((cached_socket, available)) = &*cached {
+            if *cached_socket == socket {
+                return *available;
+            }
+        }
     }
     // A temporary socket/backend failure is not proof that the compositor
     // lacks this protocol; a later connection must be able to probe again.
@@ -372,7 +384,9 @@ pub fn available() -> bool {
         return false;
     };
     let available = session.state.manager.is_some() && session.state.shm.is_some();
-    let _ = AVAILABLE.set(available);
+    if let Ok(mut cached) = AVAILABLE.lock() {
+        *cached = Some((socket, available));
+    }
     available
 }
 pub fn monitors() -> Result<Vec<Monitor>, CaptureError> {
@@ -474,6 +488,7 @@ pub struct WaylandCapture {
     name: String,
     target: uu_input::wayland::OutputTarget,
     transform: wl_output::Transform,
+    display: Option<PathBuf>,
     buffer: Option<Buffer>,
     pending: Option<Frame>,
     copy_requested: bool,
@@ -511,6 +526,7 @@ impl WaylandCapture {
             selected.name.clone(),
         );
         session.state.selected = Some(global);
+        let display = session.display.clone();
         let mut this = Self {
             session: Some(session),
             options,
@@ -518,6 +534,7 @@ impl WaylandCapture {
             name,
             target,
             transform,
+            display,
             buffer: None,
             pending: None,
             copy_requested: false,
@@ -566,11 +583,9 @@ impl WaylandCapture {
         let s = self.session.as_mut().expect("active Wayland capture");
         let deadline = Instant::now() + Duration::from_secs(2);
         if self.pending.is_none() {
-            if self.buffer.is_some() {
-                while !s.state.released {
-                    s.dispatch(&self.options.cancelled, deadline)?;
-                }
-            }
+            // `ready` already proved the shm copy is complete. Do not wait for
+            // wl_buffer.release here: Sway 1.7/wlroots 0.15 never sends it for
+            // screencopy buffers and waiting deadlocks the second frame.
             s.state.layout = None;
             s.state.formats_done = false;
             s.state.ready = false;
@@ -608,7 +623,6 @@ impl WaylandCapture {
             )?);
         }
         if !self.copy_requested {
-            s.state.released = false;
             frame.copy(&self.buffer.as_ref().unwrap().buffer);
             self.copy_requested = true;
         }
@@ -732,7 +746,11 @@ impl Capture for WaylandCapture {
         if !self.options.allow_input {
             return None;
         }
-        match uu_input::wayland::WlrootsInjector::connect(self.size, self.target.clone()) {
+        match uu_input::wayland::WlrootsInjector::connect_with_socket(
+            self.size,
+            self.target.clone(),
+            self.display.clone(),
+        ) {
             Ok(input) => Some(Box::new(input)),
             Err(e) => {
                 tracing::warn!(%e,"native Wayland capture has no input backend");

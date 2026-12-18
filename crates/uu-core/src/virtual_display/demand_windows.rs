@@ -625,6 +625,7 @@ pub(super) fn inventory(scope: Option<&str>) -> Result<Inventory> {
         supported: true,
         driver_present: state.directory.is_some() && driver::published_driver()?.is_some(),
         targets,
+        explanation: None,
     })
 }
 pub(super) fn owned_keys(scope: &str) -> Result<BTreeSet<TargetKey>> {

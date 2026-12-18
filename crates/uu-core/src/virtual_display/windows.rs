@@ -817,6 +817,7 @@ fn inventory(scene: &Scene) -> Result<Inventory> {
         supported: true,
         driver_present: !scene.instances.is_empty(),
         targets: targets.into_values().collect(),
+        explanation: None,
     })
 }
 

@@ -46,6 +46,8 @@ mod edid;
 mod provision_policy;
 #[cfg(windows)]
 mod windows;
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(windows)]
 pub(crate) use windows::display_hdr;
 
@@ -322,7 +324,7 @@ pub struct Slot {
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("virtual displays are only supported on Windows")]
+    #[error("virtual displays are not supported in this session")]
     Unsupported,
     #[error("install a supported signed virtual display driver first")]
     DriverMissing,
@@ -409,6 +411,7 @@ struct Inventory {
     supported: bool,
     driver_present: bool,
     targets: Vec<Target>,
+    explanation: Option<String>,
 }
 
 struct ActivationFailure {
@@ -432,6 +435,17 @@ trait Backend: Send + Sync {
     /// Claim an existing device by logical identity without changing its
     /// Windows desktop membership, mode, or position.
     fn adopt_existing(&self, _id: LeaseId) -> Result<Option<(Target, Box<dyn Claim>)>> { Ok(None) }
+    /// Adopt an output whose saved identity was recorded by policy. Platforms
+    /// with a native per-device ownership store ignore the hint.
+    fn adopt_saved(
+        &self,
+        id: LeaseId,
+        _key: &TargetKey,
+        _spec: Spec,
+        _position: Option<Position>,
+    ) -> Result<Option<(Target, Box<dyn Claim>)>> {
+        self.adopt_existing(id)
+    }
     fn allocate(&self, _id:LeaseId) -> Result<Option<(Target,Box<dyn Claim>)>> { Ok(None) }
     fn allocate_configured(&self,id:LeaseId,_name:&str,_spec:Spec,_position:Option<Position>,_existing:&[(TargetKey,Spec)]) -> Result<Option<(Target,Box<dyn Claim>)>> {self.allocate(id)}
     /// May allocate one device only after observing a truly empty desktop.
@@ -473,6 +487,8 @@ trait Backend: Send + Sync {
         Err(Error::NoAvailableSlot)
     }
     fn inventory(&self) -> Result<Inventory>;
+    /// Stop backend-owned platform resources at final process shutdown.
+    fn shutdown(&self) {}
     fn preparation_observation(&self) -> Result<Option<preparation::Observation>> {
         Ok(None)
     }
@@ -556,7 +572,9 @@ impl Manager {
             .get_or_init(|| {
                 #[cfg(windows)]
                 let backend: Box<dyn Backend> = Box::new(windows::Windows::default());
-                #[cfg(not(windows))]
+                #[cfg(target_os = "linux")]
+                let backend: Box<dyn Backend> = Box::new(linux::Linux::default());
+                #[cfg(not(any(windows, target_os = "linux")))]
                 let backend: Box<dyn Backend> = Box::new(Unsupported);
                 Arc::new(Self {
                     backend,
@@ -1309,7 +1327,9 @@ impl Manager {
             // host must reacquire the recorded target under a fresh claim.
             _ownership.retain(|_,entry|entry.display.owner!=Owner::Manual||!entry.display.persistent||entry.display.cleanup_pending);
         }
-        self.release_manual()
+        let result = self.release_manual();
+        self.backend.shutdown();
+        result
     }
 
     pub fn session_guard(self: &Arc<Self>, session_id: Uuid) -> SessionGuard {
@@ -1422,10 +1442,10 @@ impl Drop for SessionGuard {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 struct Unsupported;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 impl Backend for Unsupported {
     fn claim(&self, _: &TargetKey) -> Result<Box<dyn Claim>> {
         Err(Error::Unsupported)
@@ -1438,6 +1458,7 @@ impl Backend for Unsupported {
             supported: false,
             driver_present: false,
             targets: Vec::new(),
+            explanation: None,
         })
     }
     fn activate(&self, _: &TargetKey, _: Spec) -> std::result::Result<Target, ActivationFailure> {

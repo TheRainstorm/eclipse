@@ -69,6 +69,8 @@ pub(super) enum Action {
     CloneLocalDisplays(String),
     OpenPrepared(crate::sessions::StreamTarget),
     OpenConnectionServices,
+    #[cfg(not(windows))]
+    OpenVirtualDisplays,
     PairingPrompt,
     NextWallpaper,
     PreviousWallpaper,
@@ -2550,6 +2552,10 @@ impl Workspace {
                 } else if ui.add_enabled(self.store.is_some(), theme::primary_button(uu_i18n::text("启动服务"))).clicked() {
                     if !self.server_dirty() || self.save_sharing() { actions.push(Action::StartSharing); }
                 }
+                #[cfg(not(windows))]
+                if ui.add(theme::secondary_button(uu_i18n::text("虚拟显示器"))).clicked() {
+                    actions.push(Action::OpenVirtualDisplays);
+                }
             }).on_hover_text(uu_i18n::text("仅在本软件运行时共享；退出软件后停止。"));
             if running {
                 if let Some(identity) = status::entrances(ui, &endpoints, self.servers.labels().names(), !self.host.stopping()) {
@@ -2914,6 +2920,11 @@ impl super::App {
                 Action::DevicesHidden(hidden) => {
                     self.preferences.devices_hidden=hidden;
                     self.persist_preferences();
+                }
+                #[cfg(not(windows))]
+                Action::OpenVirtualDisplays => {
+                    self.virtual_display.open_local_selector();
+                    ctx.request_repaint();
                 }
                 Action::OpenConnectionServices => {
                     if self.workspace.suspended_editor.is_none() { self.workspace.suspended_editor = self.workspace.editor.take(); }

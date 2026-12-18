@@ -37,12 +37,35 @@ impl State {
             ctx.request_repaint();
         });
     }
-    pub fn restore_on_start(&mut self, _ctx: &eframe::egui::Context) {
+    pub fn restore_on_start(&mut self, ctx: &eframe::egui::Context) {
         if self.startup_started || self.worker.is_some() {
             return;
         }
         self.startup_started = true;
-
+        #[cfg(target_os = "linux")]
+        {
+            let ctx = ctx.clone();
+            let (send, receive) = mpsc::channel();
+            self.worker = Some(receive);
+            std::thread::spawn(move || {
+                let result = (|| -> anyhow::Result<Option<bool>> {
+                    let manager = uu_core::virtual_display::Manager::shared();
+                    manager.configure_saved_displays(
+                        uu_core::Config::from_env()?.at("device-trust"),
+                    )?;
+                    // The policy file is created on first use. Only a saved
+                    // enabled definition should pay for starting headless Sway.
+                    if manager.saved_restore_pending() {
+                        manager.restore_saved_displays()?;
+                    }
+                    Ok(None)
+                })();
+                let _ = send.send(result);
+                ctx.request_repaint();
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = ctx;
     }
     pub fn poll(&mut self) -> Option<anyhow::Result<Option<bool>>> {
         let received = self.worker.as_ref()?.try_recv();

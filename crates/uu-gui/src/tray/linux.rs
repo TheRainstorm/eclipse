@@ -47,7 +47,8 @@ impl ksni::Tray for Item {
             activate: Box::new(move |item: &mut Self| item.state.send(action)),
             ..Default::default()
         }.into();
-        vec![entry("打开 Eclipse", Action::Open), entry("悬浮会话中心", Action::Sessions),
+        vec![entry("打开 Eclipse", Action::Open), entry("虚拟显示器", Action::VirtualDisplays),
+             entry("悬浮会话中心", Action::Sessions),
              ksni::MenuItem::Separator, entry("退出 Eclipse 并停止共享", Action::Exit)]
     }
     fn menu_about_to_show(&mut self) {}

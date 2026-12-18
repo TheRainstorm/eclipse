@@ -85,8 +85,36 @@ pub fn monitors() -> Result<Vec<CaptureMonitor>> {
         primary:m.primary,exact_mode:m.exact_mode.map(|(interface,rate)|(crate::native_displays::monitor_id(&interface),rate)),refresh_hz:m.refresh_hz,friendly_name:m.friendly_name,hdr_enabled:m.hdr_enabled,
     }).collect());
     #[cfg(target_os = "linux")]
-    let sources = if uu_capture::uses_wayland() {uu_capture::wayland::monitors()?}
-        else {uu_capture::x11::monitors(None)?};
+    let sources = if uu_capture::wayland_socket().is_some() {
+        // An Eclipse-owned headless Sway session can coexist with the host's
+        // real X11 desktop. Keep physical X11 outputs and add Sway's outputs.
+        let mut sources = Vec::new();
+        if std::env::var_os("DISPLAY").is_some()
+            && uu_capture::x11::has_connected_outputs(None).unwrap_or(false)
+        {
+            sources.extend(uu_capture::x11::monitors(None)?);
+        }
+        let mut wayland_listed = false;
+        if let Ok(mut wayland) = uu_capture::wayland::monitors() {
+            wayland_listed = true;
+            if !sources.is_empty() {
+                for monitor in &mut wayland {
+                    monitor.primary = false;
+                }
+            }
+            sources.extend(wayland);
+        }
+        // If the managed Sway is healthy and simply has no active outputs, do
+        // not expose Xorg's 320x200 placeholder as a real remote monitor.
+        if sources.is_empty() && !wayland_listed && std::env::var_os("DISPLAY").is_some() {
+            sources.extend(uu_capture::x11::monitors(None)?);
+        }
+        sources
+    } else if uu_capture::uses_wayland() {
+        uu_capture::wayland::monitors()?
+    } else {
+        uu_capture::x11::monitors(None)?
+    };
     #[cfg(target_os = "linux")]
     return Ok(sources.into_iter().map(|m| CaptureMonitor {
         name: m.name, x: m.x, y: m.y, width: m.width, height: m.height, primary: m.primary,exact_mode:None,refresh_hz:None,friendly_name:None,hdr_enabled:None,

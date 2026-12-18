@@ -91,18 +91,20 @@ impl Manager {
         inventory: &Inventory,
         available_slots: usize,
     ) -> Result<Status> {
-        let explanation = if self.backend.on_demand() {
-            uu_i18n::text("加号只添加配置。启用将设备添加到 Windows，禁用将它移除。是否接入桌面由 Windows 决定。临时屏在最后一个串流断开后自动禁用，最多保存 16 条配置。")
+        let explanation = if let Some(explanation) = inventory.explanation.clone() {
+            explanation
+        } else if self.backend.on_demand() {
+            uu_i18n::text("加号只添加配置。启用将设备添加到 Windows，禁用将它移除。是否接入桌面由 Windows 决定。临时屏在最后一个串流断开后自动禁用，最多保存 16 条配置。").into()
         } else if !inventory.supported {
-            "Virtual displays are only supported on Windows."
+            uu_i18n::text("Virtual displays are not supported in this session.").into()
         } else if !inventory.driver_present {
-            "Creating a virtual display can prepare the pinned signed driver through an authorized management service. A foreground application without that service requires local administrator approval."
+            "Creating a virtual display can prepare the pinned signed driver through an authorized management service. A foreground application without that service requires local administrator approval.".into()
         } else if inventory.targets.is_empty() {
-            "The driver has no unused connected target. Preparation reserves an inactive pool while the host is idle; existing streams and displays are preserved."
+            "The driver has no unused connected target. Preparation reserves an inactive pool while the host is idle; existing streams and displays are preserved.".into()
         } else if available_slots == 0 {
-            "No unused virtual display slot is available. Additional capacity can be prepared when the host is idle. Active streams are never interrupted to reload a driver, and the initial reservation is not a session limit."
+            "No unused virtual display slot is available. Additional capacity can be prepared when the host is idle. Active streams are never interrupted to reload a driver, and the initial reservation is not a session limit.".into()
         } else {
-            "Unused virtual display slots are available. Removing a lease disconnects only that target from the Windows desktop."
+            "Unused virtual display slots are available. Removing a lease disconnects only that target from the Windows desktop.".into()
         };
         Ok(Status {
             supported: inventory.supported,
@@ -116,7 +118,7 @@ impl Manager {
             supports_configuration: true,
             supports_catalog: true,
             on_demand: self.backend.on_demand(),
-            explanation: explanation.into(),
+            explanation,
             install_url: INSTALL_URL.into(),
             preparation: if self.backend.preparation_observation()?.is_some() {
                 Some(

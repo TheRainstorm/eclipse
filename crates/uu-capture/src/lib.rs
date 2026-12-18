@@ -7,6 +7,8 @@
 //! * Everywhere: [`synthetic::SyntheticCapture`], used by tests and the
 //!   headless self-loop so no display is required.
 
+use std::{path::PathBuf, sync::RwLock};
+
 pub mod backend;
 pub mod cursor;
 pub mod frame_info;
@@ -48,14 +50,43 @@ impl Default for OpenOptions {
     }
 }
 
+static WAYLAND_SOCKET: RwLock<Option<PathBuf>> = RwLock::new(None);
+
+/// Point capture and input at an Eclipse-owned headless Wayland compositor.
+/// Only Linux uses this; the process environment is never rewritten.
+pub fn set_wayland_socket(path: Option<PathBuf>) {
+    *WAYLAND_SOCKET.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = path;
+}
+
+pub fn wayland_socket() -> Option<PathBuf> {
+    WAYLAND_SOCKET.read().ok().and_then(|socket| socket.clone())
+}
+
 pub fn uses_desktop_portal() -> bool {
     #[cfg(target_os = "linux")]
-    return uses_wayland() && !wayland::available();
+    return wayland_socket().is_none() && uses_wayland() && !wayland::available();
     #[cfg(not(target_os = "linux"))]
     false
 }
 pub fn uses_wayland() -> bool {
-    cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+    cfg!(target_os = "linux")
+        && (wayland_socket().is_some()
+            || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()))
+}
+
+#[cfg(target_os = "linux")]
+fn overridden_wayland_source(source: &CaptureSource) -> bool {
+    if wayland_socket().is_none() {
+        return true;
+    }
+    match source {
+        CaptureSource::Primary => true,
+        CaptureSource::Desktop { initial_monitor } => initial_monitor
+            .as_deref()
+            .is_none_or(|name| name.starts_with("HEADLESS-") || name == "FALLBACK"),
+        CaptureSource::Monitor(name) => name.starts_with("HEADLESS-") || name == "FALLBACK",
+        _ => false,
+    }
 }
 
 /// Which source to capture.
@@ -91,7 +122,7 @@ pub fn open_with_options(
             Ok(Box::new(portal::PortalCapture::open(other, options)?))
         }
         #[cfg(target_os = "linux")]
-        other if uses_wayland() => {
+        other if uses_wayland() && overridden_wayland_source(other) => {
             Ok(Box::new(wayland::WaylandCapture::open(other, options)?))
         }
         #[cfg(target_os = "linux")]

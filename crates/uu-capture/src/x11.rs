@@ -22,7 +22,12 @@ fn backend(error: impl std::fmt::Display) -> CaptureError {
 pub use crate::backend::Monitor;
 
 fn connect(display: Option<&str>) -> Result<(RustConnection, usize), CaptureError> {
-    if display.is_none() && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|s| !s.is_empty()) {
+    // A managed headless Wayland compositor can coexist with the host's real
+    // X11 desktop. The Wayland-only restriction applies only when X11 is
+    // Xwayland for the active Wayland session.
+    let native_wayland = crate::wayland_socket().is_none()
+        && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|s| !s.is_empty());
+    if display.is_none() && native_wayland {
         return Err(CaptureError::Backend(
             "Wayland 桌面需要屏幕共享授权；不能用 Xwayland 根窗口代替桌面采集".into(),
         ));
@@ -35,7 +40,10 @@ pub fn monitors(display: Option<&str>) -> Result<Vec<Monitor>, CaptureError> {
     monitors_on(&conn, screen)
 }
 
-fn monitors_on(conn: &RustConnection, screen_index: usize) -> Result<Vec<Monitor>, CaptureError> {
+fn physical_monitors_on(
+    conn: &RustConnection,
+    screen_index: usize,
+) -> Result<Vec<Monitor>, CaptureError> {
     let screen = &conn.setup().roots[screen_index];
     let primary = randr::get_output_primary(conn, screen.root)
         .ok()
@@ -73,6 +81,17 @@ fn monitors_on(conn: &RustConnection, screen_index: usize) -> Result<Vec<Monitor
             }
         }
     }
+    Ok(monitors)
+}
+
+pub fn has_connected_outputs(display: Option<&str>) -> Result<bool, CaptureError> {
+    let (conn, screen_index) = connect(display)?;
+    Ok(!physical_monitors_on(&conn, screen_index)?.is_empty())
+}
+
+fn monitors_on(conn: &RustConnection, screen_index: usize) -> Result<Vec<Monitor>, CaptureError> {
+    let screen = &conn.setup().roots[screen_index];
+    let mut monitors = physical_monitors_on(conn, screen_index)?;
     if monitors.is_empty() {
         monitors.push(Monitor {
             name: format!("X11 Screen {screen_index}"),

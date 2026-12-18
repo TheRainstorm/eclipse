@@ -27,6 +27,11 @@ python3 tools/linux/set_pairing_password.py
 串流菜单提供画面、编码、声音和输入设置；新连接默认加入已有工作区，可移到独立窗口。
 原生会话没有固定四条上限；并发受固定端口池、编码器和系统资源限制。多端可同时观看，键鼠按实际活动交接，空闲约0.5秒且无长按时允许另一端接手；手柄独立。Windows 同一物理屏共用采集，Linux 按各自后端和授权生命周期处理。切屏、失焦、断线会释放本会话输入。
 
+Linux 虚拟显示器：在 Sway 会话中直接创建 HEADLESS 输出；没有物理显示器的 X11 主机会由 Eclipse
+按需启动并管理一个无头 Sway 桌面。需安装 sway（建议同时安装 foot）；当前仅支持 SDR，最多 16 条配置。
+“服务管理 → 虚拟显示器”和托盘均可管理；持久屏下次启动恢复，临时屏随所属串流断开自动禁用。
+X11 桌面已有物理显示器时不会向 Xorg 添加虚拟输出；非 Sway Wayland 桌面请改用 Sway 或无头主机。
+
 开启“关闭主窗口时最小化到系统托盘”后，关闭主页保留共享；点击托盘或再次启动同一
 配置可恢复主页。“退出 Eclipse 并停止共享”会停止Linux共享。桌面需提供托盘支持，
 如Waybar托盘模块或GNOME对应扩展。托盘不可用时保留窗口，避免隐藏后没有恢复入口。
@@ -34,7 +39,7 @@ python3 tools/linux/set_pairing_password.py
 新版原生两端可协商有预算上限的XOR视频FEC，每组最多恢复一个丢失包；不兼容UU官方FEC。
 原生手柄和陀螺仪使用 SDL 读取，主机通过虚拟 DS4 注入；Linux 主机需可访问 /dev/uhid，应用不会自动改设备权限或安装驱动。
 
-运行需要 libva、libgbm、libepoxy、libwayland-client、libpulse、libpipewire-0.3、libxkbcommon、libxkbcommon-x11、ALSA（桌面推荐 PipeWire ALSA 插件）、OpenGL/EGL。
+运行需要 libva、libgbm、libepoxy、libwayland-client、libpulse、libpipewire-0.3、libxkbcommon、libxkbcommon-x11、ALSA（桌面推荐 PipeWire ALSA 插件）、OpenGL/EGL；虚拟显示器另需 sway，建议同时安装 foot。
 登录/设置：$XDG_DATA_HOME/eclipse 或 ~/.local/share/eclipse。
 首次使用新目录时复制旧 uu-remote 配置并保留原目录，已有 Eclipse 配置不会被覆盖。
 便携模式：将完整包解压到可写的独立目录，在实际 eclipse 程序旁创建空的 eclipse-data

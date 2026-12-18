@@ -20,14 +20,16 @@ impl LocalOwner {
     fn label(self) -> &'static str {
         match self {
             Self::Foreground => uu_i18n::text("前台 · 当前 Eclipse 进程"),
-            Self::Background => uu_i18n::text("后台 · Windows 服务"),
+            Self::Background => uu_i18n::text(if cfg!(windows) { "后台 · Windows 服务" } else { "后台" }),
         }
     }
     fn lifetime(self) -> &'static str {
         match self {
-            Self::Foreground => uu_i18n::text(
-                "临时屏随当前进程退出清理；持久屏在程序退出后仍保持启用，下次启动会接管原设备。",
-            ),
+            Self::Foreground => uu_i18n::text(if cfg!(windows) {
+                "临时屏随当前进程退出清理；持久屏在程序退出后仍保持启用，下次启动会接管原设备。"
+            } else {
+                "临时屏随当前进程退出清理；持久屏的配置和布局会保留，下次启动时恢复。"
+            }),
             Self::Background => uu_i18n::text(
                 "由后台服务管理；持久屏在服务停止或更新时仍保持启用，手动禁用或删除才会断开。",
             ),
@@ -92,7 +94,7 @@ use uu_core::{
 
 fn driver_check_feedback(status:&Status)->(Kind,String) {
     use uu_core::virtual_display::preparation::Phase;
-    if driver_missing(status) {
+    if cfg!(windows) && driver_missing(status) {
         return (Kind::Info, uu_i18n::text("驱动检测完成：未安装所需驱动，可选择安装驱动。").into());
     }
     if let Some(preparation)=&status.preparation {
@@ -101,6 +103,13 @@ fn driver_check_feedback(status:&Status)->(Kind,String) {
                 else if preparation_ui::active(preparation){Kind::Progress}else{Kind::Info};
             return (kind,uu_i18n::format!("驱动检查结果：{}",uu_core::native_virtual_display::preparation_message(preparation)));
         }
+    }
+    if !cfg!(windows) {
+        return if status.supported && status.driver_present {
+            (Kind::Success, uu_i18n::text("检测完成：可以创建 Linux 虚拟显示器。").into())
+        } else {
+            (Kind::Error, uu_i18n::text("检测完成：当前环境不支持虚拟显示器。").into())
+        };
     }
     if status.supported && status.driver_present {
         (Kind::Success,uu_i18n::text("驱动检查完成：驱动已就绪，可启用虚拟显示器。").into())
@@ -135,7 +144,11 @@ impl DisplayEditor {
             ui.label(uu_i18n::text("名称"));
             let width = if wide { 148. } else { ui.available_width() };
             ui.add(crate::theme::Input::new(&mut self.name).desired_width(width).char_limit(64))
-                .on_hover_text(uu_i18n::text("名称同步到 Windows 设备属性；显示设置中的名称在下次启用时更新。"));
+                .on_hover_text(uu_i18n::text(if cfg!(windows) {
+                    "名称同步到 Windows 设备属性；显示设置中的名称在下次启用时更新。"
+                } else {
+                    "名称仅保存到此虚拟显示器配置；Sway 输出名仍为 HEADLESS 编号。"
+                }));
         };
         if wide {
             name(ui);
@@ -391,7 +404,7 @@ impl State {
         self.open = true;
         if !self.busy() {
             #[cfg(windows)] {self.local_selector=false;self.select_local_owner(LocalOwner::Background);self.local_initial_refresh=true;}
-            #[cfg(not(windows))] {self.local_selector = true;}
+            #[cfg(not(windows))] {self.local_selector=false;self.select_local_owner(LocalOwner::Foreground);self.local_initial_refresh=true;}
         }
     }
     fn select_local_owner(&mut self, owner: LocalOwner) -> bool {
@@ -442,10 +455,7 @@ impl State {
         {
             return;
         }
-        if administrator_required(owner)
-            || (!cfg!(windows) && owner == LocalOwner::Foreground
-                && matches!(&request, LocalRequest::Prepare | LocalRequest::Recover))
-        {
+        if administrator_required(owner) {
             self.request_background_setup();
             return;
         }
@@ -685,7 +695,7 @@ impl State {
                 let enabled=display.enabled;
                 self.displays.retain(|d| d.id != display.id);
                 self.displays.push(display);
-                self.message(Kind::Success, uu_i18n::text(if enabled {"虚拟副屏已创建"}else{"显示器配置已添加，点击启用连接到 Windows"}).into());
+                self.message(Kind::Success, uu_i18n::text(if enabled {"虚拟副屏已创建"} else if cfg!(windows) {"显示器配置已添加，点击启用连接到 Windows"} else {"显示器配置已添加，点击启用创建虚拟输出"}).into());
                 // Capacity changed. Ask explicitly before the next creation.
                 self.status = None;
                 self.preparation = None;
@@ -950,7 +960,7 @@ impl State {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let supports_catalog=self.status.as_ref().is_some_and(|s|s.supports_catalog);
-                if ui.add_enabled(can_edit&&!mutations_blocked&&supports_catalog&&self.displays.len()<16,crate::theme::primary_button("＋")).on_hover_text(uu_i18n::text("添加显示器配置；启用后才会出现在 Windows 显示设置中")).clicked() {
+                if ui.add_enabled(can_edit&&!mutations_blocked&&supports_catalog&&self.displays.len()<16,crate::theme::primary_button("＋")).on_hover_text(uu_i18n::text(if cfg!(windows) {"添加显示器配置；启用后才会出现在 Windows 显示设置中"} else {"添加虚拟显示器配置；启用后在 Sway 中创建输出"})).clicked() {
                     command=Some(Request::Add);
                 }
                 if ui.add_enabled(!busy&&remote_ready, crate::theme::secondary_button(uu_i18n::text("刷新"))).clicked() {
@@ -964,6 +974,9 @@ impl State {
         });
         ui.add_space(8.);
         if let Some(message)=client.and_then(|client|client.availability().message()) {ui.weak(message);}
+        if let Some(status)=self.status.as_ref().filter(|status|!status.supported) {
+            ui.weak(if status.explanation.is_empty() { uu_i18n::text("当前环境不支持虚拟显示器。") } else { status.explanation.as_str() });
+        }
         if client.is_none() && self.local_selector && !embedded {
             ui.strong(uu_i18n::text("选择管理对象"));
             ui.horizontal_wrapped(|ui| {
@@ -1024,12 +1037,16 @@ impl State {
                                 }
                             }
                             if ui.add_enabled(dirty&&can_save,crate::theme::primary_button(uu_i18n::text("保存")))
-                                .on_hover_text(uu_i18n::text("保存名称和规格。已连接的虚拟显示器会在 Windows 中应用新规格。")).clicked() {
+                                .on_hover_text(uu_i18n::text(if cfg!(windows) {
+                                    "保存名称和规格。已连接的虚拟显示器会在 Windows 中应用新规格。"
+                                } else {
+                                    "保存名称和规格。已连接的虚拟显示器会立即应用新规格。"
+                                })).clicked() {
                                 save_edit=Some(draft.clone());
                             }
                             if dirty && ui.add_enabled(!busy,crate::theme::secondary_button(uu_i18n::text("还原修改"))).clicked() {cancel=true;}
-                            if ui.add_enabled(can_edit&&!mutations_blocked&&supports_catalog&&!dirty&&!display.device_present()&&!display.cleanup_pending,crate::theme::primary_button(uu_i18n::text("启用"))).on_hover_text(uu_i18n::text("将设备添加到 Windows；编辑后的属性请先保存。")).clicked() {command=Some(Request::SetEnabled{id:display.id,enabled:true});}
-                            if ui.add_enabled(can_edit&&!mutations_blocked&&supports_catalog&&display.enabled&&!fixed_current,crate::theme::secondary_button(uu_i18n::text("禁用"))).on_hover_text(uu_i18n::text("从 Windows 移除设备，保留此配置和上次位置。")).clicked() {command=Some(Request::SetEnabled{id:display.id,enabled:false});}
+                            if ui.add_enabled(can_edit&&!mutations_blocked&&supports_catalog&&!dirty&&!display.device_present()&&!display.cleanup_pending,crate::theme::primary_button(uu_i18n::text("启用"))).on_hover_text(uu_i18n::text(if cfg!(windows) {"将设备添加到 Windows；编辑后的属性请先保存。"} else {"创建或恢复此虚拟输出；编辑后的属性请先保存。"})).clicked() {command=Some(Request::SetEnabled{id:display.id,enabled:true});}
+                            if ui.add_enabled(can_edit&&!mutations_blocked&&supports_catalog&&display.enabled&&!fixed_current,crate::theme::secondary_button(uu_i18n::text("禁用"))).on_hover_text(uu_i18n::text(if cfg!(windows) {"从 Windows 移除设备，保留此配置和上次位置。"} else {"从桌面隐藏此输出，保留配置和上次位置。"})).clicked() {command=Some(Request::SetEnabled{id:display.id,enabled:false});}
                             if ui.add_enabled(can_edit&&!mutations_blocked&&!fixed_current,theme::danger_button(if display.cleanup_pending {uu_i18n::text("重试删除")}else{uu_i18n::text("删除")}))
                                 .on_disabled_hover_text(uu_i18n::text("关闭此串流标签即可断开并移除它的临时虚拟屏")).clicked() {
                                 command=Some(Request::Remove{id:display.id});
@@ -1042,7 +1059,7 @@ impl State {
                                 command=Some(Request::SetPersistent{id:display.id,persistent:!temporary});
                             }
                             let mut restore=display.restore_layout;
-                            if ui.add_enabled_ui(can_edit&&!mutations_blocked&&supports_catalog,|ui|crate::theme::compact_switch(ui,&mut restore,uu_i18n::text("恢复上次布局"))).inner.on_hover_text(uu_i18n::text("创建设备时优先恢复此屏上次位置，否则向主屏右侧扩展。不改变已有设备在 Windows 中的连接状态。")).changed() {
+                            if ui.add_enabled_ui(can_edit&&!mutations_blocked&&supports_catalog,|ui|crate::theme::compact_switch(ui,&mut restore,uu_i18n::text("恢复上次布局"))).inner.on_hover_text(uu_i18n::text(if cfg!(windows) {"创建设备时优先恢复此屏上次位置，否则向主屏右侧扩展。不改变已有设备在 Windows 中的连接状态。"} else {"恢复虚拟输出时优先使用上次位置，否则向现有输出右侧扩展。"})).changed() {
                                 command=Some(Request::SetRestoreLayout{id:display.id,restore});
                             }
                             let tone = if display.cleanup_pending || display.detached || (display.enabled && !display.active) {
@@ -1055,7 +1072,7 @@ impl State {
                             let status = theme::pill(ui, uu_i18n::text(if display.cleanup_pending {
                                 "等待清理"
                             } else if display.detached {
-                                "已启用 · Windows 已断开"
+                                if cfg!(windows) { "已启用 · Windows 已断开" } else { "已启用 · 桌面已断开" }
                             } else if display.active {
                                 "已启用"
                             } else if display.enabled {
@@ -1064,7 +1081,11 @@ impl State {
                                 "已禁用"
                             }), tone);
                             if display.detached {
-                                status.on_hover_text(uu_i18n::text("设备仍在 Windows 显示设置中。选择扩展桌面即可重新连接。"));
+                                status.on_hover_text(uu_i18n::text(if cfg!(windows) {
+                                    "设备仍在 Windows 显示设置中。选择扩展桌面即可重新连接。"
+                                } else {
+                                    "桌面暂时未枚举到此虚拟输出；恢复后会继续使用它。"
+                                }));
                             } else if let Some(actual)=display.actual {
                                 status.on_hover_text(format!("{} × {} · {} Hz",actual.width,actual.height,actual.refresh_millihz as f64/1000.));
                             }
@@ -1086,9 +1107,9 @@ impl State {
             command=Some(Request::Configure{id:draft.id,name:draft.name,spec:draft.spec});
         }
         if client.is_none() {
-            egui::CollapsingHeader::new(uu_i18n::text("驱动与诊断")).id_salt("vdd-driver-actions").show(ui,|ui| {
+            egui::CollapsingHeader::new(uu_i18n::text(if cfg!(windows) {"驱动与诊断"} else {"状态与诊断"})).id_salt("vdd-driver-actions").show(ui,|ui| {
                 if let Some(status)=&self.preparation {ui.weak(uu_core::native_virtual_display::preparation_message(status));}
-                if ui.add_enabled(!busy&&!self.driver_install_prompt&&!self.reinstall_confirmation,crate::theme::secondary_button(uu_i18n::text("检测驱动"))).clicked() {self.check_driver(ctx);}
+                if ui.add_enabled(!busy&&!self.driver_install_prompt&&!self.reinstall_confirmation,crate::theme::secondary_button(uu_i18n::text(if cfg!(windows) {"检测驱动"} else {"检测状态"}))).clicked() {self.check_driver(ctx);}
                 if self.status.as_ref().is_some_and(driver_missing)
                     && ui.add_enabled(!busy && !mutations_blocked, crate::theme::primary_button(uu_i18n::text("安装驱动"))).clicked()
                 {
@@ -1181,7 +1202,10 @@ mod tests {
         let notice=state.feedback.clone();state.receive(Response::Snapshot{status,displays:vec![],slots:vec![]},Some(LocalOwner::Background));
         assert!(state.feedback==notice);
         let mut status=state.status.clone().unwrap();status.driver_present=false;status.preparation=None;
+        #[cfg(windows)]
         assert_eq!(driver_check_feedback(&status).0,Kind::Info);
+        #[cfg(not(windows))]
+        assert_eq!(driver_check_feedback(&status).0,Kind::Error);
     }
     #[test]
     fn checking_the_driver_does_not_prompt_to_install() {
@@ -1526,13 +1550,13 @@ mod tests {
             assert!(state.worker.is_none(),"the callback selects the one service without doing IPC on the UI callback");
         }
         #[cfg(not(windows))] {
-        assert!(state.open && state.local_selector);
-        assert_eq!(state.local_owner, None);
+        assert!(state.open && !state.local_selector);
+        assert_eq!(state.local_owner, Some(LocalOwner::Foreground));
+        assert!(state.local_initial_refresh);
         assert!(!state.busy());
-        state.local(&egui::Context::default(), Request::Inspect.into());
         assert!(
             state.worker.is_none(),
-            "opening the tray selector cannot silently query the foreground host"
+            "the tray callback selects the foreground manager without doing IPC"
         );
         }
     }
@@ -2076,7 +2100,9 @@ impl BackgroundHost {
 }
 
 pub(super) fn local_request(request: LocalRequest, owner: LocalOwner) -> anyhow::Result<Response> {
-    if owner == LocalOwner::Foreground && !cfg!(windows) {
+    #[cfg(not(windows))]
+    {
+        let _ = owner;
         return uu_core::native_virtual_display::execute_local_owner(request);
     }
     #[cfg(windows)]
@@ -2102,8 +2128,6 @@ pub(super) fn local_request(request: LocalRequest, owner: LocalOwner) -> anyhow:
             ),
         }
     }
-    #[cfg(not(windows))]
-    anyhow::bail!("{}", uu_i18n::text("虚拟副屏仅支持 Windows"))
 }
 
 impl crate::App {

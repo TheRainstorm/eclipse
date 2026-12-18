@@ -64,6 +64,24 @@ python3 tools/native/wayland_portal_startup.py \
 
 夹具检查30→60→24输出帧率切换、持续解码、再次连接，以及私有终端收到键盘和中心点击。另用 `--sessions 1 --terminate-backend-after 1` 验证捕获源结束后及时报错，防止把缓存帧计数误判为仍在捕获。`--frames-per-session` 可增大为有界长测；所有统计仍不等同于用户桌面的端到端延迟。
 
+## Linux 虚拟显示器与无物理显示器共享
+
+Linux 主机可以在没有物理显示器时由 Eclipse 自己创建虚拟输出。需要 Sway ≥ 1.7；Ubuntu 22.04 可安装 `sway` 和可选的 `foot`（`sudo apt install --no-install-recommends sway foot`）。已有 Sway 会话时，Eclipse 复用该合成器并创建 `HEADLESS-N` 输出；没有可用 Sway 且没有已连接的 X11 物理输出时，Eclipse 会按需启动一个私有无头 Sway 会话（`WLR_BACKENDS=headless`），进程退出时停止它。程序不会修改系统 GDM/Xorg 或 GRUB 配置。
+
+入口在“服务管理 → 虚拟显示器”和托盘“虚拟显示器”。每个配置保存名称、分辨率、刷新率和是否持久；启用后输出出现在 Sway 布局及采集目录中，禁用后保留配置并隐藏或移除输出。持久屏在下次启动时恢复配置和位置，临时屏随最后一个所属串流断开自动禁用。无头 Sway 中空输出会优先启动 `foot`（回退 `xterm`）作为可直接操作的终端桌面。当前 Linux 虚拟显示器只支持 SDR，最多保存 16 条配置。
+
+采集沿用 `zwlr_screencopy_manager_v1` + `wl_shm`，键鼠控制沿用 wlroots virtual-pointer / virtual-keyboard，与 X11 桌面互不干扰：Eclipse 为管理 Wayland 会话保存进程内 socket 覆盖，不修改 `WAYLAND_DISPLAY` 或 `SWAYSOCK` 环境变量。Sway 1.7（wlroots 0.15）不会真正卸载 headless 输出，禁用时以 1×1、scale 100 的隐藏槽位保留并从采集目录过滤；Sway 1.8+ 使用 `output ... unplug`。非 Sway Wayland 桌面或已有物理输出的 X11 桌面不会自动创建虚拟输出，请改用 Sway 会话或无物理显示器的无头主机。
+
+开发者可在安装 Sway/foot 且当前没有活动 Sway 或物理 X11 输出的环境运行真实合成器集成测试：
+
+```sh
+env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET -u SWAYSOCK \
+  XDG_RUNTIME_DIR=/run/user/$(id -u) \
+  cargo test -p uu-core --lib virtual_display::linux::tests:: -- --ignored --test-threads=1
+```
+
+测试覆盖：启动并在进程退出时停止无头 Sway、接入既有 Sway、创建/采集/输入/隐藏/复用 `HEADLESS` 输出、保存并恢复持久屏。它不代替真实远端连接和界面操作验收。
+
 ## 独立 Wayland 测试桌面
 
 需要 `sway grim python3` 和 VAAPI 驱动；没有 GPU 时可用 `--renderer pixman` 测功能。测试依靠两个显示源的固定 KVM 测试机，输入/鼠标布局为 1600×1000 私有输出。不会向用户 KDE 会话注入输入。

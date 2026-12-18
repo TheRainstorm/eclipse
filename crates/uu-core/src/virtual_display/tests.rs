@@ -150,6 +150,7 @@ impl Backend for Arc<Fake> {
             supported: true,
             driver_present: !targets.is_empty() || self.capacity.lock().unwrap().as_ref().is_none_or(|state|state.driver_present),
             targets,
+            explanation: None,
         })
     }
     fn preparation_observation(&self) -> Result<Option<preparation::Observation>> {
