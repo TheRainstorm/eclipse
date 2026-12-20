@@ -28,6 +28,10 @@ Linux 虚拟显示器使用合成器的 `HEADLESS` 输出，不需要内核虚�
 
 在“服务管理 → 虚拟显示器”或托盘“虚拟显示器”中可以添加、编辑、启用、禁用和删除配置。启用会在 Sway 中创建或恢复对应输出；禁用会将其移出桌面与采集目录并保留配置。持久屏的已启用配置和上次位置会在下次启动时恢复，临时屏在最后一个相关串流断开后自动禁用。无头 Sway 中没有窗口的输出会优先启动 `foot`（找不到时尝试 `xterm`），让远端连接后立即有可操作的桌面。
 
+无显示器的主机首次连接时，Eclipse 可自动创建临时虚拟屏。若主机使用已有的 GNOME/X11 会话启动 Eclipse，新建的 Sway 桌面与 GNOME 会话相互独立。进入终端后可以从那里启动图形应用，原先 GNOME 桌面的窗口仍在原会话中。
+
+若连接后只能看到空白背景，请先确认所选输出是 `HEADLESS-N`，再核对主机已安装的终端是否正常启动。Eclipse 自建桌面的 `sway.log` 位于当前运行时目录中的 `eclipse-sway-*` 子目录，关闭该桌面后会清理该目录。已有的 Sway 会话由用户自行管理。
+
 需要安装 `sway`（Ubuntu 22.04 可执行 `sudo apt install --no-install-recommends sway foot`）。采集使用 `zwlr_screencopy_manager_v1`，键鼠控制使用 wlroots 的 virtual-pointer / virtual-keyboard。Sway 1.7（wlroots 0.15）不能真正卸载 headless 输出，因此禁用后会保留为 1×1、位于桌面外的隐藏槽位；Eclipse 会把它从可采集目录中过滤掉。Sway 1.8 及以上会直接移除输出。
 
 Linux 虚拟显示器当前仅支持 SDR，最多保存 16 条配置。当前 X11 桌面若存在已连接的物理显示器，Eclipse 不会向 Xorg 动态添加输出；GNOME / KDE 等非 Sway Wayland 桌面也不会被注入命名输出，请改在 Sway 会话中使用，或使用无物理显示器的无头主机。Linux 上持久屏保存在当前配置的私有 `device-trust/virtual-displays.json` 中，不修改 Xorg/GDM/GRUB 等系统配置，只管理 Eclipse 自己的 Sway 输出与位置。

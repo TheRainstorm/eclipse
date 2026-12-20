@@ -26,7 +26,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Mutex, MutexGuard},
+    sync::{mpsc, Mutex, MutexGuard},
     time::{Duration, Instant, SystemTime},
 };
 use tempfile::TempDir;
@@ -54,9 +54,25 @@ enum SessionMode {
 }
 
 struct OwnedSway {
+    stop: mpsc::Sender<()>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for OwnedSway {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+struct SwayProcess {
     child: Child,
-    runtime: TempDir,
+    _runtime: TempDir,
     ipc: PathBuf,
+    wayland: PathBuf,
+    version: (u32, u32),
 }
 
 struct ActiveSession {
@@ -65,7 +81,7 @@ struct ActiveSession {
     wayland: Option<PathBuf>,
     override_active: bool,
     version: (u32, u32),
-    owned: Option<OwnedSway>,
+    _owner: Option<OwnedSway>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -318,7 +334,7 @@ fn discover_existing_sway() -> Option<ActiveSession> {
                 wayland: Some(socket),
                 override_active: false,
                 version: (major, minor),
-                owned: None,
+                _owner: None,
             });
         }
         if explicit_sway {
@@ -338,7 +354,7 @@ fn discover_existing_sway() -> Option<ActiveSession> {
                 wayland: Some(socket),
                 override_active: true,
                 version: (major, minor),
-                owned: None,
+                _owner: None,
             });
         }
     }
@@ -384,12 +400,8 @@ fn ensure_session_locked(state: &mut State) -> std::result::Result<(), EnsureErr
             return Ok(());
         }
         if let Some(old) = state.session.take() {
-            let owned = old.owned;
             if old.override_active {
                 uu_capture::set_wayland_socket(None);
-            }
-            if let Some(owned) = owned {
-                stop_owned(owned);
             }
         }
     }
@@ -422,6 +434,54 @@ fn ensure_session_locked(state: &mut State) -> std::result::Result<(), EnsureErr
 }
 
 fn start_owned_sway(sway: &Path) -> std::result::Result<ActiveSession, String> {
+    // Linux PR_SET_PDEATHSIG tracks the creating *thread*. A GUI task or a
+    // blocking-pool worker can retire long before the display. Spawn and reap
+    // the child on a thread held by the session, retaining crash cleanup.
+    let executable = sway.to_owned();
+    let (ready, startup) = mpsc::sync_channel(1);
+    let (stop, stopping) = mpsc::channel();
+    let worker = std::thread::Builder::new()
+        .name("eclipse-sway".into())
+        .spawn(move || {
+            let mut process = match spawn_sway(&executable) {
+                Ok(process) => process,
+                Err(error) => {
+                    let _ = ready.send(Err(error));
+                    return;
+                }
+            };
+            let info = (process.ipc.clone(), process.wayland.clone(), process.version);
+            if ready.send(Ok(info)).is_ok() {
+                while let Err(mpsc::RecvTimeoutError::Timeout) =
+                    stopping.recv_timeout(Duration::from_secs(1))
+                {
+                    match process.child.try_wait() {
+                        Ok(None) => {}
+                        Ok(Some(status)) => {
+                            tracing::warn!(%status, "managed Sway exited");
+                            return;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+            stop_owned(process);
+        })
+        .map_err(|error| format!("无法启动虚拟桌面管理线程：{error}"))?;
+    let owner = OwnedSway { stop, worker: Some(worker) };
+    let (ipc, wayland, version) = startup.recv()
+        .map_err(|_| "虚拟桌面管理线程在启动时退出".to_owned())??;
+    Ok(ActiveSession {
+        mode: SessionMode::Owned,
+        ipc,
+        wayland: Some(wayland),
+        override_active: true,
+        version,
+        _owner: Some(owner),
+    })
+}
+
+fn spawn_sway(sway: &Path) -> std::result::Result<SwayProcess, String> {
     let base = runtime_base();
     fs::DirBuilder::new()
         .recursive(true)
@@ -430,6 +490,7 @@ fn start_owned_sway(sway: &Path) -> std::result::Result<ActiveSession, String> {
         .map_err(|error| format!("无法创建运行时目录 {}：{error}", base.display()))?;
     let runtime = tempfile::Builder::new()
         .prefix("eclipse-sway-")
+        .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(&base)
         .map_err(|error| format!("无法创建无头 Sway 运行时目录：{error}"))?;
     let config = runtime.path().join("sway.conf");
@@ -498,11 +559,11 @@ fn start_owned_sway(sway: &Path) -> std::result::Result<ActiveSession, String> {
         // SAFETY: only async-signal-safe libc calls run between fork and exec.
         unsafe {
             command.pre_exec(move || {
-                if libc::getppid() != parent {
-                    libc::_exit(1);
-                }
                 if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
                     return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != parent {
+                    libc::_exit(1);
                 }
                 Ok(())
             });
@@ -537,17 +598,12 @@ fn start_owned_sway(sway: &Path) -> std::result::Result<ActiveSession, String> {
             std::thread::sleep(POLL_INTERVAL);
         }
         if let Some((ipc, wayland, version)) = started {
-            return Ok(ActiveSession {
-                mode: SessionMode::Owned,
-                ipc: ipc.clone(),
-                wayland: Some(wayland),
-                override_active: true,
+            return Ok(SwayProcess {
+                child,
+                _runtime: runtime,
+                ipc,
+                wayland,
                 version,
-                owned: Some(OwnedSway {
-                    child,
-                    runtime,
-                    ipc,
-                }),
             });
         }
         let _ = child.kill();
@@ -563,7 +619,7 @@ fn start_owned_sway(sway: &Path) -> std::result::Result<ActiveSession, String> {
     Err(last_error)
 }
 
-fn stop_owned(mut owned: OwnedSway) {
+fn stop_owned(mut owned: SwayProcess) {
     let _ = sway_command(&owned.ipc, "exit");
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
@@ -576,8 +632,7 @@ fn stop_owned(mut owned: OwnedSway) {
         let _ = owned.child.kill();
         let _ = owned.child.wait();
     }
-    // Drop the temporary runtime directory after Sway has released its sockets.
-    let _ = fs::remove_dir_all(owned.runtime.path());
+    // The process owns its TempDir until after wait() releases the sockets.
 }
 
 fn read_log_tail(path: &Path) -> String {
@@ -1468,9 +1523,6 @@ impl Backend for Linux {
                         if old.override_active {
                             uu_capture::set_wayland_socket(None);
                         }
-                        if let Some(owned) = old.owned {
-                            stop_owned(owned);
-                        }
                     }
                     return Ok(());
                 }
@@ -1524,9 +1576,6 @@ impl Backend for Linux {
         if let Some(session) = session {
             if session.override_active {
                 uu_capture::set_wayland_socket(None);
-            }
-            if let Some(owned) = session.owned {
-                stop_owned(owned);
             }
         }
     }
@@ -1860,6 +1909,26 @@ mod tests {
                 crate::virtual_display::DEFAULT_DISPLAY_LIMIT,
             ),
         })
+    }
+
+    #[test]
+    #[ignore = "requires sway with its own test runtime"]
+    fn owned_sway_lives_until_the_session_ends_not_the_request_thread() {
+        let sway = find_in_path("sway").expect("sway must be installed");
+        let session = std::thread::spawn(move || start_owned_sway(&sway))
+            .join()
+            .unwrap()
+            .unwrap();
+        let ipc = session.ipc.clone();
+        let directory = ipc.parent().unwrap().to_owned();
+        // PR_SET_PDEATHSIG follows the creator thread. Allow time for Sway
+        // to process a mistaken signal, then require a live IPC response.
+        for _ in 0..10 {
+            std::thread::sleep(POLL_INTERVAL);
+            sway_version(&ipc).expect("the requesting thread has exited, the session is still live");
+        }
+        drop(session);
+        assert!(!directory.exists(), "the owner must reap Sway and remove its sockets");
     }
 
     #[test]
