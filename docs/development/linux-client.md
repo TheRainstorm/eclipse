@@ -70,7 +70,7 @@ Linux 主机可以在没有物理显示器时由 Eclipse 自己创建虚拟输�
 
 入口在“服务管理 → 虚拟显示器”和托盘“虚拟显示器”。每个配置保存名称、分辨率、刷新率和是否持久；启用后输出出现在 Sway 布局及采集目录中，禁用后保留配置并隐藏或移除输出。持久屏在下次启动时恢复配置和位置，临时屏随最后一个所属串流断开自动禁用。无头 Sway 中空输出会优先启动 `foot`（回退 `xterm`）作为可直接操作的终端桌面。当前 Linux 虚拟显示器只支持 SDR，最多保存 16 条配置。
 
-采集沿用 `zwlr_screencopy_manager_v1` + `wl_shm`，键鼠控制沿用 wlroots virtual-pointer / virtual-keyboard，与 X11 桌面互不干扰：Eclipse 为管理 Wayland 会话保存进程内 socket 覆盖，不修改 `WAYLAND_DISPLAY` 或 `SWAYSOCK` 环境变量。Sway 1.7（wlroots 0.15）不会真正卸载 headless 输出，禁用时以 1×1、scale 100 的隐藏槽位保留并从采集目录过滤；Sway 1.8+ 使用 `output ... unplug`。非 Sway Wayland 桌面或已有物理输出的 X11 桌面不会自动创建虚拟输出，请改用 Sway 会话或无物理显示器的无头主机。
+采集沿用 `zwlr_screencopy_manager_v1` + `wl_shm`，键鼠控制沿用 wlroots virtual-pointer / virtual-keyboard，与 X11 桌面互不干扰：Eclipse 为管理 Wayland 会话保存进程内 socket 覆盖，不修改 `WAYLAND_DISPLAY` 或 `SWAYSOCK` 环境变量。Sway 1.7（wlroots 0.15）不会真正卸载 headless 输出，禁用时以 1×1 像素、2 倍缩放保留隐藏槽位，逻辑尺寸为 0×0，采集目录会过滤掉该输出。缩放值还会传递给窗口，极端值会使终端分配超大字体和缓冲区。Sway 1.8+ 使用 `output ... unplug`。非 Sway Wayland 桌面或已有物理输出的 X11 桌面不会自动创建虚拟输出，请改用 Sway 会话或无物理显示器的无头主机。
 
 开发者可在安装 Sway/foot 且当前没有活动 Sway 或物理 X11 输出的环境运行真实合成器集成测试：
 

@@ -9,7 +9,7 @@
 //! Sway 1.7 (wlroots 0.15) rejects `WLR_OUTPUT_STATE_ENABLED` on headless
 //! outputs, so `output ... disable` and `unplug` cannot remove a display there.
 //! On those compositors a disabled display is hidden as a 1x1 output with scale
-//! 100 at an off-layout position; capture filters it out. Sway 1.8+ unplugs the
+//! 2 at an off-layout position; capture filters it out. Sway 1.8+ unplugs the
 //! output instead.
 
 use super::*;
@@ -39,7 +39,10 @@ const IPC_GET_VERSION: u32 = 7;
 const MAX_IPC_REPLY: usize = 16 * 1024 * 1024;
 const HEADLESS_PREFIX: &str = "HEADLESS-";
 const HIDDEN_POSITION: i32 = 16_384;
-const HIDDEN_SCALE: &str = "100";
+// At 1x1, 2 is the smallest integral scale that gives wlroots 0.15 a
+// zero-sized logical rectangle. Scale is also sent to the windows on the
+// output. A large sentinel makes them allocate giant fonts and surfaces.
+const HIDDEN_SCALE: u32 = 2;
 const HIDDEN_MODE: &str = "1x1@60Hz";
 const SWAY_START_TIMEOUT: Duration = Duration::from_secs(8);
 const OUTPUT_SETTLE_TIMEOUT: Duration = Duration::from_millis(750);
@@ -1630,16 +1633,17 @@ mod tests {
             })
         );
 
-        let hidden = parse_output(&json_output(
+        let mut slot = json_output(
             "HEADLESS-1",
             true,
             HIDDEN_POSITION,
             HIDDEN_POSITION,
-            0,
-            0,
+            1 / HIDDEN_SCALE as i32,
+            1 / HIDDEN_SCALE as i32,
             Some((1, 1, 60_000)),
-        ))
-        .unwrap();
+        );
+        slot["scale"] = HIDDEN_SCALE.into();
+        let hidden = parse_output(&slot).unwrap();
         assert!(hidden.headless && !hidden.active);
         assert_eq!(hidden.actual, None);
 
@@ -2082,6 +2086,16 @@ mod tests {
         assert!(target.active);
         let outputs = sway_outputs(&ipc).unwrap();
         assert!(find_output(&outputs, "HEADLESS-1").is_some_and(|output| output.active));
+        let check_terminal = version < (1, 8) && find_in_path("foot").is_some();
+        if check_terminal {
+            // Actually map a window before hiding the output. Empty outputs
+            // cannot expose client failures during a scale transition.
+            let until = Instant::now() + Duration::from_secs(5);
+            while tree_output_has_window(&sway_tree(&ipc).unwrap(), "HEADLESS-1") != Some(true) {
+                assert!(Instant::now() < until, "the initial terminal did not map");
+                std::thread::sleep(POLL_INTERVAL);
+            }
+        }
         {
             let capture = uu_capture::open_with_options(
                 &uu_capture::CaptureSource::Monitor("HEADLESS-1".into()),
@@ -2103,6 +2117,13 @@ mod tests {
             assert!(find_output(&outputs, "HEADLESS-1").is_none());
         } else {
             assert!(find_output(&outputs, "HEADLESS-1").is_some_and(|output| !output.active));
+            let raw: Vec<Value> =
+                serde_json::from_slice(&ipc_call(&ipc, IPC_GET_OUTPUTS, b"").unwrap()).unwrap();
+            let hidden = raw.iter().find(|item| item["name"] == "HEADLESS-1").unwrap();
+            assert_eq!(hidden["scale"].as_f64(), Some(2.0));
+            assert_eq!(hidden["rect"]["width"], 0);
+            assert_eq!(hidden["rect"]["height"], 0);
+            assert!(!uu_capture::wayland::monitors().unwrap().iter().any(|o| o.name == "HEADLESS-1"));
         }
         drop(claim);
         let next = LeaseId(Uuid::new_v4());
@@ -2121,6 +2142,16 @@ mod tests {
         assert!(reopened.0.source.starts_with(HEADLESS_PREFIX));
         if version < (1, 8) {
             assert_eq!(reopened.0.source, "HEADLESS-1");
+            if check_terminal {
+                for _ in 0..10 {
+                    std::thread::sleep(POLL_INTERVAL);
+                    assert_eq!(
+                        tree_output_has_window(&sway_tree(&ipc).unwrap(), "HEADLESS-1"),
+                        Some(true),
+                        "terminal vanished after restoring the output"
+                    );
+                }
+            }
         }
         assert_eq!(reopened.0.actual.unwrap().width, 1280);
         if version < (1, 8) {
