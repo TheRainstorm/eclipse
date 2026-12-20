@@ -550,25 +550,25 @@ impl Worker {
             target,
         )?;
         state.selected = Some(state.outputs[index].global);
+        let output = state.outputs[index].proxy.clone();
         let pm = state
             .pm
-            .as_ref()
+            .clone()
             .ok_or_else(|| unavailable("合成器未提供虚拟指针协议"))?;
         if pm.version() < 2 {
             return Err(unavailable("需要支持屏幕映射的虚拟指针 v2"));
         }
-        let pointer = pm.create_virtual_pointer_with_output(
-            Some(&state.seats[0]),
-            Some(&state.outputs[index].proxy),
-            &q,
-            (),
-        );
+        // A headless seat may have neither device. Advertising a pointer first
+        // can deliver pointer focus to an already mapped application before it
+        // has a keymap. In particular, foot 1.11 then crashes on Sway 1.7.
+        // Let the compositor process the keyboard and keymap first. No key or
+        // pointer event is needed to establish the seat.
+        let keys = KeyState::new(state.keymap.as_deref(), state.locked, state.group)?;
         let keyboard = state
             .km
             .as_ref()
             .ok_or_else(|| unavailable("合成器未提供虚拟键盘协议"))?
             .create_virtual_keyboard(&state.seats[0], &q, ());
-        let keys = KeyState::new(state.keymap.as_deref(), state.locked, state.group)?;
         // SAFETY: anonymous CLOEXEC fd owned by File immediately; keymap never
         // touches a named file or exposes content to another login session.
         let fd = unsafe { libc::memfd_create(c"uu-input-keymap".as_ptr(), libc::MFD_CLOEXEC) };
@@ -578,6 +578,15 @@ impl Worker {
         let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
         file.write_all(&keys.bytes).map_err(backend)?;
         keyboard.keymap(1, file.as_fd(), keys.bytes.len() as u32);
+        roundtrip(&conn, &mut queue, &mut state, stop)?;
+        // The roundtrip can remove or reorder outputs. Dispatch rejects loss
+        // of the selected global, so use its original proxy, never the old index.
+        let pointer = pm.create_virtual_pointer_with_output(
+            Some(&state.seats[0]),
+            Some(&output),
+            &q,
+            (),
+        );
         roundtrip(&conn, &mut queue, &mut state, stop)?;
         Ok(Self {
             conn,
@@ -668,8 +677,8 @@ impl Worker {
                 Err(_) => break,
             }
         }
-        self.keyboard.destroy();
         self.pointer.destroy();
+        self.keyboard.destroy();
         let _ = self.conn.flush();
     }
 }

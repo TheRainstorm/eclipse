@@ -72,6 +72,20 @@ finally:
     def ipc(command):
         return json.loads(subprocess.check_output(['swaymsg', '-r', command], env=env, text=True))
 
+    def terminal_mapped():
+        if foot.poll() is not None:
+            raise RuntimeError(f'Owned terminal exited during seat setup ({foot.returncode})')
+        tree = json.loads(subprocess.check_output(
+            ['swaymsg', '-r', '-t', 'get_tree'], env=env, text=True, timeout=3))
+        nodes = [tree]
+        while nodes:
+            node = nodes.pop()
+            if node.get('app_id') == 'uu-wayland-input-probe' and node.get('pid') == foot.pid:
+                return True
+            nodes.extend(node.get('nodes', []))
+            nodes.extend(node.get('floating_nodes', []))
+        return False
+
     def command(line):
         probe.stdin.write(line+'\n')
         probe.stdin.flush()
@@ -94,11 +108,15 @@ finally:
         foot = subprocess.Popen(['foot', '--app-id=uu-wayland-input-probe', '--', 'python3', str(observer), str(captured)],
                                 env=env, stdout=log('foot.log'), stderr=subprocess.STDOUT)
         wait(lambda: Path(str(captured)+'.ready').exists())
+        # A PTY can be ready before its window maps. Reproduce attaching the
+        # first virtual devices to an already visible, keyboard-less surface.
+        wait(terminal_mapped)
         probe = subprocess.Popen([str(args.probe.resolve()), 'HEADLESS-2', '1280', '800'], env=env,
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log('probe.log'), text=True)
         if not select.select([probe.stdout], [], [], 4)[0] or json.loads(probe.stdout.readline()) != {'ready': True}:
             raise RuntimeError('Native host input did not initialize')
         command('move 640 400')
+        wait(terminal_mapped)
         command('button left 1'); command('button left 0')
         command('key 225 1'); command('key 229 1')  # Both Shift keys
         command('key 225 0')
