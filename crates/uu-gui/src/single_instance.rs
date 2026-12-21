@@ -72,27 +72,6 @@ pub fn take_activation(context: &eframe::egui::Context) -> bool {
     { let _ = context; false }
 }
 
-/// Route a foreground stream's local command to its profile's launcher,
-/// without restoring the main window or starting another process.
-pub fn request_session_center(config: &uu_core::Config) -> bool {
-    #[cfg(windows)]
-    { windows::request_session_center(config) }
-    #[cfg(target_os = "linux")]
-    { linux::request_session_center(config) }
-    #[cfg(not(any(windows, target_os = "linux")))]
-    { let _ = config; false }
-}
-
-#[cfg(target_os = "linux")]
-pub fn take_session_center() -> bool { linux::take_session_center() }
-#[cfg(not(target_os = "linux"))]
-pub fn take_session_center() -> bool { false }
-
-#[cfg(windows)]
-pub fn is_session_center_message(window: isize, message: u32) -> bool {
-    windows::is_session_center_message(window, message)
-}
-
 #[cfg(windows)]
 pub struct WindowMarker { window: isize, property: Vec<u16> }
 #[cfg(not(windows))]
@@ -121,7 +100,6 @@ impl Drop for WindowMarker {
             use windows_sys::Win32::UI::WindowsAndMessaging::RemovePropW;
             RemovePropW(self.window as _, self.property.as_ptr());
             RemovePropW(self.window as _, windows::wide(windows::PROFILE_PROPERTY).as_ptr());
-            RemovePropW(self.window as _, windows::wide(windows::SESSION_CENTER_PROPERTY).as_ptr());
         }
     }
 }
@@ -131,17 +109,6 @@ mod windows {
     use std::{io, path::Path, time::Duration};
     use windows_sys::Win32::{Foundation::*, System::Threading::*, UI::WindowsAndMessaging::*};
     pub(super) const PROFILE_PROPERTY: &str = "EclipseLauncherProfile.v1";
-    pub(super) const SESSION_CENTER_PROPERTY: &str = "EclipseSessionCenter.v1";
-
-    fn session_center_message() -> u32 {
-        static MESSAGE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-        *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(wide(SESSION_CENTER_PROPERTY).as_ptr()) })
-    }
-
-    pub(super) fn is_session_center_message(window: isize, message: u32) -> bool {
-        message >= 0xc000 && message == session_center_message()
-            && unsafe { !GetPropW(window as _, wide(SESSION_CENTER_PROPERTY).as_ptr()).is_null() }
-    }
     pub(super) fn wide(value: &str) -> Vec<u16> {
         value.encode_utf16().chain(Some(0)).collect()
     }
@@ -197,7 +164,6 @@ mod windows {
                 return Err(io::Error::last_os_error());
             }
             if SetPropW(window as _, property.as_ptr(), 1usize as _) == 0
-                || SetPropW(window as _, wide(SESSION_CENTER_PROPERTY).as_ptr(), 1usize as _) == 0
             {
                 let error = io::Error::last_os_error();
                 RemovePropW(window as _, property.as_ptr());
@@ -208,19 +174,6 @@ mod windows {
         Ok(Some(WindowMarker { window, property }))
     }
 
-    pub(super) fn request_session_center(config: &uu_core::Config) -> bool {
-        let Ok(key) = super::profile_key(&config.data_dir) else { return false; };
-        let property = wide(&format!("{PROFILE_PROPERTY}.{key}"));
-        unsafe {
-            let Some(window) = existing_launcher(&property, false, &super::window_title(config)) else { return false; };
-            let message = session_center_message();
-            if !is_session_center_message(window as isize, message) { return false; }
-            let mut pid = 0;
-            GetWindowThreadProcessId(window, &mut pid);
-            if pid != 0 { AllowSetForegroundWindow(pid); }
-            PostMessageW(window, message, 0, 0) != 0
-        }
-    }
     unsafe fn activate(window: HWND) {
         if IsIconic(window) != 0 {
             ShowWindow(window, SW_RESTORE);
@@ -304,11 +257,9 @@ mod windows {
             let marker = mark_window(window as isize, &config).unwrap().unwrap();
             assert!(!GetPropW(window, own.as_ptr()).is_null());
             assert!(GetPropW(window, other.as_ptr()).is_null());
-            assert!(is_session_center_message(window as isize, session_center_message()));
             drop(marker);
             assert!(GetPropW(window, own.as_ptr()).is_null());
             assert!(GetPropW(window, wide(PROFILE_PROPERTY).as_ptr()).is_null());
-            assert!(!is_session_center_message(window as isize, session_center_message()));
             assert_ne!(DestroyWindow(window), 0);
         }
         std::fs::remove_dir_all(root).unwrap();

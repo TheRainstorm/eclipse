@@ -159,11 +159,10 @@ impl Platform {
         crate::boss_key::configure(bindings);
         #[cfg(windows)] {
             let active=active&&self.route.old_proc!=0;
-            // Even an unchanged default must be published on the first frame:
-            // which global actions are available depends on the process role.
+            // Publish the two desktop escape bindings on the first frame too.
             if self.bindings.borrow().as_ref()!=Some(bindings) {
                 self.route.configure_bindings(bindings);
-                if let Some(hook)=&self.hook {hook.configure_global_hotkeys(bindings,!self.streaming);}
+                if let Some(hook)=&self.hook {hook.configure_global_hotkeys(bindings);}
                 *self.bindings.borrow_mut()=Some(bindings.clone());
             }
             self.route.set_policy(active,shortcuts,nested_passthrough);
@@ -263,18 +262,6 @@ pub fn take_global_toggle()->bool {
     {windows::GLOBAL_TOGGLE.swap(false,std::sync::atomic::Ordering::AcqRel)}
     #[cfg(not(windows))]
     {false}
-}
-/// The launcher consumes both the OS hotkey and requests from captured
-/// foreground streams. Stream processes never register this global action.
-pub fn take_global_session_center()->bool {
-    #[cfg(windows)]
-    {windows::GLOBAL_SESSION_CENTER.swap(false,std::sync::atomic::Ordering::AcqRel)}
-    #[cfg(not(windows))]
-    {false}
-}
-#[cfg(windows)]
-pub fn session_center_global_registered()->bool {
-    windows::GLOBAL_SESSION_CENTER_REGISTERED.load(std::sync::atomic::Ordering::Acquire)
 }
 /// Hiding every stream window is safe only when the process owns a global
 /// escape registration that can restore them afterwards.
@@ -463,19 +450,16 @@ mod windows {
     const PUMP_KEY_RECONCILE:u32=WM_APP+0x73;
     const HOTKEY_BASE:i32=0xE100;
     pub(super) static GLOBAL_TOGGLE:AtomicBool=AtomicBool::new(false);
-    pub(super) static GLOBAL_SESSION_CENTER:AtomicBool=AtomicBool::new(false);
-    pub(super) static GLOBAL_SESSION_CENTER_REGISTERED:AtomicBool=AtomicBool::new(false);
     pub(super) static GLOBAL_TOGGLE_REGISTERED:AtomicBool=AtomicBool::new(false);
     static HOTKEY_COUNT:AtomicI32=AtomicI32::new(0);
-    fn desktop_keys(bindings:&uu_core::hotkeys::Bindings,session_center:bool)->Vec<(uu_core::hotkeys::Action,uu_core::hotkeys::Chord)> {
+    fn desktop_keys(bindings:&uu_core::hotkeys::Bindings)->Vec<(uu_core::hotkeys::Action,uu_core::hotkeys::Chord)> {
         use uu_core::hotkeys::Action;
-        [Action::ToggleLocal, Action::BossKey, Action::SessionCenter].into_iter()
-            .filter(|action| *action != Action::SessionCenter || session_center)
+        [Action::ToggleLocal, Action::BossKey].into_iter()
             .flat_map(|action|bindings.chords(action).iter().map(move|chord|(action,*chord))).collect()
     }
     fn global_hotkeys()->&'static std::sync::Mutex<Vec<(uu_core::hotkeys::Action,uu_core::hotkeys::Chord)>> {
         static KEYS:std::sync::OnceLock<std::sync::Mutex<Vec<(uu_core::hotkeys::Action,uu_core::hotkeys::Chord)>>>=std::sync::OnceLock::new();
-        KEYS.get_or_init(||std::sync::Mutex::new(desktop_keys(&uu_core::hotkeys::Bindings::default(),false)))
+        KEYS.get_or_init(||std::sync::Mutex::new(desktop_keys(&uu_core::hotkeys::Bindings::default())))
     }
     fn registered_actions()->&'static std::sync::Mutex<Vec<uu_core::hotkeys::Action>> {
         static ACTIONS:std::sync::OnceLock<std::sync::Mutex<Vec<uu_core::hotkeys::Action>>>=std::sync::OnceLock::new();
@@ -483,12 +467,14 @@ mod windows {
     }
     #[cfg(test)]
     #[test]
-    fn default_session_center_global_key_is_launcher_only() {
+    fn session_center_is_never_a_desktop_hotkey() {
         use uu_core::hotkeys::{Action, Bindings, Chord};
         let bindings = Bindings::default();
         let key = (Action::SessionCenter, Chord::ctrl_alt(0x4a));
-        assert!(desktop_keys(&bindings, true).contains(&key));
-        assert!(!desktop_keys(&bindings, false).contains(&key));
+        assert!(!desktop_keys(&bindings).contains(&key));
+        let mut custom = bindings;
+        custom.set(Action::SessionCenter, vec![Chord::ctrl_alt(0x4b)]);
+        assert!(!desktop_keys(&custom).iter().any(|(action, _)| *action == Action::SessionCenter));
     }
     #[cfg(test)]
     #[test]
@@ -510,13 +496,12 @@ mod windows {
         assert_eq!(hook.keys.event_key(key, false, route, &released, false), Decision::Consume);
         assert_eq!(hook.keys.event_key(Key::virtual_key(0x4a), true, route, &modifiers, false), Decision::virtual_remote(0x4a, true));
     }
-    fn set_global_hotkeys(bindings:&uu_core::hotkeys::Bindings,session_center:bool) {
-        if let Ok(mut keys)=global_hotkeys().lock() {*keys=desktop_keys(bindings,session_center);}
+    fn set_global_hotkeys(bindings:&uu_core::hotkeys::Bindings) {
+        if let Ok(mut keys)=global_hotkeys().lock() {*keys=desktop_keys(bindings);}
     }
     unsafe fn unregister_global_hotkeys() {
         let count=HOTKEY_COUNT.swap(0,Relaxed);
         GLOBAL_TOGGLE_REGISTERED.store(false,std::sync::atomic::Ordering::Release);
-        GLOBAL_SESSION_CENTER_REGISTERED.store(false,std::sync::atomic::Ordering::Release);
         crate::boss_key::windows::registered(false);
         registered_actions().lock().unwrap().clear();
         for index in 0..count {UnregisterHotKey(std::ptr::null_mut(),HOTKEY_BASE+index);}
@@ -534,7 +519,6 @@ mod windows {
         }
         HOTKEY_COUNT.store(actions.len() as i32,Relaxed);
         GLOBAL_TOGGLE_REGISTERED.store(actions.contains(&uu_core::hotkeys::Action::ToggleLocal),std::sync::atomic::Ordering::Release);
-        GLOBAL_SESSION_CENTER_REGISTERED.store(actions.contains(&uu_core::hotkeys::Action::SessionCenter),std::sync::atomic::Ordering::Release);
         crate::boss_key::windows::registered(actions.contains(&uu_core::hotkeys::Action::BossKey));
         *registered_actions().lock().unwrap()=actions;
         crate::boss_key::windows::restore_if_unavailable();
@@ -631,11 +615,6 @@ mod windows {
     unsafe extern "system" fn window_keyboard(window:HWND,message:u32,wparam:usize,lparam:isize)->isize {
         let Some(state)=route(window) else{return DefWindowProcW(window,message,wparam,lparam)};
         if message==WM_NULL { state.context.request_repaint_of(state.viewport); }
-        if crate::single_instance::is_session_center_message(window as isize, message) {
-            GLOBAL_SESSION_CENTER.fetch_xor(true, std::sync::atomic::Ordering::Release);
-            state.context.request_repaint_of(state.viewport);
-            return 0;
-        }
         if message!=0 && message==crate::boss_key::windows::message() {crate::boss_key::windows::receive(window,wparam!=0);return 0;}
         let down=message==WM_KEYDOWN||message==WM_SYSKEYDOWN;
         let up=message==WM_KEYUP||message==WM_SYSKEYUP;
@@ -791,8 +770,8 @@ mod windows {
             let ok=unsafe{PostThreadMessageW(self.id,PUMP_PROBE,now as usize,0)};
             self.probe_error.set(if ok==0 {std::io::Error::last_os_error().raw_os_error()}else{None});
         }
-        pub fn configure_global_hotkeys(&self,bindings:&uu_core::hotkeys::Bindings,session_center:bool) {
-            set_global_hotkeys(bindings,session_center);
+        pub fn configure_global_hotkeys(&self,bindings:&uu_core::hotkeys::Bindings) {
+            set_global_hotkeys(bindings);
             unsafe{PostThreadMessageW(self.id,PUMP_HOTKEY_REFRESH,0,0);}
         }
     }
@@ -889,7 +868,6 @@ mod windows {
             return None;
         }
         let (ready_tx,ready_rx)=std::sync::mpsc::sync_channel(1);
-        let wake_window = window as isize;
         // Low-level hooks run on their installing thread. A renderer stall on
         // that thread lets Windows silently remove the hook (LowLevelHooksTimeout).
         let thread=std::thread::Builder::new().name("keyboard-capture".into()).spawn(move || unsafe {
@@ -938,10 +916,6 @@ mod windows {
                         match action {
                             Some(uu_core::hotkeys::Action::ToggleLocal)=>GLOBAL_TOGGLE.store(true,std::sync::atomic::Ordering::Release),
                             Some(uu_core::hotkeys::Action::BossKey)=>{crate::boss_key::windows::toggle();},
-                            Some(uu_core::hotkeys::Action::SessionCenter)=>{
-                                GLOBAL_SESSION_CENTER.fetch_xor(true, std::sync::atomic::Ordering::Release);
-                                PostMessageW(wake_window as HWND, WM_NULL, 0, 0);
-                            },
                             _=>{},
                         }
                         continue;

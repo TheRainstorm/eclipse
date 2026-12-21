@@ -166,6 +166,7 @@ pub(super) fn run() {
             | "host-sessions"
             | "host-ball"
             | "host-floating"
+            | "stream-center" | "stream-ball"
     ));
     struct Preview {
         app: crate::App,
@@ -232,6 +233,7 @@ pub(super) fn run() {
             if !matches!(
                 self.surface.as_str(),
                 "host-sessions" | "host-send" | "host-ball" | "host-floating" | "transfers"
+                | "stream-center" | "stream-ball"
             ) {
                 if self.surface == "wallpaper" {
                     self.app.background.paint_background(ctx, ctx.screen_rect());
@@ -260,6 +262,14 @@ pub(super) fn run() {
             ) {
                 self.app.workspace_home(ctx);
                 self.app.workspace_dialogs(ctx);
+            } else if matches!(self.surface.as_str(), "stream-center" | "stream-ball") {
+                self.app.stream_center.preview(ctx, self.surface == "stream-center");
+                egui::CentralPanel::default().frame(egui::Frame::none().fill(egui::Color32::from_rgb(28, 47, 70)))
+                    .show(ctx, |ui| {
+                        let rect=ui.max_rect();
+                        ui.painter().text(rect.left_top()+egui::vec2(20.,20.), egui::Align2::LEFT_TOP,
+                            "Eclipse · 串流窗口", egui::FontId::proportional(16.), egui::Color32::WHITE);
+                    });
             } else if self.surface == "host-floating" {
                 if self.frames == 0 {
                     self.app.host_sessions.open();

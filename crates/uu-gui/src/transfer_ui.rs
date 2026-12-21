@@ -305,6 +305,13 @@ impl App {
         let ft_ready = ft.available();
         let pf_ready = pf.available();
 
+        if super::stream_menu::menu_row(
+            ui, uu_i18n::text("远端会话中心"), Some(Icon::Grid), false, false,
+            &self.preferences.hotkeys.label(uu_core::hotkeys::Action::SessionCenter), false,
+        ).clicked() {
+            self.show_stream_center(ui.ctx(), false);
+        }
+        ui.separator();
         let mode_hint = if !ft_ready {
             "未就绪"
         } else if ft.direct_active() {

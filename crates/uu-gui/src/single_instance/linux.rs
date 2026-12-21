@@ -8,7 +8,6 @@ static CURRENT: OnceLock<Arc<State>> = OnceLock::new();
 #[derive(Default)]
 struct State {
     activate: AtomicBool,
-    session_center: AtomicBool,
     context: Mutex<Option<eframe::egui::Context>>,
 }
 struct Activation(Arc<State>);
@@ -17,11 +16,6 @@ enum Started { Owner, Notified, NoBus }
 impl Activation {
     fn open(&self) {
         self.0.activate.store(true, Ordering::Release);
-        if let Some(context) = self.0.context.lock().unwrap().as_ref() { context.request_repaint(); }
-    }
-    fn open_sessions(&self) {
-        // Two presses between launcher frames cancel each other out.
-        self.0.session_center.fetch_xor(true, Ordering::Release);
         if let Some(context) = self.0.context.lock().unwrap().as_ref() { context.request_repaint(); }
     }
 }
@@ -41,32 +35,8 @@ pub fn take_activation(context: &eframe::egui::Context) -> bool {
     state.activate.swap(false, Ordering::AcqRel)
 }
 
-pub(super) fn take_session_center() -> bool {
-    CURRENT.get().is_some_and(|state| state.session_center.swap(false, Ordering::AcqRel))
-}
-
 fn launcher_name(config: &uu_core::Config) -> io::Result<String> {
     Ok(format!("io.github.TheRainstorm.Eclipse.Launcher.p{}", super::profile_key(&config.data_dir)?))
-}
-
-async fn send_session_center(name: &str) -> anyhow::Result<()> {
-    let connection = zbus::Connection::session().await?;
-    let proxy = zbus::Proxy::new(&connection, name, PATH, INTERFACE).await?;
-    Ok(proxy.call("OpenSessions", &()).await?)
-}
-
-pub(super) fn request_session_center(config: &uu_core::Config) -> bool {
-    let Ok(name) = launcher_name(config) else { return false; };
-    std::thread::Builder::new().name("eclipse-open-sessions".into()).spawn(move || {
-        if let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
-            let result = runtime.block_on(async {
-                tokio::time::timeout(Duration::from_secs(2), send_session_center(&name)).await
-            });
-            if !matches!(result, Ok(Ok(()))) {
-                eprintln!("launcher did not accept the session center request");
-            }
-        }
-    }).is_ok()
 }
 
 pub(super) fn claim(config: &uu_core::Config) -> io::Result<Option<Launcher>> {
@@ -136,14 +106,6 @@ mod tests {
         let context = eframe::egui::Context::default();
         assert!(take_activation(&context));
         assert!(!take_activation(&context));
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        runtime.block_on(send_session_center(&launcher_name(&config).unwrap())).unwrap();
-        assert!(take_session_center());
-        for _ in 0..2 {
-            runtime.block_on(send_session_center(&launcher_name(&config).unwrap())).unwrap();
-        }
-        assert!(!take_session_center(), "both toggles must be accounted for");
-        assert!(!take_activation(&context), "opening the panel must not restore the launcher");
         let other = uu_core::Config { data_dir: root.join("another/data"), ..config.clone() };
         assert!(claim(&other).unwrap().is_some());
         drop(owner);

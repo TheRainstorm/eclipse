@@ -1668,3 +1668,59 @@ fn native_windows_attach_reorder_and_detach_two_live_generated_sessions() {
         assert!(report.samples_seen>0 && received.count>0 && received.max>0.);
     }
 }
+
+#[test]
+fn stream_session_center_shortcut_and_tool_share_only_the_active_view() {
+    let (mut state, _, ctx, _) = catalog_state(vec![generated_screen(0)], 0);
+    let app = &mut state.windows[0].sessions[0].app;
+    app.onboarding_open = false;
+    app.active_session = true;
+    app.stream_menu.open = false;
+    let shortcut = |app: &mut App, focused, repeat, pressed| {
+        let event = egui::Event::Key {
+            key: egui::Key::J, physical_key:Some(egui::Key::J), pressed, repeat,
+            modifiers:egui::Modifiers{ctrl:true,alt:true,..Default::default()},
+        };
+        let _ = ctx.run(egui::RawInput{focused,..Default::default()},|ctx| {
+            app.forward_keyboard_events(ctx,std::slice::from_ref(&event));
+        });
+    };
+    shortcut(app, true, false, true);
+    assert!(app.stream_center.expanded() && app.local_dialog_open());
+    shortcut(app, true, true, true);
+    shortcut(app, true, false, false);
+    assert!(app.stream_center.expanded());
+    shortcut(app, true, false, true);
+    shortcut(app, true, false, false);
+    assert!(!app.stream_center.expanded());
+    shortcut(app, false, false, true);
+    shortcut(app, false, false, false);
+    assert!(!app.stream_center.expanded());
+    app.stream_menu.open = true;
+    let menu = |app:&mut App, events| {
+        ctx.run(egui::RawInput { events, focused:true, ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().show(ctx,|ui|app.tools_menu(ui));
+        })
+    };
+    menu(app,vec![]);
+    let frame = menu(app,vec![]);
+    let pos = frame.shapes.iter().find_map(|s| match &s.shape {
+        egui::Shape::Text(t) if t.galley.text()==uu_i18n::text("远端会话中心") =>
+            Some(t.galley.rect.translate(t.pos.to_vec2()).center()),
+        _=>None,
+    }).unwrap();
+    let click=|pressed|egui::Event::PointerButton {
+        pos,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()
+    };
+    menu(app,vec![egui::Event::PointerMoved(pos),click(true),click(false)]);
+    assert!(app.stream_center.expanded() && !app.stream_menu.open);
+    app.deactivate_session();
+    assert!(!app.stream_center.expanded());
+    shortcut(app,true,false,true);
+    assert!(!app.stream_center.expanded());
+    app.active_session = true;
+    app.stream_center.open();
+    app.controller.as_ref().unwrap().stopped.store(true,Ordering::Release);
+    app.retire_stopped_controller(&ctx);
+    assert!(!app.stream_center.expanded() && app.controller.is_none());
+}

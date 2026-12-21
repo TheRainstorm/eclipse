@@ -35,11 +35,26 @@ impl App {
         self.poll_remote_lock(ctx);
         self.poll_remote_hdr();
         if !self.fullscreen { self.connection_bar(ctx); }
-        let was_open = self.stream_menu.owns_input(self.fullscreen) || self.displays.menu_open;
+        let was_open = self.stream_menu.owns_input(self.fullscreen) || self.displays.menu_open || self.stream_center.expanded();
         let mut controls = self.stream_controls(ctx);
         self.handle_stream_file_drop(ctx);
-        if let Some(card) = self.paint_transfer_hud(ctx) {
-            controls.push(card);
+        let transfers = self.paint_transfer_hud(ctx);
+        if let Some(card) = transfers { controls.push(card); }
+        let center_visible = self.stream_center.expanded();
+        if self.active_session && !self.controller.closing() && !self.mouse_captured
+            && !self.stream_menu.open && !self.displays.menu_open
+            && (center_visible || (!self.local_dialog_open() && self.textures.contains_key(&self.selected_track))) {
+            if let Some(handle) = self.controller.as_ref() {
+                if let Some(bounds) = self.stream_center.show(ctx, self.instance_id, &handle.stats, transfers) {
+                    controls.push(bounds);
+                }
+            }
+        }
+        if center_visible != self.stream_center.expanded() {
+            self.release_all_keys();
+            self.release_pointer_capture(ctx);
+            self.update_keyboard_capture(ctx);
+            controls.push(ctx.screen_rect());
         }
         super::window::exclude_resize_border(ctx, self.fullscreen, &mut controls);
         let control_pointer = !self.mouse_captured && ctx.input(|i|i.pointer.hover_pos().is_some_and(|p|controls.iter().any(|r|r.contains(p))));

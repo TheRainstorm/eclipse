@@ -75,13 +75,6 @@ pub(crate) fn software(
     match section {
         SoftwareSection::Shortcuts => group(ui, uu_i18n::text("客户端快捷键"), |ui| {
             let mut bindings = s.application_hotkeys().clone();
-            #[cfg(windows)]
-            if !s.application_hotkeys().chords(uu_core::hotkeys::Action::SessionCenter).is_empty()
-                && !crate::platform::session_center_global_registered()
-                && !crate::shortcuts_ui::recording(ui.ctx())
-            {
-                note(ui, &uu_i18n::format!("{}（系统热键不可用）", uu_core::hotkeys::Action::SessionCenter.label()));
-            }
             crate::shortcuts_ui::editor(ui, &mut bindings);
             if &bindings != s.application_hotkeys() {
                 s.application_hotkeys = Some(bindings);
@@ -89,7 +82,7 @@ pub(crate) fn software(
             note(
                 ui,
                 uu_i18n::text(
-                    "会话中心快捷键可展开或关闭面板。串流中使用时，操作仍由本机处理。",
+                    "会话中心快捷键只在当前串流窗口生效，管理所连主机的会话。",
                 ),
             );
             note(ui,uu_i18n::text("快捷键属于本机应用，所有串流窗口共用；保存后会更新已打开的新版窗口。设备画质配置不覆盖快捷键。"));

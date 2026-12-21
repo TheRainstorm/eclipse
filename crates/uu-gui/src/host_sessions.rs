@@ -76,6 +76,8 @@ impl FilePushPicker {
     }
 }
 
+mod stream;
+pub(super) use stream::Stream;
 mod floating;
 #[cfg(test)]
 pub(super) use floating::ball;
@@ -164,6 +166,20 @@ pub(super) fn fixture() -> SessionCenter {
 }
 
 impl crate::App {
+    pub(super) fn show_stream_center(&mut self, ctx: &egui::Context, toggle: bool) {
+        if !self.active_session || self.stream_target.is_none() || self.controller.is_none()
+            || self.controller.closing() || !ctx.input(|input| input.focused) {
+            return;
+        }
+        self.release_pointer_capture(ctx);
+        self.stream_menu.open = false;
+        self.displays.menu_open = false;
+        ctx.memory_mut(|m| m.close_popup());
+        if toggle { self.stream_center.toggle(); } else { self.stream_center.open(); }
+        self.update_keyboard_capture(ctx);
+        ctx.request_repaint();
+    }
+
     pub(super) fn host_session_window(&mut self, ctx: &egui::Context) {
         if std::mem::take(&mut self.workspace.host_sessions_requested) {
             self.host_sessions.open();
@@ -178,14 +194,7 @@ impl crate::App {
             .session_summary(&self.workspace.host);
         #[cfg(not(windows))]
         let summary = self.workspace.host.session_summary();
-        #[cfg(not(windows))]
-        let mut toggle = false;
         self.host_sessions.show(ctx, summary, |ui| {
-            #[cfg(not(windows))]
-            if !ui.ctx().wants_keyboard_input() && !crate::shortcuts_ui::recording(ui.ctx()) {
-                toggle = ui.input(|i| i.focused && i.events.iter().any(|event|
-                    crate::shortcuts::session_center_pressed(event, &self.preferences.hotkeys)));
-            }
             #[cfg(windows)]
             self.workspace
                 .background_service
@@ -193,10 +202,5 @@ impl crate::App {
             #[cfg(not(windows))]
             self.workspace.host.session_center(ui);
         });
-        #[cfg(not(windows))]
-        if toggle {
-            self.host_sessions.toggle();
-            ctx.request_repaint();
-        }
     }
 }

@@ -4,7 +4,7 @@ use uu_plugin_sdk::ui::{icon_button, Icon};
 mod desktop;
 use desktop::WorkArea;
 
-const BALL: f32 = 64.;
+pub(super) const BALL: f32 = 64.;
 const PANEL: Vec2 = egui::vec2(420., 480.);
 
 #[derive(Clone, Copy, Default)]
@@ -29,16 +29,6 @@ pub(crate) struct Floating {
     gesture: Gesture,
 }
 impl Floating {
-    /// Tray and page commands always reveal the panel. Only the shortcut
-    /// toggles it, and a collapsed ball counts as a hidden panel.
-    pub fn toggle(&mut self) {
-        if self.expanded {
-            self.close();
-        } else {
-            self.open();
-        }
-    }
-
     pub fn open(&mut self) {
         self.open = true;
         self.expanded = true;
@@ -589,20 +579,17 @@ mod tests {
     }
 
     #[test]
-    fn shortcut_alternates_without_changing_explicit_open_or_leaving_a_ball() {
+    fn explicit_open_reveals_the_local_panel_even_when_collapsed() {
         let mut floating = Floating::default();
-        floating.toggle();
+        floating.open();
         assert!(floating.open && floating.expanded && floating.focus);
         floating.open();
-        assert!(floating.expanded, "explicit open is idempotent");
-        floating.toggle();
-        assert!(!floating.open && !floating.expanded && !floating.reanchor && !floating.focus);
-        floating.open();
+        assert!(floating.expanded);
         floating.expanded = false;
-        floating.toggle();
+        floating.open();
         assert!(floating.open && floating.expanded && floating.reanchor);
-        floating.toggle();
-        assert!(!floating.open);
+        floating.close();
+        assert!(!floating.open && !floating.expanded && !floating.reanchor && !floating.focus);
     }
 
     #[test]

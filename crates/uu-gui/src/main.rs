@@ -347,6 +347,7 @@ struct App {
     #[cfg(windows)]
     launcher_restart: launcher_restart::Restart,
     host_sessions: host_sessions::Floating,
+    stream_center: host_sessions::Stream,
     virtual_display:virtual_display_ui::State,
     tray_retry:Option<std::time::Instant>,
     tray_background:virtual_display_ui::BackgroundHost,
@@ -641,6 +642,7 @@ impl App {
             #[cfg(windows)]
             launcher_restart: Default::default(),
             host_sessions: Default::default(),
+            stream_center: Default::default(),
             virtual_display:Default::default(),
             tray_retry:None,
             tray_background:Default::default(),
@@ -789,6 +791,7 @@ impl App {
     }
     fn retire_stopped_controller(&mut self,ctx:&egui::Context) {
         if self.controller.stopped() {
+            self.stream_center = Default::default();
             self.finish_stream_report();
             if let Some(h)=self.controller.as_ref() {h.stats.audio.stop();h.stats.clipboard.stopped.store(true,std::sync::atomic::Ordering::Release);}
             // The native window owns client-command key-ups; a retiring
@@ -939,13 +942,7 @@ impl App {
             shortcuts::Action::BossKey=>{
                 if !boss_key::toggle(){self.status=uu_i18n::text("无法启用全局老板键，请检查系统快捷键是否可用或被占用").into();}
             },
-            shortcuts::Action::SessionCenter=>{
-                if self.stream_target.is_none() {
-                    self.host_sessions.toggle();
-                } else if !uu_core::Config::from_env().is_ok_and(|config| single_instance::request_session_center(&config)) {
-                    self.status=uu_i18n::text("请先打开同一配置的 Eclipse 启动器，再使用会话中心快捷键").into();
-                }
-            },
+            shortcuts::Action::SessionCenter => return self.show_stream_center(ctx, true),
             shortcuts::Action::Capture=>{
                 self.input_capture.toggle();
                 if let Some(h)=self.controller.as_ref() { h.stats.diagnostics.record(serde_json::json!({"event":"input_focus","active":self.input_capture.requested()})); }
@@ -1023,13 +1020,7 @@ impl App {
                 }
                 if shortcuts_ui::consume_key(ctx,*key,*pressed) {continue;}
                 if shortcuts_ui::recording(ctx) { continue; }
-                if self.stream_target.is_none() {
-                    #[cfg(not(windows))]
-                    if !ctx.wants_keyboard_input() && shortcuts::session_center_pressed(event, &self.preferences.hotkeys) {
-                        self.local_shortcut(shortcuts::Action::SessionCenter, ctx);
-                    }
-                    continue;
-                }
+                if self.stream_target.is_none() { continue; }
                 // Still process physical releases to retire any earlier
                 // shortcut ownership, but don't start commands during selection.
                 if self.hud_keyboard_owned() && *pressed { continue; }
@@ -1276,6 +1267,7 @@ impl App {
         for texture in self.textures.values(){texture.set_continuity_active(false,0);}
     }
     fn release_session_input(&mut self) {
+        self.stream_center.fold();
         self.transfer_hud = Default::default();
         self.release_all_keys();
         for message in self.pointer.release_all(self.input_screen(self.selected_track)){self.send_input(message,15);}
@@ -1323,6 +1315,7 @@ impl App {
     }
 
     fn stop_connection(&mut self, save_preview: bool, after: connection::AfterClose) {
+        self.stream_center = Default::default();
         self.finish_stream_report();
         if self.controller.closing() {
             self.controller.request_close(after);
@@ -1431,12 +1424,6 @@ impl eframe::App for App {
 impl App {
     fn launcher_close(&mut self,ctx:&egui::Context)->bool {
         if self.stream_target.is_some() || self.workspace_tabs.is_some() {return false;}
-        let global_sessions = platform::take_global_session_center();
-        let requested_sessions = single_instance::take_session_center();
-        if !self.exit_requested && (global_sessions ^ requested_sessions) {
-            self.host_sessions.toggle();
-            ctx.request_repaint();
-        }
         if single_instance::take_activation(ctx) && !self.exit_requested {
             self.launcher_hidden=false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -1685,7 +1672,7 @@ impl App {
         }
         self.autostart_shared_host(ctx);
         let (events, focused) = ctx.input(|i| (i.events.clone(), i.focused));
-        let overlay_focus = focused && self.active_session && !self.mouse_captured;
+        let overlay_focus = focused && self.active_session && !self.mouse_captured && !self.stream_center.expanded();
         self.hud_cache.update_keyboard_owner(overlay_focus, &events);
         self.transfer_hud.update(
             overlay_focus && self.controller.as_ref().is_some_and(|handle| {

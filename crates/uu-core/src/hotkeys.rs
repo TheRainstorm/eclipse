@@ -64,7 +64,7 @@ impl Action {
             Self::NextDisplay => uu_i18n::text("下一个远端屏幕"),
             Self::PreviousComputer => uu_i18n::text("上一台串流电脑"),
             Self::NextComputer => uu_i18n::text("下一台串流电脑"),
-            Self::SessionCenter => uu_i18n::text("打开或关闭会话中心"),
+            Self::SessionCenter => uu_i18n::text("展开或收起远端会话中心"),
         }
     }
     fn defaults(self) -> &'static [Chord] {
@@ -248,10 +248,10 @@ impl Bindings {
         }
         let chord = Chord { key, modifiers };
         Action::ALL.into_iter().find(|a| {
-            // Local desktop escape and launcher-owned commands remain local
+            // Escape commands and the stream-owned overlay stay in this window
             // even while an explicit nested-passthrough mode is active.
             (!nested || matches!(*a, Action::ToggleNested | Action::ToggleLocal | Action::BossKey | Action::SessionCenter))
-                && (streaming || matches!(*a, Action::Fullscreen | Action::BossKey | Action::SessionCenter))
+                && (streaming || matches!(*a, Action::Fullscreen | Action::BossKey))
                 && self.chords(*a).contains(&chord)
         })
     }
@@ -425,11 +425,11 @@ mod tests {
         assert_eq!(restored.find(0x54,Chord::ctrl_alt_shift(0).modifiers,false,true,false),Some(Action::Stats));
     }
     #[test]
-    fn session_center_stays_local_in_stream_and_nested_mode() {
+    fn session_center_is_a_foreground_stream_command_including_nested_mode() {
         let bindings = Bindings::default();
         let chord = Chord::ctrl_alt(0x4a);
         assert_eq!(bindings.label(Action::SessionCenter), "Ctrl+Alt+J");
-        assert_eq!(bindings.find(chord.key, chord.modifiers, false, false, false), Some(Action::SessionCenter));
+        assert_eq!(bindings.find(chord.key, chord.modifiers, false, false, false), None);
         assert_eq!(bindings.find(chord.key, chord.modifiers, false, true, false), Some(Action::SessionCenter));
         assert_eq!(bindings.find(chord.key, chord.modifiers, true, true, false), Some(Action::SessionCenter));
         assert_eq!(bindings.find(chord.key, chord.modifiers, true, true, true), None);
