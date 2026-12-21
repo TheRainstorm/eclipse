@@ -2200,7 +2200,8 @@ mod tests {
             store:trust.clone(), name:"Host".into(), sessions:gate.clone(),
             pairing:Arc::new(PairingControl::new(mpsc::unbounded_channel().0)),
         });
-        let admin = Service::new(Store::open(dir.path().join("host")).unwrap(), Default::default(), || Ok(()));
+        let admin = Arc::new(Service::new(Store::open(dir.path().join("host")).unwrap(), Default::default(), || Ok(())));
+        *gate.administration.lock().unwrap() = Some(admin.clone());
         let first = access.claim(&client.id()).unwrap();
         let second = access.claim(&other.id()).unwrap();
         let make = || HostControl::with_injector(true,
@@ -2224,7 +2225,29 @@ mod tests {
         let Response::StreamCenter{view} = admin.stream_center(&wrong,&a,Command::Inspect).unwrap() else { panic!() };
         assert!(!view.can_manage && view.center.sessions.len()==1);
         assert!(admin.stream_center(&wrong,&a,Command::AllViewOnly).is_err());
-        run(Command::Input {session:second.id().into(),device:InputDevice::Keyboard,enabled:false}).unwrap();
+        // Exercise an actual client -> host mutation and the returned view
+        // on an encrypted data channel, with no desktop or physical inputs.
+        a.set_session(Some(context.clone()));
+        let ip = "127.0.0.1".parse().unwrap();
+        let mut host = crate::native_media::NativePeer::new(ip,None,true).await.unwrap();
+        let mut viewer = crate::native_media::NativePeer::new(ip,None,false).await.unwrap();
+        a.attach(&host.pc, host.tasks.clone());
+        let channel = viewer.pc.create_data_channel("eclipse-control-v1", None).await.unwrap();
+        let stats = Arc::new(MediaStats::default());
+        let mut endpoint = ViewerControl::new(channel,stats.clone(),None);
+        host.remote(viewer.description(true).await.unwrap(),ip).await.unwrap();
+        viewer.remote(host.description(false).await.unwrap(),ip).await.unwrap();
+        tokio::try_join!(host.connected(),viewer.connected()).unwrap();
+        let sender = tokio::spawn(async move {endpoint.run().await});
+        wait(||stats.host_admin.center.supported()).await;
+        let update=stats.host_admin.request_center(Command::Input {
+            session:second.id().into(),device:InputDevice::Keyboard,enabled:false
+        }).unwrap();
+        let changed=timeout(Duration::from_secs(3), update).await.unwrap().unwrap().unwrap();
+        assert!(changed.can_manage);
+        assert!(!changed.center.sessions.iter().find(|row|row.id==second.id())
+            .unwrap().control.as_ref().unwrap().input.keyboard);
+
         assert!(!b.input_permissions().keyboard && b.input_permissions().mouse && a.input_permissions().keyboard);
         let (send,mut files)=mpsc::unbounded_channel();
         *b.file_transfer_push.lock().unwrap()=Some(send);
@@ -2258,6 +2281,10 @@ mod tests {
         assert!(run(Command::Input{session:first.id().into(),device:InputDevice::Keyboard,enabled:true}).is_err());
         trust.revoke(&client.id()).unwrap();
         assert!(run(Command::Inspect).is_err());
+        viewer.close().await;
+        host.close().await;
+        sender.abort();
+        let _ = sender.await;
         a.stop().await;b.stop().await;guest_control.stop().await;
     }
 

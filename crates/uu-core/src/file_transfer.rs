@@ -3300,6 +3300,15 @@ mod tests {
                     TransferStatus::Completed { saved_path: target.display().to_string() });
                 assert_eq!(std::fs::read(&original).unwrap(), b"original");
                 assert_eq!(std::fs::read(&target).unwrap(), b"new");
+                // An isolated subprocess supplies a one-command file manager
+                // fixture. Ordinary test runs never open the user's desktop.
+                #[cfg(target_os = "linux")]
+                if let Some(log) = std::env::var_os("ECLIPSE_OWNED_LOCATION_LOG") {
+                    client.open_location(id);
+                    while client.location_status(id).0 { tokio::time::sleep(Duration::from_millis(5)).await; }
+                    assert!(client.location_status(id).1.is_none());
+                    assert_eq!(std::fs::read_to_string(log).unwrap(), dest.to_str().unwrap());
+                }
                 // Leave both plausible wrong locations in place. A real
                 // round trip must report that the specific new file moved.
                 std::fs::rename(&target, dest.join("moved")).unwrap();
@@ -3311,6 +3320,23 @@ mod tests {
             host.close().await;
             viewer.close().await;
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reveal_calls_the_receiving_desktop_with_its_custom_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let open = root.path().join("xdg-open");
+        let log = root.path().join("opened");
+        std::fs::write(&open, "#!/bin/sh\n[ \"$#\" = 1 ] || exit 2\nprintf %s \"$1\" > \"$ECLIPSE_OWNED_LOCATION_LOG\"\n").unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "file_transfer::tests::sender_reveals_the_receivers_exact_collision_name_on_each_transport"])
+            .env("PATH",root.path())
+            .env("ECLIPSE_OWNED_LOCATION_LOG",&log)
+            .output().unwrap();
+        assert!(result.status.success() && log.is_file(), "{}{}",String::from_utf8_lossy(&result.stdout),String::from_utf8_lossy(&result.stderr));
     }
 
     #[test]
