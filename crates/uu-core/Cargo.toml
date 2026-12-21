@@ -18,6 +18,7 @@ serde.workspace = true
 serde_json.workspace = true
 yaml_serde = "0.10"
 tempfile = "3"
+time = { version = "0.3", features = ["parsing"] }
 tokio.workspace = true
 hmac.workspace = true
 sha2.workspace = true

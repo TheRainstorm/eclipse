@@ -9,6 +9,7 @@ use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{io::Read, path::Path};
+use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 pub const DEFERRED_HOST: i32 = 10;
 pub const DEFERRED_INSTALLATION: i32 = 11;
@@ -67,11 +68,21 @@ impl Package {
             revision.len() == 40 && revision.bytes().all(|b| b.is_ascii_hexdigit()),
             "invalid package revision"
         );
-        ensure!(manifest["sha256"].is_object(), "missing package payload identity");
+        ensure!(
+            manifest["sha256"].is_object(),
+            "missing package payload identity"
+        );
         let client_version = display_version(manifest.get("client_version"));
         let service_version = display_version(manifest.get("service_version"));
         let source_committed_at = utc_timestamp(manifest.get("source_committed_at"));
-        let built_at_utc = utc_timestamp(manifest.get("built_at_utc"));
+        // A malformed commit field is not a legacy manifest. Keep the display
+        // identity, but do not let a fresh rebuild authorize a replacement.
+        let built_at_utc =
+            if manifest.get("source_committed_at").is_some() && source_committed_at.is_none() {
+                None
+            } else {
+                utc_timestamp(manifest.get("built_at_utc"))
+            };
         Ok(Self {
             revision: revision.into(),
             client_version,
@@ -83,9 +94,15 @@ impl Package {
     }
 
     pub fn has_order_metadata(&self) -> bool {
-        self.service_version.is_some()
-            && (self.source_committed_at.as_deref().and_then(utc_key).is_some()
-                || self.built_at_utc.as_deref().and_then(utc_key).is_some())
+        self.service_version.is_some() && self.order_time().is_some()
+    }
+
+    fn order_time(&self) -> Option<OffsetDateTime> {
+        utc_key(
+            self.source_committed_at
+                .as_deref()
+                .or(self.built_at_utc.as_deref())?,
+        )
     }
 
     /// Compare this candidate with an installed service record.
@@ -113,27 +130,16 @@ impl Package {
         if candidate == installed {
             return ServiceOrder::Unchanged;
         }
-        if let (Some(new), Some(old)) = (
-            self.source_committed_at.as_deref().and_then(utc_key),
-            installed_committed_at.and_then(utc_key),
-        ) {
-            return if new > old {
-                ServiceOrder::Newer
-            } else {
-                ServiceOrder::NotNewer
-            };
+        // Each build has its own time source. A legacy peer must never
+        // cause us to discard the other side's commit timestamp.
+        let old = installed_committed_at
+            .or(installed_built_at)
+            .and_then(utc_key);
+        match self.order_time().zip(old) {
+            Some((new, old)) if new > old => ServiceOrder::Newer,
+            Some(_) => ServiceOrder::NotNewer,
+            None => ServiceOrder::Unknown,
         }
-        if let (Some(new), Some(old)) = (
-            self.built_at_utc.as_deref().and_then(utc_key),
-            installed_built_at.and_then(utc_key),
-        ) {
-            return if new > old {
-                ServiceOrder::Newer
-            } else {
-                ServiceOrder::NotNewer
-            };
-        }
-        ServiceOrder::Unknown
     }
 }
 
@@ -159,41 +165,20 @@ fn utc_timestamp(value: Option<&Value>) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Normalize UTC ISO-8601 timestamps, including omitted or fractional seconds,
-/// into a lexically ordered fixed-width key.
-fn utc_key(value: &str) -> Option<[u8; 29]> {
-    let body = value.strip_suffix("+00:00").or_else(|| value.strip_suffix('Z'))?;
-    let (seconds, fraction) = body.split_once('.').unwrap_or((body, ""));
-    let bytes = seconds.as_bytes();
-    if bytes.len() != 19
-        || bytes[4] != b'-'
-        || bytes[7] != b'-'
-        || bytes[10] != b'T'
-        || bytes[13] != b':'
-        || bytes[16] != b':'
-        || fraction.len() > 9
-        || !fraction.bytes().all(|b| b.is_ascii_digit())
-        || bytes
-            .iter()
-            .enumerate()
-            .any(|(i, b)| ![4, 7, 10, 13, 16].contains(&i) && !b.is_ascii_digit())
+/// Accept only the UTC form emitted by the packager (or Z). RFC 3339
+/// permits offsets, leap seconds and extra fractional digits, which would
+/// otherwise be normalized or truncated before comparing distinct builds.
+fn utc_key(value: &str) -> Option<OffsetDateTime> {
+    let body = value
+        .strip_suffix("+00:00")
+        .or_else(|| value.strip_suffix('Z'))?;
+    if body.as_bytes().get(10) != Some(&b'T')
+        || body.get(17..19)? == "60"
+        || !(body.len() == 19 || (21..=29).contains(&body.len()) && body.as_bytes()[19] == b'.')
     {
         return None;
     }
-    let number = |start| (bytes[start] - b'0') * 10 + bytes[start + 1] - b'0';
-    if !(1..=12).contains(&number(5))
-        || !(1..=31).contains(&number(8))
-        || number(11) > 23
-        || number(14) > 59
-        || number(17) > 59
-    {
-        return None;
-    }
-    let mut key = [b'0'; 29];
-    key[..19].copy_from_slice(bytes);
-    key[19] = b'.';
-    key[20..20 + fraction.len()].copy_from_slice(fraction.as_bytes());
-    Some(key)
+    OffsetDateTime::parse(value, &Rfc3339).ok()
 }
 
 #[cfg(test)]
@@ -244,7 +229,10 @@ mod tests {
         let parsed = Package::from_manifest(&manifest()).unwrap();
         assert_eq!(parsed.client_version.as_deref(), Some("0.26.0-rc1"));
         assert_eq!(parsed.service_version.as_deref(), Some("0.25.9-rc1"));
-        assert_eq!(parsed.source_committed_at.as_deref(), Some("2026-12-21T09:09:10+00:00"));
+        assert_eq!(
+            parsed.source_committed_at.as_deref(),
+            Some("2026-12-21T09:09:10+00:00")
+        );
         let mut invalid = manifest();
         invalid["service_version"] = serde_json::json!("0.25.9 rc1");
         let parsed = Package::from_manifest(&invalid).unwrap();
@@ -338,8 +326,56 @@ mod tests {
     }
 
     #[test]
+    fn each_side_uses_its_own_commit_time_before_legacy_build_time() {
+        let early = "2026-12-19T00:00:00Z";
+        let middle = "2026-12-20T00:00:00Z";
+        let late = "2026-12-21T00:00:00Z";
+        let compare = |commit, build, old_commit, old_build| {
+            package("b", Some("0.25.9-rc1"), commit, build).compare_service(
+                &"a".repeat(40),
+                Some("0.25.9"),
+                old_commit,
+                old_build,
+            )
+        };
+        // Rebuilding old sources later must not replace the newer legacy host.
+        assert_eq!(
+            compare(Some(early), Some(late), None, Some(middle)),
+            ServiceOrder::NotNewer
+        );
+        assert_eq!(
+            compare(Some(late), None, None, Some(middle)),
+            ServiceOrder::Newer
+        );
+        assert_eq!(
+            compare(None, Some(middle), Some(early), Some(late)),
+            ServiceOrder::Newer
+        );
+        assert_eq!(
+            compare(Some(middle), Some(late), None, Some(middle)),
+            ServiceOrder::NotNewer
+        );
+    }
+
+    #[test]
+    fn a_malformed_commit_timestamp_does_not_authorize_a_legacy_fallback() {
+        for bad in ["2026-02-29T10:01:02Z", "2026-12-21T10:01:02.Z", "bad"] {
+            let mut invalid = manifest();
+            invalid["source_committed_at"] = serde_json::json!(bad);
+            let parsed = Package::from_manifest(&invalid).unwrap();
+            assert_eq!(parsed.service_version.as_deref(), Some("0.25.9-rc1"));
+            assert!(!parsed.has_order_metadata(), "{bad}");
+        }
+    }
+
+    #[test]
     fn matching_sources_are_noops() {
-        let candidate = package("b", Some("0.25.9-rc1"), Some("2026-12-21T00:00:00+00:00"), None);
+        let candidate = package(
+            "b",
+            Some("0.25.9-rc1"),
+            Some("2026-12-21T00:00:00+00:00"),
+            None,
+        );
         assert_eq!(
             candidate.compare_service(
                 &"b".repeat(40),
@@ -353,6 +389,8 @@ mod tests {
 
     #[test]
     fn timestamps_keep_utc_precision_and_reject_ambiguous_metadata() {
+        let leap_day = utc_key("2024-02-29T10:01:02.000000001Z").unwrap();
+        assert!(leap_day > utc_key("2024-02-29T10:01:02+00:00").unwrap());
         assert_eq!(
             utc_key("2026-12-21T10:01:02Z"),
             utc_key("2026-12-21T10:01:02.000000+00:00")
@@ -362,6 +400,9 @@ mod tests {
             "2026-12-21T10:01:02+08:00",
             "2026-99-12T10:01:02Z",
             "2026-12-21T25:01:02Z",
+            "2026-12-21T10:01:60Z",
+            "2026-12-21T10:01:02.1234567890Z",
+            "2026-12-21 10:01:02Z",
             "2026-12-21T10:01:02.invalidZ",
         ] {
             assert!(utc_key(time).is_none());
