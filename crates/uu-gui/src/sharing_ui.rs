@@ -472,21 +472,6 @@ impl HostUi {
             ui.weak(uu_i18n::text("主机管理尚未就绪。"));
             return;
         };
-        match self.file_picker.poll() {
-            Some(crate::host_sessions::Picked::Selection { session, paths }) => {
-                let request = uu_core::host_admin::Request::SessionPushFiles { session, paths };
-                match service.execute_local_manager(&access, request) {
-                    Ok(uu_core::host_admin::Response::FilesQueued { selected }) => {
-                        self.notice =
-                            uu_i18n::format!("已请求向控制端发送 {selected} 个所选项目。");
-                    }
-                    Ok(_) => self.notice = uu_i18n::text("文件发送请求已提交。").into(),
-                    Err(error) => self.notice = error.to_string(),
-                }
-            }
-            Some(crate::host_sessions::Picked::Error(error)) => self.notice = error,
-            None => {}
-        }
         match service.execute_local_manager(&access, uu_core::host_admin::Request::SessionCenter) {
             Ok(uu_core::host_admin::Response::SessionCenter { center }) => {
                 let ctx = ui.ctx().clone();
@@ -664,7 +649,26 @@ impl HostUi {
         self.notice.clear();
         Ok(())
     }
+    fn poll_file_picker(&mut self, ctx: &egui::Context) {
+        let Some(access) = &self.access else { return; };
+        let Some(service) = access.sessions.administration.lock().unwrap().clone() else { return; };
+        if !self.file_picker.busy() {
+            if let Some(picker) = service.take_picker(access) {
+                self.file_picker.requested(picker, ctx);
+            }
+        }
+        if let Some(request) = self.file_picker.poll() {
+            match service.execute_local_manager(access, request) {
+                Ok(uu_core::host_admin::Response::FilesQueued { selected }) => {
+                    self.notice = uu_i18n::format!("已请求向控制端发送 {selected} 个所选项目。");
+                }
+                Ok(_) => {}
+                Err(error) => self.notice = error.to_string(),
+            }
+        }
+    }
     pub fn poll(&mut self, ctx: &egui::Context, window: isize) {
+        if !self.stopping { self.poll_file_picker(ctx); }
         let mut restart_requested=false;
         if self.notice != self.last_notice {
             self.last_notice = self.notice.clone();

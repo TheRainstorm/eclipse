@@ -1447,6 +1447,12 @@ mod tests {
             while stats.host_admin.response.lock().unwrap().as_ref().is_none_or(|(received,_)|*received!=id) {tokio::time::sleep(Duration::from_millis(10)).await;}
             let snapshot=stats.host_admin.snapshot.lock().unwrap().clone().context("missing host snapshot")?;
             ensure!(snapshot.connections.len()==1,"missing active connection");
+            let center = stats.host_admin.request_center(crate::host_admin::center::Command::Inspect)?
+                .await?.map_err(anyhow::Error::msg)?;
+            ensure!(center.center.sessions.len()==1 && center.center.sessions[0].id == lease.id(), "wrong session center");
+            ensure!(center.center.picker.is_none() && center.center.desktop.is_none(), "private host state leaked");
+            ensure!(stats.host_admin.response.lock().unwrap().as_ref().is_some_and(|(seen,_)| *seen == id),
+                "center reply replaced the settings response");
             let server=snapshot.server.context("missing manager settings")?;
             let mut settings=server.saved;settings.audio=false;
             let id=stats.host_admin.request(Request::Save{revision:server.revision,settings,restart:true})?;

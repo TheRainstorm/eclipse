@@ -331,7 +331,10 @@ async fn connection(
                 Ok((Response::Applied, false))
             }
             Request::Admin { request } => {
-                let response = admin.execute_local_manager(&access, request)?;
+                let mut response = admin.execute_local_manager(&access, request)?;
+                if let host_admin::Response::SessionCenter { center } = &mut response {
+                    center.picker = admin.take_picker(&access);
+                }
                 let restart = matches!(response, host_admin::Response::Saved { restart: true });
                 Ok((Response::Admin { response }, restart))
             }

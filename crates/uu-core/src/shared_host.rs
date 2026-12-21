@@ -58,7 +58,7 @@ pub struct SessionContext {
     pub session_id: Option<String>,
     pub browser_share: Option<crate::internet::account_client::BrowserShareProfile>,
 }
-struct Active { peer: String, record: crate::connection_history::Record, stop: watch::Sender<bool>, status: crate::native::HostStatus, completed: Option<bool>, explicit_end: bool, exit_lock: Option<bool>, control: Option<Arc<crate::native_control::HostControl>>, input: crate::device_trust::InputPermissions, guest: bool, performance: Option<Arc<crate::native::host_performance::Session>> }
+struct Active { peer: String, temporary: bool, record: crate::connection_history::Record, stop: watch::Sender<bool>, status: crate::native::HostStatus, completed: Option<bool>, explicit_end: bool, exit_lock: Option<bool>, control: Option<Arc<crate::native_control::HostControl>>, input: crate::device_trust::InputPermissions, guest: bool, performance: Option<Arc<crate::native::host_performance::Session>> }
 #[derive(Default)]
 pub struct SessionGate {
     active: Mutex<HashMap<String, Active>>,
@@ -147,7 +147,7 @@ impl SessionGate {
         let record = self.history.begin(&session, peer, name);
         let guest=self.input.priority.policy().game_room;
         let input = if guest { crate::device_trust::InputPermissions::NONE } else { crate::device_trust::InputPermissions::ALL };
-        active.insert(session.clone(), Active { peer: peer.into(), record, stop, status: crate::native::HostStatus::Starting, completed: None, explicit_end: false, exit_lock: None, control: None, input, guest, performance: None });
+        active.insert(session.clone(), Active { peer: peer.into(), temporary: false, record, stop, status: crate::native::HostStatus::Starting, completed: None, explicit_end: false, exit_lock: None, control: None, input, guest, performance: None });
         Ok(SessionLease { gate: self.clone(), session, receiver,temporary:None })
     }
     pub fn disconnect(&self) {
@@ -198,6 +198,15 @@ impl SessionGate {
             })
         })?;
         Some((target.control.clone()?, source.stop.subscribe(), target.stop.subscribe()))
+    }
+    pub(crate) fn center_authority(&self, id: &str, peer: &str, source: Option<&crate::native_control::HostControl>) -> Result<bool> {
+        let sessions = self.active.lock().unwrap();
+        let current = sessions.get(id).filter(|s| s.peer == peer && !*s.stop.borrow() && s.record.connected_at.is_some())
+            .context("会话已经结束")?;
+        let control = current.control.as_deref().context("串流通路未就绪")?;
+        ensure!(source.is_none_or(|source| std::ptr::eq(source, control)), "串流通路已经改变");
+        let input = control.input_permissions();
+        Ok(!current.guest && !current.temporary && (input.keyboard || input.mouse))
     }
     pub fn session_control_snapshot(&self, session: &str) -> Option<SessionControlSnapshot> {
         let control = self.active.lock().unwrap().get(session).and_then(|active| active.control.clone());
@@ -404,6 +413,9 @@ impl Access {
         if let Some(temporary)=authorized.temporary.take() {
             ensure!(self.pairing.valid_temporary(&temporary.probe()),"{}", uu_i18n::format!("临时授权已结束"));
             let mut lease=self.sessions.claim_named(&authorized.device.id(), &authorized.device.name)?;
+            if let Some(active) = self.sessions.active.lock().unwrap().get_mut(lease.id()) {
+                active.temporary = true;
+            }
             lease.temporary=Some(temporary);
             Ok(lease)
         }else{self.claim(&authorized.device.id())}

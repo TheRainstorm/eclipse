@@ -1,5 +1,7 @@
 //! Authenticated host management over the existing native control channel.
-//! Remote clients only inspect; local service management owns all mutations.
+//! Generic remote administration stays read-only. The live session center
+//! has a separate, narrowly typed contract checked against the active lease.
+pub mod center;
 use crate::{device_book::{Sharing,Store},device_trust::{InputPermissions,Permissions},shared_host::SessionContext};
 use anyhow::{ensure,Context,Result};
 use serde::{Deserialize,Serialize};
@@ -36,6 +38,8 @@ pub enum Request {
     Permissions {peer:String,permissions:Permissions},
     SessionControls,
     SessionCenter,
+    StreamCenter {command: center::Command},
+    PickedFiles {id: uuid::Uuid, paths: Vec<std::path::PathBuf>},
     SetHostInput {policy:crate::host_input::Policy},
     SetLockPolicy {policy:crate::host_lock::Policy},
     LockDesktop,
@@ -74,6 +78,8 @@ pub struct SessionControl {
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionCenter {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picker: Option<center::Picker>,
     #[serde(default)]
     pub desktop:Option<crate::host_lock::Status>,
     pub input:crate::host_input::Snapshot,
@@ -101,6 +107,7 @@ pub enum Response {
     Snapshot {snapshot:Snapshot},
     SessionControls {sessions:Vec<SessionControl>},
     SessionCenter {center:SessionCenter},
+    StreamCenter {view: center::View},
     FilesQueued {selected:usize},
     Saved {restart:bool},
     Applied,
@@ -109,6 +116,7 @@ pub enum Response {
 pub(crate) struct Command {pub id:u64,pub request:Request}
 #[derive(Default)]
 pub struct Client {
+    pub center: center::Channel,
     pub available:AtomicBool,
     sender:Mutex<Option<mpsc::Sender<Command>>>,
     next:AtomicU64,
@@ -124,6 +132,7 @@ impl Client {
         Ok(id)
     }
     pub(crate) fn attach(&self)->mpsc::Receiver<Command> {
+        self.center.retire();
         self.available.store(false,Ordering::Release);
         *self.snapshot.lock().unwrap()=None;
         *self.response.lock().unwrap()=None;
@@ -132,16 +141,19 @@ impl Client {
         receiver
     }
     pub(crate) fn receive(&self,id:u64,response:Response) {
+        if self.center.receive(id, &response) || matches!(response, Response::StreamCenter {..}) { return; }
         if let Response::Snapshot{snapshot}=&response {*self.snapshot.lock().unwrap()=Some(snapshot.clone());}
         *self.response.lock().unwrap()=Some((id,response));
     }
     pub(crate) fn disconnect(&self) {
+        self.center.retire();
         self.available.store(false,Ordering::Release);
         self.sender.lock().unwrap().take();
     }
 }
 
 pub struct Service {
+    dialogs:Mutex<center::Dialogs>,
     store:Store,
     active:Mutex<Sharing>,
     restart:Arc<dyn Fn()->Result<()>+Send+Sync>,
@@ -149,10 +161,22 @@ pub struct Service {
 fn revision(settings:&Sharing)->Result<String> {Ok(hex::encode(Sha256::digest(serde_json::to_vec(settings)?)))}
 impl Service {
     pub fn new(store:Store,active:Sharing,restart:impl Fn()->Result<()>+Send+Sync+'static)->Self {
-        Self {store,active:Mutex::new(active),restart:Arc::new(restart)}
+        Self {store,active:Mutex::new(active),restart:Arc::new(restart),dialogs:Mutex::default()}
     }
     /// Snapshot at admission; existing media retains its previous settings.
     pub(crate) fn defaults(&self)->Sharing {self.active.lock().unwrap().clone()}
+    fn session_rows(access:&crate::shared_host::Access, only_peer:Option<&str>) -> Vec<SessionControl> {
+        access.sessions.details().into_iter().filter(|(_,peer,_)| only_peer.is_none_or(|p| p==peer)).map(|(id,peer,status)| {
+                    let record=access.peer_permissions(&peer).ok().flatten();
+                    let name=record.as_ref().map_or_else(||uu_i18n::text("已授权设备").into(),|(device,_)|device.name.clone());
+                    let permissions=record.map(|(_,p)|p).unwrap_or(Permissions::VIEW);
+                    let status=match status {
+                        crate::native::HostStatus::Streaming{width,height,fps,..}=>format!("{width}×{height} · {fps} FPS"),
+                        _=>uu_i18n::text("正在建立串流").into(),
+                    };
+                    SessionControl{id:id.clone(),peer,name,status,permissions,control:access.sessions.session_control_snapshot(&id)}
+                }).collect()
+    }
     fn grant(context:&SessionContext)->Result<Permissions> {
         Ok(context.access.peer_permissions(&context.peer)?.context(uu_i18n::text("设备授权已撤销"))?.1)
     }
@@ -234,19 +258,12 @@ impl Service {
             },
             Request::SessionControls|Request::SessionCenter=>{
                 let center=matches!(request,Request::SessionCenter);
-                let sessions=access.sessions.details().into_iter().map(|(id,peer,status)| {
-                    let record=access.peer_permissions(&peer).ok().flatten();
-                    let name=record.as_ref().map_or_else(||uu_i18n::text("已授权设备").into(),|(device,_)|device.name.clone());
-                    let permissions=record.map(|(_,p)|p).unwrap_or(Permissions::VIEW);
-                    let status=match status {
-                        crate::native::HostStatus::Streaming{width,height,fps,..}=>format!("{width}×{height} · {fps} FPS"),
-                        _=>uu_i18n::text("正在建立串流").into(),
-                    };
-                    SessionControl{id:id.clone(),peer,name,status,permissions,control:access.sessions.session_control_snapshot(&id)}
-                }).collect();
-                if center {Ok(Response::SessionCenter{center:SessionCenter{input:access.sessions.input_state(),desktop:access.sessions.desktop_status(None),sessions}})}
+                let sessions = Self::session_rows(access, None);
+                if center {Ok(Response::SessionCenter{center:SessionCenter{picker:None,input:access.sessions.input_state(),desktop:access.sessions.desktop_status(None),sessions}})}
                 else {Ok(Response::SessionControls{sessions})}
             },
+            Request::StreamCenter {..} => anyhow::bail!("此命令需要已验证的串流会话"),
+            Request::PickedFiles {id, paths} => self.picked(access, id, paths),
             Request::SetLockPolicy{policy}=>{
                 let mut active=self.active.lock().unwrap();
                 self.store.edit(|book|{book.sharing.lock_after_stream=policy;Ok(())})?;

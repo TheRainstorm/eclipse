@@ -47,6 +47,7 @@ enum Packet {
     Quality {request:u64,settings:crate::native_quality::Update},
     QualityApplied {applied:crate::native_quality::Applied},
     AdminStatus {available:bool},
+    SessionCenterSupported,
     ServerManaged {managed:bool},
     AdminRequest {request:u64,command:crate::host_admin::Request},
     AdminResponse {request:u64,response:crate::host_admin::Response},
@@ -737,12 +738,23 @@ impl HostControl {
         let context=self.session.lock().unwrap().clone();
         let service=context.as_ref().and_then(|c|c.access.sessions.administration.lock().unwrap().clone());
         let result=match (context,service) {
-            (Some(context),Some(service))=>tokio::task::spawn_blocking(move||service.execute(&context,command)).await.map_err(anyhow::Error::from).and_then(|r|r),
+            (Some(context),Some(service))=>{
+                let host = self.clone();
+                tokio::task::spawn_blocking(move || match command {
+                    crate::host_admin::Request::StreamCenter { command } =>
+                        service.stream_center(&context, &host, command),
+                    other => service.execute(&context, other),
+                }).await.map_err(anyhow::Error::from).and_then(|r|r)
+            }
             _=>Err(anyhow::anyhow!("{}", uu_i18n::format!("主机未提供连接管理"))),
         };
         if self.stopped.load(Ordering::Acquire){return;}
         let response=result.unwrap_or_else(|error|Response::Error{message:error.to_string().chars().take(512).collect()});
-        let _=send(&channel,Packet::AdminResponse{request,response}).await;
+        let mut packet = Packet::AdminResponse {request,response};
+        if serde_json::to_vec(&packet).map_or(true, |data| data.len() > MAX_CONTROL) {
+            packet = Packet::AdminResponse {request,response:Response::Error{message:"主机会话信息过大，请在被控端管理".into()}};
+        }
+        let _=send(&channel,packet).await;
     }
     pub fn set_permissions(&self,permissions:crate::device_trust::Permissions) {
         let details = permissions.details();
@@ -1155,6 +1167,9 @@ impl HostControl {
                                 }
                                 let _ = send(&channel, host.status()).await;
                                 let _ = send(&channel, host.admin_status()).await;
+                                if host.session.lock().unwrap().as_ref().is_some_and(|s| s.session_id.is_some() && s.browser_share.is_none()) {
+                                    let _ = send(&channel, Packet::SessionCenterSupported).await;
+                                }
                                 if let Some(status)=host.desktop_status(){let _=send(&channel,Packet::DesktopStatus{status}).await;}
                                 let _ = send(&channel, Packet::ServerManaged{managed:host.server_managed()}).await;
                                 let _ = send(&channel,Packet::Telemetry{version:1,stages:host.timing.snapshot()}).await;
@@ -1218,6 +1233,9 @@ impl HostControl {
                                 }
                                 let _ = send(&channel, host.status()).await;
                                 let _ = send(&channel, host.admin_status()).await;
+                                if host.session.lock().unwrap().as_ref().is_some_and(|s| s.session_id.is_some() && s.browser_share.is_none()) {
+                                    let _ = send(&channel, Packet::SessionCenterSupported).await;
+                                }
                                 if let Some(status)=host.desktop_status(){let _=send(&channel,Packet::DesktopStatus{status}).await;}
                             }
                             Some(Packet::Input { event }) => {
@@ -1400,6 +1418,7 @@ impl ViewerControl {
                         *previous=Some(applied);
                     }
                 },
+                Some(Packet::SessionCenterSupported)=>incoming.host_admin.center.supported.store(true,Ordering::Release),
                 Some(Packet::AdminStatus{available})=>{incoming.host_admin.available.store(available,Ordering::Release);},
                 Some(Packet::ServerManaged{managed})=>{incoming.server_managed.store(managed,Ordering::Release);},
                 Some(Packet::AdminResponse{request,response})=>{
@@ -2163,6 +2182,85 @@ mod tests {
         gate.set_session_input(lease.id(),InputPermissions::NONE).unwrap();assert!(gate.lock_desktop(Some(lease.id())).is_err());
         host.stop().await;
     }
+    #[tokio::test]
+    async fn stream_center_requires_live_authority_and_a_host_selected_file() {
+        use crate::{
+            device_auth::PairingControl, device_book::Store, device_trust::{Permissions,TrustStore},
+            host_admin::{center::Command,InputDevice,Request,Response,Service},
+            shared_host::{Access,SessionContext,SessionGate},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let trust = TrustStore::open(dir.path().join("host")).unwrap();
+        let client = TrustStore::open(dir.path().join("client")).unwrap().card("Manager");
+        let other = TrustStore::open(dir.path().join("other")).unwrap().card("Player");
+        trust.authorize(client.clone(), Permissions::CONTROL).unwrap();
+        trust.authorize(other.clone(), Permissions::CONTROL).unwrap();
+        let gate = Arc::new(SessionGate::default());
+        let access = Arc::new(Access {
+            store:trust.clone(), name:"Host".into(), sessions:gate.clone(),
+            pairing:Arc::new(PairingControl::new(mpsc::unbounded_channel().0)),
+        });
+        let admin = Service::new(Store::open(dir.path().join("host")).unwrap(), Default::default(), || Ok(()));
+        let first = access.claim(&client.id()).unwrap();
+        let second = access.claim(&other.id()).unwrap();
+        let make = || HostControl::with_injector(true,
+            Some(uu_capture::DesktopRect { x: 0, y: 0, width: 640, height: 480 }), None,
+            Some(Box::new(Fixture { events: Arc::default(), releases: Arc::default() })), gate.input.clone());
+        let a = make().await;
+        let b = make().await;
+        for (lease, control) in [(&first, &a), (&second, &b)] {
+            control.set_permissions(Permissions::CONTROL);
+            gate.attach_control(lease.id(),control.clone());
+            gate.connected(lease.id());
+        }
+        let context = SessionContext { access:access.clone(), peer:client.id(), permissions:Permissions::CONTROL,
+            session_id:Some(first.id().to_owned()), browser_share:None };
+        let run = |command| admin.stream_center(&context, &a, command);
+        let Response::StreamCenter{view} = run(Command::Inspect).unwrap() else { panic!() };
+        assert!(view.can_manage && view.can_send);
+        assert_eq!(view.center.sessions.len(),2);
+        assert!(admin.stream_center(&context, &b, Command::Inspect).is_err());
+        let wrong = SessionContext {permissions: Permissions::VIEW, ..context.clone()};
+        let Response::StreamCenter{view} = admin.stream_center(&wrong,&a,Command::Inspect).unwrap() else { panic!() };
+        assert!(!view.can_manage && view.center.sessions.len()==1);
+        assert!(admin.stream_center(&wrong,&a,Command::AllViewOnly).is_err());
+        run(Command::Input {session:second.id().into(),device:InputDevice::Keyboard,enabled:false}).unwrap();
+        assert!(!b.input_permissions().keyboard && b.input_permissions().mouse && a.input_permissions().keyboard);
+        let (send,mut files)=mpsc::unbounded_channel();
+        *b.file_transfer_push.lock().unwrap()=Some(send);
+        let choose = || Command::Pick { session:second.id().into(), folder:false };
+        assert!(run(choose()).is_err(), "without a local UI no picker can be promised");
+        assert!(admin.take_picker(&access).is_none());
+        run(choose()).unwrap();
+        let dialog=admin.take_picker(&access).unwrap();
+        assert_eq!(dialog.recipient,"Player");
+        assert!(admin.take_picker(&access).is_none());
+        assert!(run(choose()).is_err());
+        let file=dir.path().join("picked.txt");
+        std::fs::write(&file,b"picked by owner").unwrap();
+        let selected=Request::PickedFiles{id:dialog.id, paths:vec![file]};
+        assert!(admin.execute(&context,selected.clone()).is_err());
+        admin.execute_local_manager(&access,selected.clone()).unwrap();
+        assert!(admin.execute_local_manager(&access,selected).is_err());
+        assert!(matches!(timeout(Duration::from_secs(2),files.recv()).await.unwrap(),
+            Some(crate::file_transfer::HostPushJob::Files(items)) if items.len()==1));
+        run(Command::GameRoom {enabled:true}).unwrap();
+        let guest=access.claim(&other.id()).unwrap();
+        let guest_control=make().await;
+        guest_control.set_permissions(Permissions::CONTROL);
+        gate.attach_control(guest.id(),guest_control.clone());gate.connected(guest.id());
+        gate.set_session_input(guest.id(),crate::device_trust::InputPermissions::ALL).unwrap();
+        let guest_context=SessionContext{session_id:Some(guest.id().into()),peer:other.id(),..context.clone()};
+        assert!(admin.stream_center(&guest_context,&guest_control,Command::AllViewOnly).is_err());
+        run(Command::Disconnect{session:second.id().into()}).unwrap();
+        assert!(*guest.stopped().borrow() && *second.stopped().borrow());
+        run(Command::AllViewOnly).unwrap();
+        assert!(run(Command::Input{session:first.id().into(),device:InputDevice::Keyboard,enabled:true}).is_err());
+        trust.revoke(&client.id()).unwrap();
+        assert!(run(Command::Inspect).is_err());
+        a.stop().await;b.stop().await;guest_control.stop().await;
+    }
+
     #[tokio::test]
     async fn client_controls_cover_its_screens_only_and_keep_each_ceiling() {
         use crate::{device_trust::{InputPermissions as Input, Permissions}, host_admin::InputDevice, shared_host::SessionGate};

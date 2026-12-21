@@ -12,71 +12,66 @@ pub(crate) enum Action {
     ChooseFolder { session: String },
 }
 
-pub(crate) enum Picked {
-    Selection {
-        session: String,
-        paths: Vec<std::path::PathBuf>,
-    },
-    Error(String),
+enum Target {
+    Local(String),
+    Requested(uuid::Uuid),
 }
 
 #[derive(Default)]
 pub(crate) struct FilePushPicker {
-    job: Option<(
-        String,
-        std::sync::mpsc::Receiver<Result<Vec<std::path::PathBuf>, String>>,
-    )>,
+    job: Option<(Target, std::sync::mpsc::Receiver<Vec<std::path::PathBuf>>)>,
 }
 
 impl FilePushPicker {
     pub(crate) fn request(&mut self, session: String, folder: bool, ctx: &egui::Context) {
-        if self.job.is_some() {
-            return;
-        }
+        let title = uu_i18n::text(if folder {
+            "选择要发送到控制端的文件夹"
+        } else {
+            "选择要发送到控制端的文件"
+        });
+        self.start(Target::Local(session), folder, title.into(), ctx);
+    }
+
+    pub(crate) fn requested(&mut self, request: uu_core::host_admin::center::Picker, ctx: &egui::Context) {
+        let recipient: String = request.recipient.chars().filter(|c| !c.is_control()).take(64).collect();
+        let title = if request.folder {
+            uu_i18n::format!("选择要发送给「{recipient}」的文件夹")
+        } else {
+            uu_i18n::format!("选择要发送给「{recipient}」的文件")
+        };
+        self.start(Target::Requested(request.id), request.folder, title, ctx);
+    }
+
+    pub(crate) fn busy(&self) -> bool { self.job.is_some() }
+
+    fn start(&mut self, target: Target, folder: bool, title: String, ctx: &egui::Context) {
+        if self.busy() { return; }
         let (tx, rx) = std::sync::mpsc::channel();
         let repaint = ctx.clone();
         std::thread::spawn(move || {
-            let title = uu_i18n::text(if folder {
-                "选择要发送到控制端的文件夹"
-            } else {
-                "选择要发送到控制端的文件"
-            });
             let dialog = rfd::FileDialog::new().set_title(title);
-            let result = if folder {
-                dialog
-                    .pick_folder()
-                    .map(|path| vec![path])
-                    .ok_or_else(|| String::new())
+            let paths = if folder {
+                dialog.pick_folder().map(|path| vec![path])
             } else {
-                dialog.pick_files().ok_or_else(|| String::new())
+                dialog.pick_files()
             };
-            let _ = tx.send(result.map_err(|_| String::new()));
+            let _ = tx.send(paths.unwrap_or_default());
             repaint.request_repaint();
         });
-        self.job = Some((session, rx));
+        self.job = Some((target, rx));
     }
 
-    pub(crate) fn poll(&mut self) -> Option<Picked> {
-        let (session, rx) = self.job.as_ref()?;
-        match rx.try_recv() {
-            Ok(Ok(paths)) if paths.is_empty() => {
-                self.job = None;
-                None
-            }
-            Ok(Ok(paths)) => {
-                let session = session.clone();
-                self.job = None;
-                Some(Picked::Selection { session, paths })
-            }
-            Ok(Err(_)) => {
-                self.job = None;
-                None
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => None,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.job = None;
-                Some(Picked::Error(uu_i18n::text("文件选择窗口意外结束").into()))
-            }
+    pub(crate) fn poll(&mut self) -> Option<uu_core::host_admin::Request> {
+        let (_, rx) = self.job.as_ref()?;
+        let paths = match rx.try_recv() {
+            Ok(paths) => paths,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Vec::new(),
+        };
+        match self.job.take()?.0 {
+            Target::Local(_) if paths.is_empty() => None,
+            Target::Local(session) => Some(uu_core::host_admin::Request::SessionPushFiles { session, paths }),
+            Target::Requested(id) => Some(uu_core::host_admin::Request::PickedFiles { id, paths }),
         }
     }
 }
@@ -108,6 +103,7 @@ pub(super) fn fixture() -> SessionCenter {
         primary: true,
     };
     SessionCenter {
+        picker: None,
         desktop: None,
         input: uu_core::host_input::Snapshot {
             policy: uu_core::host_input::Policy {

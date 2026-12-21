@@ -1,4 +1,6 @@
 {
+  "选择要发送给「{recipient}」的文件夹": "Select a folder to send to “{recipient}”",
+  "选择要发送给「{recipient}」的文件": "Select files to send to “{recipient}”",
   "强制断开客户端": "Disconnect client",
   "已关闭": "Disabled",
   "已开启": "Enabled",

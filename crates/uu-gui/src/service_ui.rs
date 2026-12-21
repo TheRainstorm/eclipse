@@ -120,6 +120,20 @@ impl Entry {
             manager.loaded_plugins=self.loaded_plugins.clone();
             if let Some(section)=self.requested_section.take() {manager.section=section;}
             manager.poll();
+            // File dialogs belong to the signed-in user, not the protected
+            // host. Keep delivering selections while the panel is folded.
+            if manager.owns_profile() && manager.state == SERVICE_RUNNING {
+                if !manager.file_picker.busy() {
+                    if let Some(picker) = manager.session_center.as_mut().and_then(|center| center.picker.take()) {
+                        manager.file_picker.requested(picker, ctx);
+                    }
+                }
+                if !manager.busy {
+                    if let Some(request) = manager.file_picker.poll() {
+                        manager.submit(Job::Rpc(Request::Admin { request }));
+                    }
+                }
+            }
             if let Some(deployment)=manager.deployment.take() {self.deployment=Some(deployment);}
         }
         if !cfg!(test) && self.job.is_none() && self.deployment.is_none() {
@@ -1327,17 +1341,6 @@ impl Manager {
     fn current_connections(&mut self, ui: &mut egui::Ui) {
         if let Some(center) = self.session_center.clone() {
             let ctx = ui.ctx().clone();
-            match self.file_picker.poll() {
-                Some(crate::host_sessions::Picked::Selection { session, paths }) => {
-                    self.submit(Job::Rpc(Request::Admin {
-                        request: host_admin::Request::SessionPushFiles { session, paths },
-                    }));
-                }
-                Some(crate::host_sessions::Picked::Error(error)) => {
-                    self.feedback.error(self.section.scope(), error);
-                }
-                None => {}
-            }
             let actions = ui
                 .add_enabled_ui(!self.busy, |ui| crate::host_sessions::show(ui, &center))
                 .inner;
