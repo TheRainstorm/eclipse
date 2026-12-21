@@ -72,11 +72,12 @@ def verify_package(path):
         manifest = json.loads(bundle.read('version.json'))
         if not isinstance(manifest, dict):
             raise ValueError('version.json 格式无效')
-        service_version = manifest.get('service_version')
-        if service_version is not None and (
-                not isinstance(service_version, str)
-                or not re.fullmatch(r'[0-9A-Za-z.+-]{1,64}', service_version)):
-            raise ValueError('version.json 中的客户端展示版本无效')
+        for field in ('client_version', 'service_version'):
+            value = manifest.get(field)
+            if value is not None and (
+                    not isinstance(value, str)
+                    or not re.fullmatch(r'[0-9A-Za-z.+-]{1,64}', value)):
+                raise ValueError(f'version.json 中的 {field} 无效')
         required = required_files(manifest)
         # A legacy bundle remains installable, while new bundles must include
         # the dispatcher. Neither format allows arbitrary extra executables.
@@ -153,6 +154,16 @@ def workspace_version():
     return value
 
 
+def service_version():
+    # This is the independent server version. Update it only when the bundled
+    # Windows host changes; set it to the current client version for that
+    # server update, and leave it untouched for client-only updates.
+    value = (ROOT / 'tools/windows/service-version.txt').read_text(encoding='utf-8').strip()
+    if not re.fullmatch(r'[0-9A-Za-z.+-]{1,64}', value):
+        raise ValueError('invalid Windows service version')
+    return value
+
+
 def source_committed_at(revision):
     stamp = subprocess.check_output(
         ['git', 'show', '-s', '--format=%ct', revision], cwd=ROOT, text=True
@@ -226,11 +237,12 @@ def build_package(output, vpl_archive=None, rebuild=False):
             shutil.copy2(ROOT / filename, staging / filename)
         for binary in staging.iterdir():
             if binary.suffix.lower() in ('.exe', '.dll'): plugin_sdk.strip_windows_binary(binary)
-        # The displayed service version is the first client version that
-        # supports this host payload. Automatic update ordering uses the source
-        # commit time, not this display string.
-        service_version = workspace_version()
-        manifest = {'format_version': 5, 'service_version': service_version, 'service_profiles': 1, 'community_bootstrap': 'community.yaml', 'source_commit': revision, 'source_committed_at': source_committed_at(revision), 'built_at_utc': datetime.now(timezone.utc).isoformat(),
+        # Client and Windows host-service versions are independent. The client
+        # version follows Cargo.toml; service-version.txt only advances when
+        # the bundled host changes (usually to the current client version).
+        client_version = workspace_version()
+        bundled_service_version = service_version()
+        manifest = {'format_version': 5, 'client_version': client_version, 'service_version': bundled_service_version, 'service_profiles': 1, 'community_bootstrap': 'community.yaml', 'source_commit': revision, 'source_committed_at': source_committed_at(revision), 'built_at_utc': datetime.now(timezone.utc).isoformat(),
                     'target': TARGET,
                     'plugin_sdk_id': sdk_metadata['sdk_id'], 'plugin_runtime': [sdk.name, standard.name],
                     'runtime_sources': {'intel_vpl': vpl_runtime.COMMIT,'pyrowave':pyrowave_runtime.LOCK},

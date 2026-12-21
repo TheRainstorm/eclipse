@@ -34,7 +34,7 @@ pub(super) fn automatic_update_needed(build: Option<&BuildStatus>, package: Opti
     for version in build.installed.iter().chain(build.running.iter()) {
         match package.compare_service(
             &version.revision,
-            version.service_build.as_deref(),
+            version.service_version.as_deref(),
             version.source_committed_at.as_deref(),
             version.built_at_utc.as_deref(),
         ) {
@@ -224,12 +224,12 @@ mod update_policy_tests {
     use super::*;
     use uu_core::service_admin::{deployment::Package, windows::BuildVersion};
 
-    fn candidate(service_build: &str, committed: &str) -> Package {
+    fn candidate(service_version: &str, committed: &str) -> Package {
         Package {
             revision: "b".repeat(40),
-            service_version: Some("0.25.9-rc1".into()),
+            client_version: Some("0.26.0-rc1".into()),
+            service_version: Some(service_version.into()),
             source_committed_at: Some(committed.into()),
-            service_build: Some(service_build.into()),
             build: "f".repeat(64),
             built_at_utc: Some("2026-12-21T00:01:00+00:00".into()),
         }
@@ -247,27 +247,29 @@ mod update_policy_tests {
     }
 
     #[test]
-    fn automatic_update_requires_a_changed_service_payload_and_newer_commit_time() {
+    fn automatic_update_skips_client_only_changes_and_updates_changed_service_versions() {
         let old = BuildVersion {
             revision: "a".repeat(40),
             service_version: Some("0.25.9-rc1".into()),
             source_committed_at: Some("2026-12-20T00:00:00+00:00".into()),
-            service_build: Some("d".repeat(64)),
             built_at_utc: Some("2026-12-20T00:01:00+00:00".into()),
         };
+        // Same server version with a newer client commit: client-only update.
+        assert!(!automatic_update_needed(
+            Some(&status(old.clone())),
+            Some(&candidate("0.25.9-rc1", "2026-12-21T00:00:00+00:00"))
+        ));
+        // Changed server version and newer commit: replace the service.
         assert!(automatic_update_needed(
             Some(&status(old.clone())),
-            Some(&candidate(&"e".repeat(64), "2026-12-21T00:00:00+00:00"))
+            Some(&candidate("0.26.0-rc1", "2026-12-21T00:00:00+00:00"))
         ));
-        assert!(!automatic_update_needed(
-            Some(&status(old.clone())),
-            Some(&candidate(&"d".repeat(64), "2026-12-21T00:00:00+00:00"))
-        ));
+        // Changed server version but an older commit: never downgrade.
         assert!(!automatic_update_needed(
             Some(&status(old)),
-            Some(&candidate(&"e".repeat(64), "2026-12-19T00:00:00+00:00"))
+            Some(&candidate("0.26.0-rc1", "2026-12-19T00:00:00+00:00"))
         ));
-        let mut no_time = candidate(&"e".repeat(64), "2026-12-21T00:00:00+00:00");
+        let mut no_time = candidate("0.26.0-rc1", "2026-12-21T00:00:00+00:00");
         no_time.source_committed_at = None;
         no_time.built_at_utc = None;
         assert!(!automatic_update_needed(Some(&status(BuildVersion::default())), Some(&no_time)));
@@ -276,12 +278,12 @@ mod update_policy_tests {
     #[test]
     fn unreadable_service_manifest_permits_one_elevated_verification_attempt() {
         let hidden = BuildVersion { revision: "a".repeat(40), ..Default::default() };
-        let package = candidate(&"e".repeat(64), "2026-12-21T00:00:00+00:00");
+        let package = candidate("0.26.0-rc1", "2026-12-21T00:00:00+00:00");
         assert!(automatic_update_needed(Some(&status(hidden.clone())), Some(&package)));
         let mut newer_running = hidden;
         newer_running.revision = "c".repeat(40);
+        newer_running.service_version = Some("0.27.0-rc1".into());
         newer_running.source_committed_at = Some("2026-12-22T00:00:00+00:00".into());
-        newer_running.service_build = Some("f".repeat(64));
         let mut build = status(BuildVersion::default());
         build.running = Some(newer_running);
         assert!(!automatic_update_needed(Some(&build), Some(&package)));

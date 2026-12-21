@@ -514,24 +514,16 @@ fn version_transition(build: &BuildStatus, current: &str) -> Option<String> {
         .map(|installed| uu_i18n::format!("已安装服务 {} → 当前程序 {next}", installed.label()))
 }
 
-fn service_display_version(version: &uu_core::service_admin::windows::BuildVersion) -> Option<&str> {
-    version.service_version.as_deref().or_else(|| {
-        let current = env!("UU_BUILD_COMMIT");
-        // An unreadable old manifest cannot name the service. If the service
-        // image is exactly this client build, the compiled client version is
-        // still the first known supporting version and avoids a bare hash.
-        (current.len() == 40 && version.revision == current).then_some(env!("CARGO_PKG_VERSION"))
-    })
-}
-
 fn service_card_label(version: &uu_core::service_admin::windows::BuildVersion) -> String {
-    service_display_version(version)
+    version
+        .service_version
+        .as_deref()
         .map(|service| format!("v{service}"))
         .unwrap_or_else(|| format!("{} {}", uu_i18n::text("构建"), version.label()))
 }
 
 fn service_version_text(version: &uu_core::service_admin::windows::BuildVersion) -> String {
-    match service_display_version(version) {
+    match version.service_version.as_deref() {
         Some(service) => format!("v{service} ({})", version.label()),
         None => format!("{} {}", uu_i18n::text("构建"), version.label()),
     }
@@ -2461,7 +2453,7 @@ mod tests {
         let candidate = update_package();
         manager.build = Some(BuildStatus { state:SERVICE_RUNNING, process_id:42,
             installed:Some(BuildVersion { revision:"a".repeat(40), service_version:candidate.service_version.clone(),
-                source_committed_at:Some("2000-01-01T00:00:00+00:00".into()), service_build:candidate.service_build.clone(),
+                source_committed_at:Some("2000-01-01T00:00:00+00:00".into()),
                 built_at_utc:Some("2000-01-01T00:00:00+00:00".into()) }), running:None, running_error:None, profile:None });
         let mut entry = Entry { manager:Some(manager), automatic_sync_enabled:true, ..Default::default() };
         entry.schedule_automatic_sync_for(Some(&candidate));
@@ -2471,7 +2463,7 @@ mod tests {
     #[test]
     fn automatic_update_waits_for_idle_and_never_repeats_an_authorization_attempt() {
         let (mut manager,send,_jobs,_stop)=fixture();send.send(state(true,Sharing::default())).unwrap();manager.poll();
-        manager.build=Some(BuildStatus{state:SERVICE_RUNNING,process_id:42,installed:Some(BuildVersion{revision:"a".repeat(40), service_version:Some("0.25.7".into()),source_committed_at:Some("2000-01-01T00:00:00+00:00".into()),service_build:Some("d".repeat(64)),built_at_utc:Some("2000-01-01T00:00:00+00:00".into())}),running:None,running_error:None,profile:None});
+        manager.build=Some(BuildStatus{state:SERVICE_RUNNING,process_id:42,installed:Some(BuildVersion{revision:"a".repeat(40), service_version:Some("0.25.7".into()),source_committed_at:Some("2000-01-01T00:00:00+00:00".into()),built_at_utc:Some("2000-01-01T00:00:00+00:00".into())}),running:None,running_error:None,profile:None});
         active_stream(&mut manager);
         let mut entry=Entry{manager:Some(manager),automatic_sync_enabled:true,..Default::default()};
         let package=update_package();
@@ -2598,7 +2590,7 @@ mod tests {
         send.send(state(true, Sharing::default())).unwrap();
         manager.poll();
         manager.build = Some(BuildStatus { state:SERVICE_RUNNING, process_id:42,
-            installed:Some(BuildVersion { revision:"a".repeat(40), service_version:Some("0.25.7".into()), source_committed_at:Some("2000-01-01T00:00:00+00:00".into()), service_build:Some("d".repeat(64)), built_at_utc:Some("2000-01-01T00:00:00+00:00".into()) }), running:None, running_error:None, profile:None });
+            installed:Some(BuildVersion { revision:"a".repeat(40), service_version:Some("0.25.7".into()), source_committed_at:Some("2000-01-01T00:00:00+00:00".into()), built_at_utc:Some("2000-01-01T00:00:00+00:00".into()) }), running:None, running_error:None, profile:None });
         let mut entry = Entry { manager:Some(manager), ..Default::default() };
         entry.set_loaded_plugins(vec![generated_plugin()], Some(Default::default()), false);
         entry.schedule_automatic_sync_for(Some(&update_package()));
@@ -2612,9 +2604,9 @@ mod tests {
     fn update_package() -> uu_core::service_admin::deployment::Package {
         uu_core::service_admin::deployment::Package {
             revision: env!("UU_BUILD_COMMIT").into(),
+            client_version: Some("0.25.9-rc1".into()),
             service_version: Some("0.25.9-rc1".into()),
             source_committed_at: Some("2099-01-01T00:00:00+00:00".into()),
-            service_build: Some("e".repeat(64)),
             build: "f".repeat(64),
             built_at_utc: Some("2099-01-01T00:00:00+00:00".into()),
         }
@@ -2629,14 +2621,10 @@ mod tests {
         assert_eq!(service_version_text(&unknown), "构建 aaaaaaaaaaaa");
     }
     #[test]
-    fn same_client_build_without_a_readable_manifest_uses_the_client_version() {
-        let current = env!("UU_BUILD_COMMIT");
-        if current.len() == 40 {
-            let version = BuildVersion { revision: current.into(), ..Default::default() };
-            let expected = format!("v{}", env!("CARGO_PKG_VERSION"));
-            assert_eq!(service_card_label(&version), expected);
-            assert!(service_version_text(&version).starts_with(&expected));
-        }
+    fn missing_service_version_does_not_substitute_the_client_version() {
+        let version = BuildVersion { revision: env!("UU_BUILD_COMMIT").into(), ..Default::default() };
+        assert_eq!(service_card_label(&version), format!("构建 {}", version.label()));
+        assert_eq!(service_version_text(&version), format!("构建 {}", version.label()));
     }
     #[test]
     fn version_transition_prioritizes_the_running_service_commit() {
@@ -2659,14 +2647,13 @@ mod tests {
         let (mut manager, send, _jobs, _stop)=fixture();
         send.send(state(true, Sharing::default())).unwrap(); manager.poll();
         manager.build=Some(BuildStatus { state:SERVICE_RUNNING, process_id:42,
-            installed:Some(BuildVersion { revision:"a".repeat(40), service_version:Some("0.25.7".into()), source_committed_at:Some("2099-02-01T00:00:00+00:00".into()), service_build:Some("d".repeat(64)), built_at_utc:Some("2099-02-01T00:00:00+00:00".into()) }),
+            installed:Some(BuildVersion { revision:"a".repeat(40), service_version:Some("0.25.7".into()), source_committed_at:Some("2099-02-01T00:00:00+00:00".into()), built_at_utc:Some("2099-02-01T00:00:00+00:00".into()) }),
             running:None,running_error:None,profile:None });
         let mut entry=Entry { manager:Some(manager),automatic_sync_enabled:true,..Default::default() };
         let package=update_package();
         entry.schedule_automatic_sync_for(Some(&package)); assert!(entry.deployment.is_none());
         let installed=entry.manager.as_mut().unwrap().build.as_mut().unwrap().installed.as_mut().unwrap();
         installed.source_committed_at=None;
-        installed.service_build=None;
         installed.built_at_utc=None;
         entry.schedule_automatic_sync_for(Some(&package)); assert!(matches!(entry.deployment.take(),Some(Deployment::Install)));
         // The ordinary frontend cannot read protected package metadata. One
@@ -2681,7 +2668,6 @@ mod tests {
         entry.automatic_update_attempted=false;
         let installed=entry.manager.as_mut().unwrap().build.as_mut().unwrap().installed.as_mut().unwrap();
         installed.source_committed_at=Some("2000-01-01T00:00:00+00:00".into());
-        installed.service_build=Some("d".repeat(64));
         installed.built_at_utc=Some("2000-01-01T00:00:00+00:00".into());
         entry.schedule_automatic_sync_for(Some(&package)); assert!(matches!(entry.deployment,Some(Deployment::Install)));
     }

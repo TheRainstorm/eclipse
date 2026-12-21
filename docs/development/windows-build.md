@@ -40,7 +40,8 @@ artifacts/packages/windows-latest.json
 
 ZIP 解压后直接是 `eclipse.exe`、`eclipse-cli.exe`、两个 MinGW 运行 DLL、`libvpl.dll`、`libpyrowave-shared-1.dll`、`uu_plugin_sdk.dll`、`std-<编译器哈希>.dll`、`README.txt`、`install.ps1`、`LICENSE`、`LICENSE-MIT`、`LICENSE-APACHE`、`THIRD-PARTY-NOTICES.txt`、`version.json`。
 UU 与壁纸合集分别位于 `plugins/uu/`、`plugins/wallpaper-collects/`，清单、动态库和许可一起纳入完整包校验。用户无需额外下载安装，在设置中启用即可。
-`version.json` 包含包格式版本、完整源提交号、dispatcher 源提交、UTC 打包时间和各文件 SHA256。新版为格式 5，包含共享 SDK 身份和运行库清单；安装器与同步脚本仍接受格式 1–4 的旧包。
+`version.json` 包含包格式版本、完整源提交号、客户端版本 `client_version`、独立后台服务版本 `service_version`、源码提交时间 `source_committed_at`、dispatcher 源提交、UTC 打包时间和各文件 SHA256。新版为格式 5，包含共享 SDK 身份和运行库清单；安装器与同步脚本仍接受格式 1–4 的旧包。
+`client_version` 来自 Cargo 工作区版本。`service_version` 独立维护在 `tools/windows/service-version.txt`，只在 Windows 后台服务代码变化时更新，并写成首次随附该后台的客户端版本；纯客户端更新不改它，后续后台破坏性更新时再把它改成新的客户端版本。自动更新先用 `service_version` 是否变化区分纯客户端更新和后台更新，版本变化后再按 `source_committed_at`（旧包回退 `built_at_utc`）判断新旧，不解析版本号大小，也不依赖 Git tag。
 `windows-latest.json` 指向最近一次成功完成的 Windows 包，并记录 ZIP 的 SHA256。
 源码或 `tools/windows` 有未提交改动时拒绝打包，避免版本号与实际源码不一致；提交后再运行即可。
 

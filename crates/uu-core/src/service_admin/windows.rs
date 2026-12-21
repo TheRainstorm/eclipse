@@ -542,7 +542,6 @@ pub struct BuildVersion {
     pub revision:String,
     pub service_version:Option<String>,
     pub source_committed_at:Option<String>,
-    pub service_build:Option<String>,
     pub built_at_utc:Option<String>,
 }
 impl BuildVersion {
@@ -573,7 +572,6 @@ fn image_build(paths:&Paths,image:&Path)->Option<BuildVersion> {
         revision: revision.into(),
         service_version: metadata.as_ref().and_then(|package| package.service_version.clone()),
         source_committed_at: metadata.as_ref().and_then(|package| package.source_committed_at.clone()),
-        service_build: metadata.as_ref().and_then(|package| package.service_build.clone()),
         built_at_utc: metadata.and_then(|package| package.built_at_utc),
     })
 }
@@ -696,7 +694,7 @@ mod build_version_tests {
         }
     }
     #[test]
-    fn service_build_metadata_requires_a_complete_version_directory_and_known_image() {
+    fn service_metadata_requires_a_complete_version_directory_and_known_image() {
         let paths=Paths{root:std::env::temp_dir().join("generated-service-data"),programs:std::env::temp_dir().join("generated-service-programs")};
         let revision="a".repeat(40);let build="b".repeat(64);
         let directory=paths.programs.join("versions").join(format!("{revision}-{build}"));

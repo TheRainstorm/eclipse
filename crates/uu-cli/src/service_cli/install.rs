@@ -626,7 +626,7 @@ fn install_from_profile_locked(source: PathBuf, package: PathBuf, require_intera
                 }
                 let order = candidate.compare_service(
                     &version.revision,
-                    version.service_build.as_deref(),
+                    version.service_version.as_deref(),
                     version.source_committed_at.as_deref(),
                     version.built_at_utc.as_deref(),
                 );
@@ -634,9 +634,15 @@ fn install_from_profile_locked(source: PathBuf, package: PathBuf, require_intera
                     return Err(Superseded.into());
                 }
             }
+            let repair_existing_acl = |paths: &Paths| -> Result<()> {
+                let directory = paths.binary_directory(previous);
+                if directory.try_exists()? { protect_service_tree(&directory)?; }
+                Ok(())
+            };
             if previous.revision == installed.revision {
                 if before == Some(SERVICE_RUNNING)
                     && observed.as_ref().and_then(|b| b.running.as_ref()).is_some_and(|r| r.revision == installed.revision) {
+                    repair_existing_acl(&paths)?;
                     return Ok(false);
                 }
             } else {
@@ -645,11 +651,14 @@ fn install_from_profile_locked(source: PathBuf, package: PathBuf, require_intera
                 let Some(current) = current else { return Err(Superseded.into()); };
                 match candidate.compare_service(
                     &previous.revision,
-                    current.service_build.as_deref(),
+                    current.service_version.as_deref(),
                     current.source_committed_at.as_deref(),
                     current.built_at_utc.as_deref(),
                 ) {
-                    ServiceOrder::Unchanged => return Ok(false),
+                    ServiceOrder::Unchanged => {
+                        repair_existing_acl(&paths)?;
+                        return Ok(false);
+                    }
                     ServiceOrder::Newer => {}
                     ServiceOrder::NotNewer | ServiceOrder::Unknown => return Err(Superseded.into()),
                 }

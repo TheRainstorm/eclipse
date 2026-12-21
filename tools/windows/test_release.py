@@ -66,23 +66,29 @@ class ReleaseTests(unittest.TestCase):
     def test_valid_package(self):
         self.assertEqual(sync.verify_package(self.make_bundle())['source_commit'], 'a' * 40)
 
-    def test_service_display_version_accepts_client_prerelease_and_rejects_invalid_text(self):
-        def with_version(value):
+    def test_package_keeps_independent_client_and_service_versions(self):
+        def versions(client, service):
             def change(files):
                 manifest = json.loads(files['version.json'])
-                manifest['service_version'] = value
+                manifest['client_version'] = client
+                manifest['service_version'] = service
                 files['version.json'] = json.dumps(manifest).encode()
             return change
-        self.assertEqual(
-            sync.verify_package(self.make_bundle(with_version('0.25.9-rc1')))['service_version'],
-            '0.25.9-rc1',
-        )
-        with self.assertRaisesRegex(ValueError, '客户端展示版本'):
-            sync.verify_package(self.make_bundle(with_version('0.25.9 rc1')))
+        manifest = sync.verify_package(self.make_bundle(versions('0.26.0-rc1', '0.25.9-rc1')))
+        self.assertEqual(manifest['client_version'], '0.26.0-rc1')
+        self.assertEqual(manifest['service_version'], '0.25.9-rc1')
+        for field, invalid in [('client_version', '0.26.0 rc1'), ('service_version', '0.25.9 rc1')]:
+            client = invalid if field == 'client_version' else '0.25.9-rc1'
+            service = invalid if field == 'service_version' else '0.25.9-rc1'
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
+                sync.verify_package(self.make_bundle(versions(client, service)))
 
-    def test_service_display_version_comes_from_workspace_and_commit_timestamp_is_utc(self):
+    def test_service_version_comes_from_independent_file_and_commit_timestamp_is_utc(self):
         workspace = package.tomllib.loads((package.ROOT / 'Cargo.toml').read_text(encoding='utf-8'))
         self.assertEqual(package.workspace_version(), workspace['workspace']['package']['version'])
+        service_file = package.ROOT / 'tools/windows/service-version.txt'
+        self.assertEqual(package.service_version(), service_file.read_text(encoding='utf-8').strip())
+        self.assertRegex(package.service_version(), r'^[0-9A-Za-z.+-]{1,64}$')
         self.assertRegex(
             package.source_committed_at('HEAD'),
             r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00$',
