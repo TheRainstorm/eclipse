@@ -1,13 +1,13 @@
 {
   "version": 1,
   "created_at": "2026-10-27T21:14:34Z",
-  "updated_at": "2026-12-21T09:06:41Z",
+  "updated_at": "2026-12-21T09:49:22Z",
   "files": {
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "233d20ef6bd462ab1490fae9c0ada8923d302f31f82c8d2b8c3f174e0edd829c",
-      "size": 217583,
-      "normalized_sha256": "233d20ef6bd462ab1490fae9c0ada8923d302f31f82c8d2b8c3f174e0edd829c"
+      "sha256": "9d7e15c0e5ad55795375efde2febd4adc1779f69ce8b6767e242865fa736ec27",
+      "size": 217518,
+      "normalized_sha256": "9d7e15c0e5ad55795375efde2febd4adc1779f69ce8b6767e242865fa736ec27"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -233,9 +233,9 @@
     },
     "crates/uu-cli/src/service_cli/install.rs": {
       "role": "index",
-      "sha256": "b7765435cdb3b32cabb8611db2b8605c99a6eafcefb625a35fc694226ca1db42",
-      "size": 72696,
-      "normalized_sha256": "b7765435cdb3b32cabb8611db2b8605c99a6eafcefb625a35fc694226ca1db42"
+      "sha256": "4821afa9f39ac86923d07c57d632112e9c2c3bfa297eb5db80864b0ec0d7d350",
+      "size": 73108,
+      "normalized_sha256": "4821afa9f39ac86923d07c57d632112e9c2c3bfa297eb5db80864b0ec0d7d350"
     },
     "crates/uu-cli/src/service_cli/profile_mirror.rs": {
       "role": "index",
@@ -1079,15 +1079,15 @@
     },
     "crates/uu-core/src/service_admin/deployment.rs": {
       "role": "index",
-      "sha256": "e4723b2c3295ef6f2f98054d1f49c636f5d09d58301dad836ab656296b3b7b69",
-      "size": 12702,
-      "normalized_sha256": "e4723b2c3295ef6f2f98054d1f49c636f5d09d58301dad836ab656296b3b7b69"
+      "sha256": "ebfa742fa904f281c238c9fb4ee5221eda2b894c3ee8c0293d76c47c8ad42e69",
+      "size": 13379,
+      "normalized_sha256": "ebfa742fa904f281c238c9fb4ee5221eda2b894c3ee8c0293d76c47c8ad42e69"
     },
     "crates/uu-core/src/service_admin/package.rs": {
       "role": "index",
-      "sha256": "0f5aaa8434d5177d18e2593d6ca85aea80def8a7b57a5391181ca86d1d4e89a0",
-      "size": 7346,
-      "normalized_sha256": "0f5aaa8434d5177d18e2593d6ca85aea80def8a7b57a5391181ca86d1d4e89a0"
+      "sha256": "17d1f2e0411ef2bf245b69fdcf6896ff6945f0a8ae14c60a478c655c8fc747c6",
+      "size": 4264,
+      "normalized_sha256": "17d1f2e0411ef2bf245b69fdcf6896ff6945f0a8ae14c60a478c655c8fc747c6"
     },
     "crates/uu-core/src/service_admin/performance.rs": {
       "role": "index",
@@ -1103,9 +1103,9 @@
     },
     "crates/uu-core/src/service_admin/windows.rs": {
       "role": "index",
-      "sha256": "e4acefb1fc9adecc15ea9d0e93c10e4330de685887e7727ec5c3497438e6de71",
-      "size": 35983,
-      "normalized_sha256": "e4acefb1fc9adecc15ea9d0e93c10e4330de685887e7727ec5c3497438e6de71"
+      "sha256": "4a981ed34860452224c01c4e45d6166538e2e8b46c73b6f7e87037f0ca0886bf",
+      "size": 35847,
+      "normalized_sha256": "4a981ed34860452224c01c4e45d6166538e2e8b46c73b6f7e87037f0ca0886bf"
     },
     "crates/uu-core/src/service_profile.rs": {
       "role": "index",
@@ -1625,9 +1625,9 @@
     },
     "crates/uu-gui/src/service_ui.rs": {
       "role": "index",
-      "sha256": "498d48db2744779af4dfd0682ca7587505e719dbeb5e1b9137495d345b531cc5",
-      "size": 130853,
-      "normalized_sha256": "498d48db2744779af4dfd0682ca7587505e719dbeb5e1b9137495d345b531cc5"
+      "sha256": "501dd3104dfe0b4f171e8024168a7db9935579c4251892384adfece4fec8aea1",
+      "size": 129979,
+      "normalized_sha256": "501dd3104dfe0b4f171e8024168a7db9935579c4251892384adfece4fec8aea1"
     },
     "crates/uu-gui/src/service_ui/connections.rs": {
       "role": "index",
@@ -1637,9 +1637,9 @@
     },
     "crates/uu-gui/src/service_ui/deployment.rs": {
       "role": "index",
-      "sha256": "c780549ccb9e3f2c45139dc77964581fcd367d846f8150fc0d678ee9caac7821",
-      "size": 13475,
-      "normalized_sha256": "c780549ccb9e3f2c45139dc77964581fcd367d846f8150fc0d678ee9caac7821"
+      "sha256": "0177b73db78e6ce27a8ce739b06f1042c89c5e6bfa8f792af7a410431c0ed886",
+      "size": 13655,
+      "normalized_sha256": "0177b73db78e6ce27a8ce739b06f1042c89c5e6bfa8f792af7a410431c0ed886"
     },
     "crates/uu-gui/src/service_ui/worker.rs": {
       "role": "index",
