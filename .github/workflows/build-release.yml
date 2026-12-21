@@ -195,7 +195,7 @@ jobs:
       - name: Test the embedded Tailscale transport
         if: matrix.platform == 'linux-x86_64' && hashFiles('tools/tailnet/go.mod') != ''
         working-directory: tools/tailnet
-        run: GOWORK=off GOTOOLCHAIN=auto CGO_ENABLED=0 go test -mod=readonly -timeout=2m ./...
+        run: GOWORK=off GOTOOLCHAIN=auto CGO_ENABLED=0 go test -mod=readonly -tags=ts_omit_logtail -timeout=2m ./...
       - name: Install build dependencies
         run: |
           sudo apt-get update

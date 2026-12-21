@@ -396,6 +396,7 @@ impl Server {
         });
         let mut attempts = std::collections::HashMap::<IpAddr, (Instant, u32)>::new();
         let mut requests = self.requests.take();
+        let mut failure = None;
         loop {
             if *stop.borrow() {
                 break;
@@ -403,7 +404,11 @@ impl Server {
             tokio::select! {
                 _=stop.changed()=>break,
                 accepted=self.incoming.accept()=>{
-                    let (socket,local,address)=accepted?;let Ok(permit)=permits.clone().try_acquire_owned()else{continue};
+                    let (socket,local,address)=match accepted {
+                        Ok(accepted)=>accepted,
+                        Err(error)=>{failure=Some(error);break;}
+                    };
+                    let Ok(permit)=permits.clone().try_acquire_owned()else{continue};
                     let now=Instant::now();attempts.retain(|_,(t,_)|t.elapsed()<Duration::from_secs(60));
                     if attempts.len()>=64&&!attempts.contains_key(&address.ip()){continue}
                     let entry=attempts.entry(address.ip()).or_insert((now,0));if entry.1>=64{continue}entry.1+=1;
@@ -433,6 +438,7 @@ impl Server {
             task.abort();
             let _ = task.await;
         }
+        if let Some(error)=failure {return Err(error.into());}
         Ok(())
     }
 }

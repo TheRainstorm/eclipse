@@ -148,7 +148,7 @@ func (b *bridge) run(listener net.Listener) error {
 				}
 			}()
 			c.SetDeadline(time.Now().Add(10 * time.Second))
-			b.handle(c, req)
+			b.handle(c, req, listener)
 		}()
 	}
 }
@@ -224,7 +224,7 @@ func send(c io.Writer, data any) error {
 func reject(c net.Conn, code string) {
 	send(c, map[string]string{"error": code})
 }
-func (b *bridge) handle(c net.Conn, req request) {
+func (b *bridge) handle(c net.Conn, req request, listener net.Listener) {
 	if req.Op == "ping" {
 		send(c, map[string]bool{"ready": true})
 		return
@@ -250,6 +250,12 @@ func (b *bridge) handle(c net.Conn, req request) {
 			return
 		}
 		send(c, view)
+		if req.Op == "logout" {
+			// Retire the old node's listeners and UDP leases too. The next
+			// account must not inherit sockets or an online status.
+			c.Close()
+			listener.Close()
+		}
 		return
 	}
 	view, err := status(lc, "status")

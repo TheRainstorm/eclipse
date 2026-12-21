@@ -38,7 +38,7 @@ type testNode struct {
 	ip       netip.Addr
 }
 
-func testPair(t *testing.T) (testNode, testNode) {
+func testControl(t *testing.T, requireAuth bool) *testcontrol.Server {
 	netns.SetEnabled(false)
 	t.Cleanup(func() { netns.SetEnabled(true) })
 	for _, key := range []string{"TS_AUTHKEY", "TS_AUTH_KEY", "TS_CLIENT_ID", "TS_CLIENT_SECRET", "TS_ID_TOKEN", "TS_AUDIENCE", "TS_CONTROL_URL", "TSNET_FORCE_LOGIN"} {
@@ -46,11 +46,52 @@ func testPair(t *testing.T) (testNode, testNode) {
 	}
 	t.Setenv("TS_NO_LOGS_NO_SUPPORT", "true")
 	server := &testcontrol.Server{
+		RequireAuth:    requireAuth,
 		DERPMap:        integration.RunDERPAndSTUN(t, logger.Discard, "127.0.0.1"),
 		MagicDNSDomain: "fixture.test", Logf: logger.Discard,
 	}
 	server.HTTPTestServer = httptest.NewServer(server)
 	t.Cleanup(server.HTTPTestServer.Close)
+	return server
+}
+
+func TestInteractiveLoginAndLogout(t *testing.T) {
+	server := testControl(t, true)
+	node := &tsnet.Server{Dir: t.TempDir(), Hostname: "signin-fixture", ControlURL: server.HTTPTestServer.URL, Logf: logger.Discard, UserLogf: logger.Discard}
+	t.Cleanup(func() { node.Close() })
+	lc, err := node.LocalClient()
+	check(t, err)
+	view, err := status(lc, "login")
+	check(t, err)
+	if view.URL == "" {
+		t.Fatal("no approval link")
+	}
+	query, err := status(lc, "status")
+	check(t, err)
+	if query.URL != "" || query.State == "Running" {
+		t.Fatal("status exposed pending sign-in")
+	}
+	if !server.CompleteAuth(view.URL) {
+		t.Fatal("test approval not accepted")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	_, err = node.Up(ctx)
+	check(t, err)
+	view, err = status(lc, "status")
+	check(t, err)
+	if view.State != "Running" || len(view.Self.IPs) == 0 || view.URL != "" {
+		t.Fatal("incomplete sign-in")
+	}
+	view, err = status(lc, "logout")
+	check(t, err)
+	if view.State == "Running" || view.URL != "" {
+		t.Fatal("node still signed in")
+	}
+}
+
+func testPair(t *testing.T) (testNode, testNode) {
+	server := testControl(t, false)
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
 	defer cancel()
 	makeNode := func(name string) testNode {
