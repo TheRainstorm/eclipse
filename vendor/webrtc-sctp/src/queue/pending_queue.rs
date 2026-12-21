@@ -90,21 +90,26 @@ impl PendingQueue {
     /// # Panics
     ///
     /// If it's a mix of unordered and ordered chunks.
-    pub(crate) async fn append(&self, chunks: Vec<ChunkPayloadData>) {
-        if chunks.is_empty() {
+    pub(crate) async fn append(
+        &self,
+        total_user_data_len: usize,
+        packetize: impl FnOnce() -> Vec<ChunkPayloadData>,
+    ) {
+        if total_user_data_len == 0 {
             return;
         }
 
-        let total_user_data_len = chunks.iter().fold(0, |acc, c| acc + c.user_data.len());
-
+        let _sem_lock = self.semaphore_lock.lock().await;
         if total_user_data_len >= QUEUE_APPEND_LARGE {
-            self.append_large(chunks).await
+            self.append_large(packetize()).await
         } else {
-            let _sem_lock = self.semaphore_lock.lock().await;
             let permits = self
                 .semaphore
                 .acquire_many(total_user_data_len as u32)
                 .await;
+            // A WebRTC message fits in one reservation. Assign its SSN and
+            // charge bufferedAmount only after the last cancellation point.
+            let chunks = packetize();
             // unwrap ok because we never close the semaphore unless we have dropped self
             permits.unwrap().forget();
             self.append_unlimited(chunks, total_user_data_len);
@@ -113,9 +118,6 @@ impl PendingQueue {
 
     // If this is a very large message we append chunks one by one to allow progress while we are appending
     async fn append_large(&self, chunks: Vec<ChunkPayloadData>) {
-        // lock this for the whole duration
-        let _sem_lock = self.semaphore_lock.lock().await;
-
         for chunk in chunks.into_iter() {
             let user_data_len = chunk.user_data.len();
             let permits = self.semaphore.acquire_many(user_data_len as u32).await;
@@ -256,5 +258,76 @@ impl PendingQueue {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::association::AssociationState;
+    use crate::stream::Stream;
+    use bytes::Bytes;
+    use portable_atomic::{AtomicU32, AtomicU8};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    fn stream(queue: &Arc<PendingQueue>) -> Stream {
+        Stream::new(
+            "echo".into(),
+            0,
+            8,
+            Arc::new(AtomicU32::new(64)),
+            Arc::new(AtomicU8::new(AssociationState::Established as u8)),
+            None,
+            queue.clone(),
+        )
+    }
+
+    #[tokio::test]
+    async fn cancelled_unordered_write_does_not_inflate_buffered_amount() {
+        let queue = Arc::new(PendingQueue::new());
+        let stream = stream(&queue);
+        stream.set_reliability_params(true, crate::stream::ReliabilityType::Timed, 100);
+        let _locked = queue.semaphore_lock.lock().await;
+        let bytes = Bytes::from_static(b"report");
+        let mut write = tokio_test::task::spawn(stream.write(&bytes));
+        assert!(write.poll().is_pending());
+        drop(write);
+        assert_eq!(stream.buffered_amount(), 0);
+        assert!(queue.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelled_write_does_not_block_later_ordered_replies() {
+        let queue = Arc::new(PendingQueue::new());
+        let stream = stream(&queue);
+        let mut buf = [0; 8];
+        for (tsn, bytes) in [(1, "first"), (2, "next")] {
+            if tsn == 2 {
+                let _full = queue
+                    .semaphore
+                    .acquire_many(QUEUE_BYTES_LIMIT as u32)
+                    .await
+                    .unwrap();
+                let pending = Bytes::from_static(b"pending reply");
+                let mut write = tokio_test::task::spawn(stream.write(&pending));
+                assert!(write.poll().is_pending());
+                // A caller's send timeout drops the write while waiting for capacity.
+                drop(write);
+                assert!(queue.is_empty());
+            }
+            stream.write(&Bytes::from(bytes)).await.unwrap();
+            let mut data = queue.pop(true, false).unwrap();
+            data.tsn = tsn;
+            stream.handle_data(data).await;
+            let size = timeout(Duration::from_millis(100), stream.read(&mut buf))
+                .await
+                .expect("the next accepted reply must be readable")
+                .unwrap();
+            assert_eq!(&buf[..size], bytes.as_bytes());
+            stream.on_buffer_released(size as i64).await;
+            assert_eq!(stream.buffered_amount(), 0);
+        }
     }
 }

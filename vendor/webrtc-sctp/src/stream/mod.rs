@@ -270,18 +270,6 @@ impl Stream {
     ///
     /// Returns an error if the write half of this stream is shutdown or `p` is too large.
     pub async fn write_sctp(&self, p: &Bytes, ppi: PayloadProtocolIdentifier) -> Result<usize> {
-        let chunks = self.prepare_write(p, ppi)?;
-        self.send_payload_data(chunks).await?;
-
-        Ok(p.len())
-    }
-
-    /// common stuff for write and try_write
-    fn prepare_write(
-        &self,
-        p: &Bytes,
-        ppi: PayloadProtocolIdentifier,
-    ) -> Result<Vec<ChunkPayloadData>> {
         if self.write_shutdown.load(Ordering::SeqCst) {
             return Err(Error::ErrStreamClosed);
         }
@@ -290,16 +278,20 @@ impl Stream {
             return Err(Error::ErrOutboundPacketTooLarge);
         }
 
-        let state: AssociationState = self.state.load(Ordering::SeqCst).into();
-        match state {
+        match self.get_state() {
             AssociationState::ShutdownSent
             | AssociationState::ShutdownAckSent
             | AssociationState::ShutdownPending
             | AssociationState::ShutdownReceived => return Err(Error::ErrStreamClosed),
-            _ => {}
+            AssociationState::Established => {}
+            _ => return Err(Error::ErrPayloadDataStateNotExist),
         };
 
-        Ok(self.packetize(p, ppi))
+        self.pending_queue
+            .append(p.len(), || self.packetize(p, ppi))
+            .await;
+        self.awake_write_loop();
+        Ok(p.len())
     }
 
     fn packetize(&self, raw: &Bytes, ppi: PayloadProtocolIdentifier) -> Vec<ChunkPayloadData> {
@@ -482,19 +474,6 @@ impl Stream {
         if let Some(awake_write_loop_ch) = &self.awake_write_loop_ch {
             let _ = awake_write_loop_ch.try_send(());
         }
-    }
-
-    async fn send_payload_data(&self, chunks: Vec<ChunkPayloadData>) -> Result<()> {
-        let state = self.get_state();
-        if state != AssociationState::Established {
-            return Err(Error::ErrPayloadDataStateNotExist);
-        }
-
-        // NOTE: append is used here instead of push in order to prevent chunks interlacing.
-        self.pending_queue.append(chunks).await;
-
-        self.awake_write_loop();
-        Ok(())
     }
 
     async fn send_reset_request(&self, stream_identifier: u16) -> Result<()> {
