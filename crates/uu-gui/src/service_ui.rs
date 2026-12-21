@@ -231,8 +231,8 @@ impl Entry {
                 self.automatic_job=true;
                 self.deployment=Some(Deployment::Install);
             }
-        } else if manager.build.as_ref().is_some_and(|b| b.installed.iter().chain(b.running.iter())
-            .any(|version| version.revision != env!("UU_BUILD_COMMIT"))) {
+        } else if !manager.build.as_ref().zip(package)
+            .is_some_and(|(build, package)| deployment::same_host_build(build, package)) {
             // The native plugin ABI is tied to the actual host build.
             return;
         } else if let (Some(snapshot),Some(preferences))=(&manager.plugins,&self.plugin_preferences) {
@@ -2454,7 +2454,7 @@ mod tests {
         manager.build = Some(BuildStatus { state:SERVICE_RUNNING, process_id:42,
             installed:Some(BuildVersion { revision:"a".repeat(40), service_version:candidate.service_version.clone(),
                 source_committed_at:Some("2000-01-01T00:00:00+00:00".into()),
-                built_at_utc:Some("2000-01-01T00:00:00+00:00".into()) }), running:None, running_error:None, profile:None });
+                built_at_utc:Some("2000-01-01T00:00:00+00:00".into()), ..Default::default() }), running:None, running_error:None, profile:None });
         let mut entry = Entry { manager:Some(manager), automatic_sync_enabled:true, ..Default::default() };
         entry.schedule_automatic_sync_for(Some(&candidate));
         assert!(entry.deployment.is_none() && jobs.try_recv().is_err());
@@ -2463,7 +2463,7 @@ mod tests {
     #[test]
     fn automatic_update_waits_for_idle_and_never_repeats_an_authorization_attempt() {
         let (mut manager,send,_jobs,_stop)=fixture();send.send(state(true,Sharing::default())).unwrap();manager.poll();
-        manager.build=Some(BuildStatus{state:SERVICE_RUNNING,process_id:42,installed:Some(BuildVersion{revision:"a".repeat(40), service_version:Some("0.25.7".into()),source_committed_at:Some("2000-01-01T00:00:00+00:00".into()),built_at_utc:Some("2000-01-01T00:00:00+00:00".into())}),running:None,running_error:None,profile:None});
+        manager.build=Some(BuildStatus{state:SERVICE_RUNNING,process_id:42,installed:Some(BuildVersion{revision:"a".repeat(40), service_version:Some("0.25.7".into()),source_committed_at:Some("2000-01-01T00:00:00+00:00".into()),built_at_utc:Some("2000-01-01T00:00:00+00:00".into()), ..Default::default() }),running:None,running_error:None,profile:None});
         active_stream(&mut manager);
         let mut entry=Entry{manager:Some(manager),automatic_sync_enabled:true,..Default::default()};
         let package=update_package();
@@ -2578,8 +2578,18 @@ mod tests {
             manager.loaded_plugins=if enabled{vec![generated_plugin()]}else{vec![]};
             manager.apply_plugin_snapshot(PluginSnapshot{directory:"generated".into(),plugins:vec![uu_core::service_admin::PluginInfo{id:"fixture".into(),name:"Generated extension".into(),version:"1".into(),enabled:true,compatible:true,error:String::new(),preferences:before.clone()}]});
             let mut preferences=uu_core::plugins::Preferences::default();preferences.plugins.insert("fixture".into(),after.clone());
+            let candidate = update_package();
+            let image = BuildVersion {
+                revision: candidate.revision.clone(),
+                build: candidate.build.clone(),
+                ..Default::default()
+            };
+            manager.build = Some(BuildStatus {
+                state: SERVICE_RUNNING, process_id: 42, installed: Some(image.clone()),
+                running: Some(image), running_error: None, profile: None,
+            });
             let mut entry=Entry{manager:Some(manager),plugin_preferences:Some(preferences),automatic_sync_enabled:true,..Default::default()};
-            entry.schedule_automatic_sync();assert!(entry.deployment.is_none());
+            entry.schedule_automatic_sync_for(Some(&candidate));assert!(entry.deployment.is_none());
             assert!(matches!(jobs.try_recv(),Ok(Job::Rpc(Request::Plugins{request:PluginRequest::Save{id,expected,value}})) if id=="fixture"&&expected==before&&value==after));
         }
     }
@@ -2590,7 +2600,7 @@ mod tests {
         send.send(state(true, Sharing::default())).unwrap();
         manager.poll();
         manager.build = Some(BuildStatus { state:SERVICE_RUNNING, process_id:42,
-            installed:Some(BuildVersion { revision:"a".repeat(40), service_version:Some("0.25.7".into()), source_committed_at:Some("2000-01-01T00:00:00+00:00".into()), built_at_utc:Some("2000-01-01T00:00:00+00:00".into()) }), running:None, running_error:None, profile:None });
+            installed:Some(BuildVersion { revision:"a".repeat(40), service_version:Some("0.25.7".into()), source_committed_at:Some("2000-01-01T00:00:00+00:00".into()), built_at_utc:Some("2000-01-01T00:00:00+00:00".into()), ..Default::default() }), running:None, running_error:None, profile:None });
         let mut entry = Entry { manager:Some(manager), ..Default::default() };
         entry.set_loaded_plugins(vec![generated_plugin()], Some(Default::default()), false);
         entry.schedule_automatic_sync_for(Some(&update_package()));
@@ -2647,7 +2657,7 @@ mod tests {
         let (mut manager, send, _jobs, _stop)=fixture();
         send.send(state(true, Sharing::default())).unwrap(); manager.poll();
         manager.build=Some(BuildStatus { state:SERVICE_RUNNING, process_id:42,
-            installed:Some(BuildVersion { revision:"a".repeat(40), service_version:Some("0.25.7".into()), source_committed_at:Some("2099-02-01T00:00:00+00:00".into()), built_at_utc:Some("2099-02-01T00:00:00+00:00".into()) }),
+            installed:Some(BuildVersion { revision:"a".repeat(40), service_version:Some("0.25.7".into()), source_committed_at:Some("2099-02-01T00:00:00+00:00".into()), built_at_utc:Some("2099-02-01T00:00:00+00:00".into()), ..Default::default() }),
             running:None,running_error:None,profile:None });
         let mut entry=Entry { manager:Some(manager),automatic_sync_enabled:true,..Default::default() };
         let package=update_package();
@@ -2655,6 +2665,11 @@ mod tests {
         let installed=entry.manager.as_mut().unwrap().build.as_mut().unwrap().installed.as_mut().unwrap();
         installed.source_committed_at=None;
         installed.built_at_utc=None;
+        entry.schedule_automatic_sync_for(Some(&package));
+        assert!(entry.deployment.is_none(), "missing time cannot be fixed by elevation");
+        let installed=entry.manager.as_mut().unwrap().build.as_mut().unwrap().installed.as_mut().unwrap();
+        installed.service_version=None;
+        installed.manifest=uu_core::service_admin::deployment::ManifestState::AccessDenied;
         entry.schedule_automatic_sync_for(Some(&package)); assert!(matches!(entry.deployment.take(),Some(Deployment::Install)));
         // The ordinary frontend cannot read protected package metadata. One
         // candidate is allowed, but the elevated policy rejects unknown order.
@@ -2667,6 +2682,8 @@ mod tests {
         assert!(entry.feedback.text().contains("已保留正在使用的服务版本"));
         entry.automatic_update_attempted=false;
         let installed=entry.manager.as_mut().unwrap().build.as_mut().unwrap().installed.as_mut().unwrap();
+        installed.manifest=uu_core::service_admin::deployment::ManifestState::Verified;
+        installed.service_version=Some("0.25.7".into());
         installed.source_committed_at=Some("2000-01-01T00:00:00+00:00".into());
         installed.built_at_utc=Some("2000-01-01T00:00:00+00:00".into());
         entry.schedule_automatic_sync_for(Some(&package)); assert!(matches!(entry.deployment,Some(Deployment::Install)));

@@ -4,7 +4,7 @@ use uu_core::service_admin::{
     deployment::{Package, ServiceOrder},
     Request, Response,
 };
-use windows_sys::Win32::System::Services::SERVICE_RUNNING;
+use windows_sys::Win32::System::Services::{SERVICE_RUNNING, SERVICE_STOPPED};
 
 #[derive(Clone, Copy)]
 pub(super) enum Deployment {
@@ -29,26 +29,18 @@ pub(super) fn package() -> Option<&'static Package> {
 }
 pub(super) fn automatic_update_needed(build: Option<&BuildStatus>, package: Option<&Package>) -> bool {
     let (Some(build), Some(package)) = (build, package) else { return false; };
-    if !package.has_order_metadata() { return false; }
-    let mut differs = false;
-    for version in build.installed.iter().chain(build.running.iter()) {
-        match package.compare_service(
-            &version.revision,
-            version.service_version.as_deref(),
-            version.source_committed_at.as_deref(),
-            version.built_at_utc.as_deref(),
-        ) {
-            ServiceOrder::Unchanged => {}
-            ServiceOrder::Newer => differs = true,
-            ServiceOrder::NotNewer => return false,
-            // Non-elevated clients may not read the protected service
-            // manifest. Permit one attempt; the elevated installer repeats
-            // the authoritative comparison before replacing anything.
-            ServiceOrder::Unknown => differs = true,
-        }
-    }
-    differs
+    matches!(build.state, SERVICE_STOPPED | SERVICE_RUNNING) && matches!(
+        package.automatic_order(build.installed.as_ref(), build.running.as_ref()),
+        ServiceOrder::Newer | ServiceOrder::VerifyAccess
+    )
 }
+pub(super) fn same_host_build(build: &BuildStatus, package: &Package) -> bool {
+    let matches = |v: &uu_core::service_admin::windows::BuildVersion| v.matches(&package.revision, &package.build);
+    build.state == SERVICE_RUNNING
+        && build.installed.as_ref().is_some_and(matches)
+        && build.running.as_ref().is_some_and(matches)
+}
+
 struct UpdateOwner { handle: Handle, waited: bool }
 impl Drop for UpdateOwner {
     fn drop(&mut self) { unsafe { windows_sys::Win32::System::Threading::ReleaseMutex(self.handle.0); } }
@@ -170,16 +162,25 @@ pub(super) fn execute(
         let config = uu_core::Config::from_env()?;
         let expected = uu_core::service_profile::directory_key(&config.data_dir)?;
         let build = build_status().ok();
-        if let (Some(build), Some(package)) = (&build, package()) {
-            let own = build.profile.as_ref() == Some(&expected);
-            if own && build.state == SERVICE_RUNNING
-                && build.installed.as_ref().is_some_and(|v|v.revision == package.revision)
-                && build.running.as_ref().is_some_and(|v|v.revision == package.revision)
-                && matches!(deployment, Deployment::Install) && (owner.waited || automatic) {
-                return Ok(DeploymentOutcome::Applied);
-            }
-            if automatic && (!own || matches!(deployment, Deployment::Install) && !automatic_update_needed(Some(build), Some(package))) {
+        if automatic {
+            // The process may have waited for another updater. A disappeared
+            // installation or changed owner must not become a fresh install.
+            let Some(build) = build.as_ref().filter(|b| b.profile.as_ref() == Some(&expected)) else {
                 return Ok(DeploymentOutcome::Superseded);
+            };
+            let Some(candidate) = package() else { return Ok(DeploymentOutcome::Superseded); };
+            let proceed = match deployment {
+                Deployment::Install => automatic_update_needed(Some(build), Some(candidate)),
+                Deployment::ImportPlugins => same_host_build(build, candidate),
+            };
+            if !proceed {
+                return Ok(DeploymentOutcome::Superseded);
+            }
+        } else if owner.waited && matches!(deployment, Deployment::Install) {
+            if let (Some(build), Some(candidate)) = (&build, package()) {
+                if build.profile.as_ref() == Some(&expected) && same_host_build(build, candidate) {
+                    return Ok(DeploymentOutcome::Applied);
+                }
             }
         }
         // Recheck immediately before an automatic restart. A host
@@ -247,12 +248,30 @@ mod update_policy_tests {
     }
 
     #[test]
+    fn automatic_plugin_import_requires_the_exact_running_and_registered_payload() {
+        let package = candidate("0.25.9-rc1", "2026-12-21T10:00:00Z");
+        let image = BuildVersion {
+            revision: package.revision.clone(),
+            build: package.build.clone(),
+            ..Default::default()
+        };
+        let mut current = status(image.clone());
+        assert!(!same_host_build(&current, &package));
+        current.running = Some(image);
+        assert!(same_host_build(&current, &package));
+        current.running.as_mut().unwrap().build = "a".repeat(64);
+        assert!(!same_host_build(&current, &package));
+        assert!(!automatic_update_needed(Some(&current), Some(&package)));
+    }
+
+    #[test]
     fn automatic_update_skips_client_only_changes_and_updates_changed_service_versions() {
         let old = BuildVersion {
             revision: "a".repeat(40),
             service_version: Some("0.25.9-rc1".into()),
             source_committed_at: Some("2026-12-20T00:00:00+00:00".into()),
             built_at_utc: Some("2026-12-20T00:01:00+00:00".into()),
+            ..Default::default()
         };
         // Same server version with a newer client commit: client-only update.
         assert!(!automatic_update_needed(
@@ -277,7 +296,11 @@ mod update_policy_tests {
 
     #[test]
     fn unreadable_service_manifest_permits_one_elevated_verification_attempt() {
-        let hidden = BuildVersion { revision: "a".repeat(40), ..Default::default() };
+        let hidden = BuildVersion {
+            revision: "a".repeat(40),
+            manifest: uu_core::service_admin::deployment::ManifestState::AccessDenied,
+            ..Default::default()
+        };
         let package = candidate("0.26.0-rc1", "2026-12-21T00:00:00+00:00");
         assert!(automatic_update_needed(Some(&status(hidden.clone())), Some(&package)));
         let mut newer_running = hidden;

@@ -535,20 +535,8 @@ pub fn require_data_profile(data: &std::path::Path) -> Result<()> {
         "当前服务属于另一份配置，请先在服务管理中切换到此配置。");
     Ok(())
 }
-/// Read-only display metadata from SCM and the running supervisor image. This
-/// is not an authorization check and never relaxes the protected file ACLs.
-#[derive(Clone, Default, serde::Serialize)]
-pub struct BuildVersion {
-    pub revision:String,
-    pub service_version:Option<String>,
-    pub source_committed_at:Option<String>,
-    pub built_at_utc:Option<String>,
-}
-impl BuildVersion {
-    pub fn label(&self)->String {
-        self.revision[..12].into()
-    }
-}
+pub use super::deployment::BuildVersion;
+/// Display and deployment evidence, not an authorization check.
 #[derive(Clone, serde::Serialize)]
 pub struct BuildStatus {
     pub state:u32,
@@ -566,14 +554,7 @@ fn image_build(paths:&Paths,image:&Path)->Option<BuildVersion> {
     let value=relative.to_str()?;
     let (revision,build)=value.split_once('-')?;
     if revision.len()!=40 || build.len()!=64 || !revision.bytes().chain(build.bytes()).all(|c|c.is_ascii_hexdigit()) {return None;}
-    let metadata = super::deployment::Package::read(directory).ok()
-        .filter(|package| package.revision == revision && package.build == build);
-    Some(BuildVersion {
-        revision: revision.into(),
-        service_version: metadata.as_ref().and_then(|package| package.service_version.clone()),
-        source_committed_at: metadata.as_ref().and_then(|package| package.source_committed_at.clone()),
-        built_at_utc: metadata.and_then(|package| package.built_at_utc),
-    })
+    Some(BuildVersion::from_image(directory, revision, build))
 }
 fn service_process(service:SC_HANDLE)->Result<SERVICE_STATUS_PROCESS> {
     let mut value:SERVICE_STATUS_PROCESS=unsafe{std::mem::zeroed()};

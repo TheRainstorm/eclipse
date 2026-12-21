@@ -2,6 +2,7 @@ use super::*;
 use anyhow::{ensure, Context};
 use sha2::{Digest, Sha256};
 use std::{fs, io::Read, os::windows::fs::MetadataExt, path::Path};
+use uu_core::service_admin::deployment::{ManifestState, Package, ServiceOrder};
 use windows_sys::Win32::Security::Authorization::*;
 struct InstallationLock(Handle);
 #[derive(Debug)]
@@ -173,8 +174,13 @@ fn protect_with(path: &Path, kind: AclKind) -> Result<()> {
         meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
         "后台服务目录不能包含重解析点"
     );
+    match kind {
+        AclKind::ServiceDirectory => ensure!(meta.is_dir(), "后台服务目录无效"),
+        AclKind::ServiceManifest => ensure!(meta.is_file(), "后台服务版本清单无效"),
+        AclKind::Protected => {}
+    }
     // Windows canonicalize produces an extended-length path for Win32 calls
-    // Win32 calls that would otherwise use MAX_PATH.
+    // that would otherwise use MAX_PATH.
     let extended = path.canonicalize().with_context(|| format!("解析受保护服务路径失败：{}", path.display()))?;
     let name = wide(extended.as_os_str());
     verify_acl(&name, kind).with_context(|| format!("{}：{}", kind.verify_context(), path.display()))?;
@@ -240,16 +246,17 @@ fn protect_tree(path: &Path) -> Result<()> {
 }
 
 fn protect_service_tree(path: &Path) -> Result<()> {
-    if path.is_dir() {
-        protect_service_directory(path)?;
-        let list = || format!("枚举受保护服务目录失败：{}", path.display());
-        for item in fs::read_dir(path).with_context(list)? {
-            protect_service_tree(&item.with_context(list)?.path())?;
+    protect_service_directory(path)?;
+    let list = || format!("枚举受保护服务目录失败：{}", path.display());
+    for item in fs::read_dir(path).with_context(list)? {
+        let item = item.with_context(list)?;
+        // Only the root build manifest is public. A plugin may also have
+        // a version.json, and its directory must stay private.
+        if item.file_name() == "version.json" && item.file_type()?.is_file() {
+            protect_version_manifest(&item.path())?;
+        } else {
+            protect_tree(&item.path())?;
         }
-    } else if path.file_name().is_some_and(|name| name == "version.json") {
-        protect_version_manifest(path)?;
-    } else {
-        protect(path)?;
     }
     Ok(())
 }
@@ -287,7 +294,7 @@ pub fn install_with_policy(source: PathBuf, independent: bool, defer_if_busy: bo
         .parent()
         .context("无法确定安装包目录")?
         .to_path_buf();
-    if !install_from_profile_locked(source.clone(), package, true, independent, defer_if_busy)? { return Ok(()); }
+    install_from_profile_locked(source.clone(), package, true, independent, defer_if_busy)?;
     // The package installer is one product update. Reuse the exact, bounded
     // import transaction for extensions the console owner already enabled.
     // An import failure leaves the updated core running and reports the
@@ -470,7 +477,7 @@ impl Drop for IdleReservation {
 }
 fn install_from_profile(source: PathBuf, package: PathBuf, require_interactive: bool, independent: bool, defer_if_busy: bool) -> Result<()> {
     let _lock = installation_lock()?;
-    install_from_profile_locked(source, package, require_interactive, independent, defer_if_busy).map(|_| ())
+    install_from_profile_locked(source, package, require_interactive, independent, defer_if_busy)
 }
 
 /// Relocate user storage without changing the protected runtime directory. In
@@ -488,12 +495,12 @@ pub(super) fn relocate_profile(request: uu_core::config::ProfileRelocation, appl
     winok(unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) })?;
     ensure!(interactive_owner(session)? == installed.owner_sid, "后台服务属于另一位 Windows 用户");
     let package = application.parent().context("application directory unavailable")?;
-    let desktop = uu_core::service_admin::deployment::Package::read(package)?;
+    let desktop = Package::read(package)?;
     ensure!(std::env::current_exe()?.canonicalize()? == package.join("eclipse-cli.exe").canonicalize()?
         && application.canonicalize()? == package.join("eclipse.exe").canonicalize()?,
         "迁移助手必须与当前启动器来自同一完整包");
     uu_core::service_admin::package::verify(package, &desktop.revision)?;
-    let host = uu_core::service_admin::deployment::Package::read(&paths.binary_directory(&installed))?;
+    let host = Package::read(&paths.binary_directory(&installed))?;
     ensure!(host.revision == installed.revision && host.build == installed.build
         && original.matches_build(&host.revision, &host.build), "后台安装记录与当前配置不匹配");
     let _lease = as_source_user(&installed.owner_sid, || {
@@ -554,7 +561,7 @@ fn require_host_profile_files(root: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn install_from_profile_locked(source: PathBuf, package: PathBuf, require_interactive: bool, independent: bool, defer_if_busy: bool) -> Result<bool> {
+fn install_from_profile_locked(source: PathBuf, package: PathBuf, require_interactive: bool, independent: bool, defer_if_busy: bool) -> Result<()> {
     let mut session = 0;
     winok(unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) })?;
     // UAC may use a different administrator's credentials. The service belongs
@@ -567,6 +574,9 @@ fn install_from_profile_locked(source: PathBuf, package: PathBuf, require_intera
     };
     ensure!(owner != "S-1-5-18", "安装需要从已登录的 Windows 用户发起");
     let paths = Paths::discover()?;
+    if defer_if_busy && !paths.root.join("service.json").try_exists()? {
+        return Err(Superseded.into());
+    }
     service_directory(&paths.programs)?;
     directory(&paths.root)?;
     let existing = paths.root.join("service.json").try_exists()?;
@@ -590,15 +600,12 @@ fn install_from_profile_locked(source: PathBuf, package: PathBuf, require_intera
     );
     let manifest: serde_json::Value =
         serde_json::from_slice(&regular(&package.join("version.json"), 64 * 1024)?)?;
-    let revision = manifest["source_commit"]
-        .as_str()
-        .context("安装包缺少源码版本")?
-        .to_owned();
+    let candidate = Package::from_manifest(&manifest)?;
     let installed = Installed {
         version: 2,
         owner_sid: owner,
-        revision,
-        build: hex::encode(Sha256::digest(serde_json::to_vec(&manifest["sha256"])?)),
+        revision: candidate.revision.clone(),
+        build: candidate.build.clone(),
     };
     installed.validate()?;
     let profile = if manifest["service_profiles"].as_u64() == Some(1) {
@@ -607,62 +614,31 @@ fn install_from_profile_locked(source: PathBuf, package: PathBuf, require_intera
         Some(profile)
     } else { None };
     if defer_if_busy {
-        // Re-read only after acquiring installation ownership: another GUI
-        // may already have installed this source or a newer complete package.
-        if previous.is_some() && previous_profile.as_ref().map(|p| &p.info.id) != profile.as_ref().map(|p| &p.info.id) {
+        // The GUI may have waited for UAC or another installer. Re-read SCM
+        // under the installation lock and bind it to the protected record.
+        let Some(previous) = previous.as_ref() else { return Err(Superseded.into()); };
+        let selected = profile.as_ref().map(|p| &p.info.id);
+        if !matches!(before, Some(SERVICE_RUNNING | SERVICE_STOPPED))
+            || previous_profile.as_ref().map(|p| &p.info.id) != selected {
             return Err(Superseded.into());
         }
-        if let Some(previous) = &previous {
-            use uu_core::service_admin::deployment::{Package, ServiceOrder};
-            let candidate = Package::from_manifest(&manifest)?;
-            let observed = if before.is_some() { Some(build_status()?) } else { None };
-            if before == Some(SERVICE_RUNNING) && observed.as_ref().is_none_or(|b| b.running.is_none()) {
-                return Err(Superseded.into());
-            }
-            for version in observed.iter().flat_map(|b| b.installed.iter().chain(b.running.iter())) {
-                if version.revision == installed.revision
-                    || (previous.revision != installed.revision && version.revision == previous.revision) {
-                    continue;
-                }
-                let order = candidate.compare_service(
-                    &version.revision,
-                    version.service_version.as_deref(),
-                    version.source_committed_at.as_deref(),
-                    version.built_at_utc.as_deref(),
-                );
-                if !matches!(order, ServiceOrder::Unchanged | ServiceOrder::Newer) {
-                    return Err(Superseded.into());
-                }
-            }
-            let repair_existing_acl = |paths: &Paths| -> Result<()> {
-                let directory = paths.binary_directory(previous);
-                if directory.try_exists()? { protect_service_tree(&directory)?; }
-                Ok(())
-            };
-            if previous.revision == installed.revision {
-                if before == Some(SERVICE_RUNNING)
-                    && observed.as_ref().and_then(|b| b.running.as_ref()).is_some_and(|r| r.revision == installed.revision) {
-                    repair_existing_acl(&paths)?;
-                    return Ok(false);
-                }
-            } else {
-                let current = Package::read(&paths.binary_directory(previous)).ok()
-                    .filter(|package| package.revision == previous.revision && package.build == previous.build);
-                let Some(current) = current else { return Err(Superseded.into()); };
-                match candidate.compare_service(
-                    &previous.revision,
-                    current.service_version.as_deref(),
-                    current.source_committed_at.as_deref(),
-                    current.built_at_utc.as_deref(),
-                ) {
-                    ServiceOrder::Unchanged => {
-                        repair_existing_acl(&paths)?;
-                        return Ok(false);
-                    }
-                    ServiceOrder::Newer => {}
-                    ServiceOrder::NotNewer | ServiceOrder::Unknown => return Err(Superseded.into()),
-                }
-            }
+        let observed = build_status()?;
+        let Some(current) = observed.installed.as_ref() else { return Err(Superseded.into()); };
+        if Some(observed.state) != before || observed.profile.as_ref() != selected
+            || !current.matches(&previous.revision, &previous.build)
+            || current.manifest != ManifestState::Verified
+            || (observed.state == SERVICE_RUNNING && observed.running.is_none()) {
+            return Err(Superseded.into());
+        }
+        if candidate.automatic_order(Some(current), observed.running.as_ref()) != ServiceOrder::Newer {
+            // Repair only the verified manifest and the path leading to it.
+            // An older host may have denied ordinary users access even to
+            // an otherwise valid legacy manifest. Do not request UAC again.
+            let directory = paths.binary_directory(previous);
+            protect_service_directory(&paths.programs.join("versions"))?;
+            protect_service_directory(&directory)?;
+            protect_version_manifest(&directory.join("version.json"))?;
+            return Err(Superseded.into());
         }
     }
     let hashes = manifest["sha256"]
@@ -881,7 +857,7 @@ fn install_from_profile_locked(source: PathBuf, package: PathBuf, require_intera
             )),
         };
     }
-    Ok(true)
+    Ok(())
 }
 fn service_state() -> Result<Option<u32>> {
     match status() {
@@ -1164,6 +1140,10 @@ mod tests {
         let cli = version_dir.join("eclipse-cli.exe");
         fs::write(&manifest, b"generated service version").unwrap();
         fs::write(&cli, b"generated service executable").unwrap();
+        let plugins = version_dir.join("plugins");
+        directory(&plugins).unwrap();
+        let nested = plugins.join("version.json");
+        fs::write(&nested, b"private plugin data").unwrap();
         protect_service_tree(&version_dir).unwrap();
         verify_acl(&wide(version_dir.as_os_str()), AclKind::ServiceDirectory).unwrap();
         verify_acl(&wide(manifest.as_os_str()), AclKind::ServiceManifest).unwrap();
@@ -1180,6 +1160,9 @@ mod tests {
         })
         .is_err());
         assert!(as_source_user(&owner, || Ok(fs::read(&cli)?)).is_err());
+        assert!(as_source_user(&owner, || Ok(fs::read(&nested)?)).is_err());
+        verify_acl(&wide(plugins.as_os_str()), AclKind::Protected).unwrap();
+        verify_acl(&wide(nested.as_os_str()), AclKind::Protected).unwrap();
         assert!(as_source_user(&owner, || {
             fs::write(&manifest, b"changed")?;
             Ok::<_, anyhow::Error>(())

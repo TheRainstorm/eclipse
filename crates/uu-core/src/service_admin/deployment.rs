@@ -34,6 +34,66 @@ pub struct Package {
     pub built_at_utc: Option<String>,
 }
 
+/// The image path identifies a concrete installation even when its manifest
+/// cannot be opened. Only access denial can be resolved by elevation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ManifestState {
+    Verified,
+    AccessDenied,
+    #[default]
+    Unavailable,
+}
+
+/// Read-only view of the installed or running image. Keep the existing
+/// `service status --json` fields independent of local verification details.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct BuildVersion {
+    pub revision: String,
+    #[serde(skip)]
+    pub build: String,
+    #[serde(skip)]
+    pub manifest: ManifestState,
+    pub service_version: Option<String>,
+    pub source_committed_at: Option<String>,
+    pub built_at_utc: Option<String>,
+}
+
+impl BuildVersion {
+    pub fn label(&self) -> String {
+        self.revision.get(..12).unwrap_or(&self.revision).into()
+    }
+
+    pub fn matches(&self, revision: &str, build: &str) -> bool {
+        self.revision == revision && self.build == build
+    }
+
+    /// Both the revision and payload digest must agree with the image path.
+    pub fn from_image(directory: &Path, revision: &str, build: &str) -> Self {
+        let mut image = Self {
+            revision: revision.into(),
+            build: build.into(),
+            ..Self::default()
+        };
+        match Package::read(directory) {
+            Ok(package) if image.matches(&package.revision, &package.build) => {
+                image.manifest = ManifestState::Verified;
+                image.service_version = package.service_version;
+                image.source_committed_at = package.source_committed_at;
+                image.built_at_utc = package.built_at_utc;
+            }
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied) =>
+            {
+                image.manifest = ManifestState::AccessDenied;
+            }
+            _ => {}
+        }
+        image
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServiceOrder {
     /// Same revision, or same service version: this package does not carry a
@@ -44,9 +104,9 @@ pub enum ServiceOrder {
     Newer,
     /// The service version changed but the candidate is not newer.
     NotNewer,
-    /// Service version or ordering metadata was unavailable. The non-elevated
-    /// frontend may allow one elevated verification attempt; the elevated
-    /// installer must not guess.
+    /// A protected manifest needs one elevated check, never a blind install.
+    VerifyAccess,
+    /// Missing or invalid metadata cannot authorize an automatic update.
     Unknown,
 }
 
@@ -103,6 +163,38 @@ impl Package {
                 .as_deref()
                 .or(self.built_at_utc.as_deref())?,
         )
+    }
+
+    /// The registered host is the update target. An already running image
+    /// may veto replacement but must never initiate it by itself. Both the
+    /// launcher and the installer under its lock apply this same rule.
+    pub fn automatic_order(
+        &self,
+        installed: Option<&BuildVersion>,
+        running: Option<&BuildVersion>,
+    ) -> ServiceOrder {
+        let Some(installed) = installed else {
+            return ServiceOrder::Unknown;
+        };
+        let mut decision = ServiceOrder::Newer;
+        for image in std::iter::once(installed).chain(running) {
+            match self.compare_service(
+                &image.revision,
+                image.service_version.as_deref(),
+                image.source_committed_at.as_deref(),
+                image.built_at_utc.as_deref(),
+            ) {
+                ServiceOrder::Newer => {}
+                ServiceOrder::Unknown
+                    if image.manifest == ManifestState::AccessDenied
+                        && self.has_order_metadata() =>
+                {
+                    decision = ServiceOrder::VerifyAccess;
+                }
+                keep => return keep,
+            }
+        }
+        decision
     }
 
     /// Compare this candidate with an installed service record.
@@ -238,6 +330,98 @@ mod tests {
         let parsed = Package::from_manifest(&invalid).unwrap();
         assert!(parsed.service_version.is_none());
         assert!(!parsed.has_order_metadata());
+    }
+
+    #[test]
+    fn image_metadata_is_bound_to_both_path_identities_and_keeps_the_json_contract() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = manifest();
+        let package = Package::from_manifest(&source).unwrap();
+        let image = |revision: &str, build: &str| {
+            BuildVersion::from_image(directory.path(), revision, build)
+        };
+        let read = || image(&package.revision, &package.build);
+        assert_eq!(read().manifest, ManifestState::Unavailable);
+        let path = directory.path().join("version.json");
+        std::fs::write(&path, serde_json::to_vec(&source).unwrap()).unwrap();
+        assert_eq!(read().manifest, ManifestState::Verified);
+        assert_eq!(
+            serde_json::to_value(read()).unwrap(),
+            serde_json::json!({
+                "revision": package.revision, "service_version": source["service_version"],
+                "source_committed_at": source["source_committed_at"], "built_at_utc": source["built_at_utc"]
+            })
+        );
+        for wrong in [
+            image(&"b".repeat(40), &package.build),
+            image(&package.revision, &"f".repeat(64)),
+        ] {
+            assert_eq!(wrong.manifest, ManifestState::Unavailable);
+            assert_eq!(wrong.service_version, None);
+        }
+        std::fs::write(&path, b"{}").unwrap();
+        assert_eq!(read().manifest, ManifestState::Unavailable);
+    }
+
+    #[test]
+    fn automatic_deployment_requires_a_new_service_for_both_images() {
+        let candidate = package("c", Some("0.25.9-rc1"), Some("2026-12-21T09:51:55Z"), None);
+        let old = BuildVersion {
+            revision: "a".repeat(40),
+            manifest: ManifestState::Verified,
+            service_version: Some("0.25.9".into()),
+            built_at_utc: Some("2026-12-21T07:30:42.818642+00:00".into()),
+            ..Default::default()
+        };
+        let same = BuildVersion {
+            service_version: candidate.service_version.clone(),
+            ..old.clone()
+        };
+        let later = BuildVersion {
+            source_committed_at: Some("2026-12-21T10:00:00Z".into()),
+            ..old.clone()
+        };
+        let hidden = BuildVersion {
+            revision: "d".repeat(40),
+            manifest: ManifestState::AccessDenied,
+            ..Default::default()
+        };
+        let unversioned = BuildVersion {
+            service_version: None,
+            ..old.clone()
+        };
+        let order = |installed, running| candidate.automatic_order(installed, running);
+        assert_eq!(order(None, Some(&old)), ServiceOrder::Unknown);
+        assert_eq!(order(Some(&old), None), ServiceOrder::Newer);
+        assert_eq!(order(Some(&old), Some(&old)), ServiceOrder::Newer);
+        for image in [&old, &hidden] {
+            assert_eq!(order(Some(&same), Some(image)), ServiceOrder::Unchanged);
+            assert_eq!(order(Some(image), Some(&same)), ServiceOrder::Unchanged);
+            assert_eq!(order(Some(image), Some(&later)), ServiceOrder::NotNewer);
+            assert_eq!(order(Some(&later), Some(image)), ServiceOrder::NotNewer);
+            assert_eq!(
+                order(Some(image), Some(&unversioned)),
+                ServiceOrder::Unknown
+            );
+            assert_eq!(
+                order(Some(&unversioned), Some(image)),
+                ServiceOrder::Unknown
+            );
+            assert_eq!(
+                order(Some(&hidden), Some(image)),
+                ServiceOrder::VerifyAccess
+            );
+        }
+        assert_eq!(order(Some(&old), Some(&hidden)), ServiceOrder::VerifyAccess);
+        assert_eq!(
+            order(Some(&BuildVersion::default()), None),
+            ServiceOrder::Unknown
+        );
+        let invalid = package("c", Some("0.25.9-rc1"), None, None);
+        assert_eq!(
+            invalid.automatic_order(Some(&hidden), None),
+            ServiceOrder::Unknown
+        );
     }
 
     #[test]
