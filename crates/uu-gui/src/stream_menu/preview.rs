@@ -348,8 +348,9 @@ pub(super) fn run() {
                 self.click = Some((rect.center(), egui::PointerButton::Primary));
             }
             if self.frames == 3 && matches!(self.surface.as_str(), "device-menu" | "host-send") {
+                let clients = generated_center();
                 let (label, button) = if self.surface == "host-send" {
-                    (uu_i18n::text("发送…"), egui::PointerButton::Primary)
+                    (clients.sessions[0].name.as_str(), egui::PointerButton::Secondary)
                 } else {
                     (
                         self.app.workspace.book.devices[0].name.as_str(),

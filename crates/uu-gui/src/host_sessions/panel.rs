@@ -1,4 +1,7 @@
-//! A device owns its display rows. All host mutations still address an individual session.
+//! Group by authenticated client. Screen rows stay visible independently of advanced controls.
+mod controls;
+use super::Action;
+use crate::theme::{self, Tone};
 use eframe::egui::{self, RichText};
 use std::collections::{BTreeMap, HashMap};
 use uu_core::{
@@ -6,8 +9,6 @@ use uu_core::{
     screen_control::RemoteScreen,
 };
 use uu_plugin_sdk::ui::{icon, icon_button, icon_button_selected, Icon};
-use super::Action;
-use crate::theme::{self, Tone};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum DeviceKey<'a> {
@@ -137,9 +138,9 @@ fn disclosure(
     subtitle: &str,
     device: bool,
     badge: Option<(&str, Tone)>,
-    open: bool,
+    open: Option<bool>,
 ) -> egui::Response {
-    let h = if device { 56. } else { 50. };
+    let h = if device { 52. } else { 44. };
     let (r, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), h), egui::Sense::click());
     let p = crate::theme::palette(ui.visuals());
@@ -150,7 +151,7 @@ fn disclosure(
         ui.painter()
             .rect_stroke(r, 5., egui::Stroke::new(1., p.accent));
     }
-    let face_size = if device { 36. } else { 24. };
+    let face_size = if device { 32. } else { 24. };
     let face = egui::Rect::from_center_size(
         egui::pos2(r.left() + 5. + face_size / 2., r.center().y),
         egui::Vec2::splat(face_size),
@@ -165,10 +166,14 @@ fn disclosure(
         if device { p.accent } else { p.muted },
     );
     let left = face.right() + 8.;
-    let text_width = (r.right() - left - 22.).max(1.);
+    let text_width = (r.right() - left - if open.is_some() { 22. } else { 3. }).max(1.);
     let badge = badge.map(|(label, tone)| {
         let (ink, fill) = p.status(tone);
-        let text = ui.painter().layout_no_wrap(label.into(), egui::FontId::proportional(theme::FONT_META), ink);
+        let text = ui.painter().layout_no_wrap(
+            label.into(),
+            egui::FontId::proportional(theme::FONT_META),
+            ink,
+        );
         let size = text.size() + egui::vec2(14., 5.);
         (label, text, size, ink, fill)
     });
@@ -205,25 +210,31 @@ fn disclosure(
     );
     if let Some((_, text, size, ink, fill)) = &badge {
         let rect = egui::Rect::from_min_size(
-            egui::pos2(left + primary.size().x + 8., top + (primary.size().y - size.y) / 2.),
+            egui::pos2(
+                left + primary.size().x + 8.,
+                top + (primary.size().y - size.y) / 2.,
+            ),
             *size,
         );
         ui.painter().rect_filled(rect, rect.height() / 2., *fill);
-        ui.painter().galley(rect.center() - text.size() * 0.5, text.clone(), *ink);
+        ui.painter()
+            .galley(rect.center() - text.size() * 0.5, text.clone(), *ink);
     }
-    let chevron = egui::pos2(r.right() - 11., r.center().y);
-    let points = if open {
-        [(-4., -2.), (0., 2.), (4., -2.)]
-    } else {
-        [(-2., -4.), (2., 0.), (-2., 4.)]
-    };
-    ui.painter().add(egui::Shape::line(
-        points
-            .into_iter()
-            .map(|(x, y)| chevron + egui::vec2(x, y))
-            .collect(),
-        egui::Stroke::new(1.5, p.muted),
-    ));
+    if let Some(open) = open {
+        let chevron = egui::pos2(r.right() - 11., r.center().y);
+        let points = if open {
+            [(-4., -2.), (0., 2.), (4., -2.)]
+        } else {
+            [(-2., -4.), (2., 0.), (-2., 4.)]
+        };
+        ui.painter().add(egui::Shape::line(
+            points
+                .into_iter()
+                .map(|(x, y)| chevron + egui::vec2(x, y))
+                .collect(),
+            egui::Stroke::new(1.5, p.muted),
+        ));
+    }
     let mut label = format!("{title} · {subtitle}");
     if let Some((state, ..)) = badge {
         label.push_str(" · ");
@@ -231,9 +242,13 @@ fn disclosure(
     }
     response.widget_info(|| {
         egui::WidgetInfo::selected(
-            egui::WidgetType::CollapsingHeader,
+            if open.is_some() {
+                egui::WidgetType::CollapsingHeader
+            } else {
+                egui::WidgetType::Label
+            },
             ui.is_enabled(),
-            open,
+            open.unwrap_or(false),
             &label,
         )
     });
@@ -256,30 +271,45 @@ fn card(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
 }
 
 pub(crate) fn show(ui: &mut egui::Ui, center: &SessionCenter) -> Vec<Action> {
+    render(ui, center, true, true, true)
+}
+
+pub(crate) fn render(
+    ui: &mut egui::Ui,
+    center: &SessionCenter,
+    local: bool,
+    manage: bool,
+    can_send: bool,
+) -> Vec<Action> {
     let mut actions = Vec::new();
     let groups = devices(center);
     let settings = ui.make_persistent_id("host-global-session-settings");
     let mut edit = ui.data(|d| d.get_temp::<bool>(settings)).unwrap_or(false);
-    ui.horizontal(|ui| {
-        let width = (ui.available_width() - 84.).max(1.);
-        ui.allocate_ui_with_layout(
-            egui::vec2(width, 30.),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                theme::section_title(ui, uu_i18n::text("串流"));
-                if !groups.is_empty() {
-                    theme::pill(ui, &uu_i18n::format!("{} 路连接", center.sessions.len()), Tone::Info);
-                }
-            },
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if icon_button_selected(ui, Icon::Settings, uu_i18n::text("会话中心设置"), edit)
-                .clicked()
-            {
-                edit = !edit;
-                ui.data_mut(|d| d.insert_temp(settings, edit));
-            }
-            let paused = center.input.keyboard_mouse_paused;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.;
+        let mut policy = center.input.policy;
+        let game = ui
+            .add_enabled_ui(manage, |ui| {
+                theme::compact_switch(ui, &mut policy.game_room, uu_i18n::text("共享游戏厅"))
+            })
+            .inner
+            .on_hover_text(uu_i18n::text(
+                "新加入的会话仅观看；由你逐项开启键盘、鼠标和手柄。",
+            ));
+        if game.changed() {
+            actions.push(Action::Request(Request::SetHostInput { policy }));
+        }
+        if ui
+            .add_enabled(
+                manage && !groups.is_empty(),
+                theme::secondary_button(uu_i18n::text("全部仅观看")).small(),
+            )
+            .clicked()
+        {
+            actions.push(Action::Request(Request::AllViewOnly));
+        }
+        if local {
+            let paused = center.input.manually_paused;
             let label = uu_i18n::text(if paused {
                 "恢复键鼠"
             } else {
@@ -288,15 +318,25 @@ pub(crate) fn show(ui: &mut egui::Ui, center: &SessionCenter) -> Vec<Action> {
             if icon_button_selected(ui, Icon::Keyboard, label, paused).clicked() {
                 actions.push(Action::Request(Request::PauseHostInput { paused: !paused }));
             }
-        });
+            if icon_button_selected(ui, Icon::Settings, uu_i18n::text("会话中心设置"), edit)
+                .clicked()
+            {
+                edit = !edit;
+                ui.data_mut(|d| d.insert_temp(settings, edit));
+            }
+        }
     });
     if center.input.keyboard_mouse_paused {
-        theme::pill(ui, uu_i18n::text("远程键鼠已暂停，手柄不受影响"), Tone::Warning);
+        theme::pill(
+            ui,
+            uu_i18n::text("远程键鼠已暂停，手柄不受影响"),
+            Tone::Warning,
+        );
     }
     if let Some(error) = center.desktop.as_ref().and_then(|d| d.error.as_ref()) {
         ui.colored_label(crate::theme::palette(ui.visuals()).warning, error);
     }
-    if edit {
+    if local && edit {
         card(ui, |ui| host_settings(ui, center, &mut actions));
     }
     if groups.is_empty() {
@@ -324,78 +364,38 @@ pub(crate) fn show(ui: &mut egui::Ui, center: &SessionCenter) -> Vec<Action> {
         ui.add_space(3.);
         ui.push_id(("host-session-device", group.key), |ui| {
             card(ui, |ui| {
-                let key = ui.make_persistent_id("open");
-                let mut open = ui
-                    .data(|d| d.get_temp::<bool>(key))
-                    .unwrap_or(groups.len() == 1 || group.sessions.len() > 1);
-                let transfer_session = send_session(group);
                 ui.horizontal(|ui| {
-                    let menu_width = if transfer_session.is_some() { 72.0 } else { 0.0 };
-                    let gap = if transfer_session.is_some() {
-                        ui.spacing().item_spacing.x
-                    } else {
-                        0.0
-                    };
-                    let header_width = (ui.available_width() - menu_width - gap).max(1.0);
-                    let clicked = ui
+                    ui.spacing_mut().item_spacing.x = controls::GAP;
+                    let width = (ui.available_width() - controls::WIDTH).max(1.);
+                    let header = ui
                         .allocate_ui_with_layout(
-                            egui::vec2(header_width, 56.0),
+                            egui::vec2(width, 52.),
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
-                                ui.set_width(header_width);
-                                disclosure(ui, name, &summary, true, None, open)
+                                ui.set_width(width);
+                                disclosure(ui, name, &summary, true, None, None)
                             },
                         )
-                        .inner
-                        .clicked();
-                    if clicked {
-                        open = !open;
-                    }
-                    if let Some(session) = transfer_session {
-                        let response = ui.menu_button(
-                            RichText::new(uu_i18n::text("发送…")).size(14.0),
-                            |ui| {
-                                theme::compact_menu_style(ui);
-                                ui.set_width(180.);
-                                if theme::menu_control(ui, uu_i18n::text("发送文件…"), Some(Icon::File), false, false, "", false)
-                                .clicked()
-                                {
-                                    actions.push(Action::ChooseFiles {
-                                        session: session.id.clone(),
-                                    });
-                                    ui.close_menu();
-                                }
-                                if theme::menu_control(ui, uu_i18n::text("发送文件夹…"), Some(Icon::Folder), false, false, "", false)
-                                .clicked()
-                                {
-                                    actions.push(Action::ChooseFolder {
-                                        session: session.id.clone(),
-                                    });
-                                    ui.close_menu();
-                                }
-                            },
-                        );
-                        response.response.on_hover_text(uu_i18n::text(
-                            "向此设备的可用会话发送文件或文件夹；同一设备只显示一个发送入口。",
-                        ));
-                    }
-                });
-                // Persist even the initial default so adding or removing another
-                // device does not collapse the card the host is currently editing.
-                ui.data_mut(|d| d.insert_temp(key, open));
-                if open {
-                    for session in &group.sessions {
-                        ui.separator();
-                        ui.push_id(("host-session", &session.id), |ui| {
-                            screen_row(
-                                ui,
-                                session,
-                                streams[&screen_key(session)] > 1,
-                                center,
-                                &mut actions,
-                            )
+                        .inner;
+                    if manage && ui.is_enabled() {
+                        header.context_menu(|ui| {
+                            controls::context_menu(ui, group, can_send, &mut actions)
                         });
                     }
+                    ui.add_enabled_ui(manage, |ui| controls::permissions(ui, group, &mut actions));
+                });
+                for session in &group.sessions {
+                    ui.separator();
+                    ui.push_id(("host-session", &session.id), |ui| {
+                        screen_row(
+                            ui,
+                            session,
+                            streams[&screen_key(session)] > 1,
+                            center,
+                            local,
+                            &mut actions,
+                        )
+                    });
                 }
             })
         });
@@ -405,15 +405,15 @@ pub(crate) fn show(ui: &mut egui::Ui, center: &SessionCenter) -> Vec<Action> {
 
 fn host_settings(ui: &mut egui::Ui, center: &SessionCenter, actions: &mut Vec<Action>) {
     let mut policy = center.input.policy;
-    ui.label(RichText::new(uu_i18n::text("输入权限")).strong());
-    theme::setting_switch(ui, &mut policy.game_room, uu_i18n::text("共享游戏厅")).on_hover_text(
-        uu_i18n::text("新加入的会话仅观看；由你逐项开启键盘、鼠标和手柄。"),
-    );
-    theme::setting_switch(ui, &mut policy.local_priority,
+    theme::setting_switch(
+        ui,
+        &mut policy.local_priority,
         uu_i18n::text("本机键鼠优先"),
     );
     ui.add_enabled_ui(policy.local_priority, |ui| {
-        theme::setting_switch(ui, &mut policy.automatic_resume,
+        theme::setting_switch(
+            ui,
+            &mut policy.automatic_resume,
             uu_i18n::text("空闲 3 秒后恢复"),
         )
         .on_hover_text(uu_i18n::text("本机空闲 3 秒后自动恢复远程键鼠"));
@@ -430,15 +430,6 @@ fn host_settings(ui: &mut egui::Ui, center: &SessionCenter, actions: &mut Vec<Ac
         .on_hover_text(uu_i18n::text(
             "检测不可用时不会自动让本机键鼠优先；仍可手动暂停远程键鼠。",
         ));
-    }
-    if ui
-        .add_enabled(
-            !center.sessions.is_empty(),
-            crate::theme::secondary_button(uu_i18n::text("全部仅观看")).small(),
-        )
-        .clicked()
-    {
-        actions.push(Action::Request(Request::AllViewOnly));
     }
     if policy != center.input.policy {
         actions.push(Action::Request(Request::SetHostInput { policy }));
@@ -476,6 +467,7 @@ fn screen_row(
     session: &SessionControl,
     same_screen: bool,
     center: &SessionCenter,
+    local: bool,
     actions: &mut Vec<Action>,
 ) {
     let screen = selected_screen(session);
@@ -498,7 +490,7 @@ fn screen_row(
     });
     let id = ui.make_persistent_id("edit");
     let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
-    if disclosure(ui, &title, &status, false, badge, open).clicked() {
+    if disclosure(ui, &title, &status, false, badge, local.then_some(open)).clicked() && local {
         open = !open;
         ui.data_mut(|d| d.insert_temp(id, open));
     }
@@ -513,14 +505,16 @@ fn screen_row(
             ui.colored_label(crate::theme::palette(ui.visuals()).warning, error);
         }
     }
-    if !open {
+    if !local || !open {
         return;
     }
     ui.horizontal(|ui| {
         ui.label(RichText::new(uu_i18n::text("输入权限")).strong());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if icon_button(ui, Icon::Exit, uu_i18n::text("断开此会话")).clicked() {
-                actions.push(Action::Request(Request::Disconnect { session: session.id.clone() }));
+                actions.push(Action::Request(Request::Disconnect {
+                    session: session.id.clone(),
+                }));
             }
         });
     });
@@ -531,7 +525,10 @@ fn screen_row(
     let mut input = control.input;
     ui.horizontal_wrapped(|ui| {
         if crate::sharing_ui::input_permissions(ui, &mut input, control.max_input) {
-            actions.push(Action::Request(Request::SessionPermissions { session: session.id.clone(), input }));
+            actions.push(Action::Request(Request::SessionPermissions {
+                session: session.id.clone(),
+                input,
+            }));
         }
         if control.gamepads > 0 {
             ui.weak(format!("×{}", control.gamepads))
@@ -561,7 +558,10 @@ fn screen_row(
                     }
                 });
             if let Some(id) = selected.filter(|id| Some(*id) != control.display) {
-                actions.push(Action::Request(Request::SessionDisplay { session: session.id.clone(), id }));
+                actions.push(Action::Request(Request::SessionDisplay {
+                    session: session.id.clone(),
+                    id,
+                }));
             }
         });
     }
@@ -608,7 +608,11 @@ fn quality(
         {
             actions.push(Action::Request(Request::SessionQuality {
                 session: session.id.clone(),
-                update: uu_core::native_quality::Update { fps, bitrate_kbps: Some(bitrate), rate_control: None },
+                update: uu_core::native_quality::Update {
+                    fps,
+                    bitrate_kbps: Some(bitrate),
+                    rate_control: None,
+                },
             }));
         }
     });
@@ -727,8 +731,28 @@ mod tests {
         let _ = frame(None);
         let (rows, _) = frame(None);
         let name = uu_i18n::format!("显示器 {}", 2);
+        for (label, target) in [
+            ("键盘", uu_core::host_admin::InputDevice::Keyboard),
+            ("鼠标", uu_core::host_admin::InputDevice::Mouse),
+            ("手柄", uu_core::host_admin::InputDevice::Gamepad),
+        ] {
+            let key = egui::Id::new(("client-input", "controller-b", uu_i18n::text(label)));
+            let pos = ctx
+                .data(|data| data.get_temp::<egui::Rect>(key))
+                .unwrap()
+                .center();
+            let (_, actions) = frame(Some(pos));
+            assert!(
+                matches!(actions.as_slice(),
+                [Action::Request(Request::ClientInput { session, device, enabled: true })]
+                if session == "demo-b1" && *device == target),
+                "{actions:?}"
+            );
+        }
         assert!(!rows.iter().any(|(s, _)| s == uu_i18n::text("输入权限")));
-        assert!(!rows.iter().any(|(s, _)| s == uu_i18n::text("共享游戏厅")));
+        assert!(rows.iter().any(|(s, _)| s == uu_i18n::text("共享游戏厅")));
+        assert!(rows.iter().any(|(s, _)| s == uu_i18n::text("全部仅观看")));
+        assert!(rows.iter().any(|(s, _)| s == "Travel"));
         let _ = frame(Some(rect_of(&rows, &name).center()));
         let (rows, _) = frame(None);
         let controls = rect_of(&rows, uu_i18n::text("输入权限"));
@@ -755,20 +779,20 @@ mod tests {
             .retain(|session| session.peer == "controller-a");
         let ctx = egui::Context::default();
         crate::theme::apply(&ctx);
-        let frame = |pos: Option<egui::Pos2>| {
+        let frame = |pos: Option<egui::Pos2>, button: egui::PointerButton| {
             let events = pos
                 .map(|pos| {
                     vec![
                         egui::Event::PointerMoved(pos),
                         egui::Event::PointerButton {
                             pos,
-                            button: egui::PointerButton::Primary,
+                            button,
                             pressed: true,
                             modifiers: Default::default(),
                         },
                         egui::Event::PointerButton {
                             pos,
-                            button: egui::PointerButton::Primary,
+                            button,
                             pressed: false,
                             modifiers: Default::default(),
                         },
@@ -809,26 +833,38 @@ mod tests {
                 .find_map(|(s, r)| (s == label).then_some(*r))
                 .unwrap()
         };
-        let _ = frame(None);
-        let (rows, actions) = frame(None);
+        let _ = frame(None, egui::PointerButton::Primary);
+        let (rows, actions) = frame(None, egui::PointerButton::Primary);
         assert!(actions.is_empty());
         assert_eq!(
             rows.iter()
                 .filter(|(text, _)| text == uu_i18n::text("发送…"))
                 .count(),
-            1,
-            "one send entry belongs to the device, not each screen: {rows:?}"
+            0,
+            "send belongs only in the client context menu: {rows:?}"
         );
-        assert!(!rows.iter().any(|(text, _)| text == uu_i18n::text("发送文件…")));
-        assert!(!rows.iter().any(|(text, _)| text == uu_i18n::text("发送文件夹…")));
+        assert!(!rows
+            .iter()
+            .any(|(text, _)| text == uu_i18n::text("发送文件…")));
+        assert!(!rows
+            .iter()
+            .any(|(text, _)| text == uu_i18n::text("发送文件夹…")));
 
-        let _ = frame(Some(rect_of(&rows, uu_i18n::text("发送…")).center()));
-        let (rows, _) = frame(None);
-        assert!(rows.iter().any(|(text, _)| text == uu_i18n::text("发送文件…")));
-        assert!(rows.iter().any(|(text, _)| text == uu_i18n::text("发送文件夹…")));
-        let (_, actions) = frame(Some(
-            rect_of(&rows, uu_i18n::text("发送文件…")).center(),
-        ));
+        let _ = frame(
+            Some(rect_of(&rows, "Studio").center()),
+            egui::PointerButton::Secondary,
+        );
+        let (rows, _) = frame(None, egui::PointerButton::Primary);
+        assert!(rows
+            .iter()
+            .any(|(text, _)| text == uu_i18n::text("发送文件…")));
+        assert!(rows
+            .iter()
+            .any(|(text, _)| text == uu_i18n::text("发送文件夹…")));
+        let (_, actions) = frame(
+            Some(rect_of(&rows, uu_i18n::text("发送文件…")).center()),
+            egui::PointerButton::Primary,
+        );
         assert!(
             matches!(actions.as_slice(), [Action::ChooseFiles { session }] if session == "demo-a1"),
             "{actions:?}"
@@ -839,11 +875,7 @@ mod tests {
     fn send_entry_is_hidden_without_a_session_transfer_channel() {
         let mut center = super::super::fixture();
         for session in &mut center.sessions {
-            session
-                .control
-                .as_mut()
-                .unwrap()
-                .file_transfer_available = false;
+            session.control.as_mut().unwrap().file_transfer_available = false;
         }
         let ctx = egui::Context::default();
         crate::theme::apply(&ctx);

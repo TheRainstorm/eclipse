@@ -1,4 +1,9 @@
 {
+  "强制断开客户端": "Disconnect client",
+  "已关闭": "Disabled",
+  "已开启": "Enabled",
+  "部分开启": "Mixed",
+  "未授权": "Not permitted",
   "连接超时": "Connection timed out",
   "检查中": "Checking",
   "其他配置": "Other profile",

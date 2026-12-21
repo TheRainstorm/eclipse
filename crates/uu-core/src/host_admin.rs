@@ -7,6 +7,27 @@ use sha2::{Digest,Sha256};
 use std::sync::{atomic::{AtomicBool,AtomicU64,Ordering},Arc,Mutex};
 use tokio::sync::mpsc;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum InputDevice { Keyboard, Mouse, Gamepad }
+
+impl InputDevice {
+    pub fn enabled(self, value: InputPermissions) -> bool {
+        match self {
+            Self::Keyboard => value.keyboard,
+            Self::Mouse => value.mouse,
+            Self::Gamepad => value.gamepad,
+        }
+    }
+    pub fn set(self, value: &mut InputPermissions, enabled: bool) {
+        match self {
+            Self::Keyboard => value.keyboard = enabled,
+            Self::Mouse => value.mouse = enabled,
+            Self::Gamepad => value.gamepad = enabled,
+        }
+    }
+}
+
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(tag="action",rename_all="snake_case",deny_unknown_fields)]
 pub enum Request {
@@ -20,6 +41,8 @@ pub enum Request {
     LockDesktop,
     PauseHostInput {paused:bool},
     AllViewOnly,
+    ClientInput {session:String, device:InputDevice, enabled:bool},
+    DisconnectClient {session:String},
     SessionPermissions {session:String,input:InputPermissions},
     SessionQuality {session:String,update:crate::native_quality::Update},
     SessionDisplay {session:String,id:i32},
@@ -247,6 +270,14 @@ impl Service {
                 access.sessions.all_view_only()?;
                 Ok(Response::Applied)
             },
+            Request::ClientInput {session, device, enabled} => {
+                access.sessions.set_client_input(&session, device, enabled)?;
+                Ok(Response::Applied)
+            }
+            Request::DisconnectClient {session} => {
+                access.sessions.disconnect_client(&session)?;
+                Ok(Response::Applied)
+            }
             Request::SessionPermissions{session,input}=>{
                 access.sessions.set_session_input(&session,input)?;
                 Ok(Response::Applied)

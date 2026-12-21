@@ -226,6 +226,41 @@ impl SessionGate {
         session.input=input;
         Ok(())
     }
+    /// Resolve a client from a live session under the same lock as the
+    /// operation. Display names and stale IDs are never authority.
+    fn for_client(&self, anchor: &str, mut apply: impl FnMut(&mut Active) -> Result<()>) -> Result<()> {
+        let mut active = self.active.lock().unwrap();
+        let peer = active.get(anchor).filter(|s| !*s.stop.borrow())
+            .context(uu_i18n::text("会话已经结束"))?.peer.clone();
+        for (id, session) in active.iter_mut() {
+            if !*session.stop.borrow() && (id == anchor || (!peer.is_empty() && session.peer == peer)) {
+                apply(session)?;
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn set_client_input(&self, anchor: &str, device: crate::host_admin::InputDevice, enabled: bool) -> Result<()> {
+        self.for_client(anchor, |session| {
+            // Each display retains its independent authorization ceiling and
+            // other input choices, including across a media restart.
+            if let Some(control) = &session.control {
+                let mut next = control.input_permissions();
+                device.set(&mut next, enabled && device.enabled(control.max_input_permissions()));
+                if next != control.input_permissions() {
+                    control.set_input_permissions(next)?;
+                }
+            }
+            device.set(&mut session.input, enabled);
+            Ok(())
+        })
+    }
+    pub(crate) fn disconnect_client(&self, anchor: &str) -> Result<()> {
+        self.for_client(anchor, |session| {
+            session.explicit_end = true;
+            session.stop.send_replace(true);
+            Ok(())
+        })
+    }
     pub fn set_session_quality(&self, session: &str, update: crate::native_quality::Update) -> Result<()> {
         let control = self.active.lock().unwrap().get(session).and_then(|active| active.control.clone())
             .context(uu_i18n::text("该会话尚未建立画质控制"))?;

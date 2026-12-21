@@ -2164,6 +2164,44 @@ mod tests {
         host.stop().await;
     }
     #[tokio::test]
+    async fn client_controls_cover_its_screens_only_and_keep_each_ceiling() {
+        use crate::{device_trust::{InputPermissions as Input, Permissions}, host_admin::InputDevice, shared_host::SessionGate};
+        let gate = Arc::new(SessionGate::default());
+        let a = gate.claim_named("a", "Same name").unwrap();
+        let b = gate.claim_named("a", "Same name").unwrap();
+        let other = gate.claim_named("b", "Same name").unwrap();
+        let make = || HostControl::with_injector(true,
+            Some(uu_capture::DesktopRect { x: 0, y: 0, width: 640, height: 480 }), None,
+            Some(Box::new(Fixture { events: Arc::default(), releases: Arc::default() })), gate.input.clone());
+        let first = make().await;
+        let second = make().await;
+        let third = make().await;
+        first.set_permissions(Permissions::CONTROL);
+        second.set_permissions(Permissions::CONTROL.with_input_permissions(Input { gamepad: false, ..Input::ALL }));
+        third.set_permissions(Permissions::CONTROL);
+        for (id, control) in [(a.id(), &first), (b.id(), &second), (other.id(), &third)] {
+            gate.attach_control(id, control.clone());
+        }
+        gate.set_session_input(b.id(), Input { mouse: true, ..Input::NONE }).unwrap();
+        gate.set_client_input(a.id(), InputDevice::Mouse, false).unwrap();
+        gate.set_client_input(a.id(), InputDevice::Gamepad, true).unwrap();
+        assert_eq!(first.input_permissions(), Input { mouse: false, ..Input::ALL });
+        assert_eq!(second.input_permissions(), Input::NONE);
+        assert_eq!(third.input_permissions(), Input::ALL);
+        gate.set_client_input(b.id(), InputDevice::Keyboard, true).unwrap();
+        assert_eq!(second.input_permissions(), Input { keyboard: true, ..Input::NONE });
+        gate.disconnect_client(a.id()).unwrap();
+        assert!(*a.stopped().borrow() && *b.stopped().borrow());
+        assert!(!*other.stopped().borrow());
+        let rejoined = gate.claim("a").unwrap();
+        assert!(gate.disconnect_client(a.id()).is_err());
+        assert!(!*rejoined.stopped().borrow());
+        first.stop().await;
+        second.stop().await;
+        third.stop().await;
+    }
+
+    #[tokio::test]
     async fn game_room_admission_is_view_only_and_uses_the_admission_policy() {
         use crate::{device_trust::{InputPermissions, Permissions},host_input::Policy,shared_host::SessionGate};
         let gate=Arc::new(SessionGate::default());
