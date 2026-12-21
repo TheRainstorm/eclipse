@@ -6,6 +6,7 @@ use eframe::egui::{self, RichText};
 use std::collections::{BTreeMap, HashMap};
 use uu_core::{
     host_admin::{Request, SessionCenter, SessionControl},
+    host_input::Collaboration,
     screen_control::RemoteScreen,
 };
 use uu_plugin_sdk::ui::{icon, icon_button, icon_button_selected, Icon};
@@ -50,9 +51,15 @@ impl From<&SessionCenter> for super::Summary {
                     .iter()
                     .map(|s| (s.id.as_str(), s.peer.as_str())),
             ),
-            paused: center.input.keyboard_mouse_paused,
+            paused: center.input.keyboard_mouse_paused && !collaborating(center),
         }
     }
+}
+
+fn collaborating(center: &SessionCenter) -> bool {
+    !center.input.manually_paused && center.sessions.iter().any(|session| {
+        session.control.as_ref().is_some_and(|c| c.collaboration == Some(Collaboration::On))
+    })
 }
 
 struct Device<'a> {
@@ -329,7 +336,11 @@ pub(crate) fn render(
     if center.input.keyboard_mouse_paused {
         theme::pill(
             ui,
-            uu_i18n::text("远程键鼠已暂停，手柄不受影响"),
+            if collaborating(center) {
+                uu_i18n::text("本机优先已暂停普通会话，同屏协作仍可操作")
+            } else {
+                uu_i18n::text("远程键鼠已暂停，手柄不受影响")
+            },
             Tone::Warning,
         );
     }
@@ -393,6 +404,7 @@ pub(crate) fn render(
                             streams[&screen_key(session)] > 1,
                             center,
                             local,
+                            manage,
                             &mut actions,
                         )
                     });
@@ -468,6 +480,7 @@ fn screen_row(
     same_screen: bool,
     center: &SessionCenter,
     local: bool,
+    manage: bool,
     actions: &mut Vec<Action>,
 ) {
     let screen = selected_screen(session);
@@ -480,7 +493,8 @@ fn screen_row(
         status.extend(session.id.chars().take(8));
     }
     let badge = session.control.as_ref().and_then(|control| {
-        if control.keyboard_mouse_active && !center.input.keyboard_mouse_paused {
+        if control.keyboard_mouse_active && !center.input.manually_paused
+            && (!center.input.keyboard_mouse_paused || control.collaboration == Some(Collaboration::On)) {
             Some((uu_i18n::text("键鼠控制中"), Tone::Success))
         } else if control.input == uu_core::device_trust::InputPermissions::NONE {
             Some((uu_i18n::text("仅观看"), Tone::Neutral))
@@ -495,6 +509,26 @@ fn screen_row(
         ui.data_mut(|d| d.insert_temp(id, open));
     }
     if let Some(control) = &session.control {
+        if let Some(mode) = control.collaboration {
+            let mut enabled = mode != Collaboration::Off;
+            ui.horizontal_wrapped(|ui| {
+                let response = ui.add_enabled_ui(manage, |ui| {
+                    theme::compact_switch(ui, &mut enabled, uu_i18n::text("同屏协作"))
+                }).inner.on_hover_text(uu_i18n::text(
+                    "双方各用一支鼠标，键盘输入当前活动窗口。此路暂不受本机优先影响，手动暂停仍有效。仅适用于普通桌面。"
+                ));
+                if response.changed() {
+                    actions.push(Action::Request(Request::Collaboration {
+                        session: session.id.clone(), enabled,
+                    }));
+                }
+                ui.weak(uu_i18n::text("独立鼠标 · 共享焦点"));
+            });
+            if mode == Collaboration::Failed {
+                ui.colored_label(theme::palette(ui.visuals()).warning,
+                    uu_i18n::text("独立鼠标不可用，已暂停此路键鼠。关闭同屏协作可恢复普通控制。"));
+            }
+        }
         for error in [
             control.gamepad_error.as_ref(),
             control.quality_error.as_ref(),
@@ -753,6 +787,11 @@ mod tests {
         assert!(rows.iter().any(|(s, _)| s == uu_i18n::text("共享游戏厅")));
         assert!(rows.iter().any(|(s, _)| s == uu_i18n::text("全部仅观看")));
         assert!(rows.iter().any(|(s, _)| s == "Travel"));
+        let pointer = rect_of(&rows, uu_i18n::text("同屏协作"));
+        let (_, actions) = frame(Some(pointer.center() - egui::vec2(pointer.width() / 2. + 20., 0.)));
+        assert!(matches!(actions.as_slice(),
+            [Action::Request(Request::Collaboration { session, enabled:false })] if session == "demo-a1"
+        ), "{actions:?}");
         let _ = frame(Some(rect_of(&rows, &name).center()));
         let (rows, _) = frame(None);
         let controls = rect_of(&rows, uu_i18n::text("输入权限"));

@@ -155,6 +155,7 @@ pub(super) fn fixture() -> SessionCenter {
                     },
                 ],
                 keyboard_mouse_active: pad,
+                collaboration: pad.then_some(uu_core::host_input::Collaboration::On),
                 gamepads: usize::from(pad),
                 gamepad_error: None,
                 quality_error: None,

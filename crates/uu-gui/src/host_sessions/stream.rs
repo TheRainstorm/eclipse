@@ -55,6 +55,9 @@ fn command(action: Action) -> Option<Command> {
             enabled,
         },
         Action::Request(Request::DisconnectClient { session }) => Command::Disconnect { session },
+        Action::Request(Request::Collaboration { session, enabled }) => {
+            Command::Collaboration { session, enabled }
+        }
         Action::Request(Request::AllViewOnly) => Command::AllViewOnly,
         Action::Request(Request::SetHostInput { policy }) => Command::GameRoom {
             enabled: policy.game_room,
@@ -452,6 +455,9 @@ mod tests {
             Some(Command::Pick{session,folder:true}) if session=="anchor")
         );
         assert!(command(Action::Request(Request::LockDesktop)).is_none());
+        assert!(matches!(command(Action::Request(Request::Collaboration {
+            session: "screen".into(), enabled: true,
+        })), Some(Command::Collaboration { session, enabled: true }) if session == "screen"));
         assert!(command(Action::Request(Request::SessionPushFiles {
             session: "a".into(),
             paths: vec![]

@@ -110,6 +110,7 @@ impl Worker {
             let mut history_at = Instant::now();
             let mut history_revision = None;
             let mut endpoint_poll = EndpointPoll::new(Instant::now());
+            let mut legacy_center = None;
             while !stopped.load(Ordering::Acquire) {
                 match jobs.recv_timeout(Duration::from_millis(750)) {
                     Ok(Job::Refresh) => {}
@@ -198,14 +199,23 @@ impl Worker {
                     let endpoints = runtime.block_on(request_owner(Request::Endpoints));
                     endpoint_poll.completed(endpoint_poll_result(&endpoints),Instant::now());
                     let endpoints=endpoints.map_err(|error|format!("{error:#}"));
-                    if send.send(Event::Endpoints {owner:endpoint_owner,result:endpoints}).is_err() { break; }
+                    if send.send(Event::Endpoints {owner:endpoint_owner.clone(),result:endpoints}).is_err() { break; }
                 }
                 if state == SERVICE_RUNNING {
-                    let result = runtime
-                        .block_on(request_owner(Request::Admin {
-                            request: uu_core::host_admin::Request::SessionCenter,
-                        }))
-                        .map_err(|e| format!("{e:#}"));
+                    use uu_core::host_admin::Request as Admin;
+                    let inspect = |request| runtime.block_on(request_owner(Request::Admin { request }));
+                    let owner = endpoint_owner.clone();
+                    let result = if owner.is_some() && owner == legacy_center {
+                        inspect(Admin::SessionCenter)
+                    } else {
+                        // Older services reject the new read-only request. Cache
+                        // only a successful legacy read for that running owner.
+                        inspect(Admin::SessionCenterWithPointers).or_else(|_| {
+                            let center = inspect(Admin::SessionCenter)?;
+                            legacy_center = owner;
+                            Ok::<_, anyhow::Error>(center)
+                        })
+                    }.map_err(|e| format!("{e:#}"));
                     if send.send(Event::SessionControls(result)).is_err() {
                         break;
                     }

@@ -443,7 +443,7 @@ impl HostUi {
             ui.weak(uu_i18n::text("主机管理尚未就绪。"));
             return;
         };
-        match service.execute_local_manager(&access, uu_core::host_admin::Request::SessionCenter) {
+        match service.execute_local_manager(&access, uu_core::host_admin::Request::SessionCenterWithPointers) {
             Ok(uu_core::host_admin::Response::SessionCenter { center }) => {
                 let ctx = ui.ctx().clone();
                 for action in crate::host_sessions::show(ui, &center) {

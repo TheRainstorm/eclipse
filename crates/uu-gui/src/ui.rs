@@ -114,12 +114,12 @@ impl App {
                     gates.set(Gate::ViewOnly,conditions.view_only);
                     gates.set(Gate::LocalUi,conditions.local_ui);
                     gates.set(Gate::LocalControls,picture_blocked||hud_pointer);
-                    let relative_wait=self.preferences.relative_mouse&&!self.mouse_captured;
+                    let relative_wait=self.relative_pointer()&&!self.mouse_captured;
                     gates.set(Gate::RelativeNotCaptured,relative_wait);
-                    trace.pointer(events,self.preferences.relative_mouse,pointer_allowed&&!relative_wait,gates);
+                    trace.pointer(events,self.relative_pointer(),pointer_allowed&&!relative_wait,gates);
                 }
                 if pointer_allowed {
-                    if self.preferences.relative_mouse {
+                    if self.relative_pointer() {
                         self.pointer.cancel_activation();
                         if self.mouse_captured {messages.extend(self.pointer.events_relative(events));}
                     } else {
@@ -142,16 +142,32 @@ impl App {
                     messages.extend(self.pointer.release_all(input_screen).into_iter().map(super::input::PointerAction::Input));
                 }
                 let remote_available=if self.uses_engine_controls(){native_cursor}else{self.remote_cursor_active};
-                let local_cursor=self.preferences.cursor_mode.local_visible(remote_available);
+                let local_cursor=self.collaboration != super::Collaboration::Off || self.preferences.cursor_mode.local_visible(remote_available);
+                if self.collaboration == super::Collaboration::On && !controls_active && pointer_allowed {
+                    if let Some(point) = pointer.filter(|p| draw.contains(*p)) {
+                        // Match the host's blue secondary pointer without waiting
+                        // for another frame or changing the user's cursor defaults.
+                        ctx.set_cursor_icon(egui::CursorIcon::None);
+                        let at = |x, y| point + egui::vec2(x, y);
+                        let fill = C::from_rgb(23, 114, 229);
+                        let points = [point, at(20., 12.), at(10., 14.), at(6., 23.)];
+                        for triangle in [[0,1,2], [0,2,3]] {
+                            ui.painter().add(egui::Shape::convex_polygon(
+                                triangle.map(|i| points[i]).to_vec(), fill, egui::Stroke::NONE,
+                            ));
+                        }
+                        ui.painter().add(egui::Shape::closed_line(points.to_vec(), egui::Stroke::new(1.5,C::WHITE)));
+                    }
+                }
                 if !local_cursor && !controls_active && pointer.is_some_and(|p|draw.contains(p)) {ctx.set_cursor_icon(egui::CursorIcon::None);}
-                if !self.uses_engine_controls() && local_cursor && !self.preferences.relative_mouse && !controls_active {
+                if !self.uses_engine_controls() && local_cursor && !self.relative_pointer() && !controls_active {
                     let revision=self.cursor.revision();
                     let shape=self.controller.as_ref().and_then(|h|h.stats.cursor.lock().unwrap().as_ref().filter(|(r,_)|*r!=revision).cloned());
                     self.cursor.paint(ctx,shape,pointer,draw,input_screen,self.platform.cursor_size(ctx));
                 }
             }else{
                 messages.extend(self.pointer.release_all(self.input_screen(self.selected_track)).into_iter().map(super::input::PointerAction::Input));
-                if let Some(trace)=input_trace.as_deref_mut() {trace.skip(self.preferences.relative_mouse,super::input_trace::Gate::NoVideo);}
+                if let Some(trace)=input_trace.as_deref_mut() {trace.skip(self.relative_pointer(),super::input_trace::Gate::NoVideo);}
                 let center=rect.center();
                 let message=Rect::from_center_size(center-egui::vec2(0.0,24.0),egui::vec2((rect.width()-48.0).clamp(1.0,640.0),80.0));
                 ui.put(message,egui::Label::new(RichText::new(self.displays.connection_error().unwrap_or_else(||if !self.displays.notice.is_empty(){&self.displays.notice}else{&self.status})).size(16.0).color(C::from_rgb(180,190,205))).wrap());
@@ -187,11 +203,14 @@ impl App {
                     }
                 }
             }
-            let notice=if !self.displays.notice.is_empty(){self.displays.notice.as_str()}else{self.native_ui.feedback.text()};
-            if chosen.is_some() && !notice.is_empty() {
+            let text = if self.collaboration == super::Collaboration::Failed {
+                uu_i18n::text("独立鼠标不可用，已暂停此路键鼠。关闭同屏协作可恢复普通控制。")
+            } else if !self.displays.notice.is_empty() {
+                self.displays.notice.as_str()
+            } else { self.native_ui.feedback.text() };
+            if chosen.is_some() && !text.is_empty() {
                 let notice=Rect::from_center_size(rect.center_top()+egui::vec2(0.0,38.0),egui::vec2((rect.width()-40.0).clamp(1.0,480.0),44.0));
                 ui.painter().rect_filled(notice,6.0,C::from_black_alpha(160));
-                let text=if !self.displays.notice.is_empty(){self.displays.notice.as_str()}else{self.native_ui.feedback.text()};
                 ui.put(notice,egui::Label::new(RichText::new(text).color(C::WHITE)).wrap());
             }
             if chosen.is_none() { self.paint_hud(ui, rect); }

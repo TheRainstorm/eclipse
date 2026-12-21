@@ -237,7 +237,7 @@ impl App {
             || self.exit_requested
             || self.view_only
             || self.controller.closing()
-            || self.preferences.relative_mouse
+            || self.relative_pointer()
             || !self.input_capture.requested()
             || !self.displays.ready()
             || self.displays.menu_open

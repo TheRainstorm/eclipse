@@ -1032,6 +1032,10 @@ impl super::App {
                                     }
                                     {
                                     side_submenu(ui, &mut blocked, Icon::Keyboard, uu_i18n::text("输入"), |ui| {
+                                        if self.collaboration != super::Collaboration::Off {
+                                            menu_heading(ui,uu_i18n::text("同屏协作"),"");
+                                            ui.weak(uu_i18n::text("同屏协作期间使用双光标和桌面模式"));
+                                        } else {
                                         let old=(self.preferences.relative_mouse,self.preferences.cursor_mode);
                                         menu_heading(ui,uu_i18n::text("光标显示"),"");
                                         for mode in super::settings::CursorMode::ALL {
@@ -1040,6 +1044,7 @@ impl super::App {
                                         separator(ui);menu_heading(ui,uu_i18n::text("指针移动"),"");
                                         for (relative,label,tip) in [(false,uu_i18n::text("桌面模式 · 绝对定位"),uu_i18n::text("按画面中的位置定位鼠标，适合桌面操作。")),(true,uu_i18n::text("游戏模式 · 相对移动"),uu_i18n::text("发送鼠标移动增量；单击画面捕获，失焦或进入菜单时释放。"))]{if menu_row(ui,label,None,self.preferences.relative_mouse==relative,false,"",false).on_hover_text(tip).clicked(){self.preferences.relative_mouse=relative;}}
                                         if old!=(self.preferences.relative_mouse,self.preferences.cursor_mode) {self.release_pointer_capture(ctx);self.persist_preferences();}
+                                        }
                                         if self.uses_engine_controls(){separator(ui);if menu_toggle(ui,uu_i18n::text("转发手柄与陀螺仪"),self.preferences.gamepad,"").on_hover_text(uu_i18n::text("取得输入控制后转发，菜单和失焦时释放；最多4个手柄。")).clicked(){self.preferences.gamepad=!self.preferences.gamepad;self.persist_preferences();}}
                                     });
                                     }

@@ -8,6 +8,7 @@
 
 use eframe::egui;
 use uu_core::controller::ControllerEvent;
+use uu_core::host_input::Collaboration;
 #[cfg(test)]
 use uu_core::controller::ControllerHandle;
 
@@ -337,6 +338,7 @@ struct App {
     pointer: input::RemotePointer,
     drag_route: stream_workspace::DragRoute,
     mouse_captured: bool,
+    collaboration: Collaboration,
     remote_cursor_active: bool,
     cursor: cursor::Cursor,
     input_capture: input_capture::Capture,
@@ -632,6 +634,7 @@ impl App {
             pointer: input::RemotePointer::default(),
             drag_route: Default::default(),
             mouse_captured: false,
+            collaboration: Collaboration::Off,
             remote_cursor_active: false,
             cursor: cursor::Cursor::default(),
             input_capture: input_capture::Capture::default(),
@@ -914,6 +917,9 @@ impl App {
                 if let Some(tabs)=&self.workspace_tabs {tabs.actions.borrow_mut().push(stream_workspace::Action::CloseGroup(tabs.active));}
                 else {self.disconnect();}
             },
+            shortcuts::Action::MouseMode | shortcuts::Action::CursorMode if self.collaboration != Collaboration::Off => {
+                self.status = uu_i18n::text("同屏协作期间使用双光标和桌面模式").into();
+            }
             shortcuts::Action::MouseMode=>{
                 self.release_pointer_capture(ctx);
                 self.preferences.relative_mouse=!self.preferences.relative_mouse;
@@ -1092,8 +1098,11 @@ impl App {
             self.mouse_captured=false;
         }
     }
+    fn relative_pointer(&self) -> bool {
+        self.preferences.relative_mouse && self.collaboration == Collaboration::Off
+    }
     fn update_pointer_capture(&mut self,ctx:&egui::Context) {
-        let capture=self.preferences.relative_mouse && self.remote_input_active(ctx) && !self.textures.is_empty();
+        let capture=self.relative_pointer() && self.remote_input_active(ctx) && !self.textures.is_empty();
         if capture!=self.mouse_captured {
             self.release_pointer_capture(ctx);
             if capture {
@@ -1697,6 +1706,12 @@ impl App {
             }
         }
         self.focused = focused;
+        let mode = self.controller.as_ref().map_or(Collaboration::Off, |h| *h.stats.collaboration.lock().unwrap());
+        if self.collaboration != mode {
+            self.collaboration = mode;
+            self.recover_input("collaboration_changed");
+            self.release_pointer_capture(ctx);
+        }
         self.update_keyboard_capture(ctx);
         if self.platform.capture_overflowed() {
             // The retained queue can contain half of a transition; discard it
@@ -1735,7 +1750,7 @@ impl App {
                     "video_dxgi_shared_export":self.textures.get(&self.selected_track).and_then(|t|t.gpu_shared_export()),
                     "remote_cursor_requested":self.preferences.cursor_mode.remote(),
                     "remote_cursor_active":self.remote_cursor_active,
-                    "relative_mouse":self.preferences.relative_mouse,
+                    "relative_mouse":self.relative_pointer(),
                     "audio_underruns":s.audio.underruns.load(Relaxed),
                     "audio_queue_ms":s.audio.queue_ms.load(Relaxed),
                     "audio_dropped":s.audio.dropped.load(Relaxed),
@@ -1752,6 +1767,7 @@ impl App {
                     "input_sent":s.input_messages_sent.load(Relaxed),"input_errors":s.input_send_errors.load(Relaxed),
                     "keyboard_repeats_forwarded":self.pressed_vks.forwarded_repeats(),
                     "control_open":s.control_open.load(Relaxed),"keyboard":self.platform.keyboard_diagnostics()});
+                report["independent_pointer"]=(self.collaboration == Collaboration::On).into();
                 report["network_loss"]=serde_json::to_value(s.network_loss.lock().unwrap().as_ref()).unwrap_or_default();
                 if let Some(trace)=input_trace::snapshot(self.platform.window_id()) {report["client_input_trace"]=trace;}
                 report["decoded_batch_skips_all_tracks"]=s.decoded_batch_skips.load(Relaxed).into();
