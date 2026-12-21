@@ -16,6 +16,10 @@ import package
 import sync
 
 
+VERSIONS = {'client_version': '0.26.0', 'service_version': '0.25.9-rc1',
+            'source_committed_at': '2026-12-21T09:51:55+00:00'}
+
+
 class ReleaseTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -24,7 +28,8 @@ class ReleaseTests(unittest.TestCase):
 
     def make_bundle(self, transform=None, with_plugin=False):
         files = {name: ('test ' + name).encode() for name in (*package.REQUIRED,"uu_plugin_sdk.dll","std-0123456789abcdef.dll")}
-        manifest = {'format_version': 5,'plugin_sdk_id':'f'*64,'plugin_runtime':['uu_plugin_sdk.dll','std-0123456789abcdef.dll'], 'target':package.TARGET, 'source_commit': 'a' * 40,
+        manifest = {**VERSIONS, 'built_at_utc': '2026-12-21T09:53:54.851184Z',
+                    'format_version': 5,'plugin_sdk_id':'f'*64,'plugin_runtime':['uu_plugin_sdk.dll','std-0123456789abcdef.dll'], 'target':package.TARGET, 'source_commit': 'a' * 40,
                     'sha256': {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}}
         if with_plugin:
             manifest['bundled_plugins'] = {'wallpaper-collects':'eclipse_wallpaper_collects.dll','uu':'uu_compat.dll'}
@@ -94,6 +99,32 @@ class ReleaseTests(unittest.TestCase):
             r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00$',
         )
 
+    def test_version_fields_allow_legacy_absence_but_reject_malformed_times(self):
+        def legacy(files):
+            manifest = json.loads(files['version.json'])
+            for key in VERSIONS:
+                manifest.pop(key)
+            files['version.json'] = json.dumps(manifest).encode()
+        self.assertNotIn('service_version', package.verify_package(self.make_bundle(legacy)))
+        for field in ('source_committed_at', 'built_at_utc'):
+            for bad in [None, '2026-02-29T00:00:00Z', '2026-12-21T10:01:02+08:00',
+                        '2026-12-21T10:01:02.Z', '2026-12-21T10:01:02.1234567890Z']:
+                def corrupt(files):
+                    manifest = json.loads(files['version.json'])
+                    manifest[field] = bad
+                    files['version.json'] = json.dumps(manifest).encode()
+                with self.subTest(field=field, bad=bad), self.assertRaisesRegex(ValueError, field):
+                    package.verify_package(self.make_bundle(corrupt))
+
+    def test_service_marker_matches_the_client_that_introduced_it(self):
+        def git(*args):
+            return subprocess.check_output(['git', *args], cwd=package.ROOT, text=True, encoding='utf-8').strip()
+        if git('rev-parse', '--is-shallow-repository') == 'true':
+            self.skipTest('service version history unavailable in a shallow checkout')
+        origin = git('log', '-1', '--format=%H', '--', package.SERVICE_VERSION_FILE)
+        original = package.tomllib.loads(git('show', origin + ':Cargo.toml'))
+        self.assertEqual(package.service_version(), original['workspace']['package']['version'])
+
     def test_package_target_is_stable_and_isolates_checkouts_with_a_shared_cargo_target(self):
         base = self.root / 'cargo-target'
         main = self.root / 'main'
@@ -105,7 +136,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_same_revision_package_is_verified_and_reused_without_a_compiler(self):
         archive=self.make_bundle(with_plugin=True).rename(self.root/(package.archive_name('a'*40)))
-        with patch.object(package,'clean_revision',return_value='a'*40), patch.object(package,'check_tools',side_effect=AssertionError('compiler must not run')), contextlib.redirect_stdout(io.StringIO()):
+        with patch.object(package,'clean_revision',return_value='a'*40), patch.object(package, 'version_metadata', return_value=VERSIONS), patch.object(package,'check_tools',side_effect=AssertionError('compiler must not run')), contextlib.redirect_stdout(io.StringIO()):
             result=package.build_package(self.root)
         self.assertEqual(result['sha256'],package.sha256(archive))
         self.assertEqual(json.loads((self.root/'windows-latest.json').read_text())['source_commit'],'a'*40)
@@ -165,15 +196,16 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(set(manifest['bundled_plugins']),{'wallpaper-collects','uu'})
 
     def test_corrupt_stale_and_wrong_target_caches_require_building(self):
-        for kind in ['corrupt','stale','target','force']:
+        for kind in ['corrupt','stale','target','force', *VERSIONS, 'built_at_utc']:
             def change(files):
                 if kind=='corrupt':files['eclipse-cli.exe']=b'changed'
                 metadata=json.loads(files['version.json'])
                 if kind=='stale':metadata['source_commit']='b'*40
                 if kind=='target':metadata['target']='other-target'
+                if kind in VERSIONS or kind == 'built_at_utc': metadata.pop(kind)
                 files['version.json']=json.dumps(metadata).encode()
-            self.make_bundle(change).replace(self.root/(package.archive_name('a'*40)))
-            with self.subTest(kind=kind), patch.object(package,'clean_revision',return_value='a'*40), patch.object(package,'check_tools',side_effect=RuntimeError('build required')), contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(RuntimeError,'build required'):
+            self.make_bundle(change, with_plugin=True).replace(self.root/(package.archive_name('a'*40)))
+            with self.subTest(kind=kind), patch.object(package,'clean_revision',return_value='a'*40), patch.object(package, 'version_metadata', return_value=VERSIONS), patch.object(package,'check_tools',side_effect=RuntimeError('build required')), contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(RuntimeError,'build required'):
                 package.build_package(self.root,rebuild=kind=='force')
 
     def test_corrupt_payload_rejected(self):

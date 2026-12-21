@@ -39,6 +39,9 @@ LEGACY_REQUIRED = ('uu-gui.exe', 'uu.exe', 'libgcc_s_seh-1.dll', 'libstdc++-6.dl
 VPL_REQUIRED = (*LEGACY_REQUIRED, 'libvpl.dll')
 V3_REQUIRED = (*VPL_REQUIRED,'libpyrowave-shared-1.dll')
 REQUIRED = ('eclipse.exe', 'eclipse-cli.exe', *V3_REQUIRED[2:])
+SERVICE_VERSION_FILE = 'tools/windows/service-version.txt'
+VERSION_TEXT = re.compile(r'[0-9A-Za-z.+-]{1,64}')
+UTC_TIME = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:Z|\+00:00)')
 
 def required_files(manifest):
     version = manifest.get('format_version', 1)
@@ -72,12 +75,22 @@ def verify_package(path):
         manifest = json.loads(bundle.read('version.json'))
         if not isinstance(manifest, dict):
             raise ValueError('version.json 格式无效')
+        # Historical archives may lack these fields. A malformed value is
+        # never equivalent to an omitted field in a legacy manifest.
         for field in ('client_version', 'service_version'):
-            value = manifest.get(field)
-            if value is not None and (
-                    not isinstance(value, str)
-                    or not re.fullmatch(r'[0-9A-Za-z.+-]{1,64}', value)):
+            if field in manifest and (not isinstance(manifest[field], str)
+                                      or not VERSION_TEXT.fullmatch(manifest[field])):
                 raise ValueError(f'version.json 中的 {field} 无效')
+        for field in ('source_committed_at', 'built_at_utc'):
+            if field not in manifest:
+                continue
+            stamp = manifest[field]
+            if not isinstance(stamp, str) or not UTC_TIME.fullmatch(stamp):
+                raise ValueError(f'version.json 中的 {field} 无效')
+            try:
+                datetime.fromisoformat(stamp)
+            except ValueError as error:
+                raise ValueError(f'version.json 中的 {field} 无效') from error
         required = required_files(manifest)
         # A legacy bundle remains installable, while new bundles must include
         # the dispatcher. Neither format allows arbitrary extra executables.
@@ -149,7 +162,7 @@ def verify_imports(directory):
 def workspace_version():
     data = tomllib.loads((ROOT / 'Cargo.toml').read_text(encoding='utf-8'))
     value = data['workspace']['package']['version']
-    if not isinstance(value, str) or not re.fullmatch(r'[0-9A-Za-z.+-]{1,64}', value):
+    if not isinstance(value, str) or not VERSION_TEXT.fullmatch(value):
         raise ValueError('invalid workspace package version')
     return value
 
@@ -158,8 +171,8 @@ def service_version():
     # This is the independent server version. Update it only when the bundled
     # Windows host changes; set it to the current client version for that
     # server update, and leave it untouched for client-only updates.
-    value = (ROOT / 'tools/windows/service-version.txt').read_text(encoding='utf-8').strip()
-    if not re.fullmatch(r'[0-9A-Za-z.+-]{1,64}', value):
+    value = (ROOT / SERVICE_VERSION_FILE).read_text(encoding='utf-8').strip()
+    if not VERSION_TEXT.fullmatch(value):
         raise ValueError('invalid Windows service version')
     return value
 
@@ -169,6 +182,11 @@ def source_committed_at(revision):
         ['git', 'show', '-s', '--format=%ct', revision], cwd=ROOT, text=True
     ).strip()
     return datetime.fromtimestamp(int(stamp), timezone.utc).isoformat(timespec='seconds')
+
+
+def version_metadata(revision):
+    return {'client_version': workspace_version(), 'service_version': service_version(),
+            'source_committed_at': source_committed_at(revision)}
 
 
 def archive_name(revision):
@@ -184,11 +202,14 @@ def package_target(base, checkout):
 
 def build_package(output, vpl_archive=None, rebuild=False):
     revision = clean_revision()
+    versions = version_metadata(revision)
     archive = output / archive_name(revision)
     if not rebuild and vpl_archive is None and archive.is_file():
         try:
             manifest = verify_package(archive)
             if (manifest['source_commit'] == revision and manifest.get('target') == TARGET
+                    and all(manifest.get(key) == value for key, value in versions.items())
+                    and 'built_at_utc' in manifest
                     and manifest.get('format_version') == 5 and {'wallpaper-collects','uu'} <= set(manifest.get('bundled_plugins', {}))):
                 if clean_revision() != revision:
                     raise RuntimeError('核验缓存期间源码版本发生变化')
@@ -237,12 +258,9 @@ def build_package(output, vpl_archive=None, rebuild=False):
             shutil.copy2(ROOT / filename, staging / filename)
         for binary in staging.iterdir():
             if binary.suffix.lower() in ('.exe', '.dll'): plugin_sdk.strip_windows_binary(binary)
-        # Client and Windows host-service versions are independent. The client
-        # version follows Cargo.toml; service-version.txt only advances when
-        # the bundled host changes (usually to the current client version).
-        client_version = workspace_version()
-        bundled_service_version = service_version()
-        manifest = {'format_version': 5, 'client_version': client_version, 'service_version': bundled_service_version, 'service_profiles': 1, 'community_bootstrap': 'community.yaml', 'source_commit': revision, 'source_committed_at': source_committed_at(revision), 'built_at_utc': datetime.now(timezone.utc).isoformat(),
+        manifest = {'format_version': 5, **versions, 'service_profiles': 1,
+                    'community_bootstrap': 'community.yaml', 'source_commit': revision,
+                    'built_at_utc': datetime.now(timezone.utc).isoformat(),
                     'target': TARGET,
                     'plugin_sdk_id': sdk_metadata['sdk_id'], 'plugin_runtime': [sdk.name, standard.name],
                     'runtime_sources': {'intel_vpl': vpl_runtime.COMMIT,'pyrowave':pyrowave_runtime.LOCK},
