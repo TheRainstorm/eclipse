@@ -108,6 +108,9 @@ pub enum Command {
     ImportPlugins {
         #[arg(long)]
         source_data: Option<PathBuf>,
+        /// Automatic import requires the exact running package and an idle host.
+        #[arg(long)]
+        defer_if_busy: bool,
     },
     /// Move this profile while preserving its protected host and virtual screens.
     #[command(hide = true)]
@@ -177,12 +180,12 @@ pub async fn run(command: Command, config: Config) -> Result<()> {
             println!("{}",serde_json::to_string_pretty(&report)?);Ok(())
         }
         Command::Start => { require_selected_profile()?; start() },
-        Command::ImportPlugins { source_data } => {
+        Command::ImportPlugins { source_data, defer_if_busy } => {
             let source = source_data.unwrap_or(config.data_dir);
             require_data_profile(&source)?;
-            let result = tokio::task::spawn_blocking(move || install::import_plugins(source)).await?;
+            let result = tokio::task::spawn_blocking(move || install::import_plugins(source, defer_if_busy)).await?;
             if let Err(error) = &result {
-                if let Some(code) = install::deferred_exit_code(error, false) { std::process::exit(code); }
+                if let Some(code) = install::deferred_exit_code(error, defer_if_busy) { std::process::exit(code); }
             }
             result
         }

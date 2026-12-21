@@ -300,7 +300,7 @@ pub fn install_with_policy(source: PathBuf, independent: bool, defer_if_busy: bo
     // An import failure leaves the updated core running and reports the
     // remaining step instead of claiming that every component was updated.
     if source.join(uu_core::plugins::Preferences::FILE).try_exists()? {
-        import_plugins_locked(source).context("Eclipse 已更新，插件同步尚未完成")?;
+        import_plugins_locked(source, defer_if_busy).context("Eclipse 已更新，插件同步尚未完成")?;
     }
     Ok(())
 }
@@ -986,10 +986,10 @@ fn configure_recovery(service: &ServiceHandle) -> Result<()> {
     .context("设置后台服务错误退出恢复失败")
 }
 
-pub fn import_plugins(source: PathBuf) -> Result<()> {
+pub fn import_plugins(source: PathBuf, defer_if_busy: bool) -> Result<()> {
     administrator_file_owner()?;
     let _lock = installation_lock()?;
-    import_plugins_locked(source)
+    import_plugins_locked(source, defer_if_busy)
 }
 fn plugin_source_directory(path: &Path, required: bool) -> Result<()> {
     let meta = match fs::symlink_metadata(path) {
@@ -1003,7 +1003,7 @@ fn plugin_source_directory(path: &Path, required: bool) -> Result<()> {
         "插件目录必须是普通目录：{}", path.display());
     Ok(())
 }
-fn import_plugins_locked(source: PathBuf) -> Result<()> {
+fn import_plugins_locked(source: PathBuf, defer_if_busy: bool) -> Result<()> {
     require_data_profile(&source)?;
     let paths = Paths::discover()?;
     let installed = paths.manifest()?;
@@ -1013,13 +1013,21 @@ fn import_plugins_locked(source: PathBuf) -> Result<()> {
         interactive_owner(caller_session)? == installed.owner_sid,
         "请在后台服务所属的 Windows 用户桌面中同步插件"
     );
+    let source_program=std::env::current_exe()?.parent().context("missing application directory")?.to_owned();
+    if defer_if_busy {
+        // The UAC prompt and installation lock can outlive the GUI snapshot.
+        let package = Package::read(&source_program)?;
+        if !build_status()?.running_package(&package)
+            || package.revision != installed.revision || package.build != installed.build {
+            return Err(Superseded.into());
+        }
+    }
     let target_program=paths.binary_directory(&installed);
     let package:serde_json::Value=serde_json::from_slice(&regular(&target_program.join("version.json"),1024*1024)?)?;
     ensure!(package["plugin_sdk_id"].as_str()==Some(uu_plugin_sdk::SDK_ID),"请先更新后台服务程序，再同步匹配的插件");
     let config=Config{data_dir:source.clone(),state_dir:source.join("state"),signaling_host:String::new()};
     let preferences=uu_core::plugins::Preferences::load(&config)
         .with_context(|| format!("读取插件配置失败：{}", config.at(uu_core::plugins::Preferences::FILE).display()))?;
-    let source_program=std::env::current_exe()?.parent().context("missing application directory")?.to_owned();
     // Disabled extensions do not participate in a service update. In
     // particular, an empty opt-in set must not surface SDK/discovery failures.
     let selected=if preferences.plugins.values().any(|p|p.enabled) {
@@ -1069,8 +1077,13 @@ fn import_plugins_locked(source: PathBuf) -> Result<()> {
         return Ok(());
     }
     let was_running = status()? == SERVICE_RUNNING;
+    if defer_if_busy && !was_running { return Err(Superseded.into()); }
     if was_running {
+        let mut idle = if defer_if_busy {
+            Some(IdleReservation::acquire(paths.active_profile()?.as_ref())?)
+        } else { None };
         super::stop()?;
+        if let Some(idle) = &mut idle { idle.armed = false; }
     }
     let result = (|| -> Result<()> {
         for path in directories {directory(&path)?;}

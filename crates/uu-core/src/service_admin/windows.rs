@@ -546,6 +546,16 @@ pub struct BuildStatus {
     pub running_error:Option<String>,
     pub profile:Option<String>,
 }
+impl BuildStatus {
+    /// Native plugins must target the exact running package, even when
+    /// another build shares its source revision or service version.
+    pub fn running_package(&self, package: &super::deployment::Package) -> bool {
+        let matches = |v: &BuildVersion| v.matches(&package.revision, &package.build);
+        self.state == SERVICE_RUNNING
+            && self.installed.as_ref().is_some_and(matches)
+            && self.running.as_ref().is_some_and(matches)
+    }
+}
 fn image_build(paths:&Paths,image:&Path)->Option<BuildVersion> {
     if !matches!(image.file_name()?.to_str()?,"eclipse-cli.exe"|"uu.exe") {return None;}
     let directory=image.parent()?;

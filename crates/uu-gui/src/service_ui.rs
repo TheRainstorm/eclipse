@@ -232,7 +232,7 @@ impl Entry {
                 self.deployment=Some(Deployment::Install);
             }
         } else if !manager.build.as_ref().zip(package)
-            .is_some_and(|(build, package)| deployment::same_host_build(build, package)) {
+            .is_some_and(|(build, package)| build.running_package(package)) {
             // The native plugin ABI is tied to the actual host build.
             return;
         } else if let (Some(snapshot),Some(preferences))=(&manager.plugins,&self.plugin_preferences) {
@@ -1807,7 +1807,7 @@ pub(super) fn dispatch() -> Option<eframe::Result> {
             command
                 .args(["service", action, "--source-data"])
                 .arg(&args[3]);
-            if defer_if_busy && action == "install" { command.arg("--defer-if-busy"); }
+            if defer_if_busy { command.arg("--defer-if-busy"); }
             let output = command.creation_flags(0x08000000).output()?;
             if let Some(code) = output.status.code() {
                 use uu_core::service_admin::deployment::{DEFERRED_HOST, DEFERRED_INSTALLATION, SUPERSEDED};

@@ -34,12 +34,6 @@ pub(super) fn automatic_update_needed(build: Option<&BuildStatus>, package: Opti
         ServiceOrder::Newer | ServiceOrder::VerifyAccess
     )
 }
-pub(super) fn same_host_build(build: &BuildStatus, package: &Package) -> bool {
-    let matches = |v: &uu_core::service_admin::windows::BuildVersion| v.matches(&package.revision, &package.build);
-    build.state == SERVICE_RUNNING
-        && build.installed.as_ref().is_some_and(matches)
-        && build.running.as_ref().is_some_and(matches)
-}
 
 struct UpdateOwner { handle: Handle, waited: bool }
 impl Drop for UpdateOwner {
@@ -171,14 +165,14 @@ pub(super) fn execute(
             let Some(candidate) = package() else { return Ok(DeploymentOutcome::Superseded); };
             let proceed = match deployment {
                 Deployment::Install => automatic_update_needed(Some(build), Some(candidate)),
-                Deployment::ImportPlugins => same_host_build(build, candidate),
+                Deployment::ImportPlugins => build.running_package(candidate),
             };
             if !proceed {
                 return Ok(DeploymentOutcome::Superseded);
             }
         } else if owner.waited && matches!(deployment, Deployment::Install) {
             if let (Some(build), Some(candidate)) = (&build, package()) {
-                if build.profile.as_ref() == Some(&expected) && same_host_build(build, candidate) {
+                if build.profile.as_ref() == Some(&expected) && build.running_package(candidate) {
                     return Ok(DeploymentOutcome::Applied);
                 }
             }
@@ -256,11 +250,11 @@ mod update_policy_tests {
             ..Default::default()
         };
         let mut current = status(image.clone());
-        assert!(!same_host_build(&current, &package));
+        assert!(!current.running_package(&package));
         current.running = Some(image);
-        assert!(same_host_build(&current, &package));
+        assert!(current.running_package(&package));
         current.running.as_mut().unwrap().build = "a".repeat(64);
-        assert!(!same_host_build(&current, &package));
+        assert!(!current.running_package(&package));
         assert!(!automatic_update_needed(Some(&current), Some(&package)));
     }
 
