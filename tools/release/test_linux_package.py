@@ -327,6 +327,11 @@ class LinuxPackageTests(unittest.TestCase):
         self.assertFalse((self.root / 'artifacts').exists())
 
     def test_custom_cargo_target_and_complete_archive(self):
+        def component(directory, target):
+            self.assertEqual(target, 'x86_64-unknown-linux-gnu')
+            (directory/'eclipse-tailnet').write_bytes(b'fixture')
+            return 'eclipse-tailnet'
+        patch.object(packager.tailnet, 'build', side_effect=component).start()
         metadata = json.dumps({'target_directory': str(self.root / 'custom-target')})
         binaries = self.root / 'custom-target/x86_64-unknown-linux-gnu/release';binaries.mkdir(parents=True)
         for name in ('eclipse-cli', 'eclipse'):(binaries / name).write_bytes(('owned ' + name).encode())
@@ -339,7 +344,10 @@ class LinuxPackageTests(unittest.TestCase):
         with tarfile.open(archives[0]) as archive:
             manifest = next(entry for entry in archive if entry.name.endswith('/version.json'))
             record = json.load(archive.extractfile(manifest))
-            self.assertEqual(set(record['sha256']), set([*installer.PAYLOAD,'uninstall.py','community.yaml',*self.runtime]))
+            self.assertEqual(record['tailnet_component'], 'eclipse-tailnet')
+            self.assertEqual(set(record['sha256']), set([*installer.PAYLOAD,'uninstall.py','community.yaml','eclipse-tailnet',*self.runtime]))
+            with self.assertRaisesRegex(ValueError, 'Tailscale'):
+                installer.required_files(dict(record,tailnet_component='../different'))
             self.assertEqual(record['source_commit'], 'a' * 40)
             self.assertIn('intel-vpl', record['features'])
 

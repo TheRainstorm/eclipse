@@ -39,6 +39,9 @@ LEGACY_REQUIRED = ('uu-gui.exe', 'uu.exe', 'libgcc_s_seh-1.dll', 'libstdc++-6.dl
 VPL_REQUIRED = (*LEGACY_REQUIRED, 'libvpl.dll')
 V3_REQUIRED = (*VPL_REQUIRED,'libpyrowave-shared-1.dll')
 REQUIRED = ('eclipse.exe', 'eclipse-cli.exe', *V3_REQUIRED[2:])
+_tailnet_spec = importlib.util.spec_from_file_location('eclipse_tailnet', ROOT/'tools/tailnet/build.py')
+tailnet = importlib.util.module_from_spec(_tailnet_spec)
+_tailnet_spec.loader.exec_module(tailnet)
 SERVICE_VERSION_FILE = 'tools/windows/service-version.txt'
 VERSION_TEXT = re.compile(r'[0-9A-Za-z.+-]{1,64}')
 UTC_TIME = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:Z|\+00:00)')
@@ -60,10 +63,14 @@ def required_files(manifest):
             if version != 5 or manifest['community_bootstrap'] != 'community.yaml':
                 raise ValueError('Invalid community bootstrap template')
             templates = ('community.yaml',)
+        if 'tailnet_component' in manifest:
+            if version != 5 or manifest['tailnet_component'] != 'eclipse-tailnet.exe':
+                raise ValueError('Invalid Tailscale component')
+            templates += ('eclipse-tailnet.exe',)
         return (*(REQUIRED if version == 5 else V3_REQUIRED), *runtime, *templates, *bundled_plugins.files(manifest))
     return V3_REQUIRED if version == 3 else VPL_REQUIRED if version==2 else LEGACY_REQUIRED
 SOURCE_PATHS = ('crates', 'extensions/wallpaper-collects', 'tools/release', 'vendor', 'assets', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml',
-                '.cargo', 'tools/windows', 'tools/pyrowave','tools/licenses', 'licenses', *LICENSES)
+                '.cargo', 'tools/windows', 'tools/tailnet', 'tools/pyrowave','tools/licenses', 'licenses', *LICENSES)
 
 
 
@@ -258,13 +265,14 @@ def build_package(output, vpl_archive=None, rebuild=False):
             shutil.copy2(ROOT / filename, staging / filename)
         for binary in staging.iterdir():
             if binary.suffix.lower() in ('.exe', '.dll'): plugin_sdk.strip_windows_binary(binary)
-        manifest = {'format_version': 5, **versions, 'service_profiles': 1,
+        component = tailnet.build(staging, TARGET)
+        manifest = {'format_version': 5, **versions, 'service_profiles': 1, 'tailnet_component': component,
                     'community_bootstrap': 'community.yaml', 'source_commit': revision,
                     'built_at_utc': datetime.now(timezone.utc).isoformat(),
                     'target': TARGET,
                     'plugin_sdk_id': sdk_metadata['sdk_id'], 'plugin_runtime': [sdk.name, standard.name],
                     'runtime_sources': {'intel_vpl': vpl_runtime.COMMIT,'pyrowave':pyrowave_runtime.LOCK},
-                    'sha256': {filename: sha256(staging / filename) for filename in (*REQUIRED, sdk.name, standard.name, 'community.yaml')}}
+                    'sha256': {filename: sha256(staging / filename) for filename in (*REQUIRED, sdk.name, standard.name, 'community.yaml', component)}}
         (staging / 'version.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
         bundled_plugins.stage(staging, manifest, TARGET, [], output.parent / 'plugins', sdk, environment=environment)
         verify_imports(staging)

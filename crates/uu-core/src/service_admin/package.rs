@@ -31,6 +31,10 @@ pub fn executable_files(manifest:&serde_json::Value)->Result<Vec<&str>> {
     ensure!((1..=5).contains(&version),"unsupported package format");
     let mut files=vec!["uu.exe","uu-gui.exe","libgcc_s_seh-1.dll","libstdc++-6.dll","libvpl.dll"];
     if version==5 {files[0]="eclipse-cli.exe";files[1]="eclipse.exe";}
+    if let Some(component) = manifest.get("tailnet_component") {
+        ensure!(version == 5 && component == "eclipse-tailnet.exe", "invalid Tailscale component");
+        files.push("eclipse-tailnet.exe");
+    }
     if manifest["format_version"].as_u64().unwrap_or(1)>=3 {files.push("libpyrowave-shared-1.dll");}
     if version>=4 {
         let runtime=manifest["plugin_runtime"].as_array().context("missing SDK runtime list")?;
@@ -47,6 +51,15 @@ pub fn executable_files(manifest:&serde_json::Value)->Result<Vec<&str>> {
 
 #[cfg(test)] mod tests {
     use super::*;
+    #[test]
+    fn embedded_node_is_an_exact_optional_executable() {
+        let mut manifest = serde_json::json!({"format_version":5,"plugin_runtime":["uu_plugin_sdk.dll","std-ab.dll"],"plugin_sdk_id":"a".repeat(64)});
+        assert!(!executable_files(&manifest).unwrap().contains(&"eclipse-tailnet.exe"));
+        manifest["tailnet_component"]="eclipse-tailnet.exe".into();
+        assert!(executable_files(&manifest).unwrap().contains(&"eclipse-tailnet.exe"));
+        manifest["tailnet_component"]="../another.exe".into();
+        assert!(executable_files(&manifest).is_err());
+    }
     #[test]
     fn incomplete_or_mixed_packages_fail_before_any_privileged_operation(){
         let root=std::env::temp_dir().join(format!("service-package-{}",uuid::Uuid::new_v4()));

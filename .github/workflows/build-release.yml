@@ -192,6 +192,10 @@ jobs:
           # Product files stay untouched; standalone harnesses use this workflow.
           git fetch --no-tags origin "$WORKFLOW_SHA"
           git show "$WORKFLOW_SHA:tools/native/lan_smoke.py" > "$RUNNER_TEMP/lan-smoke.py"
+      - name: Test the embedded Tailscale transport
+        if: matrix.platform == 'linux-x86_64' && hashFiles('tools/tailnet/go.mod') != ''
+        working-directory: tools/tailnet
+        run: GOWORK=off GOTOOLCHAIN=auto CGO_ENABLED=0 go test -mod=readonly -timeout=2m ./...
       - name: Install build dependencies
         run: |
           sudo apt-get update

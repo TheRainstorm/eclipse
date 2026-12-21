@@ -67,6 +67,12 @@ if ($manifest.source_commit -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid source
 $required = @('uu-gui.exe','uu.exe','libgcc_s_seh-1.dll','libstdc++-6.dll','README.txt','install.ps1',
               'LICENSE','LICENSE-MIT','LICENSE-APACHE','THIRD-PARTY-NOTICES.txt')
 if ($format -eq 5) { $required[0] = 'eclipse.exe'; $required[1] = 'eclipse-cli.exe' }
+if ($manifest.PSObject.Properties.Name -contains 'tailnet_component') {
+    if ($format -ne 5 -or $manifest.tailnet_component -isnot [string] -or $manifest.tailnet_component -cne 'eclipse-tailnet.exe') {
+        throw 'Invalid Tailscale component'
+    }
+    $required += 'eclipse-tailnet.exe'
+}
 if ($manifest.PSObject.Properties.Name -contains 'community_bootstrap') {
     if ($format -ne 5 -or $manifest.community_bootstrap -cne 'community.yaml') { throw 'Invalid community bootstrap template' }
     $required += 'community.yaml'

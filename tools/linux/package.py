@@ -20,6 +20,9 @@ PAYLOAD, verify_package = _installer.PAYLOAD, _installer.verify_package
 required_files = _installer.required_files
 
 ROOT = Path(__file__).resolve().parents[2]
+_tailnet_spec = importlib.util.spec_from_file_location('eclipse_tailnet', ROOT/'tools/tailnet/build.py')
+tailnet = importlib.util.module_from_spec(_tailnet_spec)
+_tailnet_spec.loader.exec_module(tailnet)
 _pyro_spec=importlib.util.spec_from_file_location('eclipse_pyrowave_runtime',ROOT/'tools/pyrowave/build.py')
 pyrowave_runtime=importlib.util.module_from_spec(_pyro_spec)
 _pyro_spec.loader.exec_module(pyrowave_runtime)
@@ -35,7 +38,7 @@ _bundled_spec.loader.exec_module(bundled_plugins)
 LICENSES = ['LICENSE', 'LICENSE-MIT', 'LICENSE-APACHE', 'THIRD-PARTY-NOTICES.txt']
 
 SOURCE_PATHS = ['crates', 'extensions/wallpaper-collects', 'tools/release', 'vendor', 'assets', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml',
-                '.cargo', 'tools/linux','tools/pyrowave', 'tools/licenses', 'licenses', *LICENSES]
+                '.cargo', 'tools/linux', 'tools/tailnet','tools/pyrowave', 'tools/licenses', 'licenses', *LICENSES]
 FEATURES = ['vaapi', 'intel-vpl', 'pyrowave','opus', 'wayland-portal', 'wayland-screencopy', 'x11', 'gamepad']
 
 
@@ -66,7 +69,7 @@ def reuse_archive(archive, destination, revision):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with bundle.extractfile(member) as source, target.open('wb') as output:
                     shutil.copyfileobj(source, output)
-                target.chmod(0o755 if target.name in ('eclipse-cli', 'eclipse', 'uninstall.py') else 0o644)
+                target.chmod(0o755 if target.name in ('eclipse-cli', 'eclipse', 'eclipse-tailnet', 'uninstall.py') else 0o644)
             if actual != expected:
                 raise ValueError('缓存包文件清单不完整')
         manifest = verify_package(staging)
@@ -128,8 +131,10 @@ def main(argv=None):
     shutil.copy2(ROOT / 'assets/community.yaml', dest / 'community.yaml')
     for name in LICENSES: shutil.copy2(ROOT / name, dest / name)
     shutil.copy2(ROOT / 'tools/linux/README.txt', dest / 'README.txt')
-    files = {name: hashlib.sha256((dest / name).read_bytes()).hexdigest() for name in [*PAYLOAD,'uninstall.py','community.yaml',sdk.name,standard.name]}
+    component = tailnet.build(dest, target)
+    files = {name: hashlib.sha256((dest / name).read_bytes()).hexdigest() for name in [*PAYLOAD,'uninstall.py','community.yaml',sdk.name,standard.name,component]}
     manifest = {'format_version':4,'uninstaller':'uninstall.py','community_bootstrap':'community.yaml','target':target,'plugin_sdk_id':sdk_metadata['sdk_id'],'plugin_runtime':[sdk.name,standard.name],'source_commit': revision, 'built_at_utc': datetime.now(timezone.utc).isoformat(), 'platform': f'linux-{platform.machine()}', 'features': FEATURES, 'build_glibc': platform.libc_ver(),'runtime_sources':{'pyrowave':pyrowave_runtime.LOCK}, 'sha256': files}
+    manifest['tailnet_component'] = component
     (dest / 'version.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n')
     bundled_plugins.stage(dest, manifest, target, ['vaapi'], dest.parent.parent / 'plugins', sdk)
     (dest / 'version.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n')

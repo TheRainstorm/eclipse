@@ -54,6 +54,22 @@ class ReleaseTests(unittest.TestCase):
                 bundle.writestr(name, data)
         return path
 
+    def test_tailnet_component_has_one_fixed_name_and_required_hash(self):
+        def attach(files, name='eclipse-tailnet.exe'):
+            m = json.loads(files['version.json'])
+            m['tailnet_component'] = name
+            files[name] = b'fixture'
+            m['sha256'][name] = hashlib.sha256(files[name]).hexdigest()
+            files['version.json'] = json.dumps(m).encode()
+        self.assertEqual(package.verify_package(self.make_bundle(attach))['tailnet_component'], 'eclipse-tailnet.exe')
+        with self.assertRaises(ValueError):
+            package.verify_package(self.make_bundle(lambda files: attach(files, 'unrelated.exe')))
+        def tampered(files):
+            attach(files)
+            files['eclipse-tailnet.exe'] = b'corrupt'
+        with self.assertRaises(ValueError):
+            package.verify_package(self.make_bundle(tampered))
+
     def test_sdk_imports_accept_old_and_new_binutils_tables(self):
         sdk=package.plugin_sdk
         for exports in ['  [   0] exported_symbol\n','  [   0] +base[   1] 00ec81e0 Export RVA\n  [   0] +base[   1] 0000 exported_symbol\n']:
