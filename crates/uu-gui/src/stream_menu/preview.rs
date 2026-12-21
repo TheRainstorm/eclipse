@@ -88,6 +88,7 @@ fn transfer_fixture(ctx: &egui::Context) {
             saved_path: format!("Downloads/{saved}"),
         },
         TransferStatus::Transferring,
+        TransferStatus::Completed { saved_path: "Downloads/插图 (1).png".into() },
     ];
     let names = [
         "设计草图.pdf",
@@ -97,13 +98,14 @@ fn transfer_fixture(ctx: &egui::Context) {
         } else {
             "演示视频.mp4"
         },
+        "插图.png",
     ];
     let rows = status
         .into_iter()
         .enumerate()
         .map(|(i, status)| TransferSnapshot {
             transfer_id: i as u64 + 1,
-            direction: if i == 2 {
+            direction: if i >= 2 {
                 TransferDirection::Upload
             } else {
                 TransferDirection::Download
