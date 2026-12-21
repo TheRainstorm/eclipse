@@ -287,7 +287,7 @@ impl Backend for Windows {
         worker(provision::prepare)?
     }
     fn inventory(&self) -> Result<Inventory> {
-        if crate::service_admin::windows::require_administrator().is_err() {return Ok(Inventory{supported:true,driver_present:false,targets:Vec::new()});}
+        if crate::service_admin::windows::require_administrator().is_err() {return Ok(Inventory{supported:true,driver_present:false,targets:Vec::new(),explanation:Some("administrator permission is required to inspect virtual display devices".into())});}
         let scope=self.scope.lock().map_err(|_|Error::Platform("display owner is poisoned".into()))?.as_ref().map(|(id,_)|id.clone());
         worker(move||demand::inventory(scope.as_deref()))?
     }
