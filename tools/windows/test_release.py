@@ -66,6 +66,28 @@ class ReleaseTests(unittest.TestCase):
     def test_valid_package(self):
         self.assertEqual(sync.verify_package(self.make_bundle())['source_commit'], 'a' * 40)
 
+    def test_service_display_version_accepts_client_prerelease_and_rejects_invalid_text(self):
+        def with_version(value):
+            def change(files):
+                manifest = json.loads(files['version.json'])
+                manifest['service_version'] = value
+                files['version.json'] = json.dumps(manifest).encode()
+            return change
+        self.assertEqual(
+            sync.verify_package(self.make_bundle(with_version('0.25.9-rc1')))['service_version'],
+            '0.25.9-rc1',
+        )
+        with self.assertRaisesRegex(ValueError, '客户端展示版本'):
+            sync.verify_package(self.make_bundle(with_version('0.25.9 rc1')))
+
+    def test_service_display_version_comes_from_workspace_and_commit_timestamp_is_utc(self):
+        workspace = package.tomllib.loads((package.ROOT / 'Cargo.toml').read_text(encoding='utf-8'))
+        self.assertEqual(package.workspace_version(), workspace['workspace']['package']['version'])
+        self.assertRegex(
+            package.source_committed_at('HEAD'),
+            r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00$',
+        )
+
     def test_package_target_is_stable_and_isolates_checkouts_with_a_shared_cargo_target(self):
         base = self.root / 'cargo-target'
         main = self.root / 'main'

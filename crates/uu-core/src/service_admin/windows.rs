@@ -58,6 +58,22 @@ impl Descriptor {
     pub fn administrators() -> Result<Self> {
         Self::from_sddl("O:BAG:BAD:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)")
     }
+    /// Service program directories stay private; Authenticated Users only get
+    /// traversal so the owner GUI can reach the explicitly readable manifest
+    /// even when bypass-traverse privilege is unavailable or disabled.
+    pub fn service_directory() -> Result<Self> {
+        Self::from_sddl(
+            "O:BAG:BAD:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;;FX;;;AU)",
+        )
+    }
+    /// Service version metadata is public build provenance: the owner's
+    /// non-elevated GUI must be able to read it, while only SYSTEM and
+    /// Administrators may modify it.
+    pub fn service_manifest() -> Result<Self> {
+        Self::from_sddl(
+            "O:BAG:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;FR;;;AU)",
+        )
+    }
     fn from_sddl(sddl: &str) -> Result<Self> {
         let mut descriptor = ptr::null_mut();
         winok(unsafe {
@@ -525,6 +541,8 @@ pub fn require_data_profile(data: &std::path::Path) -> Result<()> {
 pub struct BuildVersion {
     pub revision:String,
     pub service_version:Option<String>,
+    pub source_committed_at:Option<String>,
+    pub service_build:Option<String>,
     pub built_at_utc:Option<String>,
 }
 impl BuildVersion {
@@ -554,6 +572,8 @@ fn image_build(paths:&Paths,image:&Path)->Option<BuildVersion> {
     Some(BuildVersion {
         revision: revision.into(),
         service_version: metadata.as_ref().and_then(|package| package.service_version.clone()),
+        source_committed_at: metadata.as_ref().and_then(|package| package.source_committed_at.clone()),
+        service_build: metadata.as_ref().and_then(|package| package.service_build.clone()),
         built_at_utc: metadata.and_then(|package| package.built_at_utc),
     })
 }

@@ -58,7 +58,54 @@ use windows_sys::Win32::{
     System::{RemoteDesktop::*, Threading::*},
 };
 
-fn verify_acl(path: &[u16]) -> Result<()> {
+#[derive(Clone, Copy)]
+enum AclKind {
+    Protected,
+    ServiceDirectory,
+    ServiceManifest,
+}
+impl AclKind {
+    fn allows_authenticated(self, mask: u32) -> bool {
+        match self {
+            Self::Protected => false,
+            // FX grants traverse and read attributes on directories, without
+            // FILE_LIST_DIRECTORY (listing) or any right to service binaries.
+            Self::ServiceDirectory => mask & !FILE_GENERIC_EXECUTE == 0,
+            // The owner GUI only needs to read the manifest by exact path.
+            Self::ServiceManifest => mask & !FILE_GENERIC_READ == 0,
+        }
+    }
+    fn descriptor(self) -> Result<Descriptor> {
+        match self {
+            Self::Protected => Descriptor::administrators(),
+            Self::ServiceDirectory => Descriptor::service_directory(),
+            Self::ServiceManifest => Descriptor::service_manifest(),
+        }
+    }
+    fn invalid_rule(self) -> &'static str {
+        match self {
+            Self::Protected => "后台服务路径包含无法验证的权限规则",
+            Self::ServiceDirectory => "后台服务目录包含无法验证的权限规则",
+            Self::ServiceManifest => "后台服务版本清单包含无法验证的权限规则",
+        }
+    }
+    fn invalid_public(self) -> &'static str {
+        match self {
+            Self::Protected => "后台服务路径仍允许普通用户访问，请移走该目录后重新安装",
+            Self::ServiceDirectory => "后台服务目录允许普通用户执行或列出内容",
+            Self::ServiceManifest => "后台服务版本清单权限无效",
+        }
+    }
+    fn verify_context(self) -> &'static str {
+        match self {
+            Self::Protected => "核验服务路径权限失败",
+            Self::ServiceDirectory => "核验服务目录权限失败",
+            Self::ServiceManifest => "核验服务版本清单权限失败",
+        }
+    }
+}
+
+fn verify_acl(path: &[u16], kind: AclKind) -> Result<()> {
     let mut owner = ptr::null_mut();
     let mut dacl = ptr::null_mut();
     let mut descriptor = ptr::null_mut();
@@ -101,18 +148,111 @@ fn verify_acl(path: &[u16]) -> Result<()> {
         ensure!(
             header.AceType
                 == windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE as u8,
-            "后台服务路径包含无法验证的权限规则"
+            kind.invalid_rule()
         );
         let allowed = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
         let sid = ptr::addr_of!(allowed.SidStart).cast_mut().cast();
+        let sid = sid_string(sid)?;
+        if trusted(&sid) {
+            continue;
+        }
+        // Only an exact-path read for the version manifest and traverse
+        // access for its parent directories are public. Never grant write,
+        // delete, list or execute access on service binaries.
         ensure!(
-            trusted(&sid_string(sid)?),
-            "后台服务路径仍允许普通用户访问，请移走该目录后重新安装"
+            sid == "S-1-5-11" && kind.allows_authenticated(allowed.Mask),
+            kind.invalid_public()
         );
     }
     Ok(())
 }
 
+fn protect_with(path: &Path, kind: AclKind) -> Result<()> {
+    let meta = fs::symlink_metadata(path).with_context(|| format!("检查受保护服务路径失败：{}", path.display()))?;
+    ensure!(
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+        "后台服务目录不能包含重解析点"
+    );
+    // Windows canonicalize produces an extended-length path for Win32 calls
+    // Win32 calls that would otherwise use MAX_PATH.
+    let extended = path.canonicalize().with_context(|| format!("解析受保护服务路径失败：{}", path.display()))?;
+    let name = wide(extended.as_os_str());
+    verify_acl(&name, kind).with_context(|| format!("{}：{}", kind.verify_context(), path.display()))?;
+    let descriptor = kind.descriptor()?;
+    winok(unsafe {
+        SetFileSecurityW(
+            name.as_ptr(),
+            OWNER_SECURITY_INFORMATION
+                | GROUP_SECURITY_INFORMATION
+                | DACL_SECURITY_INFORMATION
+                | PROTECTED_DACL_SECURITY_INFORMATION,
+            descriptor.0,
+        )
+    }).with_context(|| format!("设置服务路径权限失败：{}", path.display()))?;
+    Ok(())
+}
+
+pub fn protect(path: &Path) -> Result<()> {
+    protect_with(path, AclKind::Protected)
+}
+
+fn protect_service_directory(path: &Path) -> Result<()> {
+    protect_with(path, AclKind::ServiceDirectory)
+}
+
+fn protect_version_manifest(path: &Path) -> Result<()> {
+    protect_with(path, AclKind::ServiceManifest)
+}
+
+fn create_directory(path: &Path, descriptor: &Descriptor) -> Result<()> {
+    if !path.try_exists().with_context(|| format!("检查服务目录失败：{}", path.display()))? {
+        let parent = path.parent().context("缺少受保护服务目录的上级路径")?;
+        let name = path.file_name().context("缺少受保护服务目录名称")?;
+        let extended = parent.canonicalize().with_context(|| format!("解析受保护服务目录失败：{}", parent.display()))?.join(name);
+        let attributes = descriptor.attributes();
+        winok(unsafe { CreateDirectoryW(wide(extended.as_os_str()).as_ptr(), &attributes) })
+            .with_context(|| format!("创建受保护服务目录失败：{}", path.display()))?;
+    }
+    Ok(())
+}
+
+pub fn directory(path: &Path) -> Result<()> {
+    let descriptor = Descriptor::administrators()?;
+    create_directory(path, &descriptor)?;
+    protect(path)
+}
+
+fn service_directory(path: &Path) -> Result<()> {
+    let descriptor = Descriptor::service_directory()?;
+    create_directory(path, &descriptor)?;
+    protect_service_directory(path)
+}
+
+fn protect_tree(path: &Path) -> Result<()> {
+    protect(path)?;
+    if path.is_dir() {
+        let list = || format!("枚举受保护服务目录失败：{}", path.display());
+        for item in fs::read_dir(path).with_context(list)? {
+            protect_tree(&item.with_context(list)?.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn protect_service_tree(path: &Path) -> Result<()> {
+    if path.is_dir() {
+        protect_service_directory(path)?;
+        let list = || format!("枚举受保护服务目录失败：{}", path.display());
+        for item in fs::read_dir(path).with_context(list)? {
+            protect_service_tree(&item.with_context(list)?.path())?;
+        }
+    } else if path.file_name().is_some_and(|name| name == "version.json") {
+        protect_version_manifest(path)?;
+    } else {
+        protect(path)?;
+    }
+    Ok(())
+}
 fn regular(path: &Path, limit: u64) -> Result<Vec<u8>> {
     let read = || format!("读取服务部署文件失败：{}", path.display());
     let meta = fs::symlink_metadata(path).with_context(read)?;
@@ -128,52 +268,6 @@ fn regular(path: &Path, limit: u64) -> Result<Vec<u8>> {
         .read_to_end(&mut bytes).with_context(read)?;
     ensure!(bytes.len() as u64 <= limit, "迁移源文件过大");
     Ok(bytes)
-}
-pub fn protect(path: &Path) -> Result<()> {
-    let meta = fs::symlink_metadata(path).with_context(|| format!("检查受保护服务路径失败：{}", path.display()))?;
-    ensure!(
-        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
-        "后台服务目录不能包含重解析点"
-    );
-    // Windows canonicalize produces an extended-length path (\\?\) for
-    // Win32 calls that would otherwise use MAX_PATH.
-    let extended = path.canonicalize().with_context(|| format!("解析受保护服务路径失败：{}", path.display()))?;
-    let name = wide(extended.as_os_str());
-    verify_acl(&name).with_context(|| format!("核验服务路径权限失败：{}", path.display()))?;
-    let descriptor = Descriptor::administrators()?;
-    winok(unsafe {
-        SetFileSecurityW(
-            name.as_ptr(),
-            OWNER_SECURITY_INFORMATION
-                | GROUP_SECURITY_INFORMATION
-                | DACL_SECURITY_INFORMATION
-                | PROTECTED_DACL_SECURITY_INFORMATION,
-            descriptor.0,
-        )
-    }).with_context(|| format!("设置服务路径权限失败：{}", path.display()))?;
-    Ok(())
-}
-pub fn directory(path: &Path) -> Result<()> {
-    if !path.try_exists().with_context(|| format!("检查服务目录失败：{}", path.display()))? {
-        let parent = path.parent().context("缺少受保护服务目录的上级路径")?;
-        let name = path.file_name().context("缺少受保护服务目录名称")?;
-        let extended = parent.canonicalize().with_context(|| format!("解析受保护服务目录失败：{}", parent.display()))?.join(name);
-        let descriptor = Descriptor::administrators()?;
-        let attributes = descriptor.attributes();
-        winok(unsafe { CreateDirectoryW(wide(extended.as_os_str()).as_ptr(), &attributes) })
-            .with_context(|| format!("创建受保护服务目录失败：{}", path.display()))?;
-    }
-    protect(path)
-}
-fn protect_tree(path: &Path) -> Result<()> {
-    protect(path)?;
-    if path.is_dir() {
-        let list = || format!("枚举受保护服务目录失败：{}", path.display());
-        for item in fs::read_dir(path).with_context(list)? {
-            protect_tree(&item.with_context(list)?.path())?;
-        }
-    }
-    Ok(())
 }
 fn copy(source: &Path, destination: &Path) -> Result<()> {
     let bytes = regular(source, 1024 * 1024)?;
@@ -473,7 +567,7 @@ fn install_from_profile_locked(source: PathBuf, package: PathBuf, require_intera
     };
     ensure!(owner != "S-1-5-18", "安装需要从已登录的 Windows 用户发起");
     let paths = Paths::discover()?;
-    directory(&paths.programs)?;
+    service_directory(&paths.programs)?;
     directory(&paths.root)?;
     let existing = paths.root.join("service.json").try_exists()?;
     if existing {
@@ -519,25 +613,45 @@ fn install_from_profile_locked(source: PathBuf, package: PathBuf, require_intera
             return Err(Superseded.into());
         }
         if let Some(previous) = &previous {
-            let candidate = uu_core::service_admin::deployment::Package::from_manifest(&manifest)?;
+            use uu_core::service_admin::deployment::{Package, ServiceOrder};
+            let candidate = Package::from_manifest(&manifest)?;
             let observed = if before.is_some() { Some(build_status()?) } else { None };
-            if before == Some(SERVICE_RUNNING) && observed.as_ref().is_none_or(|b|b.running.is_none()) { return Err(Superseded.into()); }
-            for version in observed.iter().flat_map(|b|b.installed.iter().chain(b.running.iter())) {
-                if version.revision != installed.revision && (!candidate.upgrades_service(version.service_version.as_deref())
-                    || !candidate.is_later_than(&version.revision, version.built_at_utc.as_deref())) {
+            if before == Some(SERVICE_RUNNING) && observed.as_ref().is_none_or(|b| b.running.is_none()) {
+                return Err(Superseded.into());
+            }
+            for version in observed.iter().flat_map(|b| b.installed.iter().chain(b.running.iter())) {
+                if version.revision == installed.revision
+                    || (previous.revision != installed.revision && version.revision == previous.revision) {
+                    continue;
+                }
+                let order = candidate.compare_service(
+                    &version.revision,
+                    version.service_build.as_deref(),
+                    version.source_committed_at.as_deref(),
+                    version.built_at_utc.as_deref(),
+                );
+                if !matches!(order, ServiceOrder::Unchanged | ServiceOrder::Newer) {
                     return Err(Superseded.into());
                 }
             }
             if previous.revision == installed.revision {
-                if before == Some(SERVICE_RUNNING) && observed.as_ref().and_then(|b|b.running.as_ref()).is_some_and(|r| r.revision == installed.revision) {
+                if before == Some(SERVICE_RUNNING)
+                    && observed.as_ref().and_then(|b| b.running.as_ref()).is_some_and(|r| r.revision == installed.revision) {
                     return Ok(false);
                 }
             } else {
-                let current = uu_core::service_admin::deployment::Package::read(&paths.binary_directory(previous)).ok()
+                let current = Package::read(&paths.binary_directory(previous)).ok()
                     .filter(|package| package.revision == previous.revision && package.build == previous.build);
-                if !candidate.upgrades_service(current.as_ref().and_then(|p| p.service_version.as_deref()))
-                    || !candidate.is_later_than(&previous.revision, current.as_ref().and_then(|p| p.built_at_utc.as_deref())) {
-                    return Err(Superseded.into());
+                let Some(current) = current else { return Err(Superseded.into()); };
+                match candidate.compare_service(
+                    &previous.revision,
+                    current.service_build.as_deref(),
+                    current.source_committed_at.as_deref(),
+                    current.built_at_utc.as_deref(),
+                ) {
+                    ServiceOrder::Unchanged => return Ok(false),
+                    ServiceOrder::Newer => {}
+                    ServiceOrder::NotNewer | ServiceOrder::Unknown => return Err(Superseded.into()),
                 }
             }
         }
@@ -558,12 +672,12 @@ fn install_from_profile_locked(source: PathBuf, package: PathBuf, require_intera
         files.push((name, bytes));
     }
     let versions = paths.programs.join("versions");
-    directory(&versions)?;
+    service_directory(&versions)?;
     let destination = paths.binary_directory(&installed);
     if destination.exists() {
-        protect_tree(&destination)?;
+        protect_service_tree(&destination)?;
     } else {
-        directory(&destination)?;
+        service_directory(&destination)?;
     }
     for (name, bytes) in files {
         let path = destination.join(name);
@@ -580,7 +694,7 @@ fn install_from_profile_locked(source: PathBuf, package: PathBuf, require_intera
     let version_file = destination.join("version.json");
     fs::write(&version_file, serde_json::to_vec(&manifest)?)
         .with_context(|| format!("写入服务版本清单失败：{}", version_file.display()))?;
-    protect(&version_file)?;
+    protect_version_manifest(&version_file)?;
     let reserve = needs_idle(previous_profile.as_ref().map(|p|p.info.id.as_str()), profile.as_ref().map(|p|p.info.id.as_str()), defer_if_busy);
     let mut idle = if before == Some(SERVICE_RUNNING) && reserve { Some(IdleReservation::acquire(previous_profile.as_ref())?) } else { None };
     directory(&paths.root.join("data"))?;
@@ -1020,6 +1134,54 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires an elevated Windows token; exercises only a disposable directory"]
+    fn version_manifest_is_readable_by_ordinary_owner_but_not_writable() {
+        administrator_file_owner().unwrap();
+        let owner = process_user(unsafe { GetCurrentProcess() }).unwrap();
+        let root = std::env::temp_dir().join(format!("eclipse-manifest-acl-{}", uuid::Uuid::new_v4()));
+        service_directory(&root).unwrap();
+        let versions = root.join("versions");
+        service_directory(&versions).unwrap();
+        let version_dir = versions.join(format!("{}-{}", "a".repeat(40), "b".repeat(64)));
+        service_directory(&version_dir).unwrap();
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _fixture = Fixture(root.clone());
+        let manifest = version_dir.join("version.json");
+        let cli = version_dir.join("eclipse-cli.exe");
+        fs::write(&manifest, b"generated service version").unwrap();
+        fs::write(&cli, b"generated service executable").unwrap();
+        protect_service_tree(&version_dir).unwrap();
+        verify_acl(&wide(version_dir.as_os_str()), AclKind::ServiceDirectory).unwrap();
+        verify_acl(&wide(manifest.as_os_str()), AclKind::ServiceManifest).unwrap();
+        verify_acl(&wide(cli.as_os_str()), AclKind::Protected).unwrap();
+        assert_eq!(
+            as_source_user(&owner, || Ok(fs::read(&manifest)?)).unwrap(),
+            b"generated service version"
+        );
+        // The owner can traverse to the exact manifest path but cannot list the
+        // version directory, read or execute service binaries, or alter metadata.
+        assert!(as_source_user(&owner, || {
+            fs::read_dir(&version_dir)?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .is_err());
+        assert!(as_source_user(&owner, || Ok(fs::read(&cli)?)).is_err());
+        assert!(as_source_user(&owner, || {
+            fs::write(&manifest, b"changed")?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .is_err());
+        // Reapplying the tree ACL must remain idempotent.
+        protect_service_tree(&version_dir).unwrap();
+        verify_acl(&wide(manifest.as_os_str()), AclKind::ServiceManifest).unwrap();
+    }
+
+    #[test]
     fn plugin_sync_allows_missing_private_data_but_requires_program_directories() {
         let root=std::env::temp_dir().join(format!("eclipse-plugin-sync-{}",uuid::Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
@@ -1297,7 +1459,7 @@ mod tests {
             protected.at("device-trust/peers.json"),
             protected.at("device-trust/connections.yaml"),
         ] {
-            verify_acl(&wide(path.as_os_str())).unwrap();
+            verify_acl(&wide(path.as_os_str()), AclKind::Protected).unwrap();
         }
         // The client verifies both the System token and exact installed binary.
         use std::os::windows::io::AsRawHandle;

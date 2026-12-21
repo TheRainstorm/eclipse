@@ -1,7 +1,7 @@
 //! Complete-package deployment and idle admission, executed off the UI thread.
 use uu_core::service_admin::{
     windows::{build_status, elevated_exit_code, request_owner, status, wide, Handle, BuildStatus},
-    deployment::Package,
+    deployment::{Package, ServiceOrder},
     Request, Response,
 };
 use windows_sys::Win32::System::Services::SERVICE_RUNNING;
@@ -29,16 +29,22 @@ pub(super) fn package() -> Option<&'static Package> {
 }
 pub(super) fn automatic_update_needed(build: Option<&BuildStatus>, package: Option<&Package>) -> bool {
     let (Some(build), Some(package)) = (build, package) else { return false; };
-    if package.built_at_utc.is_none() { return false; }
+    if !package.has_order_metadata() { return false; }
     let mut differs = false;
     for version in build.installed.iter().chain(build.running.iter()) {
-        if version.revision != package.revision {
-            if !package.upgrades_service(version.service_version.as_deref()) { return false; }
-            // Ordinary clients may not read protected version.json. Unknown
-            // installed time permits one candidate; the elevated owner repeats
-            // the strict check using protected metadata before any replacement.
-            if version.built_at_utc.is_some() && !package.is_later_than(&version.revision, version.built_at_utc.as_deref()) { return false; }
-            differs = true;
+        match package.compare_service(
+            &version.revision,
+            version.service_build.as_deref(),
+            version.source_committed_at.as_deref(),
+            version.built_at_utc.as_deref(),
+        ) {
+            ServiceOrder::Unchanged => {}
+            ServiceOrder::Newer => differs = true,
+            ServiceOrder::NotNewer => return false,
+            // Non-elevated clients may not read the protected service
+            // manifest. Permit one attempt; the elevated installer repeats
+            // the authoritative comparison before replacing anything.
+            ServiceOrder::Unknown => differs = true,
         }
     }
     differs
@@ -211,4 +217,73 @@ pub(super) fn execute(
         }
     })()
     .map_err(|e| format!("{e:#}"))
+}
+
+#[cfg(test)]
+mod update_policy_tests {
+    use super::*;
+    use uu_core::service_admin::{deployment::Package, windows::BuildVersion};
+
+    fn candidate(service_build: &str, committed: &str) -> Package {
+        Package {
+            revision: "b".repeat(40),
+            service_version: Some("0.25.9-rc1".into()),
+            source_committed_at: Some(committed.into()),
+            service_build: Some(service_build.into()),
+            build: "f".repeat(64),
+            built_at_utc: Some("2026-12-21T00:01:00+00:00".into()),
+        }
+    }
+
+    fn status(installed: BuildVersion) -> BuildStatus {
+        BuildStatus {
+            state: SERVICE_RUNNING,
+            process_id: 42,
+            installed: Some(installed),
+            running: None,
+            running_error: None,
+            profile: None,
+        }
+    }
+
+    #[test]
+    fn automatic_update_requires_a_changed_service_payload_and_newer_commit_time() {
+        let old = BuildVersion {
+            revision: "a".repeat(40),
+            service_version: Some("0.25.9-rc1".into()),
+            source_committed_at: Some("2026-12-20T00:00:00+00:00".into()),
+            service_build: Some("d".repeat(64)),
+            built_at_utc: Some("2026-12-20T00:01:00+00:00".into()),
+        };
+        assert!(automatic_update_needed(
+            Some(&status(old.clone())),
+            Some(&candidate(&"e".repeat(64), "2026-12-21T00:00:00+00:00"))
+        ));
+        assert!(!automatic_update_needed(
+            Some(&status(old.clone())),
+            Some(&candidate(&"d".repeat(64), "2026-12-21T00:00:00+00:00"))
+        ));
+        assert!(!automatic_update_needed(
+            Some(&status(old)),
+            Some(&candidate(&"e".repeat(64), "2026-12-19T00:00:00+00:00"))
+        ));
+        let mut no_time = candidate(&"e".repeat(64), "2026-12-21T00:00:00+00:00");
+        no_time.source_committed_at = None;
+        no_time.built_at_utc = None;
+        assert!(!automatic_update_needed(Some(&status(BuildVersion::default())), Some(&no_time)));
+    }
+
+    #[test]
+    fn unreadable_service_manifest_permits_one_elevated_verification_attempt() {
+        let hidden = BuildVersion { revision: "a".repeat(40), ..Default::default() };
+        let package = candidate(&"e".repeat(64), "2026-12-21T00:00:00+00:00");
+        assert!(automatic_update_needed(Some(&status(hidden.clone())), Some(&package)));
+        let mut newer_running = hidden;
+        newer_running.revision = "c".repeat(40);
+        newer_running.source_committed_at = Some("2026-12-22T00:00:00+00:00".into());
+        newer_running.service_build = Some("f".repeat(64));
+        let mut build = status(BuildVersion::default());
+        build.running = Some(newer_running);
+        assert!(!automatic_update_needed(Some(&build), Some(&package)));
+    }
 }

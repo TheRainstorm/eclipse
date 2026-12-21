@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import zipfile
 
 import vpl_runtime
@@ -71,6 +72,11 @@ def verify_package(path):
         manifest = json.loads(bundle.read('version.json'))
         if not isinstance(manifest, dict):
             raise ValueError('version.json 格式无效')
+        service_version = manifest.get('service_version')
+        if service_version is not None and (
+                not isinstance(service_version, str)
+                or not re.fullmatch(r'[0-9A-Za-z.+-]{1,64}', service_version)):
+            raise ValueError('version.json 中的客户端展示版本无效')
         required = required_files(manifest)
         # A legacy bundle remains installable, while new bundles must include
         # the dispatcher. Neither format allows arbitrary extra executables.
@@ -139,6 +145,21 @@ def verify_imports(directory):
                 raise RuntimeError(f'{path.name} 缺少 {name}；请使用 MinGW win32 线程模型工具链，见构建文档')
 
 
+def workspace_version():
+    data = tomllib.loads((ROOT / 'Cargo.toml').read_text(encoding='utf-8'))
+    value = data['workspace']['package']['version']
+    if not isinstance(value, str) or not re.fullmatch(r'[0-9A-Za-z.+-]{1,64}', value):
+        raise ValueError('invalid workspace package version')
+    return value
+
+
+def source_committed_at(revision):
+    stamp = subprocess.check_output(
+        ['git', 'show', '-s', '--format=%ct', revision], cwd=ROOT, text=True
+    ).strip()
+    return datetime.fromtimestamp(int(stamp), timezone.utc).isoformat(timespec='seconds')
+
+
 def archive_name(revision):
     return f'eclipse-windows-x64-{revision[:12]}.zip'
 
@@ -205,11 +226,11 @@ def build_package(output, vpl_archive=None, rebuild=False):
             shutil.copy2(ROOT / filename, staging / filename)
         for binary in staging.iterdir():
             if binary.suffix.lower() in ('.exe', '.dll'): plugin_sdk.strip_windows_binary(binary)
-        # Advance this separately when the bundled Windows host needs replacing.
-        service_version = (ROOT / 'tools/windows/service-version.txt').read_text(encoding='ascii').strip()
-        if len(service_version.split('.')) != 3 or not all(v.isdecimal() and int(v) <= 0xffffffff for v in service_version.split('.')):
-            raise ValueError('invalid Windows service version')
-        manifest = {'format_version': 5, 'service_version': service_version, 'service_profiles': 1, 'community_bootstrap': 'community.yaml', 'source_commit': revision, 'built_at_utc': datetime.now(timezone.utc).isoformat(),
+        # The displayed service version is the first client version that
+        # supports this host payload. Automatic update ordering uses the source
+        # commit time, not this display string.
+        service_version = workspace_version()
+        manifest = {'format_version': 5, 'service_version': service_version, 'service_profiles': 1, 'community_bootstrap': 'community.yaml', 'source_commit': revision, 'source_committed_at': source_committed_at(revision), 'built_at_utc': datetime.now(timezone.utc).isoformat(),
                     'target': TARGET,
                     'plugin_sdk_id': sdk_metadata['sdk_id'], 'plugin_runtime': [sdk.name, standard.name],
                     'runtime_sources': {'intel_vpl': vpl_runtime.COMMIT,'pyrowave':pyrowave_runtime.LOCK},
