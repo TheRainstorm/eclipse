@@ -98,21 +98,63 @@ pub(super) fn dialog_actions(ui: &mut egui::Ui, actions: impl FnOnce(&mut egui::
     );
 }
 
-/// Secondary navigation stays attached to its own page, including wrapped rows.
-pub(super) fn section_tabs<'a, T: PartialEq>(
+/// One focusable target per section. Stack the icon above the caption
+/// before wrapping whole sections, keeping the keyboard group intact.
+pub(super) fn section_tabs<T: Copy + PartialEq>(
     ui: &mut egui::Ui,
     value: &mut T,
-    tabs: impl IntoIterator<Item = (T, &'a str)>,
+    tabs: &[(T, uu_plugin_sdk::ui::Icon, &str)],
 ) {
-    card(ui.visuals()).inner_margin(6.).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(4., 4.);
-            for (tab, label) in tabs {
-                tab_value(ui, value, tab, label);
-            }
-        });
-    });
+    use egui::{pos2, vec2, Align2, Rect, Sense, Stroke, WidgetInfo, WidgetType};
+    let p = *palette(ui.visuals());
+    let font = bold_font(ui, 15.);
+    let widest = tabs.iter().map(|(_, _, title)| {
+        ui.painter().layout_no_wrap((*title).into(), font.clone(), p.text).size().x
+    }).fold(0., f32::max);
+    let gap = 8.;
+    let width = ui.available_width();
+    let capacity = (((width + gap) / (widest + 20. + gap)) as usize).max(1);
+    let rows = tabs.len().div_ceil(capacity);
+    let columns = tabs.len().div_ceil(rows);
+    let stacked = (width + gap) / columns as f32 - gap < widest + 62.;
+    let height = if stacked { 62. } else { 56. };
+    let (area, _) = ui.allocate_exact_size(vec2(width, (height + gap) * rows as f32 - gap), Sense::hover());
+    for (i, &(tab, icon, title)) in tabs.iter().enumerate() {
+        let row = i / columns;
+        let count = columns.min(tabs.len() - row * columns);
+        let step = (width + gap) / count as f32;
+        let origin = area.min + vec2((i % columns) as f32 * step, row as f32 * (height + gap));
+        let rect = Rect::from_min_size(origin, vec2(step - gap, height));
+        let response = ui.interact(rect, ui.id().with(("service-tab", i)), Sense::click());
+        let key = island::choices::selection_by_key(ui, &response, "service-tabs");
+        if response.clicked() || key { *value = tab; }
+        let selected = *value == tab;
+        response.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, ui.is_enabled(), selected, title));
+        let hover = response.hovered();
+        let fill = match (selected, hover) {
+            (true, true) => p.primary_hover,
+            (true, false) => p.primary,
+            (false, true) => p.tint,
+            (false, false) => p.card,
+        };
+        let fg = if selected { p.primary_text } else { p.text };
+        let edge = if selected { fill } else if hover { p.accent } else { p.border };
+        let painter = ui.painter();
+        painter.rect(rect.shrink(0.5), 11., fill, Stroke::new(1., edge));
+        if response.has_focus() {
+            painter.rect_stroke(rect.shrink(3.), 9., Stroke::new(1.5, if selected { fg } else { p.accent }));
+        }
+        let c = rect.center();
+        let w = painter.layout_no_wrap(title.into(), font.clone(), fg).size().x;
+        let (symbol, caption) = if stacked {
+            (c - vec2(0., 12.), c + vec2(0., 12.))
+        } else {
+            (pos2(c.x - w * 0.5 - 5., c.y), c + vec2(21., 0.))
+        };
+        if !stacked && !selected { painter.circle_filled(symbol, 16., if hover { p.card } else { p.tint }); }
+        uu_plugin_sdk::ui::icon(painter, Rect::from_center_size(symbol, vec2(20., 20.)), icon, if selected { fg } else { p.accent });
+        painter.text(caption, Align2::CENTER_CENTER, title, font.clone(), fg);
+    }
 }
 
 pub(super) fn device_title_font(ui: &egui::Ui) -> egui::FontId {

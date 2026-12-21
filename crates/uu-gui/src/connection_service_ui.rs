@@ -40,15 +40,16 @@ impl Section {
     pub(crate) fn navigation(&mut self, ui: &mut egui::Ui) {
         use crate::theme;
         use uu_i18n::text;
+        use uu_plugin_sdk::ui::Icon;
         let media = |s| matches!(s, Self::AudioVideo | Self::Input | Self::Encoder);
         let active = if media(*self) { *self } else { Self::AudioVideo };
-        theme::section_tabs(ui, self, [
-            (Self::Management, text("服务管理")),
-            (Self::Connections, text("连接服务")),
+        theme::section_tabs(ui, self, &[
+            (Self::Management, Icon::Grid, text("服务管理")),
+            (Self::Connections, Icon::Globe, text("连接服务")),
             #[cfg(windows)]
-            (Self::VirtualDisplays, text("虚拟显示器")),
-            (Self::Pairing, text("配对设置")),
-            (active, text("串流参数")),
+            (Self::VirtualDisplays, Icon::Desktop, text("虚拟显示器")),
+            (Self::Pairing, Icon::Link, text("配对设置")),
+            (active, Icon::Encoding, text("串流参数")),
         ]);
         if media(*self) {
             ui.add_space(8.);
