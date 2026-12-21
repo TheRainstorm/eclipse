@@ -38,6 +38,8 @@ pub enum Request {
     Permissions {peer:String,permissions:Permissions},
     SessionControls,
     SessionCenter,
+    SessionCenterWithPointers,
+    Collaboration {session:String, enabled:bool},
     StreamCenter {command: center::Command},
     PickedFiles {id: uuid::Uuid, paths: Vec<std::path::PathBuf>},
     SetHostInput {policy:crate::host_input::Policy},
@@ -54,7 +56,7 @@ pub enum Request {
     Disconnect {session:String},
 }
 impl Request {
-    pub fn is_mutation(&self)->bool { !matches!(self,Self::Inspect|Self::SessionControls|Self::SessionCenter) }
+    pub fn is_mutation(&self)->bool { !matches!(self,Self::Inspect|Self::SessionControls|Self::SessionCenter|Self::SessionCenterWithPointers) }
 }
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -260,13 +262,23 @@ impl Service {
                 access.set_permissions(&peer,permissions)?;
                 Ok(Response::Applied)
             },
-            Request::SessionControls|Request::SessionCenter=>{
-                let center=matches!(request,Request::SessionCenter);
-                let sessions = Self::session_rows(access, None);
+            Request::SessionControls|Request::SessionCenter|Request::SessionCenterWithPointers=>{
+                let center=!matches!(request,Request::SessionControls);
+                let mut sessions = Self::session_rows(access, None);
+                // Older service frontends decode strict snapshots.
+                if !matches!(request, Request::SessionCenterWithPointers) {
+                    for row in &mut sessions {
+                        if let Some(control) = &mut row.control { control.collaboration = None; }
+                    }
+                }
                 if center {Ok(Response::SessionCenter{center:SessionCenter{picker:None,input:access.sessions.input_state(),desktop:access.sessions.desktop_status(None),sessions}})}
                 else {Ok(Response::SessionControls{sessions})}
             },
             Request::StreamCenter {..} => anyhow::bail!("此命令需要已验证的串流会话"),
+            Request::Collaboration {session,enabled} => {
+                access.sessions.set_collaboration(&session, enabled)?;
+                Ok(Response::Applied)
+            }
             Request::PickedFiles {id, paths} => self.picked(access, id, paths),
             Request::SetLockPolicy{policy}=>{
                 let mut active=self.active.lock().unwrap();

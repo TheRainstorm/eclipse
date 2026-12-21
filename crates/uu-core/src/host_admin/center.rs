@@ -34,6 +34,10 @@ pub enum Command {
         enabled: bool,
     },
     AllViewOnly,
+    Collaboration {
+        session: String,
+        enabled: bool,
+    },
     Pick {
         session: String,
         folder: bool,
@@ -165,6 +169,10 @@ impl Service {
                 .set_client_input(&session, device, enabled)?,
             Command::Disconnect { session } => access.sessions.disconnect_client(&session)?,
             Command::AllViewOnly => access.sessions.all_view_only()?,
+            Command::Collaboration { session, enabled } => {
+                ensure!(control.viewer_collaboration(), "客户端未启用协作支持");
+                access.sessions.set_collaboration(&session, enabled)?;
+            }
             Command::GameRoom { enabled } => {
                 // Do not overwrite the host's independent local-priority choices.
                 let mut active = self.active.lock().unwrap();
@@ -219,6 +227,7 @@ impl Service {
         // Only the selected output is relevant in the remote overview.
         // The full host catalog, lock state and local picker stay local.
         let mut sessions = Self::session_rows(access, (!can_manage).then_some(&context.peer));
+        let pointers = control.viewer_collaboration();
         for row in &mut sessions {
             row.permissions = crate::device_trust::Permissions::VIEW;
             if let Some(control) = &mut row.control {
@@ -226,6 +235,7 @@ impl Service {
                     .displays
                     .retain(|screen| Some(screen.id) == control.display);
                 control.gamepad_error = None;
+                if !pointers { control.collaboration = None; }
                 control.quality_error = None;
             }
         }

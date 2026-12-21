@@ -2,6 +2,7 @@
 //! TLS Offer/Answer remain unchanged so a 0.2 peer can continue viewing.
 use crate::{
     capabilities::Capability,
+    host_input::Collaboration,
     media::MediaStats,
     native_displays::hdr,
     native_input::{InputCommand, NativeInputReceiver, NextInput},
@@ -48,6 +49,8 @@ enum Packet {
     QualityApplied {applied:crate::native_quality::Applied},
     AdminStatus {available:bool},
     SessionCenterSupported,
+    RequestCollaborationStatus,
+    CollaborationStatus { mode: Collaboration },
     ServerManaged {managed:bool},
     AdminRequest {request:u64,command:crate::host_admin::Request},
     AdminResponse {request:u64,response:crate::host_admin::Response},
@@ -119,6 +122,8 @@ impl KeyboardOwner {
 }
 struct WorkerState {
     text_supported: AtomicBool,
+    pointer_supported: AtomicBool,
+    collaboration: Mutex<(Collaboration, Instant)>,
     mapping:std::sync::RwLock<Option<uu_capture::DesktopMapping>>,
     mapping_applied_epoch:AtomicU64,
     allowed: std::sync::atomic::AtomicU8,
@@ -142,7 +147,21 @@ struct WorkerState {
     timing:Arc<crate::native_timing::HostTiming>,
 }
 impl WorkerState {
+    fn change_mode(&self, next: Collaboration) {
+        let mut current = self.collaboration.lock().unwrap();
+        if current.0 != next {
+            *current = (next, Instant::now());
+            self.mouse_grant_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+    fn keyboard_gate(&self) -> (Collaboration, crate::host_input::Gate) {
+        let (mode, changed) = *self.collaboration.lock().unwrap();
+        let mut gate = self.authority.priority.keyboard_mouse(mode);
+        gate.accept_after = gate.accept_after.max(changed);
+        (mode, gate)
+    }
     fn set_allowed(&self, mask: u8) {
+        if mask & 2 == 0 { self.change_mode(Collaboration::Off); }
         if (self.allowed.swap(mask, Ordering::AcqRel) ^ mask) & 2 != 0 {
             self.mouse_grant_epoch.fetch_add(1, Ordering::AcqRel);
         }
@@ -239,6 +258,8 @@ impl InputWorker {
     {
         let state = Arc::new(WorkerState {
             text_supported:AtomicBool::new(false),
+            pointer_supported: AtomicBool::new(false),
+            collaboration: Mutex::new((Collaboration::Off, Instant::now())),
             mapping:std::sync::RwLock::new(None),mapping_applied_epoch:AtomicU64::new(0),
             allowed:std::sync::atomic::AtomicU8::new(7), mouse_grant_epoch: AtomicU64::new(0),
             gamepads:Mutex::new(None),gamepad_error:Mutex::new(None),
@@ -272,12 +293,15 @@ impl InputWorker {
                 };
                 actor.available.store(true, Ordering::Release);
                 actor.text_supported.store(injector.supports_text(),Ordering::Release);
+                actor.pointer_supported.store(injector.supports_independent_pointer(), Ordering::Release);
                 if ready.send(Ok(())).is_err() {
                     return;
                 }
                 let mut epoch = 0;
                 let mut keyboard_paused = false;
-                let mut keyboard_cutoff = actor.authority.priority.keyboard_mouse().accept_after;
+                let mut keyboard_cutoff = actor.keyboard_gate().1.accept_after;
+                let mut independent = false;
+                let mut positioned = false;
                 let mut mapped_rect=Some(rect);
                 let mut mapped_epoch=None;
                 let mut pending = None;
@@ -309,6 +333,7 @@ impl InputWorker {
                     }
                     let current = actor.epoch.load(Ordering::Acquire);
                     if current != epoch {
+                        positioned = false;
                         if !actor.release(&mut *injector, false) {
                             let error=actor.failure.lock().unwrap().clone().unwrap_or_else(||uu_i18n::text("输入释放失败").into());
                             actor.suspend(error);
@@ -327,6 +352,7 @@ impl InputWorker {
                     };
                     let next_mapping_epoch=mapping_guard.as_ref().map(|bounds|bounds.1);
                     if next_rect!=mapped_rect || next_mapping_epoch!=mapped_epoch {
+                        positioned = false;
                         if !actor.release(&mut *injector,false) {
                             actor.suspend("input geometry changed before held input could be released".into());
                             continue;
@@ -335,9 +361,10 @@ impl InputWorker {
                         mapped_epoch=next_mapping_epoch;
                         actor.mapping_applied_epoch.store(next_mapping_epoch.unwrap_or(0),Ordering::Release);
                     }
-                    let Some(rect)=mapped_rect else {continue;};
-                    let priority = actor.authority.priority.keyboard_mouse();
-                    if !keyboard_paused && (priority.paused || priority.accept_after > keyboard_cutoff) {
+                    let (mode, priority) = actor.keyboard_gate();
+                    let separate = mode == Collaboration::On && !priority.paused
+                        && actor.enabled.load(Ordering::Acquire) && mapped_rect.is_some();
+                    if separate != independent || (!keyboard_paused && (priority.paused || priority.accept_after > keyboard_cutoff)) {
                         // Host activity retires keyboard/mouse presses only.
                         // The gamepad worker keeps its own current state.
                         if let Err(error) = injector.release_all() {
@@ -345,9 +372,26 @@ impl InputWorker {
                             continue;
                         }
                         actor.ownership.lock().unwrap().take();
+                        positioned = false;
+                        if separate != independent {
+                            if let Err(error) = injector.set_independent_pointer(separate) {
+                                if separate {
+                                    let mut current = actor.collaboration.lock().unwrap();
+                                    if current.0 == Collaboration::On && current.1 <= priority.accept_after {
+                                        *current = (Collaboration::Failed, Instant::now());
+                                    }
+                                    tracing::warn!(%error, "collaboration unavailable, refusing shared mouse fallback");
+                                } else {
+                                    actor.suspend(error.to_string());
+                                }
+                                continue;
+                            }
+                            independent = separate;
+                        }
                     }
                     keyboard_paused = priority.paused;
                     keyboard_cutoff = priority.accept_after;
+                    let Some(rect)=mapped_rect else {continue;};
                     let idle = actor.ownership.lock().unwrap().as_ref().is_some_and(|owner|
                         owner.held.is_empty() && owner.last_activity.elapsed() >= KEYBOARD_MOUSE_IDLE);
                     if idle {
@@ -372,9 +416,15 @@ impl InputWorker {
                             );
                             if job.epoch != actor.epoch.load(Ordering::Acquire)
                                 || !actor.enabled.load(Ordering::Acquire)
+                                || actor.collaboration.lock().unwrap().1 > keyboard_cutoff
                             {
                                 continue;
                             }
+                            // A desktop pointer starts at its first mapped pixel.
+                            // Never click the server's initial position or apply a
+                            // relative packet left in flight from game capture.
+                            if independent && matches!(job.command, Some(InputCommand::Relative {..})) { continue; }
+                            if independent && !positioned && matches!(job.command, Some(InputCommand::Button {..} | InputCommand::Wheel {..})) { continue; }
                             let required=match job.command {Some(InputCommand::Key{..})|None=>1,Some(InputCommand::ReleaseAll{})=>0,_=>2};
                             if required!=0 && actor.allowed.load(Ordering::Acquire)&required==0 {continue;}
                             {
@@ -423,6 +473,7 @@ impl InputWorker {
                                 }else{actor.suspend(error.to_string());}
                                 continue;
                             }
+                            if matches!(event, Some(uu_input::InputEvent::MouseMoveAbsolute { .. })) { positioned = true; }
                             {
                                 let mut ownership = actor.ownership.lock().unwrap();
                                 if required == 0 { ownership.take(); }
@@ -479,7 +530,7 @@ impl InputWorker {
     fn keyboard_mouse_ready(&self) -> bool {
         self.available() && self.state.enabled.load(Ordering::Acquire)
             && self.state.allowed.load(Ordering::Acquire)&3!=0
-            && !self.state.authority.priority.keyboard_mouse().paused
+            && !self.state.keyboard_gate().1.paused
     }
     fn wake(&self) {
         let _=self.tx.try_send(InputJob{destination:None,epoch:self.state.epoch.load(Ordering::Acquire),mapping_epoch:None,command:None,text:None,queued:Instant::now(),reply:None});
@@ -582,6 +633,7 @@ impl Drop for InputWorker {
 }
 
 pub(crate) struct HostControl {
+    viewer_collaboration: AtomicBool,
     drag_surface: Mutex<Option<drag::Surface>>,
     drag_requested: AtomicBool,
     exact_modes_requested: AtomicBool,
@@ -675,6 +727,28 @@ impl HostControl {
     pub(crate) fn set_server_managed(&self,managed:bool) {self.server_managed.store(managed,Ordering::Release);}
     pub(crate) fn server_managed(&self)->bool {self.server_managed.load(Ordering::Acquire)}
     pub(crate) fn keyboard_allowed(&self) -> bool { self.input_current.load(Ordering::Acquire) & 1 != 0 }
+    pub(crate) fn viewer_collaboration(&self) -> bool {
+        self.viewer_collaboration.load(Ordering::Acquire)
+    }
+    fn collaboration(&self) -> Option<Collaboration> {
+        let worker = self.worker.as_ref()?;
+        (self.viewer_collaboration() && self.input_permissions().mouse
+            && worker.state.pointer_supported.load(Ordering::Acquire))
+            .then(|| worker.state.collaboration.lock().unwrap().0)
+    }
+    pub(crate) fn set_collaboration(&self, enabled: bool) -> Result<()> {
+        ensure!(self.collaboration().is_some(), "当前串流不支持独立鼠标或没有鼠标权限");
+        let worker = self.worker.as_ref().context("键鼠通路未就绪")?;
+        worker.state.change_mode(if enabled {Collaboration::On} else {Collaboration::Off});
+        worker.wake();
+        Ok(())
+    }
+    async fn send_collaboration(&self, channel: &RTCDataChannel) {
+        if self.viewer_collaboration() {
+            let mode = self.collaboration().unwrap_or_default();
+            let _ = send(channel, Packet::CollaborationStatus { mode }).await;
+        }
+    }
     fn desktop_status(&self) -> Option<crate::host_lock::Status> {
         let context = self.session.lock().unwrap().clone()?;
         context.access.sessions.desktop_status(Some(context.session_id.as_deref()?))
@@ -755,6 +829,7 @@ impl HostControl {
             packet = Packet::AdminResponse {request,response:Response::Error{message:"主机会话信息过大，请在被控端管理".into()}};
         }
         let _=send(&channel,packet).await;
+        self.send_collaboration(&channel).await;
     }
     pub fn set_permissions(&self,permissions:crate::device_trust::Permissions) {
         let details = permissions.details();
@@ -858,6 +933,7 @@ impl HostControl {
             && worker.state.ownership.lock().unwrap().is_some());
         let pads=self.worker.as_ref().map(|worker|worker.gamepad_status());
         crate::shared_host::SessionControlSnapshot{input:self.input_permissions(),max_input:self.max_input_permissions(),fps,bitrate_kbps,display,displays,
+            collaboration:self.collaboration(),
             keyboard_mouse_active,gamepads:pads.as_ref().map_or(0,|pads|pads.connected),gamepad_error:pads.and_then(|pads|pads.error),
             quality_error:self.quality_error.lock().unwrap().1.clone(),file_transfer_available:self.file_transfer_push.lock().unwrap().is_some()}
     }
@@ -895,6 +971,7 @@ impl HostControl {
             None
         };
         Arc::new(Self {
+            viewer_collaboration: AtomicBool::new(false),
             drag_surface: Mutex::default(), drag_requested: AtomicBool::new(false), exact_modes_requested: AtomicBool::new(false),
             virtual_displays:Mutex::new(None),virtual_displays_registered:AtomicBool::new(false),
             frame_trace_allowed:AtomicBool::new(false),frame_trace_registered:AtomicBool::new(false),
@@ -1166,6 +1243,7 @@ impl HostControl {
                                     let _ = send(&channel, Packet::DragSurface { surface: host.drag_surface_id() }).await;
                                 }
                                 let _ = send(&channel, host.status()).await;
+                                host.send_collaboration(&channel).await;
                                 let _ = send(&channel, host.admin_status()).await;
                                 if host.session.lock().unwrap().as_ref().is_some_and(|s| s.session_id.is_some() && s.browser_share.is_none()) {
                                     let _ = send(&channel, Packet::SessionCenterSupported).await;
@@ -1220,6 +1298,10 @@ impl HostControl {
                                 if cfg!(windows) && host.session.lock().unwrap().as_ref().is_some_and(|s| s.session_id.is_some() && s.browser_share.is_none()) {
                                     host.exact_modes_requested.store(true, Ordering::Release);
                                 }
+                            }
+                            Some(Packet::RequestCollaborationStatus) => {
+                                host.viewer_collaboration.store(true, Ordering::Release);
+                                host.send_collaboration(&channel).await;
                             }
                             Some(Packet::RequestDragSurface) => {
                                 host.drag_requested.store(true, Ordering::Release);
@@ -1348,6 +1430,7 @@ impl ViewerControl {
         *stats.native_quality_applied.lock().unwrap()=None;
         stats.control_open.store(0,Ordering::Release);
         stats.server_managed.store(false,Ordering::Release);
+        *stats.collaboration.lock().unwrap() = Collaboration::Off;
         stats.capabilities.enable(Capability::Input,false);
         stats.native_input_available.store(false,Ordering::Release);
         stats.native_timing.reset();
@@ -1378,6 +1461,7 @@ impl ViewerControl {
             *closed.drag_surface.lock().unwrap() = None;
             closed.control_open.store(0, Ordering::Release);
             closed.host_admin.disconnect();
+            *closed.collaboration.lock().unwrap() = Collaboration::Off;
             closed.desktop_lock.retire();
             closed.remote_hdr.retire();
             closed.remote_privacy.retire();
@@ -1419,6 +1503,7 @@ impl ViewerControl {
                     }
                 },
                 Some(Packet::SessionCenterSupported)=>incoming.host_admin.center.supported.store(true,Ordering::Release),
+                Some(Packet::CollaborationStatus { mode }) => *incoming.collaboration.lock().unwrap() = mode,
                 Some(Packet::AdminStatus{available})=>{incoming.host_admin.available.store(available,Ordering::Release);},
                 Some(Packet::ServerManaged{managed})=>{incoming.server_managed.store(managed,Ordering::Release);},
                 Some(Packet::AdminResponse{request,response})=>{
@@ -1552,6 +1637,7 @@ impl ViewerControl {
             },
         )
         .await?;
+        send(&self.channel, Packet::RequestCollaborationStatus).await?;
         send(&self.channel, Packet::RequestDragSurface).await?;
         send(&self.channel, Packet::RequestExactModes).await?;
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
@@ -1616,6 +1702,7 @@ impl Drop for ViewerControl {
         self.stats.native_displays.receive_exact_modes(None,None);
         *self.stats.drag_surface.lock().unwrap() = None;
         self.stats.remote_hdr.retire();
+        *self.stats.collaboration.lock().unwrap() = Collaboration::Off;
         self.stats.remote_privacy.retire();
         self.stats.capabilities.enable(Capability::Input, false);
         self.stats
@@ -1632,6 +1719,8 @@ mod tests {
         pub(super) releases: Arc<AtomicU64>,
     }
     impl InputInjector for Fixture {
+        fn supports_independent_pointer(&self) -> bool { true }
+        fn set_independent_pointer(&mut self, _: bool) -> Result<(), uu_input::InputError> { Ok(()) }
         fn inject(
             &mut self,
             event: uu_input::InputEvent,
@@ -1662,6 +1751,87 @@ mod tests {
                 && worker.state.applied_epoch.load(Ordering::Acquire)==worker.state.epoch.load(Ordering::Acquire)
         })
         .await;
+    }
+    #[tokio::test]
+    async fn collaboration_switches_on_the_owner_thread_and_never_falls_back_on_failure() {
+        #[derive(Default)]
+        struct Record {
+            modes: Mutex<Vec<bool>>,
+            events: Mutex<Vec<(bool, uu_input::InputEvent)>>,
+            releases: AtomicU64,
+            fail: AtomicBool,
+        }
+        struct Pointer(Arc<Record>, bool);
+        impl InputInjector for Pointer {
+            fn supports_independent_pointer(&self) -> bool { true }
+            fn set_independent_pointer(&mut self, enabled: bool) -> Result<(),uu_input::InputError> {
+                if enabled && self.0.fail.load(Ordering::Acquire) {
+                    return Err(uu_input::InputError::Unavailable("test".into()));
+                }
+                self.1 = enabled;
+                self.0.modes.lock().unwrap().push(enabled);
+                Ok(())
+            }
+            fn inject(&mut self, event: uu_input::InputEvent) -> Result<(),uu_input::InputError> {
+                self.0.events.lock().unwrap().push((self.1,event));
+                Ok(())
+            }
+            fn release_all(&mut self) -> Result<(),uu_input::InputError> {
+                self.0.releases.fetch_add(1,Ordering::Relaxed);
+                Ok(())
+            }
+        }
+        let record = Arc::new(Record::default());
+        let host = HostControl::with_injector(true,
+            Some(uu_capture::DesktopRect {x:0,y:0,width:320,height:240}),None,
+            Some(Box::new(Pointer(record.clone(),false))),Arc::default()).await;
+        host.set_permissions(crate::device_trust::Permissions::CONTROL);
+        assert!(host.set_collaboration(true).is_err(), "strict legacy viewer");
+        host.viewer_collaboration.store(true, Ordering::Release);
+        let worker = host.worker.as_ref().unwrap();
+        let button = InputCommand::Button {button:uu_input::MouseButton::Left,pressed:true};
+        let move_to = InputCommand::Absolute { x:100, y:200 };
+        wait_for_grant(worker).await;
+        assert!(worker.push(button));
+        wait(||record.events.lock().unwrap().len()==1).await;
+        let released = record.releases.load(Ordering::Acquire);
+        host.set_collaboration(true).unwrap();
+        wait(||record.modes.lock().unwrap().as_slice()==[true]).await;
+        assert!(record.releases.load(Ordering::Acquire)>released);
+        assert!(worker.push(button));
+        assert!(worker.push(InputCommand::Relative { dx:5, dy:4 }));
+        assert!(worker.push(move_to));
+        assert!(worker.push(button));
+        wait(||record.events.lock().unwrap().len()>=3).await;
+        assert_eq!(record.events.lock().unwrap().len(),3);
+        assert!(record.events.lock().unwrap()[1..].iter().all(|e|e.0));
+        worker.request(false);
+        wait(||record.modes.lock().unwrap().as_slice()==[true,false]).await;
+        assert!(!worker.push(move_to));
+        assert_eq!(host.collaboration(),Some(Collaboration::On));
+        wait_for_grant(worker).await;
+        wait(||record.modes.lock().unwrap().len()==3).await;
+        worker.state.authority.priority.pause(true);
+        wait(||record.modes.lock().unwrap().len()==4).await;
+        assert!(!worker.push(button));
+        record.fail.store(true, Ordering::Release);
+        worker.state.authority.priority.pause(false);
+        wait(||host.collaboration()==Some(Collaboration::Failed)).await;
+        assert!(!worker.push(move_to));
+        assert_eq!(record.events.lock().unwrap().len(),3);
+        host.set_collaboration(false).unwrap();
+        wait_for_grant(worker).await;
+        assert!(worker.push(move_to));
+        wait(||record.events.lock().unwrap().len()==4).await;
+        assert!(!record.events.lock().unwrap()[3].0);
+        record.fail.store(false, Ordering::Release);
+        host.set_collaboration(true).unwrap();
+        wait(||record.modes.lock().unwrap().len()==5).await;
+        host.set_input_permissions(crate::device_trust::InputPermissions::NONE).unwrap();
+        wait(||record.modes.lock().unwrap().len()==6).await;
+        assert!(host.set_collaboration(true).is_err());
+        assert!(host.collaboration().is_none());
+        worker.stop().await;
     }
     #[tokio::test]
     async fn only_successfully_injected_motion_wakes_the_capture_owner() {
@@ -2225,6 +2395,9 @@ mod tests {
         let Response::StreamCenter{view} = admin.stream_center(&wrong,&a,Command::Inspect).unwrap() else { panic!() };
         assert!(!view.can_manage && view.center.sessions.len()==1);
         assert!(admin.stream_center(&wrong,&a,Command::AllViewOnly).is_err());
+        let collaborate = || Command::Collaboration {session:first.id().into(),enabled:true};
+        assert!(admin.stream_center(&wrong,&a,collaborate()).is_err());
+        assert!(run(collaborate()).is_err(), "old clients do not announce pointer support");
         // Exercise an actual client -> host mutation and the returned view
         // on an encrypted data channel, with no desktop or physical inputs.
         a.set_session(Some(context.clone()));
@@ -2240,6 +2413,17 @@ mod tests {
         tokio::try_join!(host.connected(),viewer.connected()).unwrap();
         let sender = tokio::spawn(async move {endpoint.run().await});
         wait(||stats.host_admin.center.supported()).await;
+        wait(||a.viewer_collaboration()).await;
+        let request = stats.host_admin.request_center(collaborate()).unwrap();
+        let view = timeout(Duration::from_secs(3), request).await.unwrap().unwrap().unwrap();
+        let selected = view.center.sessions.iter().find(|s|s.id==first.id()).unwrap().control.as_ref().unwrap();
+        assert_eq!(selected.collaboration, Some(Collaboration::On));
+        assert!(b.collaboration().is_none());
+        wait(||*stats.collaboration.lock().unwrap() == Collaboration::On).await;
+        let legacy = admin.execute_local_manager(&access, Request::SessionCenter).unwrap();
+        assert!(!serde_json::to_string(&legacy).unwrap().contains("collaboration"));
+        admin.execute_local_manager(&access,Request::Collaboration {session:first.id().into(),enabled:false}).unwrap();
+        wait(||*stats.collaboration.lock().unwrap() == Collaboration::Off).await;
         let update=stats.host_admin.request_center(Command::Input {
             session:second.id().into(),device:InputDevice::Keyboard,enabled:false
         }).unwrap();

@@ -27,6 +27,17 @@ pub(crate) struct Gate {
     pub paused: bool,
     pub accept_after: Instant,
 }
+
+/// Per media session, never written to the host policy. A failed independent
+/// pointer must stay blocked until the operator explicitly returns to normal.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Collaboration {
+    #[default]
+    Off,
+    On,
+    Failed,
+}
 struct Runtime {
     policy: Policy,
     manual: bool,
@@ -51,9 +62,13 @@ impl State {
         state.changed = Instant::now();
         if !paused { state.resumed_revision = uu_input::local_activity::snapshot().revision; }
     }
-    fn sample(&self, now: Instant, activity: uu_input::local_activity::Snapshot) -> Gate {
+    fn sample(&self, now: Instant, activity: uu_input::local_activity::Snapshot, mode: Collaboration) -> Gate {
         let state = self.0.lock().unwrap();
         let mut gate = Gate { paused: state.manual, accept_after: state.changed };
+        if mode != Collaboration::Off {
+            gate.paused |= mode == Collaboration::Failed;
+            return gate;
+        }
         if state.policy.local_priority && activity.available && activity.held { gate.paused = true; }
         if state.policy.local_priority && activity.available && activity.revision > state.resumed_revision {
             if let Some(last) = activity.last {
@@ -64,12 +79,12 @@ impl State {
         }
         gate
     }
-    pub(crate) fn keyboard_mouse(&self) -> Gate {
-        self.sample(Instant::now(), uu_input::local_activity::snapshot())
+    pub(crate) fn keyboard_mouse(&self, mode: Collaboration) -> Gate {
+        self.sample(Instant::now(), uu_input::local_activity::snapshot(), mode)
     }
     pub fn snapshot(&self) -> Snapshot {
         let activity = uu_input::local_activity::snapshot();
-        let gate = self.sample(Instant::now(), activity);
+        let gate = self.sample(Instant::now(), activity, Collaboration::Off);
         let state = self.0.lock().unwrap();
         Snapshot { policy: state.policy, keyboard_mouse_paused: gate.paused, manually_paused: state.manual,
             local_activity_supported: activity.available }
@@ -80,23 +95,38 @@ impl State {
 mod tests {
     use super::*;
     #[test]
+    fn collaboration_only_exempts_its_own_automatic_pause() {
+        let state = State::default();
+        let now = Instant::now();
+        let held = uu_input::local_activity::Snapshot {available:true, last:Some(now), held:true, revision:1};
+        assert!(state.sample(now, held, Collaboration::Off).paused);
+        assert!(!state.sample(now, held, Collaboration::On).paused);
+        assert!(state.sample(now, held, Collaboration::Failed).paused);
+        state.pause(true);
+        assert!(state.sample(now, held, Collaboration::On).paused);
+        state.pause(false);
+        assert!(!state.sample(now, held, Collaboration::On).paused);
+        assert!(state.sample(now, held, Collaboration::Off).paused);
+        assert_eq!(state.policy(), Policy::default());
+    }
+    #[test]
     fn local_activity_pauses_until_idle_and_never_replays_queued_input() {
         let state = State::default();
         let now = Instant::now();
         let activity = uu_input::local_activity::Snapshot { available: true, last: Some(now), held: false, revision: 1 };
-        let paused = state.sample(now + Duration::from_secs(1), activity);
+        let paused = state.sample(now + Duration::from_secs(1), activity, Collaboration::Off);
         assert!(paused.paused);
         assert!(paused.accept_after >= now + Duration::from_secs(3));
-        assert!(!state.sample(now + Duration::from_secs(4), activity).paused);
-        assert!(state.sample(now + Duration::from_secs(4), uu_input::local_activity::Snapshot { held: true, ..activity }).paused);
+        assert!(!state.sample(now + Duration::from_secs(4), activity, Collaboration::Off).paused);
+        assert!(state.sample(now + Duration::from_secs(4), uu_input::local_activity::Snapshot { held: true, ..activity }, Collaboration::Off).paused);
         state.configure(Policy { automatic_resume: false, ..Default::default() });
-        assert!(state.sample(now + Duration::from_secs(30), activity).paused);
+        assert!(state.sample(now + Duration::from_secs(30), activity, Collaboration::Off).paused);
         state.0.lock().unwrap().resumed_revision = 1;
-        assert!(!state.sample(now + Duration::from_secs(30), activity).paused);
-        assert!(state.sample(now + Duration::from_secs(30), uu_input::local_activity::Snapshot { revision: 2, ..activity }).paused);
+        assert!(!state.sample(now + Duration::from_secs(30), activity, Collaboration::Off).paused);
+        assert!(state.sample(now + Duration::from_secs(30), uu_input::local_activity::Snapshot { revision: 2, ..activity }, Collaboration::Off).paused);
         state.configure(Policy { local_priority: false, ..Default::default() });
-        assert!(!state.sample(now, activity).paused);
+        assert!(!state.sample(now, activity, Collaboration::Off).paused);
         state.pause(true);
-        assert!(state.sample(now, activity).paused);
+        assert!(state.sample(now, activity, Collaboration::Off).paused);
     }
 }

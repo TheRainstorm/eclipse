@@ -54,6 +54,7 @@ pub struct MediaStats {
     pub desktop_lock:crate::host_lock::Client,
     /// The authenticated native host owns live quality and display changes.
     pub server_managed:std::sync::atomic::AtomicBool,
+    pub collaboration: std::sync::Mutex<crate::host_input::Collaboration>,
     pub virtual_displays:crate::native_virtual_display::Client,
     pub native_quality_request:std::sync::OnceLock<crate::native_quality::Request>,
     pub native_rate_request:std::sync::OnceLock<crate::native_quality::RateRequest>,

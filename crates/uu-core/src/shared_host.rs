@@ -17,6 +17,8 @@ pub struct SessionControlSnapshot {
     pub display: Option<i32>,
     pub displays: Vec<crate::screen_control::RemoteScreen>,
     pub keyboard_mouse_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collaboration: Option<crate::host_input::Collaboration>,
     pub gamepads: usize,
     pub gamepad_error: Option<String>,
     pub quality_error: Option<String>,
@@ -209,8 +211,21 @@ impl SessionGate {
         Ok(!current.guest && !current.temporary && (input.keyboard || input.mouse))
     }
     pub fn session_control_snapshot(&self, session: &str) -> Option<SessionControlSnapshot> {
-        let control = self.active.lock().unwrap().get(session).and_then(|active| active.control.clone());
-        control.map(|control| control.control_snapshot())
+        let (control, regular) = {
+            let sessions = self.active.lock().unwrap();
+            let active = sessions.get(session)?;
+            (active.control.clone()?, !active.guest && !active.temporary && !*active.stop.borrow())
+        };
+        let mut snapshot = control.control_snapshot();
+        if !regular { snapshot.collaboration = None; }
+        Some(snapshot)
+    }
+    pub(crate) fn set_collaboration(&self, session: &str, enabled: bool) -> Result<()> {
+        let sessions = self.active.lock().unwrap();
+        let active = sessions.get(session).filter(|s| !*s.stop.borrow() && s.record.connected_at.is_some())
+            .context("会话已经结束")?;
+        ensure!(!active.guest && !active.temporary, "临时会话不能使用同屏协作");
+        active.control.as_ref().context("串流通路未就绪")?.set_collaboration(enabled)
     }
     pub fn input_state(&self) -> crate::host_input::Snapshot { self.input.priority.snapshot() }
     pub(crate) fn guest(&self, id: &str) -> bool {self.active.lock().unwrap().get(id).is_some_and(|session|session.guest)}
