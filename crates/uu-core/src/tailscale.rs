@@ -184,3 +184,52 @@ pub async fn query(data_dir: &Path, mode: Mode, operation: Operation) -> Result<
 
 #[cfg(test)]
 mod tests;
+
+/// A separately enabled entrance. An offline node must not prevent the host
+/// from accepting paired users on other entrances or delay service shutdown.
+pub(crate) async fn listen(
+    state: std::path::PathBuf,
+    config: crate::native_lan::Config,
+    access: std::sync::Arc<crate::shared_host::Access>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+    events: tokio::sync::mpsc::UnboundedSender<crate::native_lan::Event>,
+    ports: crate::stream_ports::UdpRange,
+    status: tokio::sync::watch::Sender<crate::device_internet::EndpointStatus>,
+) {
+    use crate::{device_internet::EndpointStatus, native_lan::Server};
+    while !*stop.borrow() {
+        let bind = async {
+            let node = Bridge::open(&state).await?;
+            Server::bind_tailnet(
+                config.clone(),
+                stop.clone(),
+                events.clone(),
+                access.clone(),
+                node,
+                ports,
+            )
+            .await
+        };
+        let mut cancel = stop.clone();
+        let result = tokio::select! {
+            _=cancel.changed()=>break,
+            result=bind=>result,
+        };
+        let error = match result {
+            Ok((server, _)) => {
+                status.send_replace(EndpointStatus::Ready);
+                match server.run().await {
+                    Ok(()) => break,
+                    Err(error) => error,
+                }
+            }
+            Err(error) => error,
+        };
+        status.send_replace(EndpointStatus::Error(error.to_string()));
+        tokio::select! {
+            _=stop.changed()=>break,
+            _=tokio::time::sleep(Duration::from_secs(5))=>{}
+        }
+    }
+    status.send_replace(EndpointStatus::Stopped);
+}

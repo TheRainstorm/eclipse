@@ -209,7 +209,11 @@ async fn serve_authenticated_connection(
             }
         }
         let lease=match access.claim_authenticated(&mut authorized) {Ok(lease)=>lease,Err(error)=>{bootstrap.reject_media().await;return Err(error);}};
-        if let Some(route)=ice.ip_route{lease.source(crate::connection_history::Source::Ip,Some(route.peer));}
+        if let Some(route)=ice.ip_route{
+            let source = if ice.tailnet.is_some() { crate::connection_history::Source::Tailscale }
+                else { crate::connection_history::Source::Ip };
+            lease.source(source,Some(route.peer));
+        }
         else{lease.source(crate::connection_history::Source::Internet,None);}
         if let Some(admitted)=admitted{let _=admitted.send(peer.clone());}
         let cancellation = access.cancellation(&lease, &peer, Some(authorized.permissions), stop);

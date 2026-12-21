@@ -78,6 +78,9 @@ pub struct Sharing {
     #[serde(flatten)]
     pub extensions: std::collections::BTreeMap<String,serde_json::Value>,
     pub ip_enabled: bool,
+    /// Embedded node only. A system Tailscale adapter can already reach IP sharing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tailscale_enabled: bool,
     pub ipv6_enabled: bool,
     // Older files without this preference must not unexpectedly start sharing.
     #[serde(default)]
@@ -111,6 +114,7 @@ impl Default for Sharing {
             community_mesh_enabled: None,
             extensions: Default::default(),
             ip_enabled: true,
+            tailscale_enabled: false,
             ipv6_enabled: true,
             auto_start: true,
             virtual_display_limit: crate::virtual_display::DEFAULT_DISPLAY_LIMIT,
@@ -192,6 +196,11 @@ impl Service {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case",deny_unknown_fields)]
 pub enum Destination {
+    Tailscale {
+        mode: crate::tailscale::Mode,
+        node: String,
+        address: std::net::SocketAddr,
+    },
     Ip {
         address: String,
         #[serde(default)]
@@ -224,6 +233,8 @@ pub enum Destination {
 impl Destination {
     pub fn same_target(&self, other: &Self) -> bool {
         match (self, other) {
+            (Self::Tailscale {mode:a,node:x,address:u}, Self::Tailscale {mode:b,node:y,address:v}) =>
+                a == b && x == y && u.port() == v.port(),
             (Self::Ip { address: a, .. }, Self::Ip { address: b, .. }) => match (
                 crate::native_discovery::endpoint(a),
                 crate::native_discovery::endpoint(b),
@@ -251,6 +262,7 @@ impl Destination {
     pub fn label(&self) -> &'static str {
         match self {
             Self::Ip { .. } => uu_i18n::text("IP 直连"),
+            Self::Tailscale { .. } => "Tailscale",
             Self::Plugin { plugin,.. } => crate::plugins::registry().get(plugin).map(|p|p.descriptor().name).unwrap_or(uu_i18n::text("插件连接服务")),
             Self::Unavailable(_)=>uu_i18n::text("未安装的连接插件"),
             Self::Vps { .. } => uu_i18n::text("TURN服务器"),
@@ -262,6 +274,7 @@ impl Destination {
     pub fn target(&self) -> String {
         match self {
             Self::Ip { address, .. } => address.clone(),
+            Self::Tailscale { address, .. } => address.to_string(),
             Self::Plugin { device,.. } | Self::Vps { device, .. } | Self::Assistance { device, .. } => device.clone(),
             Self::Community { contact } => contact.device.name.clone(),
             Self::Unavailable(_)=>uu_i18n::text("已保留的插件配置").into(),
@@ -495,6 +508,11 @@ impl Book {
                     || matches!(&route.destination, Destination::Vps { .. }),
                     "TURN path selection requires a TURN server route");
                 match &route.destination {
+                    Destination::Tailscale {node,address,..} => {
+                        ensure!(!node.is_empty() && node.len()<=128 && !node.chars().any(|c| c.is_control() || c.is_whitespace()),
+                            "无效的 Tailscale 节点标识");
+                        ensure!(address.port()!=0 && crate::tailscale::tailnet_ip(address.ip()), "无效的 Tailscale 地址");
+                    }
                     Destination::Ip {
                         address,
                         legacy_device,
@@ -508,7 +526,7 @@ impl Book {
                         !device.trim().is_empty()
                             && device.len() <= 512 && !device.chars().any(char::is_control),
                         "invalid plugin target");},
-                    Destination::Unavailable(value)=>ensure!(value["kind"].as_str().is_some_and(|s|!s.is_empty()&&s.len()<=64&&!matches!(s,"ip"|"plugin"|"vps"|"assistance"|"community"|"legacy_internet")),"invalid extension route"),
+                    Destination::Unavailable(value)=>ensure!(value["kind"].as_str().is_some_and(|s|!s.is_empty()&&s.len()<=64&&!matches!(s,"ip"|"tailscale"|"plugin"|"vps"|"assistance"|"community"|"legacy_internet")),"invalid extension route"),
                     Destination::Vps { service, device } => {
                         self.service(service)?;
                         service_device(device)?;
@@ -1089,7 +1107,7 @@ impl Store {
                 .iter_mut()
                 .find(|route| route.destination.same_target(&destination))
             {
-                if matches!(&destination, Destination::Community { .. }) { route.destination = destination; }
+                if matches!(&destination, Destination::Community { .. } | Destination::Tailscale { .. }) { route.destination = destination; }
                 profile.selected_route = route.id.clone();
             } else {
                 let route = Route::new(destination);
@@ -1429,6 +1447,32 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
     fn generated_ip(index:u8) -> Destination {Destination::Ip {address:format!("192.0.2.{index}:48998"),legacy_device:None}}
+    #[test]
+    fn tailscale_is_opt_in_and_saved_routes_follow_the_node_not_an_address() {
+        use crate::tailscale::Mode;
+        let mut book=Book::default();
+        assert!(!book.sharing.tailscale_enabled);
+        assert!(serde_json::to_value(&book.sharing).unwrap().get("tailscale_enabled").is_none());
+        let route=|mode, node:&str, ip:&str|Destination::Tailscale{mode,node:node.into(),address:ip.parse().unwrap()};
+        let old=route(Mode::Embedded,"node-a","100.64.0.11:48998");
+        assert!(old.same_target(&route(Mode::Embedded,"node-a","100.64.0.12:48998")));
+        assert!(!old.same_target(&route(Mode::System,"node-a","100.64.0.11:48998")));
+        assert!(!old.same_target(&route(Mode::Embedded,"node-b","100.64.0.11:48998")));
+        assert!(!old.same_target(&route(Mode::Embedded,"node-a","100.64.0.11:49012")));
+        book.sharing.tailscale_enabled=true;
+        book.devices.push(Profile::new("Test",old));
+        let restored:Book=serde_json::from_slice(&serde_json::to_vec(&book).unwrap()).unwrap();
+        restored.validate().unwrap();
+        assert!(restored.sharing.tailscale_enabled);
+        for invalid in [
+            route(Mode::System,"","100.64.0.11:48998"),
+            route(Mode::System,"node","127.0.0.1:48998"),
+            route(Mode::System,"node","100.64.0.11:0"),
+        ] {
+            book.devices[0].routes[0].destination=invalid;
+            assert!(book.validate().is_err());
+        }
+    }
     #[test]
     fn assistance_bookmarks_are_distinct_and_follow_their_account_server() {
         let (root, store) = upsert_fixture();

@@ -91,7 +91,7 @@ async fn encrypted_stream_on_private_tailnet() -> Result<()> {
         pairing: Arc::new(PairingControl::new(tx)),
         sessions: Arc::default(),
     });
-    let config = native_lan::Config {
+    let mut config = native_lan::Config {
         encoder_tuning: Default::default(),
         video_policy: None,
         codec: Default::default(),
@@ -114,19 +114,53 @@ async fn encrypted_stream_on_private_tailnet() -> Result<()> {
     };
     let (stop, rx) = watch::channel(false);
     let (events, _events) = mpsc::unbounded_channel();
-    let (server, handle) = native_lan::Server::bind_tailnet(
-        config,
-        rx,
-        events,
-        access,
-        Bridge::open(&host).await?,
-        Default::default(),
-    )
-    .await?;
+    // An isolated system-adapter fixture may substitute one of the two
+    // private nodes. Require the exact generated identity and address.
+    #[derive(serde::Deserialize)]
+    struct SystemNode {
+        role: String,
+        id: String,
+        ip: IpAddr,
+    }
+    let system = root.join("fixture-system.json");
+    let mut role = None;
+    if system.try_exists()? {
+        let fixture: SystemNode = serde_json::from_slice(&std::fs::read(system)?)?;
+        let status = query(&root, Mode::System, Operation::Status).await?;
+        ensure!(
+            status.running()
+                && status.node.id == fixture.id
+                && status.node.ips.contains(&fixture.ip)
+        );
+        ensure!(
+            status.node.name == "fixture-system"
+                && matches!(fixture.role.as_str(), "host" | "viewer")
+        );
+        config.bind.set_ip(fixture.ip);
+        role = Some(fixture.role);
+    }
+    let (server, handle) = if role.as_deref() == Some("host") {
+        native_lan::Server::bind_with_access(config, rx, events, access).await?
+    } else {
+        native_lan::Server::bind_tailnet(
+            config,
+            rx,
+            events,
+            access,
+            Bridge::open(&host).await?,
+            Default::default(),
+        )
+        .await?
+    };
     let address = server.address()?;
     ensure!(tailnet_ip(address.ip()));
     let serving = tokio::spawn(server.run());
-    let route = Authority::resolve(&viewer, Mode::Embedded, address, None).await?;
+    let mode = if role.as_deref() == Some("viewer") {
+        Mode::System
+    } else {
+        Mode::Embedded
+    };
+    let route = Authority::resolve(&viewer, mode, address, None).await?;
     let store = TrustStore::open(viewer.join("trust"))?;
     let display = PairingDisplay::default();
     let endpoint = address.to_string();
@@ -168,7 +202,7 @@ async fn encrypted_stream_on_private_tailnet() -> Result<()> {
     handle.close_pairing();
     let id = paired.peer.id();
     assert!(connect(Some("ff".repeat(32)), true).await.is_err());
-    for attempt in 0..2 {
+    for _attempt in 0..2 {
         let session = connect(Some(id.clone()), true)
             .await?
             .media
@@ -200,7 +234,7 @@ async fn encrypted_stream_on_private_tailnet() -> Result<()> {
                 default_receive_dir() == directory,
                 "fixture does not own receive directory"
             );
-            let name = format!("payload-{attempt}.bin");
+            let name = format!("payload-{_attempt}.bin");
             let bytes: Vec<_> = (0..192 * 1024).map(|i| (i % 251) as u8).collect();
             let source = viewer.join(&name);
             std::fs::write(&source, &bytes)?;
@@ -229,5 +263,66 @@ async fn encrypted_stream_on_private_tailnet() -> Result<()> {
     assert!(connect(Some(id), true).await.is_err());
     stop.send_replace(true);
     timeout(Duration::from_secs(10), serving).await???;
+    if role.is_none() {
+        isolated_host_entrance(&host, &viewer).await?;
+    }
+    Ok(())
+}
+
+async fn isolated_host_entrance(host: &Path, viewer: &Path) -> Result<()> {
+    use crate::{
+        device_book::Book,
+        device_internet::EndpointStatus,
+        host_runtime::{prepare, EndpointIdentity},
+        Config,
+    };
+    let runtime = Config {
+        data_dir: host.join("profile"),
+        state_dir: host.to_owned(),
+        signaling_host: String::new(),
+    };
+    let trust = TrustStore::open(runtime.at("device-trust"))?;
+    let mut book = Book::default();
+    book.sharing.control = false;
+    book.sharing.audio = false;
+    book.sharing.ip_enabled = false;
+    book.sharing.tailscale_enabled = true;
+    let tcp = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0")?;
+    let port = tcp.local_addr()?.port();
+    let discovery = udp.local_addr()?;
+    book.sharing.service_port = port;
+    book.sharing.discovery_port = discovery.port();
+    let prepared = prepare(runtime, book, trust, None, || Ok(()), |_| {})?;
+    ensure!(
+        prepared.endpoints.len() == 1
+            && prepared.endpoints[0].identity == EndpointIdentity::Tailscale
+    );
+    let mut status = prepared.endpoints[0].state.clone();
+    drop((tcp, udp));
+    let (stop, rx) = watch::channel(false);
+    let task = tokio::spawn(prepared.runner.run_with_startup(rx, |_| Ok(None)));
+    timeout(
+        Duration::from_secs(10),
+        status.wait_for(|s| *s == EndpointStatus::Ready),
+    )
+    .await??;
+    // The selected ports must still be free on physical interfaces.
+    let _tcp = std::net::TcpListener::bind(("127.0.0.1", port))?;
+    let _udp = std::net::UdpSocket::bind(discovery)?;
+    let view = query(viewer, Mode::Embedded, Operation::Status).await?;
+    let node = &view.peers[0];
+    let route = Authority::resolve(
+        viewer,
+        Mode::Embedded,
+        SocketAddr::new(node.ips[0], port),
+        Some(&node.id),
+    )
+    .await?;
+    let (stream, _) = route.connect().await?;
+    drop(stream);
+    stop.send_replace(true);
+    timeout(Duration::from_secs(10), task).await???;
+    ensure!(*status.borrow() == EndpointStatus::Stopped);
     Ok(())
 }

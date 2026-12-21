@@ -35,6 +35,7 @@ pub struct Endpoint {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EndpointIdentity {
     Ip,
+    Tailscale,
     CommunityMesh,
     Plugin { id: String },
     Server { id: String, address: String },
@@ -84,6 +85,7 @@ pub struct Runner {
     ip_status: watch::Sender<EndpointStatus>,
     services: Vec<(Settings, watch::Sender<EndpointStatus>, EntranceUpdates)>,
     community_mesh: Option<watch::Sender<EndpointStatus>>,
+    tailscale: Option<watch::Sender<EndpointStatus>>,
     emit: Arc<dyn Fn(Event) + Send + Sync>,
     _owner: HostOwner,
     _input_activity: Option<uu_input::local_activity::Monitor>,
@@ -132,7 +134,7 @@ fn prepare_inner(
         .map(|service|(service.id.to_owned(),service.name.to_owned()))
         .collect();
     ensure!(
-        persistent || book.sharing.ip_enabled
+        persistent || book.sharing.ip_enabled || book.sharing.tailscale_enabled
             || !providers.is_empty()
             || book.sharing.mesh_enabled()
             || book.services.iter().any(|s| s.host_enabled),
@@ -180,6 +182,14 @@ fn prepare_inner(
             reconnect: None, account: None,
         });
     }
+    let tailscale = book.sharing.tailscale_enabled.then(|| {
+        let (status, state) = watch::channel(EndpointStatus::Starting);
+        endpoints.push(Endpoint {
+            name: "Tailscale".into(), provider: None, identity: EndpointIdentity::Tailscale,
+            state, reconnect: None, account: None,
+        });
+        status
+    });
     let mut services = Vec::new();
     let mut add = |name: String, identity: EndpointIdentity, settings: Settings| {
         let (status, state) = watch::channel(EndpointStatus::Starting);
@@ -245,6 +255,7 @@ fn prepare_inner(
             access,
             factory,
             ip_status,
+            tailscale,
             services,
             community_mesh,
             emit: Arc::new(emit),
@@ -276,6 +287,7 @@ impl Runner {
             access,
             factory,
             ip_status,
+            tailscale,
             services,
             community_mesh,
             emit,
@@ -311,7 +323,7 @@ impl Runner {
             }
         });
         let mut tasks = tokio::task::JoinSet::new();
-        if sharing.ip_enabled {
+        if sharing.ip_enabled || tailscale.is_some() {
             let defaults = sharing.native();
             let lan_config = lan::Config {
                 encoder_tuning: sharing.encoder_tuning,
@@ -330,33 +342,43 @@ impl Runner {
                 audio: sharing.audio_source(),
                 clipboard: factory.clone(),
             };
-            match lan::Server::bind_all_interfaces(
-                lan_config,
-                stop.clone(),
-                lan_events,
-                access.clone(),
-                sharing.ipv6_enabled,
-                sharing.stream_udp_ports.ip,
-            )
-            .await
-            {
-                Ok((server, handle)) => {
-                    ip_status.send_replace(EndpointStatus::Ready);
-                    emit(Event::Listening(handle));
-                    tasks.spawn(async move {
-                        let result = server.run().await;
-                        ip_status.send_replace(match &result {
-                            Ok(()) => EndpointStatus::Stopped,
-                            Err(e) => EndpointStatus::Error(uu_i18n::format!("IP 服务异常：{e:#}")),
+            if sharing.ip_enabled {
+                match lan::Server::bind_all_interfaces(
+                    lan_config.clone(),
+                    stop.clone(),
+                    lan_events.clone(),
+                    access.clone(),
+                    sharing.ipv6_enabled,
+                    sharing.stream_udp_ports.ip,
+                )
+                .await
+                {
+                    Ok((server, handle)) => {
+                        ip_status.send_replace(EndpointStatus::Ready);
+                        emit(Event::Listening(handle));
+                        tasks.spawn(async move {
+                            let result = server.run().await;
+                            ip_status.send_replace(match &result {
+                                Ok(()) => EndpointStatus::Stopped,
+                                Err(e) => EndpointStatus::Error(uu_i18n::format!("IP 服务异常：{e:#}")),
+                            });
+                            result
                         });
-                        result
-                    });
+                    }
+                    Err(error) => {
+                        let text = uu_i18n::format!("IP 共享不可用：{error:#}");
+                        ip_status.send_replace(EndpointStatus::Error(text.clone()));
+                        emit(Event::Notice(text));
+                    }
                 }
-                Err(error) => {
-                    let text = uu_i18n::format!("IP 共享不可用：{error:#}");
-                    ip_status.send_replace(EndpointStatus::Error(text.clone()));
-                    emit(Event::Notice(text));
-                }
+            }
+            if let Some(status) = tailscale {
+                let (state_dir, access, stop) = (config.state_dir.clone(), access.clone(), stop.clone());
+                let udp = sharing.stream_udp_ports.ip;
+                tasks.spawn(async move {
+                    crate::tailscale::listen(state_dir, lan_config, access, stop, lan_events, udp, status).await;
+                    Ok(())
+                });
             }
         }
         for (settings, status, updates) in services {

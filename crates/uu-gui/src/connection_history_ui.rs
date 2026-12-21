@@ -115,7 +115,7 @@ fn row(ui: &mut egui::Ui, record: &Record, reports: &mut performance::Reports, b
                 ui.add(egui::Label::new(egui::RichText::new(&record.name).strong()).truncate());
             });
         });});
-        let source = uu_i18n::text(match record.source { Source::Ip => "IP 连接", Source::Internet => "连接服务", Source::Other => "其它入口" });
+        let source = uu_i18n::text(match record.source { Source::Tailscale => "Tailscale", Source::Ip => "IP 连接", Source::Internet => "连接服务", Source::Other => "其它入口" });
         let address = record.address.map(|ip| ip.to_string()).unwrap_or_else(|| "—".into());
         ui.horizontal(|ui| {
             let response = ui.weak(format!("{source} · {address}"));

@@ -123,6 +123,7 @@ fn remembered_pin(store: &TrustStore, id: &str, write: Option<&[u8]>) -> Result<
 }
 
 pub struct MediaSession {
+    tailscale: bool,
     peer: PublicDevice,
     bootstrap: Bootstrap,
     ice: InternetIce,
@@ -140,7 +141,7 @@ impl MediaSession {
         input: Option<crate::native_input::NativeInputReceiver>,
     ) -> Result<()> {
         stats.native_progress.authenticated_host(self.peer);
-        stats.connection.set_service(uu_i18n::text("IP 直连"));
+        stats.connection.set_service(if self.tailscale {"Tailscale"} else {uu_i18n::text("IP 直连")});
         let result =
             native::view_direct(&mut self.bootstrap, &self.ice, frames, stats, stop, input).await;
         self.bootstrap.close().await;
@@ -270,6 +271,7 @@ pub(crate) async fn connect_route(
     };
     let session = if media {
         Some(MediaSession {
+            tailscale: tailnet.is_some(),
             peer: peer.clone(),
             bootstrap,
             ice,

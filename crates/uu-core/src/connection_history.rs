@@ -16,7 +16,7 @@ const MAX_FILE: u64 = 256 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum Source { Ip, Internet, #[default] Other }
+pub enum Source { Ip, Internet, Tailscale, #[default] Other }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome { Connecting, Connected, Disconnected, Failed, Interrupted }

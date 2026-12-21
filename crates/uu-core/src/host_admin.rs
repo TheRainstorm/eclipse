@@ -237,7 +237,7 @@ impl Service {
                 ensure!(expected.len()==64,"{}", uu_i18n::format!("服务配置版本无效，请重新读取"));
                 self.store.edit(|book| {
                     ensure!(revision(&book.sharing)?==expected,"{}", uu_i18n::format!("服务配置已被其它窗口修改，请重新读取后保存"));
-                    ensure!(settings.ip_enabled||!settings.plugin_services.is_empty()||settings.mesh_enabled()||book.services.iter().any(|s|s.host_enabled),"{}", uu_i18n::format!("至少保留一个连接入口"));
+                    ensure!(settings.ip_enabled||settings.tailscale_enabled||!settings.plugin_services.is_empty()||settings.mesh_enabled()||book.services.iter().any(|s|s.host_enabled),"{}", uu_i18n::format!("至少保留一个连接入口"));
                     book.sharing=settings.clone();
                     Ok(())
                 })?;
@@ -246,6 +246,7 @@ impl Service {
                 let mut next=settings;
                 next.name=active.name.clone();
                 next.ip_enabled=active.ip_enabled;
+                next.tailscale_enabled=active.tailscale_enabled;
                 next.ipv6_enabled=active.ipv6_enabled;
                 next.service_port=active.service_port;
                 next.discovery_port=active.discovery_port;

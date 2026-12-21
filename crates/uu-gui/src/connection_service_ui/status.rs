@@ -239,6 +239,7 @@ impl Summary {
 fn rank(identity: &EndpointIdentity) -> u8 {
     match identity {
         EndpointIdentity::Ip => 0,
+        EndpointIdentity::Tailscale => 1,
         EndpointIdentity::Server { .. } => 1,
         EndpointIdentity::CommunityMesh => 2,
         EndpointIdentity::Plugin { .. } => 3,
@@ -291,6 +292,7 @@ fn entrance(ui: &mut egui::Ui, item: &EndpointSnapshot, names: &Names, enabled: 
     let failed = matches!(item.status, EndpointStatus::Error(_));
     let (icon, name) = match &item.identity {
         EndpointIdentity::Ip => (Icon::Desktop, text("IP 直连").to_owned()),
+        EndpointIdentity::Tailscale => (Icon::Globe, "Tailscale".into()),
         EndpointIdentity::CommunityMesh => (Icon::Globe, text("社区网络").to_owned()),
         EndpointIdentity::Server { address, .. } => {
             (Icon::Globe, super::display_name(names, address))

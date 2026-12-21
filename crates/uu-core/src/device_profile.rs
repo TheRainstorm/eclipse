@@ -48,6 +48,19 @@ pub async fn view(
             .and_then(|p| p.peer.clone())
     });
     let settings = match &launch.route.destination {
+        Destination::Tailscale {mode,node,address} => {
+            let connection = tokio::select! {
+                result=async {
+                    let route = crate::tailscale::Authority::resolve(&config.state_dir,*mode,*address,Some(node)).await?;
+                    crate::native_lan::connect_route(&route.target.to_string(),&store,&name,expected.as_deref(),
+                        None,true,&stats.pairing,book.sharing.stream_udp_ports.ip,Some(&route)).await
+                } => result?,
+                _=cancelled(&mut stop)=>return Ok(()),
+            };
+            profiles.bind(&launch.profile,&connection.peer.id())?;
+            let media=connection.media.context("missing authenticated Tailscale media session")?;
+            return media.view(frames,stats,stop,input).await;
+        }
         Destination::Ip {
             address,
             legacy_device,
