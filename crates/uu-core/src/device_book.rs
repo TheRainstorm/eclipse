@@ -402,6 +402,22 @@ fn service_device(id: &str) -> Result<()> {
     Ok(())
 }
 impl Book {
+    /// Directory names may repeat and can be longer than a saved device name.
+    /// This runs under the device-book edit lock, only when creating a profile.
+    fn available_label(&self, suggested: &str) -> Option<String> {
+        let base: String = suggested.trim().chars().filter(|c| !c.is_control()).take(64).collect();
+        let base = base.trim();
+        if base.is_empty() { return None; }
+        let alternatives = (2..=self.devices.len() + 1).map(|number| {
+            let suffix = format!(" ({number})");
+            let prefix: String = base.chars().take(64 - suffix.len()).collect();
+            format!("{}{suffix}", prefix.trim_end())
+        });
+        std::iter::once(base.to_owned()).chain(alternatives).find(|name| {
+            !self.devices.iter().any(|p| p.redirect.is_none() && p.name.trim().eq_ignore_ascii_case(name))
+        })
+    }
+
     pub fn device(&self, id: &str) -> Result<&Profile> {
         let mut current = id;
         for _ in 0..8 {
@@ -982,6 +998,18 @@ impl Store {
     pub fn upsert_device(
         &self,
         name: &str,
+        destination: Destination,
+        verified_peer: Option<&str>,
+    ) -> Result<String> {
+        self.upsert_device_with_label(name, None, destination, verified_peer)
+    }
+
+    /// A directory label is only a display default for a new profile. It must
+    /// never select an existing device, even when the name looks unique.
+    pub fn upsert_device_with_label(
+        &self,
+        name: &str,
+        suggested_label: Option<&str>,
         mut destination: Destination,
         verified_peer: Option<&str>,
     ) -> Result<String> {
@@ -1066,6 +1094,11 @@ impl Store {
                 .or(name_match)
                 .unwrap_or_else(|| {
                     let mut profile = Profile::new(name, destination.clone());
+                    if let Some(label) = suggested_label.filter(|_| !explicit_name)
+                        .and_then(|label| book.available_label(label))
+                    {
+                        profile.name = label;
+                    }
                     profile.peer = verified_peer.map(str::to_owned);
                     book.devices.push(profile);
                     book.devices.len() - 1
@@ -1689,6 +1722,30 @@ mod tests {
         assert_ne!(first,second);
         assert_eq!(store.upsert_device("",generated_ip(1),None).unwrap(),first);
         assert_eq!(store.read().unwrap().devices.len(),2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn same_directory_labels_keep_distinct_nodes_and_never_replace_a_saved_target() {
+        let (root,store)=upsert_fixture();
+        let old = store.upsert_device("Studio",generated_ip(1),None).unwrap();
+        let route=|node:&str,octet|Destination::Tailscale{
+            mode:crate::tailscale::Mode::Embedded,node:node.into(),
+            address:([100,64,0,octet],48998).into(),
+        };
+        let first=store.upsert_device_with_label("",Some("Studio"),route("a",2),None).unwrap();
+        let other=store.upsert_device_with_label("",Some("Studio"),route("b",3),None).unwrap();
+        assert_ne!(old,first);
+        assert_ne!(first,other);
+        let again=store.upsert_device_with_label("",Some("Renamed"),route("a",4),None).unwrap();
+        assert_eq!(again,first);
+        let book=store.read().unwrap();
+        assert_eq!(book.devices.len(),3);
+        assert_eq!(book.device(&first).unwrap().name,"Studio (2)");
+        assert_eq!(book.device(&other).unwrap().name,"Studio (3)");
+        assert_eq!(book.device(&first).unwrap().route().unwrap().destination.target(),"100.64.0.4:48998");
+        assert_eq!(book.device(&old).unwrap().routes.len(),1);
+        let long=store.upsert_device_with_label("",Some(&"屏".repeat(100)),route("c",5),None).unwrap();
+        assert_eq!(store.read().unwrap().device(&long).unwrap().name.chars().count(),64);
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]

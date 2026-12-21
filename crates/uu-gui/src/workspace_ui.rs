@@ -2150,16 +2150,18 @@ impl Workspace {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("{}", uu_i18n::format!("设备配置不可用")))?;
         if editor.profile.is_none() {
+            let suggested = match &destination {
+                Destination::Tailscale { .. } => self.tailnet_picker.name(&editor.tailnet),
+                _ => None,
+            };
             let (name, peer) = match &destination {
-                Destination::Tailscale { .. } if editor.name.trim().is_empty() =>
-                    (self.tailnet_picker.name(&editor.tailnet).unwrap_or_default().to_owned(),None),
                 Destination::Community { contact } => (
                     if editor.name.trim().is_empty() { contact.device.name.clone() } else { editor.name.trim().to_owned() },
                     Some(contact.device.id()),
                 ),
                 _ => (editor.name.trim().to_owned(), None),
             };
-            let id=store.upsert_device(&name,destination,peer.as_deref())?;
+            let id=store.upsert_device_with_label(&name,suggested,destination,peer.as_deref())?;
             self.refresh();
             return Ok(id);
         }
