@@ -2,6 +2,7 @@
 use eframe::egui::{self, Pos2, Rect, Vec2};
 use uu_plugin_sdk::ui::{icon_button, Icon};
 mod desktop;
+mod mask;
 use desktop::WorkArea;
 
 pub(super) const BALL: f32 = 64.;
@@ -27,6 +28,7 @@ pub(crate) struct Floating {
     panel_size: Option<Vec2>,
     return_anchor: Vec2,
     gesture: Gesture,
+    mask: mask::Mask,
 }
 impl Floating {
     pub fn open(&mut self) {
@@ -153,6 +155,9 @@ impl Floating {
                         egui::ScrollArea::vertical().show(ui, |ui| contents(ui));
                     });
             } else {
+                if let Some(ball_window) = window.as_deref().filter(|_| ctx.viewport_id() == id) {
+                    self.mask.apply(ball_window, ctx.pixels_per_point(), summary);
+                }
                 egui::CentralPanel::default()
                     .frame(egui::Frame::none())
                     .show(ctx, |ui| {
@@ -232,6 +237,7 @@ impl Floating {
                 self.pending_origin = self.ball_origin;
             }
             if before != self.expanded {
+                self.mask = mask::Mask::default();
                 self.gesture = Gesture::default();
                 ctx.request_repaint_of(egui::ViewportId::ROOT);
             }
@@ -266,6 +272,7 @@ impl Floating {
         });
     }
     fn close(&mut self) {
+        self.mask = mask::Mask::default();
         self.open = false;
         self.expanded = false;
         self.focus = false;
@@ -280,25 +287,23 @@ impl Floating {
 pub(crate) fn ball(ui: &mut egui::Ui, summary: Summary) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(BALL), egui::Sense::click_and_drag());
     let p = crate::theme::palette(ui.visuals());
-    let center = rect.center();
-    let body = Rect::from_center_size(center, Vec2::splat(46.));
+    let face = mask::Face::new(summary);
+    let body = face.body.translate(rect.min.to_vec2());
+    let painter = ui.painter();
+    let active = response.hovered() || response.has_focus() || response.dragged();
     let shadow = egui::epaint::Shadow {
         offset: egui::vec2(0., 2.),
         blur: 5.,
         spread: 0.,
-        color: egui::Color32::from_black_alpha(if ui.visuals().dark_mode { 95 } else { 54 }),
+        color: p.primary.gamma_multiply(if active { 0.34 } else { 0.19 }),
     };
-    ui.painter().add(shadow.as_shape(body, 14.));
+    painter.add(shadow.as_shape(body, 26.));
+    painter.circle_filled(body.center(), 26., p.card);
     let texture = crate::brand::logo_texture(ui.ctx());
-    egui::Image::new(&texture).rounding(14.).paint_at(ui, body);
-    let stroke = if response.hovered() || response.has_focus() {
-        p.accent
-    } else {
-        p.control_border
-    };
-    ui.painter()
-        .rect_stroke(body, 14., egui::Stroke::new(1., stroke));
-    if summary.devices > 0 || summary.paused {
+    egui::Image::new(&texture).rounding(24.).paint_at(ui, body.shrink(3.));
+    painter.circle_stroke(body.center(), 25., egui::Stroke::new(
+        if active {2.} else {1.}, if active {p.accent} else {p.border}));
+    if let Some(badge) = face.badge.map(|r| r.translate(rect.min.to_vec2())) {
         let count = if summary.devices > 99 {
             "99+".to_owned()
         } else {
@@ -314,14 +319,9 @@ pub(crate) fn ball(ui: &mut egui::Ui, summary: Summary) -> egui::Response {
             },
         );
         let pause_width = if summary.paused { 9. } else { 0. };
-        let width = (text.size().x + pause_width + 9.).max(17.);
-        let badge = Rect::from_min_size(
-            egui::pos2(rect.right() - width - 3., body.bottom() - 11.),
-            egui::vec2(width, 17.),
-        );
         ui.painter().rect(
             badge,
-            8.5,
+            9.5,
             if summary.paused {
                 p.warning_bg
             } else {
@@ -340,7 +340,7 @@ pub(crate) fn ball(ui: &mut egui::Ui, summary: Summary) -> egui::Response {
             }
         }
         let at = badge.center() - text.size() / 2. + egui::vec2(pause_width / 2., 0.);
-        ui.painter().galley(at, text, p.primary_text);
+        ui.painter().galley(at, text, if summary.paused { p.warning } else { p.primary_text });
     }
     response.widget_info(|| {
         egui::WidgetInfo::labeled(
