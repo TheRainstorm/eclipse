@@ -6,6 +6,7 @@ use std::{
     sync::mpsc,
     time::{Duration, Instant},
 };
+use uu_core::service_admin::deployment::ServiceOrder;
 use uu_core::{
     device_book::Sharing,
     device_trust::{Permissions, PublicDevice},
@@ -361,7 +362,11 @@ impl Entry {
         let own = manager.owns_profile();
         let active = own && manager.state == SERVICE_RUNNING && manager.snapshot.is_some();
         let other = manager.has_other_profile();
-        let outdated = manager.update_needed();
+        let package = deployment::package();
+        let order = manager.build.as_ref().zip(package).map(|(build, package)| {
+            package.automatic_order(build.installed.as_ref(), build.running.as_ref())
+        });
+        let outdated = order == Some(ServiceOrder::Newer);
         let summary = status::Summary::new(
             state,
             manager.endpoint_status.values.as_deref().filter(|_| active),
@@ -371,8 +376,7 @@ impl Entry {
                 .filter(|_| active)
                 .map(|s| s.connections.len()),
         )
-        .service_label(manager.build.as_ref().and_then(|b| b.running.as_ref().or(b.installed.as_ref()))
-            .map(service_card_label));
+        .service_label(manager.build.as_ref().and_then(service_card_label));
         section_frame(ui, |ui| {
             let header = summary.header(ui, |ui| {
                 if manager.state == 0 {
@@ -453,19 +457,27 @@ impl Entry {
                     ui.weak(uu_i18n::text("请先结束当前服务的串流，再切换配置。"));
                 }
             }
-            if let Some(build) = &manager.build {
-                if let Some(label) = version_transition(build, env!("UU_BUILD_COMMIT")).filter(|_| outdated && own) {
-                    ui.small(label).on_hover_ui(|ui| version_labels(ui, build));
+            if own && manager.state != 0 && self.job.is_none() {
+                let automatic = self.automatic_sync_enabled && !self.automatic_update_attempted;
+                if let (Some(ServiceOrder::Newer), Some(build), Some(package)) = (order, &manager.build, package) {
+                    if let Some(label) = version_transition(build, package) {
+                        ui.small(label).on_hover_ui(|ui| version_labels(ui, build));
+                    }
                 }
-            }
-            if outdated && own && self.job.is_none() {
-                ui.colored_label(
-                    crate::theme::palette(ui.visuals()).warning,
-                    uu_i18n::text(if self.automatic_sync_enabled && !self.automatic_update_attempted && deployment::automatic_update_needed(manager.build.as_ref(), deployment::package()) {
-                        "Eclipse 更新尚未完成；空闲时会自动继续，Windows 可能请求系统授权。"
-                    }else if self.automatic_sync_enabled {"后台服务与当前窗口版本不同；已保留正在使用的服务，需要切换时请手动部署。"
-                    }else {"本机服务与当前程序版本不同，可在服务管理中手动更新。"}),
-                );
+                let message = match order {
+                    Some(ServiceOrder::Newer) if automatic =>
+                        Some("后台服务将在空闲时更新。Windows 可能请求管理员授权。"),
+                    Some(ServiceOrder::Newer) =>
+                        Some("随包后台较新，可点击“完成更新”手动部署。"),
+                    Some(ServiceOrder::VerifyAccess) if automatic =>
+                        Some("需要管理员授权核对后台版本。确认随包后台较新后才会更新。"),
+                    Some(ServiceOrder::VerifyAccess | ServiceOrder::Unknown) =>
+                        Some("无法确定后台版本的先后，已保留当前服务。如需切换，请手动重新部署。"),
+                    _ => None,
+                };
+                if let Some(message) = message {
+                    ui.colored_label(crate::theme::palette(ui.visuals()).warning, uu_i18n::text(message));
+                }
             }
             if active {
                 manager.status_entrances(ui, !busy && !manager.busy && manager.confirm.is_none());
@@ -502,38 +514,30 @@ fn section_frame(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
     });
     ui.add_space(12.);
 }
-fn version_transition(build: &BuildStatus, current: &str) -> Option<String> {
-    if current.len() != 40 || !current.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return None;
+fn service_card_label(build: &BuildStatus) -> Option<String> {
+    if let Some(running) = &build.running {
+        return Some(running.service_label());
     }
-    let next = &current[..12];
-    if let Some(running) = build.running.as_ref().filter(|version| version.revision != current) {
-        return Some(uu_i18n::format!("服务 {} → 当前程序 {next}", running.label()));
-    }
-    build.installed.as_ref().filter(|version| version.revision != current)
-        .map(|installed| uu_i18n::format!("已安装服务 {} → 当前程序 {next}", installed.label()))
+    let installed = build.installed.as_ref()?.service_label();
+    Some(if build.process_id == 0 {
+        installed
+    } else {
+        // A live PID whose image could not be read may still be on an older build.
+        uu_i18n::format!("已安装 {installed}")
+    })
 }
 
-fn service_card_label(version: &uu_core::service_admin::windows::BuildVersion) -> String {
-    version
-        .service_version
-        .as_deref()
-        .map(|service| format!("v{service}"))
-        .unwrap_or_else(|| format!("{} {}", uu_i18n::text("构建"), version.label()))
-}
-
-fn service_version_text(version: &uu_core::service_admin::windows::BuildVersion) -> String {
-    match version.service_version.as_deref() {
-        Some(service) => format!("v{service} ({})", version.label()),
-        None => format!("{} {}", uu_i18n::text("构建"), version.label()),
-    }
+fn version_transition(build: &BuildStatus, package: &uu_core::service_admin::deployment::Package) -> Option<String> {
+    let current = build.running.as_ref().or(build.installed.as_ref())?.service_version.as_deref()?;
+    let next = package.service_version.as_deref()?;
+    (current != next).then(|| uu_i18n::format!("后台服务 v{current} → v{next}"))
 }
 
 fn version_labels(ui: &mut egui::Ui, build: &BuildStatus) {
     if let Some(running) = &build.running {
         ui.label(uu_i18n::format!(
             "后台运行版本：{} · PID {}",
-            service_version_text(running),
+            running.service_detail(),
             build.process_id
         ))
         .on_hover_text(&running.revision);
@@ -541,7 +545,7 @@ fn version_labels(ui: &mut egui::Ui, build: &BuildStatus) {
         ui.label(uu_i18n::text("运行版本暂不可读"));
     }
     if let Some(installed) = &build.installed {
-        ui.label(uu_i18n::format!("后台安装版本：{}", service_version_text(installed)))
+        ui.label(uu_i18n::format!("后台安装版本：{}", installed.service_detail()))
             .on_hover_text(&installed.revision);
     }
     ui.weak(crate::build_info::label()).on_hover_text(env!("UU_BUILD_COMMIT"));
@@ -2622,34 +2626,27 @@ mod tests {
         }
     }
     #[test]
-    fn service_card_shows_first_supporting_client_version_and_explicit_build_fallback() {
-        let version = BuildVersion { revision: "a".repeat(40), service_version: Some("0.25.9-rc1".into()), ..Default::default() };
-        assert_eq!(service_card_label(&version), "v0.25.9-rc1");
-        assert_eq!(service_version_text(&version), "v0.25.9-rc1 (aaaaaaaaaaaa)");
-        let unknown = BuildVersion { revision: "a".repeat(40), ..Default::default() };
-        assert_eq!(service_card_label(&unknown), "构建 aaaaaaaaaaaa");
-        assert_eq!(service_version_text(&unknown), "构建 aaaaaaaaaaaa");
-    }
-    #[test]
-    fn missing_service_version_does_not_substitute_the_client_version() {
-        let version = BuildVersion { revision: env!("UU_BUILD_COMMIT").into(), ..Default::default() };
-        assert_eq!(service_card_label(&version), format!("构建 {}", version.label()));
-        assert_eq!(service_version_text(&version), format!("构建 {}", version.label()));
-    }
-    #[test]
-    fn version_transition_prioritizes_the_running_service_commit() {
+    fn service_card_and_update_target_use_service_versions_even_for_a_different_client() {
         let running = BuildVersion { revision: "a".repeat(40), service_version:Some("0.25.7".into()), ..Default::default() };
-        let installed = BuildVersion { revision: "b".repeat(40), service_version:Some("0.25.7".into()), ..Default::default() };
+        let installed = BuildVersion { revision: "b".repeat(40), service_version:Some("0.25.8".into()), ..Default::default() };
         let mut build = BuildStatus { state: SERVICE_RUNNING, process_id: 42,
             installed: Some(installed), running: Some(running), running_error: None, profile: None };
-        let next = "c".repeat(40);
-        assert_eq!(version_transition(&build, &next).as_deref(),
-            Some("服务 aaaaaaaaaaaa → 当前程序 cccccccccccc"));
+        let mut package = update_package();
+        package.client_version = Some("0.26.0".into());
+        assert_eq!(service_card_label(&build).as_deref(), Some("v0.25.7"));
+        assert_eq!(version_transition(&build, &package).as_deref(), Some("后台服务 v0.25.7 → v0.25.9-rc1"));
+        build.running.as_mut().unwrap().service_version = None;
+        assert_eq!(service_card_label(&build).as_deref(), Some("构建 aaaaaaaaaaaa"));
+        assert!(version_transition(&build, &package).is_none());
         build.running = None;
-        assert_eq!(version_transition(&build, &next).as_deref(),
-            Some("已安装服务 bbbbbbbbbbbb → 当前程序 cccccccccccc"));
-        assert!(version_transition(&build, &"b".repeat(40)).is_none());
-        assert!(version_transition(&build, "unknown").is_none());
+        assert_eq!(service_card_label(&build).as_deref(), Some("已安装 v0.25.8"));
+        build.process_id = 0;
+        assert_eq!(service_card_label(&build).as_deref(), Some("v0.25.8"));
+        assert_eq!(version_transition(&build, &package).as_deref(), Some("后台服务 v0.25.8 → v0.25.9-rc1"));
+        package.service_version = Some("0.25.8".into());
+        assert!(version_transition(&build, &package).is_none());
+        build.installed = None;
+        assert!(service_card_label(&build).is_none());
     }
 
     #[test]

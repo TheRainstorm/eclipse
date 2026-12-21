@@ -63,6 +63,20 @@ impl BuildVersion {
         self.revision.get(..12).unwrap_or(&self.revision).into()
     }
 
+    pub fn service_label(&self) -> String {
+        match &self.service_version {
+            Some(service) => format!("v{service}"),
+            None => format!("{} {}", uu_i18n::text("构建"), self.label()),
+        }
+    }
+
+    pub fn service_detail(&self) -> String {
+        match &self.service_version {
+            Some(service) => format!("v{service} ({})", self.label()),
+            None => self.service_label(),
+        }
+    }
+
     pub fn matches(&self, revision: &str, build: &str) -> bool {
         self.revision == revision && self.build == build
     }
@@ -330,6 +344,23 @@ mod tests {
         let parsed = Package::from_manifest(&invalid).unwrap();
         assert!(parsed.service_version.is_none());
         assert!(!parsed.has_order_metadata());
+    }
+
+    #[test]
+    fn service_labels_never_substitute_the_client_version_or_a_bare_commit() {
+        let mut image = BuildVersion {
+            revision: "a".repeat(40),
+            service_version: Some("0.25.9-rc1".into()),
+            ..Default::default()
+        };
+        assert_eq!(image.service_label(), "v0.25.9-rc1");
+        assert_eq!(image.service_detail(), "v0.25.9-rc1 (aaaaaaaaaaaa)");
+        image.service_version = None;
+        assert_eq!(image.service_label(), "构建 aaaaaaaaaaaa");
+        assert_eq!(image.service_detail(), "构建 aaaaaaaaaaaa");
+        uu_i18n::with_language(uu_i18n::Language::English, || {
+            assert_eq!(image.service_detail(), "Build aaaaaaaaaaaa");
+        });
     }
 
     #[test]

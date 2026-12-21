@@ -207,12 +207,9 @@ pub async fn run(command: Command, config: Config) -> Result<()> {
                 }
             );
             if let Ok(build)=build_status() {
-                let display=|version:BuildVersion| version.service_version.as_deref()
-                    .map(|service|format!("v{service} ({})",version.label()))
-                    .unwrap_or_else(||format!("构建 {}",version.label()));
-                if let Some(running)=build.running {println!("后台运行版本：{} · PID {}",display(running),build.process_id);}
+                if let Some(running)=build.running {println!("后台运行版本：{} · PID {}",running.service_detail(),build.process_id);}
                 else if build.process_id!=0 {println!("后台运行版本：无法读取 · PID {}",build.process_id);}
-                if let Some(installed)=build.installed {println!("后台安装版本：{}",display(installed));}
+                if let Some(installed)=build.installed {println!("后台安装版本：{}",installed.service_detail());}
             }
             Ok(())
         }

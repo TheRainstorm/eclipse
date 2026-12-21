@@ -131,7 +131,7 @@ impl Summary {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     pub(crate) fn service_label(mut self, label: Option<String>) -> Self {
         self.service_label = label;
         self
@@ -187,7 +187,7 @@ impl Summary {
                             .color(palette.text),
                     );
                     theme::pill(ui, self.state.label(), self.state.tone());
-                    if let Some(label) = self.service_label.as_deref().filter(|_| ui.available_rect_before_wrap().width() >= 96.) {
+                    if let Some(label) = self.service_label.as_deref() {
                         ui.weak(label);
                     }
                 });
@@ -435,8 +435,9 @@ mod tests {
                 status: EndpointStatus::Ready,
             },
         ];
-        let summary = Summary::new(State::Partial, Some(&entries), Some(1));
-        for width in [320., 480., 532., 930.] {
+        let summary = Summary::new(State::Partial, Some(&entries), Some(1))
+            .service_label(Some("v1.2.3-rc1".into()));
+        for width in [320., 480., 532., 550., 640., 930.] {
             let ctx = egui::Context::default();
             theme::apply(&ctx);
             let output = ctx.run(
@@ -476,6 +477,7 @@ mod tests {
             }
             for expected in [
                 "Eclipse 服务",
+                "v1.2.3-rc1",
                 "在线 · 部分异常",
                 "重新部署服务",
                 "停止服务",
