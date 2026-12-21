@@ -1,13 +1,13 @@
 {
   "version": 1,
   "created_at": "2026-10-27T21:14:34Z",
-  "updated_at": "2026-12-21T15:25:23Z",
+  "updated_at": "2026-12-21T15:34:55Z",
   "files": {
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "df57689e5c374ee09f701e4877e9f76f3ab6d7dff0a47c2b1afb9c712e74f810",
-      "size": 227020,
-      "normalized_sha256": "df57689e5c374ee09f701e4877e9f76f3ab6d7dff0a47c2b1afb9c712e74f810"
+      "sha256": "6ef6f98e3dc3b7b243470a64774ca926351f9454cc5717ae5f9739a4a75e3e45",
+      "size": 227171,
+      "normalized_sha256": "6ef6f98e3dc3b7b243470a64774ca926351f9454cc5717ae5f9739a4a75e3e45"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -401,9 +401,9 @@
     },
     "crates/uu-core/src/device_book.rs": {
       "role": "index",
-      "sha256": "a14f8b874bca123004ec171efa548ad06df2ecb79900ead546dc91c3b07a48e1",
-      "size": 118570,
-      "normalized_sha256": "a14f8b874bca123004ec171efa548ad06df2ecb79900ead546dc91c3b07a48e1"
+      "sha256": "33310923f37d211fd3cd8ec3fd45cbd8cc9ac9f8fd873ced6d547ce849dd6f2c",
+      "size": 121564,
+      "normalized_sha256": "33310923f37d211fd3cd8ec3fd45cbd8cc9ac9f8fd873ced6d547ce849dd6f2c"
     },
     "crates/uu-core/src/device_book/client_presets.rs": {
       "role": "index",
@@ -2003,9 +2003,9 @@
     },
     "crates/uu-gui/src/workspace_ui.rs": {
       "role": "index",
-      "sha256": "f532db159695d8175b062cec6d2c151cffdbd53a798a4e8b93377dfd5b5f0d8a",
-      "size": 160780,
-      "normalized_sha256": "f532db159695d8175b062cec6d2c151cffdbd53a798a4e8b93377dfd5b5f0d8a"
+      "sha256": "440bde6e77a27e1209aec29ebb64929ad45e6bd90aa8da9f04443570f24e7fa8",
+      "size": 160801,
+      "normalized_sha256": "440bde6e77a27e1209aec29ebb64929ad45e6bd90aa8da9f04443570f24e7fa8"
     },
     "crates/uu-gui/src/workspace_ui/assistance.rs": {
       "role": "index",
