@@ -1,5 +1,7 @@
 # Linux 客户端与自动验收
 
+完整包还需要可从终端运行的 Go 工具链。安装支持自动选择工具链的 Go 后，打包脚本会按 `tools/tailnet/go.mod` 选用 Go 1.27.4，首次构建需要下载模块。脚本为目标平台构建并校验 Tailscale 组件，附带对应许可文本。单独执行 Cargo 构建时不会生成该组件，使用 Tailscale 请运行完整包。可在 `tools/tailnet` 下运行 `go test -mod=readonly -tags=ts_omit_logtail ./...` 验证本地测试网。
+
 主程序可直接检出构建；完整打包时按主仓库源码锁获取 UU 插件。完整包自带默认关闭的 UU 兼容与壁纸合集，在设置中启用即可，无需分别下载安装。[插件说明](../guides/plugins.md)
 
 Linux VA-API 支持完整访问单元提交，并依据 H.264 色彩标记选择范围和 BT.601 / BT.709 转换。

@@ -118,3 +118,9 @@ python3 tools/native/lan_smoke.py --exe target/release/eclipse-cli --output arti
 NAT 可能改变外部映射端口。账号 TURN 路线还可以使用账号服务器分配的中继地址，其监听及分配范围由服务器配置决定。
 
 看到 Allow 规则仅说明规则存在；地址、网卡、网络类别、显式 Block、组织策略和实际路由仍会影响连接。软件提示“已检查/已配置”不等于远端已经可达。
+
+## Tailscale 入口
+
+[系统模式](../guides/tailscale.md)通过本机 Tailscale 接口读取当前节点目录，TCP 绑定所选地址族的系统 Tailscale 地址。被控端沿用普通 IP 共享。内置模式由随包的 `eclipse-tailnet` 组件运行独立的 [tsnet 节点](https://pkg.go.dev/tailscale.com/tsnet)，每个状态目录独立持有登录状态，Windows 后台通过本机所有者通道管理。
+
+两条路径共用原生 WSS 的叶证书钉扎、配对、设备签名和会话门禁。内置节点只接受当前网络中的地址，使用实际 tsnet 套接字地址作为 ICE 路由。每个 UDP 绑定对应一条经过本机双向认证的本地连接，帧只携对端端口和数据，目标 IP 固定为信令对端。引导和媒体使用同一套路由，文件传输保留在会话内，不额外开放系统 TCP。内置组件的本机控制端口和随机密钥不随配置迁移。

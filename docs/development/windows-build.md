@@ -1,5 +1,7 @@
 # Windows 编译与打包
 
+完整包还需要可从终端运行的 Go 工具链。安装支持自动选择工具链的 Go 后，打包脚本会按 `tools/tailnet/go.mod` 选用 Go 1.27.4，首次构建需要下载模块。脚本为目标平台构建并校验 Tailscale 组件，附带对应许可文本。单独执行 Cargo 构建时不会生成该组件，使用 Tailscale 请运行完整包。可在 `tools/tailnet` 下运行 `go test -mod=readonly -tags=ts_omit_logtail ./...` 验证本地测试网。
+
 主程序可直接检出构建；完整打包时按源码锁定文件获取 UU 插件，并同时附带匹配 SDK 的 UU 与壁纸合集，两者默认关闭。UU 源码仍在独立仓库维护，无需手工复制到主工作区。[插件说明](../guides/plugins.md)
 
 在仓库根目录执行，支持 Linux 交叉编译及 Windows 本机 GNU 编译。脚本使用 Python 3.11+ 标准库，无需安装 pip 依赖。
