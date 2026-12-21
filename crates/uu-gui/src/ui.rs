@@ -203,7 +203,12 @@ impl App {
                     }
                 }
             }
-            let text = if self.collaboration == super::Collaboration::Failed {
+            let control_health = self.controller.as_ref().map(|h| *h.stats.control_health.lock().unwrap()).unwrap_or_default();
+            let text = if control_health == uu_core::media::ControlHealth::Renewing {
+                uu_i18n::text("正在恢复当前显示器的控制连接…")
+            } else if control_health == uu_core::media::ControlHealth::Stalled {
+                uu_i18n::text("控制通道未响应，请重新连接当前显示器。")
+            } else if self.collaboration == super::Collaboration::Failed {
                 uu_i18n::text("独立鼠标不可用，已暂停此路键鼠。关闭同屏协作可恢复普通控制。")
             } else if !self.displays.notice.is_empty() {
                 self.displays.notice.as_str()

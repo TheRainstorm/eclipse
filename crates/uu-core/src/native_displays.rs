@@ -188,6 +188,7 @@ struct Selection {
     exact_modes: Option<(std::time::Instant,Vec<ExactMode>,Option<ExactMode>)>,
     names: Vec<String>,
     selected: Option<String>,
+    renewal_source: Option<String>,
     catalog: RemoteScreens,
 }
 #[derive(Default)]
@@ -270,6 +271,11 @@ impl Host {
         anyhow::ensure!(!monitors.is_empty(), "{}", uu_i18n::format!("当前没有可共享的显示器"));
         sort_monitors(&mut monitors);
         let mut state = self.state.lock().unwrap();
+        if let Some(source) = state.renewal_source.take() {
+            ensure!(monitors.iter().filter(|m| m.name == source).count() == 1,
+                "control renewal source is missing or ambiguous");
+            state.selected = Some(source);
+        }
         // Only the first offer may prefer a remembered source. Later epochs
         // follow the committed selection. Missing or ambiguous names fall back.
         if let Some(preferred) = preferred.filter(|_| state.names.is_empty()) {
@@ -412,10 +418,10 @@ impl Host {
         self.switching() || state.selected.as_ref() != state.names.get(state.catalog.current_id as usize)
     }
     pub fn select(&self, id: i32) -> Option<bool> {
+        let mut state = self.state.lock().unwrap();
         if self.switching.load(Ordering::Acquire) {
             return None;
         }
-        let mut state = self.state.lock().unwrap();
         // The reset holds this flag before reading selections under this lock.
         // A concurrent switch is either observed or rejected before retiring media.
         #[cfg(windows)]
@@ -434,8 +440,20 @@ impl Host {
         Some(true)
     }
     pub fn commit(&self) {
-        self.switching.store(true, Ordering::Release);
-        self.changed.notify_one();
+        if !self.switching.swap(true, Ordering::AcqRel) {
+            self.changed.notify_one();
+        }
+    }
+    /// Called by the media loop itself. Do not leave a change notification
+    /// for its replacement, or adopt an unconfirmed SelectDisplay request.
+    pub(crate) fn renew_current(&self) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let source = state.names.get(state.catalog.current_id as usize).cloned()
+            .ok_or_else(|| anyhow::anyhow!("no current display for control renewal"))?;
+        ensure!(!self.switching.swap(true, Ordering::AcqRel), "display switching");
+        state.selected = Some(source.clone());
+        state.renewal_source = Some(source);
+        Ok(())
     }
     pub fn switching(&self) -> bool {
         self.switching.load(Ordering::Acquire)
@@ -637,6 +655,15 @@ impl Client {
     }
     pub(crate) fn take_switch(&self) -> Option<u64> {
         std::mem::take(&mut self.state.lock().unwrap().switch)
+    }
+    pub(crate) fn control_retired(&self) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(request) = state.request.take().or_else(|| state.switch.take()) {
+            if request != MODE_RENEWAL_REQUEST {
+                state.push_response(Response { request, accepted: false, restart: false });
+            }
+        }
+        state.mode_renewal = false;
     }
     pub(crate) fn catalog(&self, epoch: u64) {
         let mut state=self.state.lock().unwrap();
@@ -864,6 +891,34 @@ mod tests {
             height: 480,
             refresh_hz:Some(165),exact_mode:None,
         }
+    }
+    #[test]
+    fn control_renewal_uses_only_the_committed_display_and_never_falls_back() {
+        let host = Host::default();
+        let screens = || vec![monitor("a", true), monitor("b", false)];
+        host.prepare_monitors(screens(), Some("b")).unwrap();
+        assert_eq!(host.select(0), Some(true));
+        host.renew_current().unwrap();
+        assert!(host.switching());
+        assert_eq!(host.select(0), None);
+        assert!(host.renew_current().is_err());
+        assert_eq!(host.prepare_monitors(screens(), None).unwrap(), CaptureSource::Monitor("b".into()));
+        for next in [vec![monitor("a", true)], vec![monitor("b", false), monitor("b", true)]] {
+            let host = Host::default();
+            host.prepare_monitors(screens(), Some("b")).unwrap();
+            host.renew_current().unwrap();
+            assert!(host.prepare_monitors(next, None).is_err());
+        }
+    }
+    #[test]
+    fn retiring_a_control_channel_rejects_unconfirmed_selections() {
+        let client = Client::default();
+        assert!(client.request(12));
+        client.control_retired();
+        client.response(Response { request: 12, accepted: true, restart: true });
+        assert_eq!(client.take_switch(), None);
+        assert!(!client.responses()[0].accepted);
+        assert!(client.request(13));
     }
     #[test]
     fn scope_rejects_unknown_ids_and_keeps_selection_by_name_across_reordering_and_hotplug() {

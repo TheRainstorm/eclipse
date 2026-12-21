@@ -34,6 +34,7 @@ const SHORT_PIN_DIGITS: u64 = 4;
 pub struct DataIo {
     dc: Arc<RTCDataChannel>,
     messages: mpsc::Receiver<Value>,
+    renewals: watch::Receiver<Option<uuid::Uuid>>,
     state: watch::Receiver<bool>,
     authenticated: Arc<AtomicBool>,
     short_pairing_pin: bool,
@@ -41,13 +42,15 @@ pub struct DataIo {
 impl DataIo {
     fn attach(dc: Arc<RTCDataChannel>) -> Self {
         let (sender, messages) = mpsc::channel(8);
+        let (renew, renewals) = watch::channel(None);
         let (closed, state) = watch::channel(false);
         let authenticated = Arc::new(AtomicBool::new(false));
         let allowed = authenticated.clone();
         let weak = Arc::downgrade(&dc);
         let invalid = closed.clone();
         dc.on_message(Box::new(move |message| {
-            let max = if allowed.load(Ordering::Acquire) {
+            let authorized = allowed.load(Ordering::Acquire);
+            let max = if authorized {
                 MAX_SIGNAL
             } else {
                 MAX_AUTH_MESSAGE
@@ -57,7 +60,15 @@ impl DataIo {
             } else {
                 None
             };
-            let valid = parsed.is_some_and(|value| sender.try_send(value).is_ok());
+            let valid = parsed.is_some_and(|value| {
+                if authorized {
+                    if let Some(id) = crate::native_signaling::renewal_request(&value) {
+                        renew.send_replace(Some(id));
+                        return true;
+                    }
+                }
+                sender.try_send(value).is_ok()
+            });
             let weak = weak.clone();
             let invalid = invalid.clone();
             Box::pin(async move {
@@ -76,6 +87,7 @@ impl DataIo {
         Self {
             dc,
             messages,
+            renewals,
             state,
             authenticated,
             short_pairing_pin: false,
@@ -330,6 +342,9 @@ async fn signaling_failure(
 
 #[async_trait::async_trait]
 impl SessionSignaling for Bootstrap {
+    fn control_renewals(&self) -> Option<watch::Receiver<Option<uuid::Uuid>>> {
+        self.io.authenticated.load(Ordering::Acquire).then(|| self.io.renewals.clone())
+    }
     async fn send(&mut self, value: Value) -> Result<()> {
         ensure!(
             self.io.authenticated.load(Ordering::Acquire),
@@ -433,6 +448,8 @@ mod tests {
         let mut viewer = viewer.unwrap();
         let mut host = host.unwrap();
         assert_eq!(viewer.binding, host.binding);
+        assert!(host.control_renewals().is_none());
+        assert!(viewer.control_renewals().is_none());
         let (events, mut requests) = mpsc::unbounded_channel();
         let pairing = PairingControl::new(events);
         pairing.open();
@@ -464,6 +481,20 @@ mod tests {
         let (a, b) = tokio::join!(viewer.ready(false), host.ready(true));
         a.unwrap();
         b.unwrap();
+        let id = uuid::Uuid::new_v4();
+        let mut current = Some((id, host.control_renewals().unwrap()));
+        SessionSignaling::send(&mut viewer, json!({"renew_control":uuid::Uuid::new_v4()})).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(50),
+            crate::native_signaling::wait_for_renewal(&mut current)).await.is_err());
+        let (sent, accepted) = tokio::join!(
+            crate::native_signaling::renew_control(&mut viewer, id),
+            async {
+                assert_eq!(crate::native_signaling::wait_for_renewal(&mut current).await, Some(id));
+                SessionSignaling::send(&mut host, json!({"control_renewed":id})).await
+            }
+        );
+        sent.unwrap();
+        accepted.unwrap();
         // Providers may repeat the original bootstrap after authentication.
         // It is neither a new media negotiation nor a transport disconnect.
         duplicate.send(envelope(host.peer.pc.local_description().await.unwrap())).await.unwrap();

@@ -3,7 +3,7 @@
 use crate::{
     capabilities::Capability,
     host_input::Collaboration,
-    media::MediaStats,
+    media::{ControlHealth, MediaStats},
     native_displays::hdr,
     native_input::{InputCommand, NativeInputReceiver, NextInput},
 };
@@ -33,6 +33,7 @@ const LEASE: Duration = Duration::from_secs(5);
 const KEYBOARD_MOUSE_IDLE: Duration = Duration::from_millis(500);
 const INPUT_QUEUE_CAPACITY: usize = 128;
 mod drag;
+mod heartbeat;
 mod protocol_input;
 pub use protocol_input::InputSession;
 #[derive(Serialize, Deserialize)]
@@ -633,6 +634,10 @@ impl Drop for InputWorker {
 }
 
 pub(crate) struct HostControl {
+    renewing_control: AtomicBool,
+    last_ping: AtomicU64,
+    last_pong_queued: AtomicU64,
+    pong_errors: AtomicU64,
     viewer_collaboration: AtomicBool,
     drag_surface: Mutex<Option<drag::Surface>>,
     drag_requested: AtomicBool,
@@ -697,7 +702,12 @@ impl HostControl {
     }
     /// Metadata only, without waiting for the injector or its ownership lock.
     pub(crate) fn diagnostic_state(&self)->serde_json::Value {
-        let Some(worker)=&self.worker else {return serde_json::json!({"supported":false});};
+        let echo = serde_json::json!({
+            "received": self.last_ping.load(Ordering::Relaxed),
+            "queued": self.last_pong_queued.load(Ordering::Relaxed),
+            "send_errors": self.pong_errors.load(Ordering::Relaxed),
+        });
+        let Some(worker)=&self.worker else {return serde_json::json!({"supported":false,"echo":echo});};
         let state=&worker.state;
         let owner=state.ownership.try_lock().ok();
         let owned=owner.as_ref().map(|owner|owner.is_some());
@@ -705,7 +715,7 @@ impl HostControl {
         let idle=owner.as_ref().and_then(|owner|owner.as_ref().map(|owner|owner.last_activity.elapsed().as_millis().min(u64::MAX as u128) as u64));
         let mapping_live=state.mapping.try_read().ok().map(|mapping|mapping.as_ref().is_none_or(|mapping|
             mapping.live_revision()==Some(state.mapping_applied_epoch.load(Ordering::Acquire))));
-        serde_json::json!({"supported":true,"requested":self.client_input_requested.load(Ordering::Relaxed),
+        serde_json::json!({"supported":true,"echo":echo,"requested":self.client_input_requested.load(Ordering::Relaxed),
             "enabled":state.enabled.load(Ordering::Relaxed),"available":state.available.load(Ordering::Relaxed),
             "mapping_live":mapping_live,"keyboard_mouse_owner":owned,"held":held,"owner_idle_ms":idle,
             "submitted":state.submitted.load(Ordering::Relaxed),"applied":state.applied.load(Ordering::Relaxed),
@@ -730,6 +740,21 @@ impl HostControl {
     pub(crate) fn keyboard_allowed(&self) -> bool { self.input_current.load(Ordering::Acquire) & 1 != 0 }
     pub(crate) fn viewer_collaboration(&self) -> bool {
         self.viewer_collaboration.load(Ordering::Acquire)
+    }
+    /// A transparent renewal must not silently change an independent mouse
+    /// into the desktop's system pointer. Only the current session may carry
+    /// its mode forward, after the live permission ceiling has been applied.
+    pub(crate) fn resume_pointer_mode(&self, previous: &Self) {
+        if !previous.renewing_control.load(Ordering::Acquire) || !self.input_permissions().mouse {
+            return;
+        }
+        if let (Some(worker), Some(mode)) = (&self.worker, previous.collaboration()) {
+            worker.state.change_mode(mode);
+        }
+    }
+    pub(crate) async fn control_buffered(&self) -> Option<usize> {
+        let channel = self.control_channel.lock().unwrap().upgrade()?;
+        Some(channel.buffered_amount().await)
     }
     fn collaboration(&self) -> Option<Collaboration> {
         let worker = self.worker.as_ref()?;
@@ -1009,6 +1034,10 @@ impl HostControl {
             gamepad_registered: AtomicBool::new(false),
             gamepad_typed: AtomicBool::new(false),
             input_limit: std::sync::atomic::AtomicU8::new(0),
+            renewing_control: AtomicBool::new(false),
+            last_ping: AtomicU64::new(0),
+            last_pong_queued: AtomicU64::new(0),
+            pong_errors: AtomicU64::new(0),
             input_current: std::sync::atomic::AtomicU8::new(0),
             client_input_requested:AtomicBool::new(false),
             registered: AtomicBool::new(false),
@@ -1060,6 +1089,18 @@ impl HostControl {
         }
     }
     pub fn set_displays(&self,displays:Option<Arc<crate::native_displays::Host>>){*self.displays.lock().unwrap()=displays;}
+    pub fn begin_control_renewal(&self) -> Result<()> {
+        let displays = self.displays.lock().unwrap().clone().context("no display for control renewal")?;
+        let mut pending = self.pending_display.lock().unwrap();
+        displays.renew_current()?;
+        pending.take();
+        self.renewing_control.store(true, Ordering::Release);
+        self.stopped.store(true, Ordering::Release);
+        if let Some(worker) = &self.worker {
+            worker.request(false);
+        }
+        Ok(())
+    }
     pub async fn request_mode_renewal(&self, displays: &crate::native_displays::Host) -> Result<()> {
         #[cfg(windows)]
         let _hdr = self.hdr_operation.lock().await;
@@ -1237,10 +1278,15 @@ impl HostControl {
                                 let _=request;
                             },
                             Some(Packet::Ping { sequence }) => {
+                                host.last_ping.store(sequence, Ordering::Relaxed);
                                 if let Some(worker) = &host.worker {
                                     worker.request(host.client_input_requested.load(Ordering::Acquire));
                                 }
-                                let _ = send(&channel, Packet::Pong { sequence }).await;
+                                if send(&channel, Packet::Pong { sequence }).await.is_ok() {
+                                    host.last_pong_queued.store(sequence, Ordering::Relaxed);
+                                } else {
+                                    host.pong_errors.fetch_add(1, Ordering::Relaxed);
+                                }
                                 if host.session.lock().unwrap().as_ref().is_some_and(|s| s.session_id.is_some()
                                     && s.access.sessions.privacy.dismissal_changed(host.privacy_announced.load(Ordering::Acquire))) {
                                     tokio::spawn(host.clone().remote_privacy(channel.clone(), crate::remote_privacy::Command::ANNOUNCE));
@@ -1416,7 +1462,7 @@ pub(crate) struct ViewerControl {
     stats: Arc<MediaStats>,
     input: Option<NativeInputReceiver>,
     ready: Arc<Notify>,
-    probe: Arc<Mutex<crate::network_probe::NetworkProbe>>,
+    probe: Arc<Mutex<heartbeat::Heartbeat>>,
     requested: Arc<AtomicBool>,
     epoch: Arc<AtomicU64>,
 }
@@ -1450,7 +1496,7 @@ impl ViewerControl {
             .map(|i| i.epoch.clone())
             .unwrap_or_else(|| Arc::new(AtomicU64::new(0)));
         let ready = Arc::new(Notify::new());
-        let probe = Arc::new(Mutex::new(crate::network_probe::NetworkProbe::default()));
+        let probe = Arc::new(Mutex::new(heartbeat::Heartbeat::default()));
         let opened = stats.clone();
         let notify = ready.clone();
         channel.on_open(Box::new(move || {
@@ -1484,7 +1530,8 @@ impl ViewerControl {
         let probes = probe.clone();
         let admin_channel=Arc::downgrade(&channel);
         channel.on_message(Box::new(move |message| {
-            if incoming.native_media_epoch.load(Ordering::Acquire)!=media_epoch{return Box::pin(async {});}
+            if incoming.native_media_epoch.load(Ordering::Acquire)!=media_epoch
+                || incoming.native_media_retired.load(Ordering::Acquire) {return Box::pin(async {});}
             match parse(&message.data) {
                 Some(Packet::DesktopStatus{status})=>incoming.desktop_lock.status_received(status),
                 Some(Packet::DesktopExitLockSupported)=>incoming.desktop_lock.exit_lock_advertised(),
@@ -1534,7 +1581,7 @@ impl ViewerControl {
                 Some(Packet::Pong { sequence }) => {
                     let reading = {
                         let mut probe = probes.lock().unwrap();
-                        probe.reply_sequence(sequence).map(|values| (values, probe.distribution_us()))
+                        probe.reply(sequence).map(|values| (values, probe.rtt.distribution_us()))
                     };
                     if let Some(((mean, deviation), distribution)) = reading {
                         *incoming.rtt_distribution_us.lock().unwrap() = distribution;
@@ -1618,7 +1665,9 @@ impl ViewerControl {
         Ok(())
     }
     pub fn take_input(&mut self)->Option<NativeInputReceiver>{self.input.take()}
-    pub async fn run(&mut self) -> Result<()> {
+    /// A successful return requests a negotiated media renewal. Other exits
+    /// are errors handled by the existing video-only fallback.
+    pub async fn run(&mut self, can_renew: bool) -> Result<()> {
         timeout(Duration::from_secs(15), async {
             loop {
                 match self.channel.ready_state() {
@@ -1648,9 +1697,40 @@ impl ViewerControl {
         send(&self.channel, Packet::RequestExactModes).await?;
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut sequence = 0u64;
         loop {
             tokio::select! {biased;
+                // Keep the echo clock running even under continuous pointer input.
+                _=ticker.tick()=>{
+                    let now = Instant::now();
+                    let requested = self.requested.load(Ordering::Acquire)
+                        && self.stats.native_input_available.load(Ordering::Acquire);
+                    let (health, sent, received) = {
+                        let probe = self.probe.lock().unwrap();
+                        let health = if requested {
+                            probe.health(now, can_renew, self.stats.control_renewals.load(Ordering::Relaxed) > 0)
+                        } else { ControlHealth::Normal };
+                        (health, probe.sent, probe.received)
+                    };
+                    let previous = std::mem::replace(&mut *self.stats.control_health.lock().unwrap(), health);
+                    if previous != health {
+                        self.stats.diagnostics.record(serde_json::json!({
+                            "event":"native_control_health", "state":format!("{health:?}"),
+                            "epoch":self.media_epoch, "ping_sent":sent, "pong_received":received,
+                        }));
+                    }
+                    if health == ControlHealth::Renewing {
+                        self.stats.native_media_retired.store(true, Ordering::Release);
+                        self.stats.capabilities.enable(Capability::Input, false);
+                        self.epoch.fetch_add(1, Ordering::AcqRel);
+                        self.stats.control_renewals.fetch_add(1, Ordering::Relaxed);
+                        return Ok(());
+                    }
+                    let sequence = self.probe.lock().unwrap().begin(now);
+                    send(&self.channel,Packet::Ping{sequence}).await?;
+                    if self.requested.load(Ordering::Acquire) && self.stats.native_input_available.load(Ordering::Acquire) && !self.stats.capabilities.allows(Capability::Input) {
+                        send(&self.channel,Packet::RequestInput{enabled:true}).await?;
+                    }
+                },
                 Some(crate::host_lock::Command::Lock(request))=self.desktop.recv()=>send(&self.channel,Packet::LockDesktop{request}).await?,
                 Some(command)=self.admin.recv()=>{
                     send(&self.channel,Packet::AdminRequest{request:command.id,command:command.request}).await?;
@@ -1689,13 +1769,6 @@ impl ViewerControl {
                             self.requested.store(false,Ordering::Release);self.stats.capabilities.enable(Capability::Input,false);
                             send(&self.channel,Packet::RequestInput{enabled:false}).await?;self.input=None;
                         },
-                    }
-                },
-                _=ticker.tick()=>{
-                    sequence=sequence.wrapping_add(1);self.probe.lock().unwrap().begin(sequence);
-                    send(&self.channel,Packet::Ping{sequence}).await?;
-                    if self.requested.load(Ordering::Acquire) && self.stats.native_input_available.load(Ordering::Acquire) && !self.stats.capabilities.allows(Capability::Input) {
-                        send(&self.channel,Packet::RequestInput{enabled:true}).await?;
                     }
                 },
             }
@@ -2270,7 +2343,7 @@ mod tests {
         let mut controls=ViewerControl::new(channel,stats.clone(),Some(receiver));
         server.remote(client.description(true).await.unwrap(),ip).await.unwrap();client.remote(server.description(false).await.unwrap(),ip).await.unwrap();
         let (a,b)=tokio::join!(client.connected(),server.connected());a.unwrap();b.unwrap();
-        let controlling=tokio::spawn(async move{controls.run().await});
+        let controlling=tokio::spawn(async move{controls.run(false).await});
         wait(||stats.capabilities.allows(Capability::Input)).await;
         let mut state=[None;4];state[0]=Some(uu_input::gamepad::State{kind:if typed{uu_input::gamepad::Kind::Xbox360}else{Default::default()},buttons:1,timestamp_us:10000,gyro:Some([0.2,0.3,-0.4]),..Default::default()});
         input.send(InputCommand::Key{usage:4,pressed:true}).unwrap();wait(||host.counters().0>0).await;
@@ -2417,7 +2490,7 @@ mod tests {
         host.remote(viewer.description(true).await.unwrap(),ip).await.unwrap();
         viewer.remote(host.description(false).await.unwrap(),ip).await.unwrap();
         tokio::try_join!(host.connected(),viewer.connected()).unwrap();
-        let sender = tokio::spawn(async move {endpoint.run().await});
+        let sender = tokio::spawn(async move {endpoint.run(false).await});
         wait(||stats.host_admin.center.supported()).await;
         wait(||a.viewer_collaboration()).await;
         let request = stats.host_admin.request_center(collaborate()).unwrap();
@@ -2476,6 +2549,35 @@ mod tests {
         sender.abort();
         let _ = sender.await;
         a.stop().await;b.stop().await;guest_control.stop().await;
+    }
+
+    #[tokio::test]
+    async fn control_recovery_keeps_separate_pointer_only_while_authorized() {
+        use crate::device_trust::{InputPermissions, Permissions};
+        let gate = Arc::new(crate::shared_host::SessionGate::default());
+        let lease = gate.claim("viewer").unwrap();
+        let make = async || {
+            let control = HostControl::with_injector(true,
+                Some(uu_capture::DesktopRect { x: 0, y: 0, width: 640, height: 480 }), None,
+                Some(Box::new(Fixture { events: Arc::default(), releases: Arc::default() })), gate.input.clone()).await;
+            control.set_permissions(Permissions::CONTROL);
+            control.viewer_collaboration.store(true, Ordering::Release);
+            gate.attach_control(lease.id(), control.clone());
+            control
+        };
+        let first = make().await;
+        first.set_collaboration(true).unwrap();
+        first.renewing_control.store(true, Ordering::Release);
+        first.stop().await;
+        let next = make().await;
+        assert_eq!(next.collaboration(), Some(Collaboration::On));
+        gate.set_session_input(lease.id(), InputPermissions::NONE).unwrap();
+        next.renewing_control.store(true, Ordering::Release);
+        next.stop().await;
+        let last = make().await;
+        assert_eq!(last.input_permissions(), InputPermissions::NONE);
+        assert_eq!(last.collaboration(), None);
+        last.stop().await;
     }
 
     #[tokio::test]

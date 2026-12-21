@@ -5,7 +5,7 @@ use crate::{
     media::{FrameSender, MediaStats},
     native_media::NativePeer,
     native_pairing::{HostCredentials, Invitation},
-    native_signaling::{SessionSignaling, TlsSignaling},
+    native_signaling::{self, SessionSignaling, TlsSignaling},
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -590,6 +590,10 @@ async fn send_video(
     };
     let initial_supported=displays.is_some() && !uses_desktop_portal();
     let mode_renewal = initial_supported && crate::native_displays::mode_renewal_offered(&offer.sdp)?;
+    let mut renewal = if initial_supported && share.is_none() && config.allow_input
+        && crate::native_quality::get::<bool>(&offer.sdp, native_signaling::CONTROL_RENEWAL)? == Some(true) {
+        stream.control_renewals().map(|rx| (uuid::Uuid::new_v4(), rx))
+    } else { None };
     let display_lifetime=virtuals.clone();
     let virtuals=virtuals.filter(|_|crate::native_virtual_display::offered(&offer.sdp));
     let cursor_requested=crate::native_cursor::offered(&offer.sdp)?;
@@ -756,6 +760,9 @@ async fn send_video(
     if let Some(displays)=&displays {displays.add_names(&mut description)?;}
     if initial_supported {crate::native_displays::advertise_initial(&mut description)?;}
     if mode_renewal {crate::native_displays::advertise_mode_renewal(&mut description)?;}
+    if let Some((id, _)) = &renewal {
+        crate::native_quality::put(&mut description, native_signaling::CONTROL_RENEWAL, id)?;
+    }
     if let Some(reply)=&initial_reply {reply.add(&mut description)?;}
     if let Some(mode) = exact_reply {mode.add(&mut description)?;}
     if cursor_available {crate::native_cursor::advertise(&mut description)?;}
@@ -857,6 +864,16 @@ async fn send_video(
                 // A source renewal sends its next Offer on this same signaling
                 // stream. Never race a disconnect read against that Offer.
                 _ = stream.disconnected(), if displays.is_none() => {peer.diagnostics.exit("signaling_closed");break;},
+                requested = native_signaling::wait_for_renewal(&mut renewal) => {
+                    let Some(id) = requested else {peer.diagnostics.exit("signaling_closed");break;};
+                    if *stop.borrow() {peer.diagnostics.exit("stop_requested");break;}
+                    peer.diagnostics.record(serde_json::json!({"event":"native_control_renewal","input":controls.diagnostic_state()}));
+                    controls.begin_control_renewal()?;
+                    peer.diagnostics.exit("control_renewal");
+                    timeout(Duration::from_secs(2), stream.send(serde_json::json!({"control_renewed":id})))
+                        .await.context("control renewal confirmation timed out")??;
+                    break;
+                },
                 _ = controls.closed.notified(), if displays.is_some() => {peer.diagnostics.exit("control_closed");break;},
                 _ = async {match &displays {Some(d)=>d.changed.notified().await,None=>std::future::pending().await}} => {peer.diagnostics.exit("display_switch");break;},
                 changed=async {match &mut encoder_state {Some(state)=>state.changed().await,None=>std::future::pending().await}}=>{
@@ -998,6 +1015,7 @@ async fn view_session(invitation:&Invitation,frames:FrameSender,stats:Arc<MediaS
 }
 
 enum ViewOutcome {Ended,Switch(Option<crate::native_input::NativeInputReceiver>)}
+enum Renewal { Display(u64), Control(uuid::Uuid) }
 
 async fn receive_session(
     peer: &mut NativePeer,
@@ -1019,11 +1037,15 @@ async fn receive_session(
         .create_data_channel("eclipse-control-v1", None)
         .await?;
     let gamepad=input.as_ref().map(|input|(input.gamepads.clone(),input.requested.clone(),input.epoch.clone()));
+    let request_renewal = input.is_some() && stream.control_renewals().is_some();
     let mut controls=crate::native_control::ViewerControl::new(channel.clone(),stats.clone(),input);
     let ice_started=Instant::now();
     let mut description=peer.description(true).await?;
     stats.native_displays.write_initial_offer(&mut description)?;
     crate::native_displays::advertise_mode_renewal(&mut description)?;
+    if request_renewal {
+        crate::native_quality::put(&mut description, native_signaling::CONTROL_RENEWAL, &true)?;
+    }
     stats.native_frame_trace_supported.store(false,Ordering::Release);
     {let mut trace=stats.native_frame_trace.lock().unwrap();*stats.native_frame_trace_received.lock().unwrap()=None;*trace=None;}
     crate::frame_trace::advertise(&mut description);
@@ -1089,6 +1111,9 @@ async fn receive_session(
     let quality=crate::native_quality::Response::read(&answer.sdp)?;
     stats.native_displays.read_initial_answer(&answer.sdp)?;
     stats.native_displays.allow_mode_renewal(crate::native_displays::mode_renewal_offered(&answer.sdp)?);
+    let renewal = if request_renewal {
+        crate::native_quality::get::<uuid::Uuid>(&answer.sdp, native_signaling::CONTROL_RENEWAL)?
+    } else { None };
     if stats.native_displays.read_names(&answer.sdp).is_err() {
         stats.diagnostics.record(serde_json::json!({"event":"native_display_names_invalid"}));
     }
@@ -1189,15 +1214,18 @@ async fn receive_session(
     let mut awaiting_first_frame=true;
     let switching={
     let mut control_active=true;
-    let control=controls.run();tokio::pin!(control);
+    let control=controls.run(renewal.is_some());tokio::pin!(control);
     loop {
         tokio::select! {
             result=&mut first_frame,if awaiting_first_frame=>{
                 awaiting_first_frame=false;result?;
                 stats.native_progress.set(Stage::Streaming);
             },
-            _=stats.native_displays.changed.notified()=>{if let Some(request)=stats.native_displays.take_switch(){break Some(request);}},
+            _=stats.native_displays.changed.notified()=>{if let Some(request)=stats.native_displays.take_switch(){break Some(Renewal::Display(request));}},
             result=&mut control,if control_active=>{
+                if result.is_ok() {
+                    break Some(Renewal::Control(renewal.context("control renewal was not negotiated")?));
+                }
                 control_active=false;
                 peer.diagnostics.record(serde_json::json!({"event":"native_control_task_ended","error":result.is_err()}));
                 if let Err(error)=result {tracing::warn!(%error,"native control unavailable; video continues");}
@@ -1220,11 +1248,20 @@ async fn receive_session(
     }
     };
     if let Some(channel)=virtual_display_channel {channel.close().await;}
-    if let Some(request) = switching {
-        if request == crate::native_displays::MODE_RENEWAL_REQUEST {
-            stats.diagnostics.record(serde_json::json!({"event":"native_display_mode_renewal"}));
+    if let Some(reason) = switching {
+        match reason {
+            Renewal::Display(request) => {
+                if request == crate::native_displays::MODE_RENEWAL_REQUEST {
+                    stats.diagnostics.record(serde_json::json!({"event":"native_display_mode_renewal"}));
+                }
+                controls.apply_display(request).await?;
+            }
+            Renewal::Control(id) => {
+                stats.native_displays.control_retired();
+                peer.diagnostics.exit("control_renewal");
+                native_signaling::renew_control(stream, id).await?;
+            }
         }
-        controls.apply_display(request).await?;
         Ok(ViewOutcome::Switch(controls.take_input()))
     } else {
         Ok(ViewOutcome::Ended)

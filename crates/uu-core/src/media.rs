@@ -18,6 +18,15 @@ use webrtc::rtp_transceiver::rtp_codec::RTPCodecType;
 pub use crate::display_frames::{channel as frame_channel, FrameReceiver, FrameSender};
 pub use uu_media::DecoderKind;
 
+/// Health of the current stream's control replies, independent of video and ICE.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ControlHealth {
+    #[default]
+    Normal,
+    Stalled,
+    Renewing,
+}
+
 /// Kernel memory accounting for the entire bound peer UDP socket. The unsmoothed
 /// cumulative drop counter wraps at u32::MAX. Allocated bytes include kernel overhead.
 #[derive(Clone, Copy, Debug, serde::Serialize)]
@@ -89,6 +98,8 @@ pub struct MediaStats {
     pub native_frame_trace: std::sync::Mutex<Option<crate::frame_trace::Report>>,
     pub(crate) native_frame_trace_received: std::sync::Mutex<Option<(u64,std::time::Instant)>>,
     pub control_open: AtomicU32,
+    pub control_health: std::sync::Mutex<ControlHealth>,
+    pub(crate) control_renewals: AtomicU32,
     pub remote_privacy: crate::remote_privacy::Client,
     pub remote_hdr: crate::native_displays::hdr::Client,
     /// Snapshot of the user's connection policy: 0 preserve, 1 exclusive UU.

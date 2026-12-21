@@ -1,9 +1,120 @@
-//! Only owned loopback listeners and generated video. No desktop/audio/input.
+//! Only owned loopback listeners. Desktop tests require a private Xvfb.
 use super::*;
 use super::store::Device;
 use crate::device_auth::PairApproval;
 use crate::device_trust::{Permissions,TrustStore};
 use std::sync::atomic::Ordering;
+
+#[cfg(target_os = "linux")]
+#[path = "../../../tools/native/owned_display.rs"]
+mod owned_display;
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires tools/native/input_smoke.py owned_display"]
+async fn one_way_control_loss_renews_only_the_affected_stream() {
+    use crate::capabilities::Capability;
+    use crate::native_input::InputCommand;
+    use x11rb::{connection::Connection, protocol::xproto::ConnectionExt};
+
+    async fn wait_for(description: &str, check: impl Fn() -> bool) {
+        timeout(Duration::from_secs(16), async {
+            while !check() {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        }).await.unwrap_or_else(|_| panic!("timed out waiting for {description}"));
+    }
+
+    let display = std::env::var("DISPLAY").unwrap();
+    owned_display::check(&display).unwrap();
+    let (x11, screen) = x11rb::connect(Some(&display)).unwrap();
+    let root = x11.setup().roots[screen].root;
+    let code = uu_input::KeyCode(4).mapping().unwrap().xkb as usize;
+    let key_down = || x11.query_keymap().unwrap().reply().unwrap().keys[code / 8] & (1 << (code % 8)) != 0;
+    let cursor = || x11.query_pointer(root).unwrap().reply().unwrap().root_x;
+    let directory = std::env::temp_dir().join(format!("eclipse-recovery-{}", uuid::Uuid::new_v4()));
+    let mut host = Fixture::with_source(directory, None, native::CaptureSource::Desktop {
+        initial_monitor: None,
+    }, true).await;
+    let device = host.pair("viewer").await;
+    let sessions = host.handle.state.access.sessions.clone();
+    let open = async |focused| {
+        let invitation = connect(&device, &host.trust("viewer")).await.unwrap();
+        let (frames, receiver) = crate::media::frame_channel();
+        let stats = Arc::new(crate::media::MediaStats::default());
+        let (stop, rx) = watch::channel(false);
+        let (input, events) = crate::native_input::channel(focused);
+        let task = tokio::spawn(invitation.view(frames, stats.clone(), rx, Some(events)));
+        wait_for("first frame, control and catalog", || {
+            stats.decoded_total.load(Ordering::Acquire) > 3
+                && stats.rtt_updated_ms.load(Ordering::Acquire) > 0
+                && stats.native_displays.catalog_epoch() > 0
+                && stats.capabilities.allows(Capability::Input) == focused
+        }).await;
+        (stats, input, receiver, stop, task)
+    };
+    let (first, input, _frames, stop, task) = open(true).await;
+    let id = sessions.sessions()[0].0.clone();
+    let source = sessions.session_control_snapshot(&id).unwrap().display.unwrap();
+    let (second, _other, _second_frames, stop_other, other_task) = open(false).await;
+    let first_epoch = first.native_media_epoch.load(Ordering::Acquire);
+    let second_epoch = second.native_media_epoch.load(Ordering::Acquire);
+    let active = sessions.sessions();
+    assert_eq!(active.len(), 2);
+
+    let key = |pressed| InputCommand::Key { usage: 4, pressed };
+    input.send(key(true)).unwrap();
+    wait_for("key down", &key_down).await;
+    let peer = first.udp_diagnostics.lock().unwrap().upgrade().unwrap();
+    peer.drop_inbound_data.store(true, Ordering::Release);
+    let before = first.decoded_total.load(Ordering::Acquire);
+    input.set_enabled(false);
+    wait_for("loss of focus releases the host key", || !key_down()
+        && !first.capabilities.allows(Capability::Input)).await;
+    input.set_enabled(true);
+    let echo = first.rtt_updated_ms.load(Ordering::Acquire);
+    let other_echo = second.rtt_updated_ms.load(Ordering::Acquire);
+    wait_for("video still advancing", || first.decoded_total.load(Ordering::Acquire) > before + 60).await;
+    assert_eq!(first.control_open.load(Ordering::Acquire), 1);
+    assert_eq!(first.rtt_updated_ms.load(Ordering::Acquire), echo);
+    assert!(!first.capabilities.allows(Capability::Input));
+    let limited = crate::device_trust::InputPermissions { keyboard: false, mouse: true, gamepad: false };
+    sessions.set_session_input(&id, limited).unwrap();
+    input.send(key(true)).unwrap();
+    let stale_x = cursor();
+    input.send(InputCommand::Absolute {x:0,y:0}).unwrap();
+    wait_for("a fresh grant on the same authorized connection", || {
+        first.native_media_epoch.load(Ordering::Acquire) > first_epoch
+            && first.rtt_updated_ms.load(Ordering::Acquire) > echo
+            && first.native_displays.catalog_epoch() == first.native_media_epoch.load(Ordering::Acquire)
+            && first.capabilities.allows(Capability::Input)
+    }).await;
+    assert_eq!(first.control_renewals.load(Ordering::Acquire), 1);
+    assert_eq!(sessions.sessions(), active);
+    let now = sessions.session_control_snapshot(&id).unwrap();
+    assert_eq!(now.display, Some(source));
+    assert_eq!(now.input, limited);
+    assert_eq!(cursor(), stale_x);
+    assert!(!key_down());
+    assert_eq!(second.native_media_epoch.load(Ordering::Acquire), second_epoch);
+    assert!(second.rtt_updated_ms.load(Ordering::Acquire) > other_echo);
+    assert_eq!(second.control_renewals.load(Ordering::Acquire), 0);
+    input.send(key(true)).unwrap();
+    input.send(InputCommand::Absolute {x:0,y:0}).unwrap();
+    wait_for("fresh mouse input", || cursor() == 0).await;
+    assert!(!key_down());
+    sessions.set_session_input(&id, crate::device_trust::InputPermissions { keyboard: true, ..limited }).unwrap();
+    input.send(key(true)).unwrap();
+    wait_for("new keyboard grant", &key_down).await;
+    input.send(key(false)).unwrap();
+    wait_for("key up", || !key_down()).await;
+    stop.send_replace(true);
+    stop_other.send_replace(true);
+    for task in [task, other_task] {
+        timeout(Duration::from_secs(8), task).await.unwrap().unwrap().unwrap();
+    }
+    host.finish().await;
+}
 
 #[tokio::test]
 async fn native_lan_port_conflicts_are_actionable_and_custom_discovery_advertises_service_port() {
@@ -67,6 +178,11 @@ impl Fixture {
         Self::configured(root, None).await
     }
     async fn configured(root: PathBuf, clipboard: Option<ClipboardFactory>) -> Self {
+        Self::with_source(root, clipboard, native::CaptureSource::Synthetic {
+            width: 64, height: 64, fps: 30,
+        }, false).await
+    }
+    async fn with_source(root: PathBuf, clipboard: Option<ClipboardFactory>, source: native::CaptureSource, allow_input: bool) -> Self {
         let (stop, rx) = watch::channel(false);
         let (events, event_rx) = mpsc::unbounded_channel();
         let config = Config {encoder_tuning:Default::default(),video_policy:None,codec:Default::default(),rate_control:Default::default(),
@@ -74,15 +190,11 @@ impl Fixture {
             bind: "127.0.0.1:0".parse().unwrap(),
             discovery_bind: None,
             data_dir: root.clone(),
-            source: native::CaptureSource::Synthetic {
-                width: 64,
-                height: 64,
-                fps: 30,
-            },
+            source,
             fps: 30,
             bitrate_kbps: 300,
             encoder: native::EncoderPreference::Software,
-            allow_input: false,
+            allow_input,
             audio: None,
             clipboard,
         };

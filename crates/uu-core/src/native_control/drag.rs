@@ -135,7 +135,7 @@ mod tests {
             server.remote(client.description(true).await.unwrap(), ip).await.unwrap();
             client.remote(server.description(false).await.unwrap(), ip).await.unwrap();
             let (a, b) = tokio::join!(server.connected(), client.connected()); a.unwrap(); b.unwrap();
-            let task = tokio::spawn(async move { controls.run().await });
+            let task = tokio::spawn(async move { controls.run(false).await });
             wait(|| stats.drag_surface().is_some() && stats.capabilities.allows(Capability::Input) == requested).await;
             (server, client, task, sender, stats)
         };

@@ -3,6 +3,10 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 use std::net::IpAddr;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::watch;
+use uuid::Uuid;
+
+pub(crate) const CONTROL_RENEWAL: &str = "x-eclipse-control-renewal-v1";
 
 /// Initial virtual creation may download and verify a pinned signed driver.
 /// This is an answer-phase deadline, never a cancellation of a host mutation.
@@ -30,10 +34,39 @@ pub trait SessionSignaling: Send {
     fn lan_peer(&self) -> Option<IpAddr> {
         None
     }
+    /// Only authenticated device signaling has a separate, cancellation-safe
+    /// inbox. Reading the SDP queue here could steal the next display offer.
+    fn control_renewals(&self) -> Option<watch::Receiver<Option<Uuid>>> {
+        None
+    }
     async fn disconnected(&mut self) -> Result<()> {
         let _ = self.receive().await?;
         anyhow::bail!("unexpected renegotiation in native session")
     }
+}
+
+pub(crate) fn renewal_request(value: &Value) -> Option<Uuid> {
+    let fields = value.as_object()?;
+    if fields.len() != 1 { return None; }
+    fields.get("renew_control")?.as_str()?.parse().ok()
+}
+
+pub(crate) async fn wait_for_renewal(
+    renewal: &mut Option<(Uuid, watch::Receiver<Option<Uuid>>)>,
+) -> Option<Uuid> {
+    let Some((id, requests)) = renewal else { return std::future::pending().await };
+    requests.wait_for(|requested| *requested == Some(*id)).await.ok().map(|_| *id)
+}
+
+/// The caller owns the signaling reader exclusively while awaiting this
+/// confirmation. Never send an offer to a host still running the previous peer.
+pub(crate) async fn renew_control(stream: &mut dyn SessionSignaling, id: Uuid) -> Result<()> {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        stream.send(serde_json::json!({"renew_control":id})).await?;
+        anyhow::ensure!(stream.receive().await? == serde_json::json!({"control_renewed":id}),
+            "unexpected control renewal reply");
+        Ok(())
+    }).await.context(uu_i18n::text("恢复控制通道超时，请重新连接当前显示器"))?
 }
 
 pub(crate) struct TlsSignaling<S> {

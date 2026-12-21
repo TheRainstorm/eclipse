@@ -80,6 +80,8 @@ impl Direction {
 }
 
 pub(crate) struct Diagnostics {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) drop_inbound_data: AtomicBool,
     pub(crate) performance: std::sync::OnceLock<crate::native::host_performance::Epoch>,
     id: uuid::Uuid,
     role: &'static str,
@@ -124,6 +126,8 @@ impl Diagnostics {
             log.start_transport([config.state_dir.join("diagnostics")]);
         }
         let this = Arc::new(Self {
+            #[cfg(all(test, target_os = "linux"))]
+            drop_inbound_data: AtomicBool::new(false),
             performance: Default::default(),
             id: uuid::Uuid::new_v4(),
             role: if sender { "host" } else { "viewer" },
@@ -262,6 +266,7 @@ impl Diagnostics {
             "decode_errors":stats.as_ref().map(|s|s.errors.load(Relaxed)),
             "decoded":stats.as_ref().map(|s|s.decoded_total.load(Relaxed)),
             "control_open":stats.as_ref().map(|s|s.control_open.load(Relaxed)),
+            "control_renewals":stats.as_ref().map(|s|s.control_renewals.load(Relaxed)),
             "media_epoch":stats.as_ref().map(|s|s.native_media_epoch.load(Relaxed))})
     }
     pub fn final_sample(&self, pc: &RTCPeerConnection) {
@@ -289,7 +294,25 @@ impl Diagnostics {
                 match tokio::time::timeout(Duration::from_millis(750), pc.get_stats()).await {
                     Ok(reports) => {
                         if let Some(report)=log.performance.get(){report.observe(log.sent.load(Relaxed),Some(&reports),false);}
+                        let host = log.input.lock().unwrap().as_ref().and_then(Weak::upgrade);
+                        let queued = if let Some(control) = host {
+                            tokio::time::timeout(Duration::from_millis(50), control.control_buffered()).await.ok().flatten()
+                        } else { None };
+                        let mut channels = serde_json::Map::new();
                         for report in reports.reports.values() {
+                            if let StatsReportType::DataChannel(dc) = report {
+                                // Only fixed protocol roles. Never write arbitrary peer labels.
+                                let role = match dc.label.as_str() {
+                                    "eclipse-control-v1" => "control",
+                                    "eclipse-cursor-v1" => "cursor",
+                                    "eclipse-frame-trace-v2" => "frame_trace",
+                                    _ => continue,
+                                };
+                                channels.insert(role.into(), json!({
+                                    "state":dc.state.to_string(),"messages_sent":dc.messages_sent,
+                                    "messages_received":dc.messages_received,"bytes_sent":dc.bytes_sent,
+                                    "bytes_received":dc.bytes_received}));
+                            }
                             if let StatsReportType::CandidatePair(pair) = report {
                                 if pair.nominated {
                                     log.record(json!({"event":"native_ice_sample","state":pair.state.to_string(),
@@ -298,6 +321,10 @@ impl Diagnostics {
                                     "current_rtt_ms":pair.current_round_trip_time*1000.0}));
                                 }
                             }
+                        }
+                        if !channels.is_empty() {
+                            log.record(json!({"event":"native_data_channel_sample","channels":channels,
+                                "host_control_buffered":queued}));
                         }
                     }
                     Err(_) => {
@@ -399,7 +426,18 @@ impl<C: Conn + Send + Sync> Conn for Observed<C> {
     async fn recv_from(&self, b: &mut [u8]) -> Result<(usize, SocketAddr)> {
         self.log.receive.pending.store(self.log.now(), Relaxed);
         let _call = ReadCall(&self.log.receive);
+        #[cfg(not(all(test, target_os = "linux")))]
         let result = self.socket.recv_from(b).await;
+        #[cfg(all(test, target_os = "linux"))]
+        let result = loop {
+            let result = self.socket.recv_from(b).await;
+            // Loopback test only. Suppress this one peer's incoming DTLS
+            // application data, keeping video, ICE and the bootstrap intact.
+            if self.log.drop_inbound_data.load(Relaxed) && matches!(result, Ok((n, _)) if n > 0 && b[0] == 23) {
+                continue;
+            }
+            break result;
+        };
         self.log.io_result(false, result.as_ref().map(|v| v.0));
         result
     }

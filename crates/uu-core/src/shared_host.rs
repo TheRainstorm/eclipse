@@ -181,6 +181,9 @@ impl SessionGate {
         if let Some(active) = self.active.lock().unwrap().get_mut(session) {
             let input = active.input.intersection(control.max_input_permissions());
             let _ = control.set_input_permissions(input);
+            if let Some(previous) = &active.control {
+                control.resume_pointer_mode(previous);
+            }
             control.set_server_managed(self.input.priority.policy().game_room);
             active.control = Some(control);
         }
