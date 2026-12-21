@@ -6,6 +6,70 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Protect configuration-scoped IPC and state files before creating them.
+pub(crate) fn private_directory(path: &Path) -> anyhow::Result<()> {
+    use anyhow::ensure;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)?;
+        let meta = fs::symlink_metadata(path)?;
+        ensure!(
+            meta.is_dir() && !meta.file_type().is_symlink(),
+            "{}", uu_i18n::format!("本机通信目录无效"));
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::{ffi::OsStrExt,fs::MetadataExt};
+        use windows_sys::Win32::{
+            Foundation::LocalFree,
+            Security::{
+                Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW,
+                SetFileSecurityW, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+            },
+        };
+        fs::create_dir_all(path)?;
+        let meta = fs::symlink_metadata(path)?;
+        ensure!(
+            meta.is_dir() && meta.file_attributes() & 0x400 == 0,
+            "{}", uu_i18n::format!("本机通信目录无效"));
+        // Owner Rights only, inherited by the private endpoint and lock files.
+        // https://learn.microsoft.com/windows/win32/secauthz/security-descriptor-string-format
+        let descriptor: Vec<u16> = "D:P(A;OICI;FA;;;OW)\0".encode_utf16().collect();
+        let mut raw = std::ptr::null_mut();
+        ensure!(
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    descriptor.as_ptr(),
+                    1,
+                    &mut raw,
+                    std::ptr::null_mut(),
+                )
+            } != 0,
+            "{}", uu_i18n::format!("无法保护本机通信目录"));
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let ok = unsafe {
+            SetFileSecurityW(
+                wide.as_ptr(),
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                raw,
+            )
+        };
+        unsafe {
+            LocalFree(raw);
+        }
+        ensure!(
+            ok != 0,
+            "{}", uu_i18n::format!("无法设置本机通信目录权限：{}",
+            std::io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
 struct PendingFile(PathBuf);
 impl Drop for PendingFile {
     fn drop(&mut self) {

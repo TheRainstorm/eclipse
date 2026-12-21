@@ -82,7 +82,7 @@ impl Bridge {
     }
     pub(crate) async fn open(data: &Path) -> Result<Self> {
         let dir = data.join("tailscale");
-        crate::local_workspace::private_directory(&dir)?;
+        crate::private_file::private_directory(&dir)?;
         let dir = dir.canonicalize()?;
         let lock = fs::OpenOptions::new()
             .read(true)

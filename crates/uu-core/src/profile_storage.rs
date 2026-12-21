@@ -32,6 +32,7 @@ fn snapshot_with_cache(root: &Path, include_cache: bool, excluded_subtree: Optio
             let name = name.to_string_lossy();
             // Cache and IPC/lock state have process ownership, not profile ownership.
             if (!include_cache && relative == Path::new("cache")) || relative == Path::new(".eclipse-snapshot.json") || name.ends_with(".lock")
+                || relative == Path::new("tailscale/endpoint.json")
                 || (relative.components().count() == 1 && (name.starts_with("native-stream-workspace-") || name.starts_with("stream-workspace-v3-")))
                 || (relative.parent() == Some(Path::new("device-trust")) && name.starts_with("launch-") && name.ends_with(".json")) { continue; }
             let metadata = fs::symlink_metadata(&path).map_err(|e| read_error(&path, e))?;
@@ -277,6 +278,9 @@ mod tests {
         let source=crate::Config::in_profile(&root.join("original"));
         fs::create_dir_all(source.at("cache")).unwrap();
         fs::create_dir_all(source.state_dir.join("stream-workspace-v3-owned")).unwrap();
+        fs::create_dir_all(source.state_dir.join("tailscale/node")).unwrap();
+        fs::write(source.state_dir.join("tailscale/endpoint.json"),b"process-only").unwrap();
+        fs::write(source.state_dir.join("tailscale/node/identity"),b"persisted").unwrap();
         fs::write(source.at("cache/image"),b"image cache").unwrap();
         fs::write(source.at("settings.json"),b"settings").unwrap();
         fs::write(source.at("active.lock"),b"lock").unwrap();
@@ -289,6 +293,8 @@ mod tests {
         assert_eq!(fs::read(copied.state_dir.join("log.jsonl")).unwrap(),b"diagnostics");
         assert!(!copied.at("active.lock").exists());
         assert!(!copied.state_dir.join("stream-workspace-v3-owned").exists());
+        assert!(!copied.state_dir.join("tailscale/endpoint.json").exists());
+        assert_eq!(fs::read(copied.state_dir.join("tailscale/node/identity")).unwrap(),b"persisted");
         assert_eq!(crate::device_trust::TrustStore::open(copied.at("device-trust")).unwrap().card("Copied").id(),identity);
         assert_eq!(fs::read(source.at("settings.json")).unwrap(),b"settings");
         assert!(request.copy().is_err(),"an existing destination must never be overwritten");

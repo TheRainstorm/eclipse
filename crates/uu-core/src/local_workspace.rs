@@ -137,7 +137,7 @@ pub fn join(directory: &Path, bytes: &[u8]) -> Result<Join> {
     ensure!(
         !bytes.is_empty() && bytes.len() <= MAX_MESSAGE,
         "{}", uu_i18n::format!("本地串流请求过大"));
-    private_directory(directory)?;
+    crate::private_file::private_directory(directory)?;
     let mut options = fs::OpenOptions::new();
     options.read(true).write(true).create(true);
     #[cfg(unix)]
@@ -454,68 +454,6 @@ fn write_control_response(
     stream.write_all(&(bytes.len() as u32).to_be_bytes())?;
     stream.write_all(&bytes)?;
     stream.write_all(hmac::sign(key, &control_transcript(2, client, server, &bytes)).as_ref())?;
-    Ok(())
-}
-
-pub(crate) fn private_directory(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(path)?;
-        let meta = fs::symlink_metadata(path)?;
-        ensure!(
-            meta.is_dir() && !meta.file_type().is_symlink(),
-            "{}", uu_i18n::format!("串流工作区目录无效"));
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::{
-            Foundation::LocalFree,
-            Security::{
-                Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW,
-                SetFileSecurityW, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-            },
-        };
-        fs::create_dir_all(path)?;
-        let meta = fs::symlink_metadata(path)?;
-        ensure!(
-            meta.is_dir() && !meta.file_type().is_symlink(),
-            "{}", uu_i18n::format!("串流工作区目录无效"));
-        // Owner Rights only, inherited by the private endpoint and lock files.
-        // https://learn.microsoft.com/windows/win32/secauthz/security-descriptor-string-format
-        let descriptor: Vec<u16> = "D:P(A;OICI;FA;;;OW)\0".encode_utf16().collect();
-        let mut raw = std::ptr::null_mut();
-        ensure!(
-            unsafe {
-                ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                    descriptor.as_ptr(),
-                    1,
-                    &mut raw,
-                    std::ptr::null_mut(),
-                )
-            } != 0,
-            "{}", uu_i18n::format!("无法保护本地串流目录"));
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        let ok = unsafe {
-            SetFileSecurityW(
-                wide.as_ptr(),
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                raw,
-            )
-        };
-        unsafe {
-            LocalFree(raw);
-        }
-        ensure!(
-            ok != 0,
-            "{}", uu_i18n::format!("无法设置本地串流目录权限：{}",
-            std::io::Error::last_os_error()));
-    }
     Ok(())
 }
 
