@@ -95,6 +95,7 @@ pub(super) struct Info {
 }
 #[derive(Clone)]
 struct DeviceEditor {
+    tailnet: crate::connection_service_ui::tailscale::Selection,
     error: String,
     profile: Option<String>,
     route: Option<String>,
@@ -112,7 +113,7 @@ struct DeviceEditor {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum RouteKind { Ip, Plugin, Account, Community, Assistance, Unavailable }
+enum RouteKind { Ip, Tailscale, Plugin, Account, Community, Assistance, Unavailable }
 
 impl RouteKind {
     fn needs_account(self) -> bool { matches!(self, Self::Account | Self::Assistance) }
@@ -228,6 +229,8 @@ pub(super) struct Workspace {
     assistance_request: assistance::Request,
     incoming_assistance: super::connection_service_ui::assistance::Incoming,
     device_picker: super::connection_service_ui::device_picker::DevicePicker,
+    tailnet_picker: crate::connection_service_ui::tailscale::Panel,
+    tailnet_host: crate::connection_service_ui::tailscale::Panel,
     client_editor: Option<ClientEditor>,
     pub client_defaults: uu_core::client_settings::ClientSettings,
     dark_background:bool,
@@ -1113,6 +1116,32 @@ mod tests {
     }
 
     #[test]
+    fn tailscale_editor_uses_the_chosen_node_and_drops_it_when_switching_accounts() {
+        let mut h = Harness::new();
+        h.workspace.new_device(None, None);
+        h.workspace.service_config = None;
+        h.click("Tailscale");
+        let editor=h.workspace.editor.as_mut().unwrap();
+        assert!(editor.kind == RouteKind::Tailscale);
+        h.workspace.tailnet_picker.seed(&mut editor.tailnet);
+        editor.port=49120;
+        h.frame(vec![]);
+        h.click("Living room  ·  100.109.4.11  ·  在线");
+        h.click("仅保存");
+        assert!(h.workspace.editor.is_none());
+        let device=&h.workspace.book.devices[0];
+        assert_eq!(device.name,"Living room");
+        let route=&device.routes[0];
+        assert!(matches!(&route.destination,Destination::Tailscale{
+            mode:uu_core::tailscale::Mode::Embedded,node,address
+        } if node=="fixture-b" && address.to_string()=="100.109.4.11:49120"));
+        assert!(device.peer.is_none(),"a directory entry cannot grant trust");
+        h.workspace.new_device(Some(device.id.clone()),Some(route.id.clone()));
+        h.frame(vec![]);
+        h.click("使用系统账号");
+        assert!(h.workspace.editor.as_ref().unwrap().tailnet.destination(49120).is_none());
+    }
+    #[test]
     fn direct_device_port_can_be_retyped_after_pasting_an_ipv6_endpoint() {
         let mut h = Harness::new();
         h.workspace.new_device(None, None);
@@ -1415,12 +1444,15 @@ mod tests {
         h.click("连接服务");
         h.frame(vec![]);h.frame(vec![]);
         assert_eq!(h.texts.iter().filter(|(s,_)|s=="IP 直连").count(),1);
+        h.click("内置节点共享");
         h.click("启用 IPv6");
         assert!(h.workspace.store.as_ref().unwrap().read().unwrap().sharing.ipv6_enabled,"editing is a draft until save");
+        assert!(!h.workspace.store.as_ref().unwrap().read().unwrap().sharing.tailscale_enabled);
         h.workspace.store.as_ref().unwrap().edit(|book|{book.sharing.audio=false;Ok(())}).unwrap();
         h.click("保存设置");
         let book=h.workspace.store.as_ref().unwrap().read().unwrap();
         assert!(!book.sharing.ipv6_enabled && !book.sharing.audio && book.sharing.ip_enabled);
+        assert!(book.sharing.tailscale_enabled);
         let y=|label:&str|h.texts.iter().find(|(s,_)|s==label).unwrap().1.y;
         assert!(y("保存设置")>y("TURN 服务器"));
         h.click("启用 IPv6");h.click("还原修改");
@@ -1787,6 +1819,8 @@ impl Workspace {
             assistance_request: Default::default(),
             incoming_assistance: Default::default(),
             device_picker: Default::default(),
+            tailnet_picker: Default::default(),
+            tailnet_host: Default::default(),
             client_editor: None,
             client_defaults:Default::default(),
             dark_background:false,
@@ -1978,8 +2012,10 @@ impl Workspace {
     }
     fn new_device(&mut self, profile: Option<String>, route: Option<String>) {
         self.suspended_editor = None;
+        self.tailnet_picker = Default::default();
         self.device_picker.reset();
         let mut editor = DeviceEditor {
+            tailnet:Default::default(),
             error: String::new(),
             profile,
             route,
@@ -2007,6 +2043,11 @@ impl Workspace {
                     if let Some(route) = profile.routes.iter().find(|r| &r.id == id) {
                         match &route.destination {
                             Destination::Ip { address, .. } => editor.set_address(address.clone()),
+                            Destination::Tailscale { mode, node, address } => {
+                                editor.kind = RouteKind::Tailscale;
+                                editor.tailnet = crate::connection_service_ui::tailscale::Selection::saved(*mode,node,address.ip());
+                                editor.port = address.port();
+                            }
                             Destination::Plugin { plugin,device } => {
                                 editor.kind = RouteKind::Plugin;editor.provider=plugin.clone();
                                 editor.device = device.clone();
@@ -2085,6 +2126,8 @@ impl Workspace {
             anyhow::ensure!(self.device_picker.valid(service, &editor.device), "{}", uu_i18n::text("请选择在线设备"));
         }
         let destination = match editor.kind {
+            RouteKind::Tailscale => editor.tailnet.destination(editor.port)
+                .ok_or_else(||anyhow::anyhow!("{}",uu_i18n::text("请选择 Tailscale 设备")))?,
             RouteKind::Ip => Destination::Ip {
                 address: editor.ip_endpoint()?,
                 legacy_device: None,
@@ -2108,6 +2151,8 @@ impl Workspace {
             .ok_or_else(|| anyhow::anyhow!("{}", uu_i18n::format!("设备配置不可用")))?;
         if editor.profile.is_none() {
             let (name, peer) = match &destination {
+                Destination::Tailscale { .. } if editor.name.trim().is_empty() =>
+                    (self.tailnet_picker.name(&editor.tailnet).unwrap_or_default().to_owned(),None),
                 Destination::Community { contact } => (
                     if editor.name.trim().is_empty() { contact.device.name.clone() } else { editor.name.trim().to_owned() },
                     Some(contact.device.id()),
@@ -2229,6 +2274,8 @@ impl Workspace {
     fn route_label(&self, route: &Route) -> String {
         match &route.destination {
             Destination::Ip { address, .. } => format!("{} · {address}", uu_i18n::text("IP 直连")),
+            Destination::Tailscale { mode,address,.. } => format!("Tailscale · {} · {address}",
+                crate::connection_service_ui::tailscale::mode_name(*mode)),
             Destination::Vps { service, .. } => self.book.services.iter().find(|item| &item.id == service)
                 .map(|item| crate::connection_service_ui::route_name(self.servers.labels().names(), &item.address, &item.name))
                 .unwrap_or_else(|| uu_i18n::text("服务器已移除").into()),
@@ -2360,6 +2407,14 @@ impl Workspace {
             editor.kind = RouteKind::Assistance;
             editor.service = self.book.services[0].id.clone();
             editor.assist_id = "123 456 789".into();
+        } else if surface == "tailscale" {
+            self.route.page = Page::Devices;
+            self.new_device(None, None);
+            let editor = self.editor.as_mut().unwrap();
+            editor.kind = RouteKind::Tailscale;
+            self.tailnet_picker.seed(&mut editor.tailnet);
+        } else if surface == "connections" {
+            self.tailnet_host.seed(&mut Default::default());
         } else if surface == "add-device" {
             self.route.page = Page::Devices;
             self.new_device(None, None);

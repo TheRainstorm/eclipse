@@ -164,7 +164,7 @@ pub(super) fn run() {
             | "assistance-request"
             | "assistance-notice"
             | "add-server" | "edit-server" | "account-login" | "account-network"
-            | "add-device"
+            | "add-device" | "tailscale"
             | "host-sessions"
             | "host-ball"
             | "host-floating"
@@ -260,7 +260,7 @@ pub(super) fn run() {
                     | "assistance-request"
                     | "assistance-notice"
                     | "add-server" | "edit-server" | "account-login" | "account-network"
-                    | "add-device"
+                    | "add-device" | "tailscale"
             ) {
                 self.app.workspace_home(ctx);
                 self.app.workspace_dialogs(ctx);
@@ -505,7 +505,7 @@ pub(super) fn run() {
             app.workspace.book.devices = vec![profile.clone()];
             if matches!(
                 surface.as_str(),
-                "connections" | "add-server" | "edit-server" | "account-login" | "account-network" | "add-device"
+                "connections" | "add-server" | "edit-server" | "account-login" | "account-network" | "add-device" | "tailscale"
                     | "service-management" | "service-degraded" | "assistance-menu" | "assistance-request" | "assistance-notice"
             ) {
                 app.workspace.open_generated_connection_preview(&surface);

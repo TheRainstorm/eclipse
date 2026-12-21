@@ -350,6 +350,7 @@ impl Workspace {
                 RouteKind::Ip,
                 uu_i18n::text("IP 直连"),
             );
+            crate::theme::tab_value(ui, &mut editor.kind, RouteKind::Tailscale, "Tailscale");
             crate::theme::tab_value(
                 ui,
                 &mut editor.kind,
@@ -382,6 +383,8 @@ impl Workspace {
             );
         });
         if previous != (editor.kind, editor.provider.clone()) {
+            self.tailnet_picker = Default::default();
+            editor.tailnet = Default::default();
             editor.device.clear();
             editor.assist_id.clear();
             editor.assist_password = Default::default();
@@ -390,6 +393,8 @@ impl Workspace {
         }
         ui.add_space(12.);
         match editor.kind {
+            RouteKind::Tailscale => self.tailnet_picker.picker(ui, self.service_config.as_ref(),
+                &mut editor.tailnet, &mut editor.port),
             RouteKind::Ip => {
                 ui.label(uu_i18n::text("对方电脑 IP 地址"));
                 let address = theme::text_input(
@@ -569,13 +574,13 @@ impl Workspace {
             });
             return choice;
         }
-        muted(
-            ui,
-            uu_i18n::text("首次连接时确认设备身份，以后不再重复配对。"),
-        );
+        if editor.kind != RouteKind::Tailscale {
+            muted(ui, uu_i18n::text("首次连接时确认设备身份，以后不再重复配对。"));
+        }
         ui.separator();
         let ready = match editor.kind {
             RouteKind::Ip => true,
+            RouteKind::Tailscale => editor.tailnet.destination(editor.port).is_some(),
             RouteKind::Community => !editor.device.trim().is_empty(),
             RouteKind::Plugin => self
                 .providers

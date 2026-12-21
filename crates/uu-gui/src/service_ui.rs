@@ -595,6 +595,7 @@ struct Manager {
     trust: Option<TrustSnapshot>,
     plugins:Option<PluginSnapshot>,
     service_connections: connections::State,
+    tailnet: crate::connection_service_ui::tailscale::Panel,
     endpoints: Vec<(String, String)>,
     endpoint_status: crate::connection_service_ui::endpoint::Cache,
     pending: Vec<uu_core::service_admin::Pairing>,
@@ -658,6 +659,7 @@ impl Manager {
             trust: None,
             plugins:None,
             service_connections: Default::default(),
+            tailnet: Default::default(),
             endpoints: vec![],
             endpoint_status: Default::default(),
             pending: vec![],
@@ -1194,9 +1196,9 @@ impl Manager {
                 section_frame(ui, |ui| {
                     ui.add_enabled_ui(enabled, |ui| {
                         let before=self.draft.clone();
-                        self.draft.ip_enabled=true;
                         crate::connection_service_ui::ip_settings(
                             ui,
+                            &mut self.draft.ip_enabled,
                             &mut self.draft.ipv6_enabled,
                             &mut self.draft.service_port,
                             &mut self.draft.discovery_port,
@@ -1204,6 +1206,13 @@ impl Manager {
                         );
                         self.dirty |= self.draft!=before;
                     });
+                });
+                section_frame(ui, |ui| {
+                    let old = self.draft.tailscale_enabled;
+                    ui.add_enabled_ui(enabled, |ui| {
+                        self.tailnet.host(ui,self.client_config.as_ref(),true,&mut self.draft.tailscale_enabled);
+                    });
+                    self.dirty |= self.draft.tailscale_enabled != old;
                 });
                 if let Some(request)=self.service_connections.show(ui,enabled,self.client_config.as_ref()) {
                     self.submit(Job::Rpc(Request::Connections{request}));

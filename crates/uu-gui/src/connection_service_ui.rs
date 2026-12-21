@@ -15,6 +15,7 @@ pub(crate) mod device_picker;
 pub(crate) mod endpoint;
 pub(crate) mod status;
 pub(crate) mod community;
+pub(crate) mod tailscale;
 
 /// The service landing page owns live status. Rarely changed media settings
 /// share one secondary group without changing their per-section draft scopes.
@@ -70,6 +71,7 @@ impl Section {
 /// The caller owns the draft, save boundary, and enabled state.
 pub(crate) fn ip_settings(
     ui: &mut egui::Ui,
+    enabled: &mut bool,
     ipv6: &mut bool,
     service_port: &mut u16,
     discovery_port: &mut u16,
@@ -89,10 +91,11 @@ pub(crate) fn ip_settings(
                 });
             });
     }
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         theme::section_title(ui, uu_i18n::text("IP 直连"))
             .on_hover_text(uu_i18n::text("同一网络或已有路由时直接连接，默认开启。"));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        theme::compact_switch(ui, enabled, uu_i18n::text("允许 IP 连接"));
+        ui.add_enabled_ui(*enabled, |ui| {
             theme::compact_switch(ui, ipv6, uu_i18n::text("启用 IPv6")).on_hover_text(
                 uu_i18n::text("允许通过 IPv6 地址直连，默认开启。关闭后仅监听 IPv4；保存并重启服务后生效。"),
             );

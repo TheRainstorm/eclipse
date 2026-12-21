@@ -4,6 +4,7 @@ use super::{card, egui, muted, theme, Action, Info, Sharing, Workspace};
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Draft {
     ip_enabled: bool,
+    tailscale_enabled: bool,
     ipv6_enabled: bool,
     service_port: u16,
     discovery_port: u16,
@@ -16,6 +17,7 @@ impl From<&Sharing> for Draft {
     fn from(s: &Sharing) -> Self {
         Self {
             ip_enabled: s.ip_enabled,
+            tailscale_enabled: s.tailscale_enabled,
             ipv6_enabled: s.ipv6_enabled,
             service_port: s.service_port,
             discovery_port: s.discovery_port,
@@ -32,6 +34,7 @@ impl Draft {
     }
     pub(super) fn apply_to(self, settings: &mut Sharing) {
         settings.ip_enabled = self.ip_enabled;
+        settings.tailscale_enabled = self.tailscale_enabled;
         settings.ipv6_enabled = self.ipv6_enabled;
         settings.service_port = self.service_port;
         settings.discovery_port = self.discovery_port;
@@ -58,6 +61,9 @@ impl Workspace {
                 }
                 store.edit(|book| {
                     draft.apply_to(&mut book.sharing);
+                    anyhow::ensure!(book.sharing.ip_enabled || book.sharing.tailscale_enabled ||
+                        book.sharing.mesh_enabled() || !book.sharing.plugin_services.is_empty() ||
+                        book.services.iter().any(|s|s.host_enabled), "{}", uu_i18n::text("至少保留一个连接入口"));
                     Ok(())
                 })
             });
@@ -90,7 +96,6 @@ impl Workspace {
             .connection_draft
             .clone()
             .unwrap_or_else(|| Draft::from(&self.book.sharing));
-        draft.ip_enabled = true;
         if self.host.running() {
             muted(
                 ui,
@@ -101,6 +106,7 @@ impl Workspace {
             ui.add_enabled_ui(!locked, |ui| {
                 crate::connection_service_ui::ip_settings(
                     ui,
+                    &mut draft.ip_enabled,
                     &mut draft.ipv6_enabled,
                     &mut draft.service_port,
                     &mut draft.discovery_port,
@@ -132,6 +138,12 @@ impl Workspace {
                     uu_i18n::text("手动输入可达地址支持跨网段；自动发现通常不跨路由。"),
                 );
             });
+        });
+        card(ui, |ui| {
+            ui.add_enabled_ui(!locked, |ui| {
+                self.tailnet_host.host(ui,self.service_config.as_ref(),false,&mut draft.tailscale_enabled);
+            });
+            self.endpoint_state(ui,&uu_core::host_runtime::EndpointIdentity::Tailscale);
         });
         #[cfg(not(windows))]
         {
@@ -239,8 +251,7 @@ impl Workspace {
         let dirty = self
             .connection_draft
             .as_ref()
-            .is_some_and(|d| *d != Draft::from(&self.book.sharing))
-            || !self.book.sharing.ip_enabled;
+            .is_some_and(|d| *d != Draft::from(&self.book.sharing));
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(

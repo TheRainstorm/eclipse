@@ -24,6 +24,7 @@ const SURFACES: &[&str] = &[
     "account-login",
     "account-network",
     "add-device",
+    "tailscale",
     "settings",
     "appearance",
     "shortcuts",
