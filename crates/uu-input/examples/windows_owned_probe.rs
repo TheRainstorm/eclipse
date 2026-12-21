@@ -13,8 +13,10 @@ fn main() -> anyhow::Result<()> {
             WindowsAndMessaging::*,
         },
     };
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    let collaboration = args == ["--owned-window", "--collaboration"];
     ensure!(
-        std::env::args().skip(1).collect::<Vec<_>>() == ["--owned-window"],
+        args == ["--owned-window"] || collaboration,
         "explicit --owned-window is required; this test briefly opens its own interactive window"
     );
     struct DpiContext(DPI_AWARENESS_CONTEXT);
@@ -164,6 +166,59 @@ fn main() -> anyhow::Result<()> {
     let mut observed = Vec::new();
     fixture.drain(&mut observed);
     observed.clear();
+    if collaboration {
+        use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+        let mut origin = POINT { x: 0, y: 0 };
+        ensure!(unsafe { ClientToScreen(window, &mut origin) } != 0);
+        let mut original = POINT { x: 0, y: 0 };
+        ensure!(unsafe { GetCursorPos(&mut original) } != 0);
+        let window_id = window as isize;
+        let task = std::thread::spawn(move || -> anyhow::Result<()> {
+            let window = window_id as HWND;
+            let mut remote = uu_input::windows::SendInputInjector::new();
+            remote.set_independent_pointer(true)?;
+            let mut point = POINT { x: origin.x + 81, y: origin.y + 76 };
+            for event in [
+                I::MouseMoveAbsolute { x: point.x, y: point.y },
+                I::MouseButton { button: MouseButton::Left, pressed: true },
+                I::MouseMoveAbsolute { x: origin.x + 129, y: origin.y + 111 },
+                I::MouseScroll { dx: -120, dy: 120 },
+                I::Key { key: KeyCode(4), pressed: true },
+            ] {
+                if let I::MouseMoveAbsolute { x, y } = event { point = POINT { x, y }; }
+                ensure!(unsafe { GetForegroundWindow() } == window);
+                ensure!(unsafe { WindowFromPoint(point) } == window, "target left owned window");
+                remote.inject(event)?;
+                sleep(Duration::from_millis(20));
+            }
+            remote.set_independent_pointer(false)?;
+            Ok(())
+        });
+        while !task.is_finished() {
+            fixture.drain(&mut observed);
+            sleep(Duration::from_millis(2));
+        }
+        task.join().unwrap()?;
+        sleep(Duration::from_millis(30));
+        fixture.drain(&mut observed);
+        let mut after = POINT { x: 0, y: 0 };
+        ensure!(unsafe { GetCursorPos(&mut after) } != 0);
+        ensure!((original.x, original.y) == (after.x, after.y), "system pointer moved");
+        ensure!(fixture.owns_focus());
+        for (id, pos) in [
+            (WM_LBUTTONDOWN, 81 | (76 << 16)),
+            (WM_MOUSEMOVE, 129 | (111 << 16)),
+            (WM_LBUTTONUP, 129 | (111 << 16)),
+        ] {
+            ensure!(observed.iter().any(|&(msg, _, lp)| msg == id && lp == pos),
+                "missing mouse edge {id:#x} at {pos:#x}");
+        }
+        for id in [WM_MOUSEWHEEL, WM_MOUSEHWHEEL, WM_KEYDOWN, WM_KEYUP] {
+            ensure!(observed.iter().any(|&(msg, _, _)| msg == id), "missing {id:#x}");
+        }
+        println!("{{\"independent_pointer\":true,\"host_pointer_unchanged\":true,\"focus\":true,\"drag_release\":true}}");
+        return Ok(());
+    }
     let mut injector = uu_input::windows::SendInputInjector::new();
     let mut emit = |event| -> anyhow::Result<()> {
         fixture.check_target(event)?;

@@ -87,6 +87,15 @@ fn name(desktop: HDESK) -> io::Result<Vec<u16>> {
     Ok(value)
 }
 
+/// Window-directed collaboration belongs to the ordinary interactive desktop.
+/// In particular, a SYSTEM media host must not extend it to a secure desktop.
+pub(crate) fn ordinary_desktop() -> bool {
+    let current = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
+    name(current).is_ok_and(|wide| {
+        String::from_utf16_lossy(&wide).trim_end_matches('\0').eq_ignore_ascii_case("Default")
+    })
+}
+
 /// Returns true when this worker changes desktop. Capture workers call this
 /// before opening DXGI duplication. GUI threads must not call it.
 pub fn sync_input_desktop() -> io::Result<bool> {

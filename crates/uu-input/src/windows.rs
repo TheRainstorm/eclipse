@@ -1,12 +1,14 @@
 //! Windows desktop input through the documented SendInput API.
 use crate::{DesktopRect, HeldInput, InputError, InputEvent, InputInjector, MouseButton};
 use windows_sys::Win32::UI::{Input::KeyboardAndMouse as kbm, WindowsAndMessaging as wm};
+mod pointer;
 
 #[derive(Default)]
 pub struct SendInputInjector {
     held: HeldInput,
     unicode_held: Option<u16>,
     desktop_reset: bool,
+    pointer: Option<pointer::Pointer>,
 }
 impl SendInputInjector {
     pub fn new() -> Self {
@@ -21,6 +23,9 @@ impl SendInputInjector {
             // events on the new desktop. Failed releases remain owned for retry.
             self.release_owned()?;
             self.desktop_reset = false;
+        }
+        if self.pointer.is_some() && !crate::windows_desktop::ordinary_desktop() {
+            return Err(InputError::Unavailable("collaboration requires the ordinary desktop".into()));
         }
         Ok(())
     }
@@ -167,6 +172,13 @@ impl SendInputInjector {
         }
         let _coordinates = crate::windows_desktop::PhysicalCoordinates::enter()
             .map_err(|error| InputError::Unavailable(format!("physical desktop coordinates are unavailable: {error}")))?;
+        if !matches!(event, InputEvent::Key { .. }) {
+            if let Some(pointer) = &mut self.pointer {
+                pointer.handle(event)?;
+                self.held.applied(event);
+                return Ok(());
+            }
+        }
         let mut inputs = packets(event, virtual_screen()?)?;
         if !inputs.is_empty() {
             let sent = unsafe {
@@ -187,6 +199,19 @@ impl SendInputInjector {
     }
 }
 impl InputInjector for SendInputInjector {
+    fn supports_independent_pointer(&self) -> bool { true }
+    fn set_independent_pointer(&mut self, enabled: bool) -> Result<(), InputError> {
+        if enabled != self.pointer.is_some() {
+            self.release_all()?;
+            if enabled {
+                self.prepare_desktop()?;
+                self.pointer = Some(pointer::Pointer::new()?);
+            } else {
+                self.pointer = None;
+            }
+        }
+        Ok(())
+    }
     fn supports_text(&self)->bool {true}
     fn text(&mut self,value:&str)->Result<(),InputError> {
         if value.len()>16*1024 || value.contains('\0') {return Err(InputError::Backend("invalid text input".into()));}
