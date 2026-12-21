@@ -1,13 +1,13 @@
 {
   "version": 1,
   "created_at": "2026-10-27T21:14:34Z",
-  "updated_at": "2026-12-20T02:41:54Z",
+  "updated_at": "2026-12-21T07:26:19Z",
   "files": {
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "8af73017f24e732f5e6701f32ec93558fe4f23258364c5333760fc532f9c2179",
-      "size": 216339,
-      "normalized_sha256": "8af73017f24e732f5e6701f32ec93558fe4f23258364c5333760fc532f9c2179"
+      "sha256": "5bf359b1d5c0eaf8b72aaf71943a812d7cf266850d17429a2e597a516c7a53ff",
+      "size": 216420,
+      "normalized_sha256": "5bf359b1d5c0eaf8b72aaf71943a812d7cf266850d17429a2e597a516c7a53ff"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -1337,9 +1337,9 @@
     },
     "crates/uu-core/src/virtual_display/windows.rs": {
       "role": "index",
-      "sha256": "d5fa414aeac0ca5c2702dbc31094177de4ae9ada4ba05f01bb629b867a92e626",
-      "size": 74517,
-      "normalized_sha256": "d5fa414aeac0ca5c2702dbc31094177de4ae9ada4ba05f01bb629b867a92e626"
+      "sha256": "3c364a338bd322cd77aa3cacd2afa5685a6c994505bb2a246d6caccbfead234c",
+      "size": 74616,
+      "normalized_sha256": "3c364a338bd322cd77aa3cacd2afa5685a6c994505bb2a246d6caccbfead234c"
     },
     "crates/uu-gui/src/background/material.rs": {
       "role": "index",
