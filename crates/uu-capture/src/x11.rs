@@ -8,7 +8,7 @@ use uu_media::{
 use x11rb::{
     connection::Connection,
     protocol::{
-        randr,
+        randr, xfixes,
         xproto::{ConnectionExt, ImageFormat, ImageOrder, VisualClass},
     },
     rust_connection::RustConnection,
@@ -115,6 +115,8 @@ pub struct X11Capture {
     masks: [u32; 3],
     started: Instant,
     desktop: bool,
+    cursor: Option<crate::cursor::Stream>,
+    cursor_serial: Option<u32>,
 }
 
 impl X11Capture {
@@ -180,6 +182,11 @@ impl X11Capture {
             return Err(backend("only TrueColor visuals are supported"));
         }
         let masks = [visual.red_mask, visual.green_mask, visual.blue_mask];
+        let desktop = !matches!(source, CaptureSource::Window(_));
+        let cursor = desktop.then(|| xfixes::query_version(&conn, 2, 0).ok()?.reply().ok())
+            .flatten()
+            .filter(|reply| reply.major_version >= 1)
+            .map(|_| crate::cursor::Stream::default());
         Ok(Self {
             conn,
             drawable,
@@ -187,12 +194,67 @@ impl X11Capture {
             depth,
             masks,
             started: Instant::now(),
-            desktop: matches!(source, CaptureSource::Primary | CaptureSource::Desktop { .. } | CaptureSource::Monitor(_)),
+            desktop,
+            cursor,
+            cursor_serial: None,
         })
+    }
+
+    fn publish_cursor(&mut self) {
+        let Some(stream) = &self.cursor else { return };
+        // XGetImage omits cursors. This connection stays on the host pointer,
+        // independent of the viewer's optional XInput2 master pair.
+        let Some(reply) = xfixes::get_cursor_image(&self.conn).ok().and_then(|c| c.reply().ok()) else {
+            self.cursor_serial = None;
+            stream.clear();
+            return;
+        };
+        let x = i32::from(reply.x) - self.area.x;
+        let y = i32::from(reply.y) - self.area.y;
+        let size = [self.area.width, self.area.height];
+        if x < 0 || y < 0 || x as u32 >= size[0] || y as u32 >= size[1] {
+            stream.update(size, None, None);
+            return;
+        }
+        let shape = if self.cursor_serial == Some(reply.cursor_serial) {
+            None
+        } else {
+            let description = crate::cursor::Description {
+                kind: 2,
+                width: reply.width.into(),
+                height: reply.height.into(),
+                pitch: u32::from(reply.width) * 4,
+                hotspot: [reply.xhot.into(), reply.yhot.into()],
+            };
+            if description.bytes() != reply.cursor_image.len().checked_mul(4) {
+                stream.update(size, None, None);
+                return;
+            }
+            self.cursor_serial = Some(reply.cursor_serial);
+            let data = reply.cursor_image.into_iter().flat_map(cursor_pixel).collect();
+            Some(crate::cursor::Shape { description, data })
+        };
+        stream.update(size, Some([x - i32::from(reply.xhot), y - i32::from(reply.yhot)]), shape);
+    }
+}
+
+// XFixes supplies premultiplied ARGB, the common cursor channel uses straight BGRA.
+fn cursor_pixel(pixel: u32) -> [u8; 4] {
+    let [b, g, r, a] = pixel.to_le_bytes();
+    if a == 0 { return [0; 4]; }
+    let alpha = u32::from(a);
+    let channel = |c: u8| ((u32::from(c) * 255 + alpha / 2) / alpha).min(255) as u8;
+    [channel(b), channel(g), channel(r), a]
+}
+
+impl Drop for X11Capture {
+    fn drop(&mut self) {
+        if let Some(cursor) = &self.cursor { cursor.clear(); }
     }
 }
 
 impl Capture for X11Capture {
+    fn cursor(&self) -> Option<crate::cursor::Stream> { self.cursor.clone() }
     fn resolution(&self) -> (u32, u32) {
         (self.area.width, self.area.height)
     }
@@ -236,6 +298,7 @@ impl Capture for X11Capture {
             order,
             self.masks,
         )?;
+        self.publish_cursor();
         Ok(RawFrame {
             width,
             height,
@@ -323,6 +386,12 @@ fn unpack(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn xfixes_pixels_are_straight_bgra() {
+        assert_eq!(super::cursor_pixel(0xff123456), [0x56, 0x34, 0x12, 255]);
+        assert_eq!(super::cursor_pixel(0x80402000), [0, 64, 128, 128]);
+        assert_eq!(super::cursor_pixel(0x00123456), [0; 4]);
+    }
     use super::*;
     #[test]
     fn xrgb_padding_is_made_opaque_and_rows_are_checked() {
