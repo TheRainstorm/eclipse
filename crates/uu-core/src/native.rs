@@ -730,6 +730,7 @@ async fn send_video(
     controls.follow_desktop_mapping(capture.desktop_mapping());
     peer.diagnostics.input_source(&controls);
     controls.set_permissions(permissions);
+    controls.file_transfer_tcp(!peer.embedded_tailnet);
     controls.clipboard_images(clipboard_images);
     controls.gamepad_types(typed_gamepads);
     controls.frame_trace(frame_trace);
@@ -1160,6 +1161,7 @@ async fn receive_session(
         &peer.pc,
         stats.file_transfer.clone(),
         stream.lan_peer(),
+        !peer.embedded_tailnet,
         peer.tasks.clone(),
     ).await {
         Ok(ch) => Some(ch),

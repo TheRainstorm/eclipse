@@ -260,6 +260,7 @@ pub(crate) async fn receive_codecs(stats:&MediaStats)->Vec<VideoCodec>{
 
 pub(crate) struct NativePeer {
     ip_route: Option<crate::direct_ice::IpRoute>,
+    pub(crate) embedded_tailnet: bool,
     /// Frozen for this offer, independently of later output changes or media epochs.
     pub hdr_codecs: Vec<VideoCodec>,
     pub diagnostics: Arc<crate::native_diagnostics::Diagnostics>,
@@ -405,11 +406,46 @@ impl NativePeer {
         }
     }
 
+    async fn new_tailnet(
+        node: &crate::tailscale::Bridge, route: crate::direct_ice::IpRoute,
+        ports: crate::stream_ports::UdpRange, stats: Option<Arc<MediaStats>>, sender: bool,
+    ) -> Result<Self> {
+        crate::install_crypto_provider();
+        let socket = node.udp(route, ports).await?;
+        let diagnostics = crate::native_diagnostics::Diagnostics::new(stats.as_ref(), sender);
+        let params = crate::native_diagnostics::udp_params(socket, None, diagnostics.clone());
+        // Give ICE only the address actually assigned to this userspace node.
+        // Neither the loopback IPC endpoint nor physical interfaces are routable here.
+        let mut interface = Interface::new("eclipse-tailnet".into(), Vec::new());
+        interface.add_addr(Interface::convert(SocketAddr::new(route.local, 0), None)?);
+        let mut settings = SettingEngine::default();
+        crate::srtp_policy::configure(&mut settings);
+        settings.set_ice_multicast_dns_mode(webrtc::ice::mdns::MulticastDnsMode::Disabled);
+        settings.set_vnet(Some(Arc::new(Net::Ifs(vec![interface]))));
+        settings.set_ip_filter(Box::new(move |ip| ip == route.local));
+        settings.set_network_types(vec![if route.local.is_ipv4() { NetworkType::Udp4 } else { NetworkType::Udp6 }]);
+        let (mux, worker) = UDPMuxDefault::new_with_worker(params);
+        settings.set_udp_network(UDPNetwork::Muxed(mux.clone()));
+        match Self::build_with_io(settings, mux, None, RTCConfiguration::default(), stats, sender, diagnostics).await {
+            Ok(mut peer) => {
+                peer.mux_worker = Mutex::new(Some(worker));
+                peer.ip_route = Some(route);
+                peer.embedded_tailnet = true;
+                Ok(peer)
+            }
+            Err(error) => { retire_mux_worker(Some(worker)).await; Err(error) }
+        }
+    }
+
     /// Internet mode enumerates interfaces and obtains mapped addresses using
     /// STUN. Unlike LAN mode it does not pin media to a signaling server's IP.
     pub async fn new_direct(ice: &crate::direct_ice::InternetIce, stats: Option<Arc<MediaStats>>, sender: bool) -> Result<Self> {
         let ports = ice.udp_range;
         ports.validate()?;
+        if let Some(node) = &ice.tailnet {
+            let route = ice.ip_route.context("Tailscale requires a signaling route")?;
+            return Self::new_tailnet(node, route, ports, stats, sender).await;
+        }
         if let Some(route)=ice.ip_route {
             let mut peer=Self::new_lan(route.local, route.local, ports, stats, sender,
                 crate::socket_trace::Observation::configured()?).await?;
@@ -530,6 +566,7 @@ impl NativePeer {
         }));
         Ok(Self {
             ip_route:None,
+            embedded_tailnet:false,
             hdr_codecs,
             _diagnostic_monitor:diagnostics.monitor(&pc),
             diagnostics,

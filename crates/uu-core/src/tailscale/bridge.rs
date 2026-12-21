@@ -1,0 +1,254 @@
+//! The launcher, stream workspace and foreground host may share a profile.
+//! A separate service profile owns its own node. Only an authenticated local
+//! connection can talk to a node, and all commands have bounded deadlines.
+use super::{Operation, Snapshot};
+use anyhow::{bail, ensure, Context, Result};
+use fs2::FileExt;
+use ring::{
+    hmac,
+    rand::{SecureRandom, SystemRandom},
+};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    fs,
+    net::Ipv4Addr,
+    path::Path,
+    process::Stdio,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    process::Command,
+    time::timeout,
+};
+use zeroize::Zeroizing;
+
+pub(super) const MAX_RESPONSE: u64 = 4 * 1024 * 1024;
+
+pub(super) fn command() -> Result<Command> {
+    let path = std::env::current_exe()?.with_file_name(if cfg!(windows) {
+        "eclipse-tailnet.exe"
+    } else {
+        "eclipse-tailnet"
+    });
+    let meta =
+        fs::symlink_metadata(&path).context("缺少内置 Tailscale 组件，请完整安装 Eclipse")?;
+    ensure!(
+        meta.is_file() && !meta.is_symlink(),
+        "无效的 Tailscale 组件"
+    );
+    let mut cmd = Command::new(path);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    for (key, _) in std::env::vars_os() {
+        let name = key.to_string_lossy().to_ascii_uppercase();
+        if name.starts_with("TS_") || name.starts_with("TSNET_") {
+            cmd.env_remove(key);
+        }
+    }
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    Ok(cmd)
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Endpoint {
+    port: u16,
+    key: Zeroizing<String>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Bridge {
+    port: u16,
+    key: Arc<hmac::Key>,
+}
+
+impl Bridge {
+    fn from_endpoint(endpoint: &Endpoint) -> Result<Self> {
+        ensure!(
+            endpoint.port != 0 && endpoint.key.len() == 64,
+            "无效的 Tailscale 本地端点"
+        );
+        let key = Zeroizing::new(hex::decode(endpoint.key.as_bytes())?);
+        Ok(Self {
+            port: endpoint.port,
+            key: Arc::new(hmac::Key::new(hmac::HMAC_SHA256, &key)),
+        })
+    }
+    pub(crate) async fn open(data: &Path) -> Result<Self> {
+        let dir = data.join("tailscale");
+        crate::local_workspace::private_directory(&dir)?;
+        let dir = dir.canonicalize()?;
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("startup.lock"))?;
+        let until = Instant::now() + Duration::from_secs(10);
+        while let Err(e) = FileExt::try_lock_exclusive(&lock) {
+            if e.raw_os_error() != fs2::lock_contended_error().raw_os_error() {
+                return Err(e.into());
+            }
+            ensure!(Instant::now() < until, "Tailscale 正在启动，请稍后重试");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let path = dir.join("endpoint.json");
+        if path.try_exists()? {
+            let endpoint: Endpoint =
+                serde_json::from_slice(&crate::device_trust::read_private(&path)?)?;
+            let old = Self::from_endpoint(&endpoint)?;
+            if let Ok(Ok((_, reply))) = timeout(
+                Duration::from_secs(2),
+                old.call::<Value>(json!({"op":"ping"})),
+            )
+            .await
+            {
+                if reply["ready"] == true {
+                    return Ok(old);
+                }
+            }
+        }
+        for name in ["node", "node.lock"] {
+            let item = dir.join(name);
+            if let Ok(meta) = fs::symlink_metadata(item) {
+                ensure!(
+                    !meta.is_symlink() && meta.is_dir() == (name == "node"),
+                    "Tailscale 配置位置无效"
+                );
+            }
+        }
+        let key = Zeroizing::new(hex::encode(nonce()?));
+        let hostname = format!("eclipse-{}", uuid::Uuid::new_v4().simple());
+        // Stable across restarts, with a different label for each private profile.
+        let label = dir.join("hostname");
+        if !label.try_exists()? {
+            crate::private_file::write_atomic(&label, hostname[..16].as_bytes())?;
+        }
+        let name = crate::device_trust::read_private(&label)?;
+        let name = std::str::from_utf8(&name)?;
+        ensure!(
+            name.len() <= 63
+                && !name.is_empty()
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+            "无效的 Tailscale 节点名称"
+        );
+        let mut child = command()?.stdin(Stdio::piped()).spawn()?;
+        let mut stdin = child.stdin.take().context("missing component input")?;
+        let config = Zeroizing::new(serde_json::to_vec(
+            &json!({"directory":dir,"hostname":name,"key":key.as_str()}),
+        )?);
+        stdin.write_all(&config).await?;
+        drop(stdin);
+        let mut stdout = child.stdout.take().context("missing component output")?;
+        let mut port = Vec::new();
+        let read = timeout(Duration::from_secs(10), async {
+            loop {
+                let b = stdout.read_u8().await?;
+                if b == b'\n' {
+                    break;
+                }
+                ensure!(
+                    b.is_ascii_digit() && port.len() < 5,
+                    "无效的 Tailscale 本地端口"
+                );
+                port.push(b);
+            }
+            Ok::<_, anyhow::Error>(serde_json::from_slice::<u16>(&port)?)
+        })
+        .await;
+        let port = match read {
+            Ok(Ok(port)) => port,
+            _ => {
+                let _ = child.kill().await;
+                bail!("内置 Tailscale 启动失败，请检查配置目录和组件版本")
+            }
+        };
+        // The node is shared across processes. Closing the launcher must not
+        // close a live stream. The helper exits after its last lease is idle.
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+        });
+        let endpoint = Endpoint { port, key };
+        let bridge = Self::from_endpoint(&endpoint)?;
+        crate::private_file::write_atomic(&path, &Zeroizing::new(serde_json::to_vec(&endpoint)?))?;
+        Ok(bridge)
+    }
+
+    pub(super) async fn query(&self, op: Operation) -> Result<Snapshot> {
+        let (_, view) = self.call(json!({"op":op})).await?;
+        Ok(view)
+    }
+
+    pub(super) async fn call<T: DeserializeOwned>(&self, request: Value) -> Result<(TcpStream, T)> {
+        timeout(Duration::from_secs(10), async {
+            let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port)).await?;
+            stream.set_nodelay(true)?;
+            let client = nonce()?;
+            stream.write_all(&client).await?;
+            let mut reply = [0; 64];
+            stream.read_exact(&mut reply).await?;
+            let (server, tag) = reply.split_at(32);
+            hmac::verify(&self.key, &transcript(1, &client, server, &[]), tag)
+                .map_err(|_| anyhow::anyhow!("本地 Tailscale 组件身份不匹配"))?;
+            let bytes = serde_json::to_vec(&request)?;
+            ensure!(bytes.len() <= 4096, "Tailscale command too large");
+            let proof = hmac::sign(&self.key, &transcript(2, &client, server, &bytes));
+            stream.write_all(proof.as_ref()).await?;
+            stream.write_u32(bytes.len() as u32).await?;
+            stream.write_all(&bytes).await?;
+            let response = read(&mut stream).await?;
+            Ok((stream, response))
+        })
+        .await
+        .context("内置 Tailscale 组件无响应")?
+    }
+}
+
+fn nonce() -> Result<[u8; 32]> {
+    let mut bytes = [0; 32];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| anyhow::anyhow!("local random source unavailable"))?;
+    Ok(bytes)
+}
+fn transcript(side: u8, client: &[u8; 32], server: &[u8], data: &[u8]) -> Vec<u8> {
+    [
+        b"eclipse-tailnet-v1".as_slice(),
+        &[side],
+        client,
+        server,
+        data,
+    ]
+    .concat()
+}
+
+pub(super) async fn read<T: DeserializeOwned>(stream: &mut TcpStream) -> Result<T> {
+    let len = stream.read_u32().await?;
+    ensure!(
+        len != 0 && u64::from(len) <= MAX_RESPONSE,
+        "Tailscale 响应大小无效"
+    );
+    let mut data = vec![0; len as usize];
+    stream.read_exact(&mut data).await?;
+    let value: Value = serde_json::from_slice(&data)?;
+    if let Some(error) = value.get("error").and_then(Value::as_str) {
+        bail!(
+            "{}",
+            match error {
+                "unknown_node" => "设备不在当前 Tailscale 网络中",
+                "offline" => "内置 Tailscale 尚未登录或连接",
+                "listen" => "Tailscale 服务端口无法监听",
+                "ports" => "Tailscale 媒体端口已被占用",
+                "connect" => "无法连接 Tailscale 设备，请检查共享状态、端口和网络访问规则",
+                _ => "Tailscale 连接请求失败",
+            }
+        );
+    }
+    Ok(serde_json::from_value(value)?)
+}

@@ -13,7 +13,7 @@ pub use client::{
     connect, connect_device, connect_with_udp_range, inspect, pair, pair_with_udp_range,
     verify_address, DeviceConnection, Found, MediaSession,
 };
-pub(crate) use client::connect_device_with_udp_range;
+pub(crate) use client::{connect_device_with_udp_range, connect_route};
 use crate::stream_ports::UdpRange;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -89,6 +89,7 @@ pub type ClipboardFactory =
     Arc<dyn Fn(&str) -> Result<Arc<crate::clipboard::Clipboard>> + Send + Sync>;
 
 struct State {
+    tailnet: Option<crate::tailscale::Bridge>,
     access: Arc<crate::shared_host::Access>,
     config: Config,
     udp_range: UdpRange,
@@ -164,9 +165,37 @@ fn web_policy(dir: &Path) -> Result<Policy> {
     );
     Ok(policy)
 }
+enum Network {
+    System { dual_stack: bool },
+    Embedded(crate::tailscale::Bridge),
+}
+enum Incoming {
+    System(TcpListener, Option<TcpListener>),
+    Embedded(crate::tailscale::Listener),
+}
+impl Incoming {
+    fn address(&self) -> std::io::Result<SocketAddr> {
+        match self {
+            Self::System(listener, _) => listener.local_addr(),
+            Self::Embedded(listener) => Ok(listener.local),
+        }
+    }
+    async fn accept(&mut self) -> std::io::Result<(TcpStream,SocketAddr,SocketAddr)> {
+        let (socket,peer) = match self {
+            Self::Embedded(listener) => return listener.accept().await,
+            Self::System(ipv4,Some(ipv6)) => tokio::select! {
+                accepted=ipv4.accept()=>accepted?,
+                accepted=ipv6.accept()=>accepted?,
+            },
+            Self::System(ipv4,None) => ipv4.accept().await?,
+        };
+        let local = socket.local_addr()?;
+        Ok((socket,local,peer))
+    }
+}
+
 pub struct Server {
-    listener: TcpListener,
-    ipv6_listener: Option<TcpListener>,
+    incoming: Incoming,
     discovery: Option<UdpSocket>,
     state: Arc<State>,
     requests: Option<mpsc::UnboundedReceiver<PairingRequest>>,
@@ -185,7 +214,7 @@ impl Server {
         events: mpsc::UnboundedSender<Event>,
         udp_range: UdpRange,
     ) -> Result<(Self, Handle)> {
-        Self::bind_inner(config, stop, events, None, false, udp_range).await
+        Self::bind_inner(config, stop, events, None, Network::System{dual_stack:false}, udp_range).await
     }
     pub async fn bind_with_access(
         config: Config,
@@ -193,7 +222,7 @@ impl Server {
         events: mpsc::UnboundedSender<Event>,
         access: Arc<crate::shared_host::Access>,
     ) -> Result<(Self, Handle)> {
-        Self::bind_inner(config, stop, events, Some(access), false, UdpRange::default()).await
+        Self::bind_inner(config, stop, events, Some(access), Network::System{dual_stack:false}, UdpRange::default()).await
     }
     /// The unified host always serves IPv4 and optionally IPv6 with one identity,
     /// grants, admission limits and session owner. Explicit CLI binds stay local
@@ -210,14 +239,25 @@ impl Server {
             config.bind.ip() == IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
             "shared IP host requires the IPv4 wildcard address"
         );
-        Self::bind_inner(config, stop, events, Some(access), ipv6, udp_range).await
+        Self::bind_inner(config, stop, events, Some(access), Network::System{dual_stack:ipv6}, udp_range).await
+    }
+    pub(crate) async fn bind_tailnet(
+        mut config: Config,
+        stop: watch::Receiver<bool>,
+        events: mpsc::UnboundedSender<Event>,
+        access: Arc<crate::shared_host::Access>,
+        bridge: crate::tailscale::Bridge,
+        udp_range: UdpRange,
+    ) -> Result<(Self,Handle)> {
+        config.discovery_bind = None;
+        Self::bind_inner(config,stop,events,Some(access),Network::Embedded(bridge),udp_range).await
     }
     async fn bind_inner(
         config: Config,
         stop: watch::Receiver<bool>,
         events: mpsc::UnboundedSender<Event>,
         access: Option<Arc<crate::shared_host::Access>>,
-        dual_stack: bool,
+        network: Network,
         udp_range: UdpRange,
     ) -> Result<(Self, Handle)> {
         udp_range.validate()?;
@@ -244,29 +284,38 @@ impl Server {
         let identity = Identity::open(&config.data_dir.join("server-identity.json"))?;
         let (acceptor, certificate) = tls::acceptor(&config.data_dir, &identity)?;
         let policy = web_policy(&config.data_dir)?;
-        let listener = crate::listen_socket::tcp(config.bind).with_context(|| {
-            uu_i18n::format!(
-                "无法监听共享端口 TCP {}；端口可能已被占用或没有监听权限，请更换服务端口后重试",
-                config.bind.port()
-            )
-        })?;
-        let ipv6_listener = if dual_stack {
-            let port = listener.local_addr()?.port();
-            Some(
-                crate::listen_socket::tcp((std::net::Ipv6Addr::UNSPECIFIED, port).into())
-                    .with_context(|| {
-                        uu_i18n::format!(
-                            "无法监听 IPv6 共享端口 TCP {port}；请检查系统 IPv6 支持及端口占用"
-                        )
-                    })?,
-            )
-        } else {
-            None
+        let (incoming,tailnet) = match network {
+            Network::Embedded(bridge) => {
+                let listener = crate::tailscale::Listener::bind(bridge.clone(),config.bind.port()).await?;
+                (Incoming::Embedded(listener),Some(bridge))
+            }
+            Network::System { dual_stack } => {
+                let listener = crate::listen_socket::tcp(config.bind).with_context(|| {
+                    uu_i18n::format!(
+                        "无法监听共享端口 TCP {}；端口可能已被占用或没有监听权限，请更换服务端口后重试",
+                        config.bind.port()
+                    )
+                })?;
+                let ipv6_listener = if dual_stack {
+                    let port = listener.local_addr()?.port();
+                    Some(
+                        crate::listen_socket::tcp((std::net::Ipv6Addr::UNSPECIFIED, port).into())
+                            .with_context(|| {
+                                uu_i18n::format!(
+                                    "无法监听 IPv6 共享端口 TCP {port}；请检查系统 IPv6 支持及端口占用"
+                                )
+                            })?,
+                    )
+                } else {
+                    None
+                };
+                (Incoming::System(listener,ipv6_listener),None)
+            }
         };
         let info = ServerInfo {
             id: identity.id.clone(),
             name: config.name.clone(),
-            port: listener.local_addr()?.port(),
+            port: incoming.address()?.port(),
             fingerprint: hex::encode(Sha256::digest(&certificate)),
         };
         info.validate()?;
@@ -300,6 +349,7 @@ impl Server {
             }
         };
         let state = Arc::new(State {
+            tailnet,
             access,
             config,
             udp_range,
@@ -315,8 +365,7 @@ impl Server {
         };
         Ok((
             Self {
-                listener,
-                ipv6_listener,
+                incoming,
                 discovery,
                 requests,
                 state,
@@ -325,7 +374,7 @@ impl Server {
         ))
     }
     pub fn address(&self) -> Result<SocketAddr> {
-        Ok(self.listener.local_addr()?)
+        Ok(self.incoming.address()?)
     }
     pub fn status(&self) -> Result<Status> {
         Ok(Status::Listening {
@@ -334,16 +383,6 @@ impl Server {
             fingerprint: self.state.info.fingerprint.clone(),
         })
     }
-    async fn accept(&self) -> std::io::Result<(TcpStream, SocketAddr)> {
-        match &self.ipv6_listener {
-            Some(ipv6) => tokio::select! {
-                accepted=self.listener.accept()=>accepted,
-                accepted=ipv6.accept()=>accepted,
-            },
-            None => self.listener.accept().await,
-        }
-    }
-
     pub async fn run(mut self) -> Result<()> {
         let mut stop = self.state.stop.clone();
         let mut clients = JoinSet::new();
@@ -363,13 +402,13 @@ impl Server {
             }
             tokio::select! {
                 _=stop.changed()=>break,
-                accepted=self.accept()=>{
-                    let (socket,address)=accepted?;let Ok(permit)=permits.clone().try_acquire_owned()else{continue};
+                accepted=self.incoming.accept()=>{
+                    let (socket,local,address)=accepted?;let Ok(permit)=permits.clone().try_acquire_owned()else{continue};
                     let now=Instant::now();attempts.retain(|_,(t,_)|t.elapsed()<Duration::from_secs(60));
                     if attempts.len()>=64&&!attempts.contains_key(&address.ip()){continue}
                     let entry=attempts.entry(address.ip()).or_insert((now,0));if entry.1>=64{continue}entry.1+=1;
                     let state=self.state.clone();clients.spawn(async move{
-                        if let Err(error)=handle_socket(socket,state,permit).await{tracing::debug!(%error,"IP signaling client ended");}
+                        if let Err(error)=handle_socket(socket,local,address,state,permit).await{tracing::debug!(%error,"IP signaling client ended");}
                     });
                 }
                 request=async{requests.as_mut().unwrap().recv().await},if requests.is_some()=>if let Some(request)=request {
@@ -412,13 +451,13 @@ impl Drop for RouteGuard {
 }
 async fn handle_socket(
     socket: TcpStream,
+    local: SocketAddr,
+    peer: SocketAddr,
     state: Arc<State>,
     permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<()> {
     socket.set_nodelay(true)?;
-    let local = socket.local_addr()?;
-    let peer = socket.peer_addr()?;
-    if state.policy.allow_lan_ws && local_pair(local.ip(), peer.ip()) {
+    if state.tailnet.is_none() && state.policy.allow_lan_ws && local_pair(local.ip(), peer.ip()) {
         // WebSocket handshakes start with GET. Peeking leaves the bytes for
         // the selected handshake and keeps TLS on the same listening port.
         let mut first = [0];
@@ -541,7 +580,8 @@ async fn serve_socket<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
         pair_only,
         cleartext,
     };
-    let connection = wire::connection(ws, id.clone(), route, state.udp_range, true);
+    let mut connection = wire::connection(ws, id.clone(), route, state.udp_range, true);
+    connection.ice.tailnet = state.tailnet.clone();
     let (cancel, rx) = watch::channel(false);
     state
         .active

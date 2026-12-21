@@ -105,9 +105,7 @@ async fn connect(
         .connect(server, socket)
         .await?)
 }
-pub(super) async fn observe(endpoint: &str) -> Result<(SocketAddr, Vec<u8>)> {
-    let socket = TcpStream::connect(endpoint).await?;
-    let address = socket.peer_addr()?;
+pub(super) async fn observe(socket: TcpStream) -> Result<Vec<u8>> {
     let observed = Arc::new(Mutex::new(None));
     ensure!(
         connect(socket, Leaf::Observe(observed.clone()))
@@ -120,7 +118,7 @@ pub(super) async fn observe(endpoint: &str) -> Result<(SocketAddr, Vec<u8>)> {
         .unwrap()
         .take()
         .context("IP host did not present a TLS 1.3 certificate")?;
-    Ok((address, certificate))
+    Ok(certificate)
 }
 pub(super) async fn pinned(
     tcp: TcpStream,

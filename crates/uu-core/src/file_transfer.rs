@@ -1804,8 +1804,9 @@ pub(crate) fn host_channel(
     receive_dir: PathBuf,
     tasks: Arc<crate::native_tasks::Tasks>,
     push_rx: mpsc::UnboundedReceiver<HostPushJob>,
+    offer_tcp: bool,
 ) {
-    serve_channel(channel, receive_dir, tasks, push_rx, true);
+    serve_channel(channel, receive_dir, tasks, push_rx, offer_tcp);
 }
 
 // The WebRTC callback runs *before* handle_open. Closing a connecting
@@ -2156,6 +2157,7 @@ pub(crate) async fn viewer_channel(
     pc: &Arc<RTCPeerConnection>,
     client: Arc<Client>,
     lan_peer: Option<IpAddr>,
+    allow_tcp: bool,
     tasks: Arc<crate::native_tasks::Tasks>,
 ) -> Result<Arc<RTCDataChannel>> {
     let channel = pc.create_data_channel(LABEL, None).await?;
@@ -2208,7 +2210,10 @@ pub(crate) async fn viewer_channel(
     }));
 
     let dc = channel.clone();
-    let pc_weak = Arc::downgrade(pc);
+    // A userspace tailnet has no OS route for a separate TCP socket. Even
+    // with a legacy host offering one, keep transfers on the paired channel.
+    let pc_weak = if allow_tcp { Arc::downgrade(pc) } else { Weak::new() };
+    let lan_peer = lan_peer.filter(|_| allow_tcp);
     tasks.spawn("file_transfer_viewer", |mut stop| async move {
         if dc.ready_state() != RTCDataChannelState::Open {
             tokio::select! {
@@ -3284,7 +3289,7 @@ mod tests {
                 Box::pin(async move { serve_channel(channel, dir, tasks, push, direct) })
             }));
             let client = Arc::new(Client::new());
-            let _channel = viewer_channel(&viewer.pc, client.clone(), Some(ip), viewer.tasks.clone()).await.unwrap();
+            let _channel = viewer_channel(&viewer.pc, client.clone(), Some(ip), true, viewer.tasks.clone()).await.unwrap();
             host.remote(viewer.description(true).await.unwrap(), ip).await.unwrap();
             viewer.remote(host.description(false).await.unwrap(), ip).await.unwrap();
             tokio::try_join!(host.connected(), viewer.connected()).unwrap();
@@ -3377,7 +3382,7 @@ mod tests {
             Box::pin(async move { serve_channel(channel, receive, tasks, push, false); })
         }));
         let client = Arc::new(Client::new());
-        let _channel = viewer_channel(&viewer.pc, client.clone(), None, viewer.tasks.clone()).await.unwrap();
+        let _channel = viewer_channel(&viewer.pc, client.clone(), None, true, viewer.tasks.clone()).await.unwrap();
         host.remote(viewer.description(true).await.unwrap(), ip).await.unwrap();
         viewer.remote(host.description(false).await.unwrap(), ip).await.unwrap();
         tokio::try_join!(host.connected(), viewer.connected()).unwrap();
@@ -3429,7 +3434,7 @@ mod tests {
             let tasks = tasks.clone();
             let push_rx = push_rx.take().expect("one generated file transfer channel");
             Box::pin(async move {
-                host_channel(channel, host_dir, tasks, push_rx);
+                host_channel(channel, host_dir, tasks, push_rx, true);
             })
         }));
 

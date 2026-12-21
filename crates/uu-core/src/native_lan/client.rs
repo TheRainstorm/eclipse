@@ -15,13 +15,22 @@ pub struct Found {
     pub pairing_open: bool,
     pub device: PublicDevice,
 }
-async fn open(socket: TcpStream, certificate: &[u8]) -> Result<(Client, IpRoute)> {
-    let address = socket.peer_addr()?;
+async fn dial(endpoint: &str, tailnet: Option<&crate::tailscale::Authority>) -> Result<(TcpStream, SocketAddr, SocketAddr)> {
+    if let Some(node) = tailnet {
+        let (stream, endpoints) = node.connect().await?;
+        Ok((stream, endpoints.local, endpoints.peer))
+    } else {
+        let stream = TcpStream::connect(endpoint).await?;
+        let pair = (stream.local_addr()?, stream.peer_addr()?);
+        Ok((stream, pair.0, pair.1))
+    }
+}
+
+async fn open((socket, local, address): (TcpStream, SocketAddr, SocketAddr), certificate: &[u8]) -> Result<(Client, IpRoute)> {
     let stream = tls::pinned(socket, certificate).await?;
-    let tcp = stream.get_ref().0;
     let route = IpRoute {
-        local: tcp.local_addr()?.ip(),
-        peer: tcp.peer_addr()?.ip(),
+        local: local.ip(),
+        peer: address.ip(),
         browser: false,
         pair_only: false,
         cleartext: false,
@@ -46,16 +55,20 @@ async fn bounded_endpoint<T>(
         .map_err(|error| anyhow::anyhow!("{}: {error:#}", uu_i18n::format!("无法连接 {endpoint}；请确认目标已启用共享、服务端口正确，并允许防火墙 TCP 入站连接")))
 }
 async fn inspect_pinned(endpoint: &str, pin: Option<&[u8]>) -> Result<Found> {
+    inspect_route(endpoint, pin, None).await
+}
+async fn inspect_route(endpoint: &str, pin: Option<&[u8]>, tailnet: Option<&crate::tailscale::Authority>) -> Result<Found> {
     let endpoint = crate::native_discovery::endpoint(endpoint)?;
     bounded_endpoint(&endpoint, async {
         let (socket, certificate) = match pin {
-            Some(cert) => (TcpStream::connect(&endpoint).await?, cert.to_vec()),
+            Some(cert) => (dial(&endpoint,tailnet).await?, cert.to_vec()),
             None => {
-                let (address, cert) = tls::observe(&endpoint).await?;
-                (TcpStream::connect(address).await?, cert)
+                let (stream,_,address) = dial(&endpoint,tailnet).await?;
+                let cert = tls::observe(stream).await?;
+                (dial(&address.to_string(),tailnet).await?, cert)
             }
         };
-        let address = socket.peer_addr()?;
+        let address = socket.2;
         let (mut ws, _) = open(socket, &certificate).await?;
         wire::send(&mut ws, &wire::First::Info { version: 1 }).await?;
         let wire::Welcome::Info {
@@ -161,13 +174,21 @@ pub(crate) async fn connect_device_with_udp_range(
     display: &PairingDisplay,
     udp_range: crate::stream_ports::UdpRange,
 ) -> Result<DeviceConnection> {
+    connect_route(endpoint,store,name,expected,old,media,display,udp_range,None).await
+}
+
+pub(crate) async fn connect_route(
+    endpoint:&str, store:&TrustStore, name:&str, expected:Option<&str>,
+    old:Option<&store::Device>, media:bool, display:&PairingDisplay,
+    udp_range:crate::stream_ports::UdpRange, tailnet:Option<&crate::tailscale::Authority>,
+) -> Result<DeviceConnection> {
     udp_range.validate()?;
     let pin = expected
         .map(|id| remembered_pin(store, id, None))
         .transpose()?
         .flatten();
     let cert = old.map(|d| d.certificate.as_slice()).or(pin.as_deref());
-    let found = inspect_pinned(endpoint, cert).await?;
+    let found = inspect_route(endpoint, cert, tailnet).await?;
     let device = found.device.id();
     ensure!(
         expected.is_none_or(|id| device == id)
@@ -183,7 +204,7 @@ pub(crate) async fn connect_device_with_udp_range(
         );
     }
     let (mut ws, mut route) = bounded_endpoint(endpoint, async {
-        open(TcpStream::connect(found.address).await?, &found.certificate).await
+        open(dial(&found.address.to_string(),tailnet).await?, &found.certificate).await
     })
     .await?;
     route.pair_only = !media;
@@ -212,7 +233,8 @@ pub(crate) async fn connect_device_with_udp_range(
         uuid::Uuid::parse_str(&session).is_ok() && stun.is_empty() && turn.is_empty(),
         "invalid IP rendezvous response"
     );
-    let connection = wire::connection(ws, session, route, udp_range, false);
+    let mut connection = wire::connection(ws, session, route, udp_range, false);
+    connection.ice.tailnet = tailnet.and_then(|node|node.bridge.clone());
     let ice = connection.ice.clone();
     let mut bootstrap = Bootstrap::viewer(connection).await?;
     let result = async {

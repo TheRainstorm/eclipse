@@ -103,6 +103,7 @@ mod pyrowave_rtp;
 mod video_timing;
 
 pub mod input_ownership;
+pub mod tailscale;
 
 pub mod native_gamepad;
 

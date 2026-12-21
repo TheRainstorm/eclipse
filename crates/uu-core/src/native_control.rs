@@ -668,6 +668,7 @@ pub(crate) struct HostControl {
     clipboard_registered: AtomicBool,
     clipboard_version: std::sync::atomic::AtomicU8,
     file_transfer_allowed: AtomicBool,
+    file_transfer_tcp: AtomicBool,
     file_transfer_registered: AtomicBool,
     file_transfer_push: Mutex<Option<mpsc::UnboundedSender<crate::file_transfer::HostPushJob>>>,
     port_forward_allowed: AtomicBool,
@@ -844,6 +845,9 @@ impl HostControl {
             worker.request(enabled);
         }
     }
+    pub fn file_transfer_tcp(&self, enabled: bool) {
+        self.file_transfer_tcp.store(enabled, Ordering::Release);
+    }
     pub fn set_input_permissions(&self,input:crate::device_trust::InputPermissions)->Result<()> {
         let requested=input.mask();
         let limit=self.input_limit.load(Ordering::Acquire);
@@ -997,6 +1001,7 @@ impl HostControl {
             cursor:Mutex::new(None),cursor_registered:AtomicBool::new(false),
             clipboard_version: std::sync::atomic::AtomicU8::new(1),
             file_transfer_allowed: AtomicBool::new(false),
+            file_transfer_tcp: AtomicBool::new(true),
             file_transfer_registered: AtomicBool::new(false),
             file_transfer_push: Mutex::new(None),
             port_forward_allowed: AtomicBool::new(false),
@@ -1137,7 +1142,8 @@ impl HostControl {
                         *closed_host.file_transfer_push.lock().unwrap()=None;
                         Box::pin(async {})
                     }));
-                    crate::file_transfer::host_channel(channel, crate::file_transfer::default_receive_dir(), tasks,push_rx);
+                    crate::file_transfer::host_channel(channel, crate::file_transfer::default_receive_dir(), tasks,push_rx,
+                        host.file_transfer_tcp.load(Ordering::Acquire));
                     return;
                 }
                 if crate::port_forward::accepts(&channel)

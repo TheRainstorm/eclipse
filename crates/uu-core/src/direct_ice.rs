@@ -15,6 +15,8 @@ use webrtc::{
 #[derive(Clone, Default)]
 pub struct InternetIce {
     pub(crate) ip_route: Option<IpRoute>,
+    /// Only the authenticated local tsnet component may back this IP route.
+    pub(crate) tailnet: Option<crate::tailscale::Bridge>,
     pub(crate) udp_range: crate::stream_ports::UdpRange,
     urls: Vec<String>,
     turn: Vec<RTCIceServer>,
@@ -23,7 +25,8 @@ pub struct InternetIce {
     path: PathPolicy,
 }
 
-/// Only the IP listener/connector may construct this from its real TCP socket.
+/// The IP listener/connector supplies the real peer, either from the system
+/// TCP socket or the authenticated tsnet socket, never from an SDP address.
 #[derive(Clone,Copy,Debug)]
 pub(crate) struct IpRoute {
     pub local:std::net::IpAddr,
