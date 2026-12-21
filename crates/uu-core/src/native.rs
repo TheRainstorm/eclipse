@@ -1844,4 +1844,162 @@ mod tests {
         writer.write_u32(u32::MAX).await.unwrap();
         assert!(read_message::<Offer>(&mut reader).await.is_err());
     }
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires Sway/foot and a Linux host with no active Sway or physical X11 outputs"]
+    async fn linux_host_creates_headless_display_streams_and_accepts_input() {
+        use crate::capabilities::Capability;
+        use crate::device_auth::PairingControl;
+        use crate::device_trust::{Permissions, TrustStore};
+        use crate::native_input::InputCommand;
+        use crate::shared_host::{Access, SessionContext, SessionGate};
+        use crate::virtual_display::Manager;
+        let root = tempfile::tempdir().unwrap();
+        // The process-global Manager resolves its private store once. Point it
+        // at the isolated profile before the host touches any display settings.
+        std::env::set_var("XDG_DATA_HOME", root.path().join("xdg-data"));
+        std::env::set_var("XDG_STATE_HOME", root.path().join("xdg-state"));
+        let paths = crate::Config {
+            data_dir: root.path().join("host"),
+            state_dir: root.path().join("state"),
+            signaling_host: String::new(),
+        };
+        let trust = TrustStore::open(paths.at("device-trust")).unwrap();
+        let client = TrustStore::open(root.path().join("client"))
+            .unwrap()
+            .card("Generated client");
+        let mut details = Permissions::CONTROL.details();
+        details.manage_server = true;
+        let permissions = Permissions::CONTROL.with_details(details);
+        trust.authorize(client.clone(), permissions).unwrap();
+        let (sender, _) = mpsc::unbounded_channel();
+        let access = Arc::new(Access {
+            store: trust,
+            name: "Generated host".into(),
+            pairing: Arc::new(PairingControl::new(sender)),
+            sessions: Arc::new(SessionGate::with_host_reports(&paths, &paths.data_dir)),
+        });
+        let lease = access.claim(&client.id()).unwrap();
+        let (mut config, file) = config();
+        config.session = Some(SessionContext {
+            access,
+            peer: client.id(),
+            permissions,
+            session_id: Some(lease.id().into()),
+            browser_share: None,
+        });
+        config.source = CaptureSource::Desktop { initial_monitor: None };
+        config.allow_input = true;
+        config.fps = 10;
+        config.bitrate_kbps = 1500;
+        config.encoder = EncoderPreference::Software;
+        config.session_limit = Some(Duration::from_secs(20));
+        let (host_stop, rx) = watch::channel(false);
+        let host = tokio::spawn(serve(config, rx));
+        let invite = invitation(&file).await;
+        let stats = Arc::new(MediaStats::default());
+        let observed = stats.clone();
+        let (frames, mut images) = frame_channel();
+        let (view_stop, rx) = watch::channel(false);
+        let (input, receive) = crate::native_input::channel(true);
+        let viewer = tokio::spawn(async move {
+            view_with_input(&invite, frames, observed, rx, receive).await
+        });
+        let validation = timeout(Duration::from_secs(20), async {
+            while stats.decoded_total.load(Ordering::Acquire) < 3 {
+                while let Ok(frame) = images.try_recv() {
+                    ensure!((frame.1, frame.2) == (1920, 1080), "unexpected decoded frame size");
+                }
+                ensure!(!viewer.is_finished(), "viewer ended before decoding a headless desktop");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut catalog = None;
+            while Instant::now() < deadline {
+                if let Ok(id) = stats
+                    .virtual_displays
+                    .request(crate::native_virtual_display::Request::Inspect)
+                {
+                    let reply_deadline = Instant::now() + Duration::from_secs(2);
+                    while Instant::now() < reply_deadline {
+                        if let Some(reply) = stats.virtual_displays.take_response(id) {
+                            catalog = Some(reply);
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    if catalog.is_some() {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let Some(crate::native_virtual_display::Response::Snapshot {
+                status,
+                displays,
+                ..
+            }) = catalog
+            else {
+                bail!("virtual display management did not return a snapshot");
+            };
+            ensure!(
+                status.supported,
+                "Linux virtual display backend reported unsupported: {}",
+                status.explanation
+            );
+            ensure!(
+                displays
+                    .iter()
+                    .any(|display| display.source == "HEADLESS-1" && display.active),
+                "headless display missing from virtual display catalog: {displays:?}"
+            );
+            let input_deadline = Instant::now() + Duration::from_secs(5);
+            while !stats.capabilities.allows(Capability::Input) {
+                ensure!(Instant::now() < input_deadline, "remote input was not granted");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            input.send(InputCommand::Absolute { x: 16_384, y: 16_384 })?;
+            input.send(InputCommand::Button {
+                button: uu_input::MouseButton::Left,
+                pressed: true,
+            })?;
+            input.send(InputCommand::Button {
+                button: uu_input::MouseButton::Left,
+                pressed: false,
+            })?;
+            input.send(InputCommand::Key {
+                usage: 0x04,
+                pressed: true,
+            })?;
+            input.send(InputCommand::Key {
+                usage: 0x04,
+                pressed: false,
+            })?;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await;
+        view_stop.send_replace(true);
+        host_stop.send_replace(true);
+        let viewer_result = timeout(Duration::from_secs(5), viewer).await.unwrap().unwrap();
+        let host_result = timeout(Duration::from_secs(15), host).await.unwrap().unwrap();
+        let _ = Manager::shared().shutdown_manual();
+        validation.unwrap().unwrap();
+        viewer_result.unwrap();
+        let report = host_result.unwrap();
+        assert!(
+            report.sent >= 3 && report.captured >= report.sent,
+            "host did not stream desktop frames: {report:?}"
+        );
+        assert!(
+            report.input_events >= 3,
+            "host did not receive remote input: {report:?}"
+        );
+        assert!(
+            report.input_errors == 0,
+            "remote input failed: {report:?}"
+        );
+        assert_eq!(uu_capture::wayland_socket(), None);
+        drop(lease);
+    }
 }
