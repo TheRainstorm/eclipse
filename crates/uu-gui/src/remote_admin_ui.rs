@@ -53,7 +53,7 @@ impl RemoteAdminUi {
         ui.add_space(12.);
         if section==super::settings_page::Section::Connections {
             ui.label(uu_i18n::format!("已连接 {} 个会话",snapshot.connections.len()));
-            ui.weak(uu_i18n::text("客户端只能查看会话状态；键盘、鼠标、手柄和画质由被控端服务面板控制。"));
+            ui.weak(uu_i18n::text("此页显示会话摘要。管理连接请打开“工具 → 远端会话中心”。"));
             for connection in snapshot.connections {
                 ui.push_id(&connection.id,|ui| {
                     ui.group(|ui| {

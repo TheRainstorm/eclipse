@@ -165,17 +165,21 @@ impl Service {
     }
     /// Snapshot at admission; existing media retains its previous settings.
     pub(crate) fn defaults(&self)->Sharing {self.active.lock().unwrap().clone()}
-    fn session_rows(access:&crate::shared_host::Access, only_peer:Option<&str>) -> Vec<SessionControl> {
-        access.sessions.details().into_iter().filter(|(_,peer,_)| only_peer.is_none_or(|p| p==peer)).map(|(id,peer,status)| {
-                    let record=access.peer_permissions(&peer).ok().flatten();
-                    let name=record.as_ref().map_or_else(||uu_i18n::text("已授权设备").into(),|(device,_)|device.name.clone());
-                    let permissions=record.map(|(_,p)|p).unwrap_or(Permissions::VIEW);
-                    let status=match status {
-                        crate::native::HostStatus::Streaming{width,height,fps,..}=>format!("{width}×{height} · {fps} FPS"),
-                        _=>uu_i18n::text("正在建立串流").into(),
-                    };
-                    SessionControl{id:id.clone(),peer,name,status,permissions,control:access.sessions.session_control_snapshot(&id)}
-                }).collect()
+    fn session_rows(access: &crate::shared_host::Access, only_peer: Option<&str>) -> Vec<SessionControl> {
+        access.sessions.details().into_iter()
+            .filter(|(_,peer,_)| only_peer.is_none_or(|p| p == peer))
+            .map(|(id, peer, status)| {
+                let record = access.peer_permissions(&peer).ok().flatten();
+                let name = record.as_ref().map_or_else(|| uu_i18n::text("已授权设备").into(), |(device,_)| device.name.clone());
+                let permissions = record.map(|(_,p)|p).unwrap_or(Permissions::VIEW);
+                let status = match status {
+                    crate::native::HostStatus::Streaming { width, height, fps, encoder, audio } =>
+                        format!("{width}×{height} · {fps} FPS · {encoder} · {audio}"),
+                    _ => uu_i18n::text("正在建立串流").into(),
+                };
+                let control = access.sessions.session_control_snapshot(&id);
+                SessionControl {id, peer, name, status, permissions, control}
+            }).collect()
     }
     fn grant(context:&SessionContext)->Result<Permissions> {
         Ok(context.access.peer_permissions(&context.peer)?.context(uu_i18n::text("设备授权已撤销"))?.1)
@@ -198,7 +202,7 @@ impl Service {
     fn execute_granted(&self,access:&crate::shared_host::Access,grant:Permissions,request:Request,local:bool)->Result<Response> {
         grant.validate()?;
         if !local && !matches!(request,Request::Inspect) {
-            anyhow::bail!("{}",uu_i18n::text("客户端只能查看主机管理信息；连接控制请在服务端操作"));
+            anyhow::bail!("{}",uu_i18n::text("客户端只能查看此页的主机信息，请在会话中心管理连接"));
         }
         ensure!(!request.is_mutation()||!access.sessions.configuration_switching(),"服务正在切换配置，请稍后重试。");
         if request.is_mutation() {ensure!(grant.details().manage_server,"{}", uu_i18n::format!("本机未授予管理服务和连接权限"));}

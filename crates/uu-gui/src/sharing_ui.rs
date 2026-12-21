@@ -12,7 +12,6 @@ use uu_core::{
     device_book::Book,
     device_internet::EndpointStatus,
     device_trust::{InputPermissions, Permissions, TrustStore},
-    native::HostStatus,
     native_lan as lan,
     shared_host::Access,
 };
@@ -319,18 +318,6 @@ struct Pending {
     manage:Option<bool>,
     temporary:bool,
 }
-pub(super) struct SessionView {
-    pub id:String,
-    pub name:String,
-    pub status:HostStatus,
-    pub input:InputPermissions,
-    pub max_input:InputPermissions,
-    pub fps:u32,
-    pub bitrate_kbps:u32,
-    pub display:Option<i32>,
-    pub displays:Vec<uu_core::screen_control::RemoteScreen>,
-}
-
 #[derive(Default)]
 pub(super) struct HostUi {
     startup: Startup,
@@ -438,22 +425,6 @@ impl HostUi {
         anyhow::ensure!(!self.stopping, "{}", uu_i18n::text("本机共享正在停止。"));
         uu_core::host_runtime::reconnect_account(&self.endpoints, identity)
     }
-    pub fn sessions(&self) -> Vec<SessionView> {
-        let Some(access)=&self.access else{return Vec::new();};
-        access.sessions.details().into_iter().map(|(id,peer,status)| {
-            let record=access.peer_permissions(&peer).ok().flatten();
-            let name=record.as_ref().map(|(d,_)|d.name.clone()).unwrap_or_else(||uu_i18n::text("已授权设备").into());
-            let permissions=record.map(|(_,p)|p).unwrap_or(Permissions::VIEW);
-            let control=access.sessions.session_control_snapshot(&id);
-            let input=control.as_ref().map_or_else(||permissions.input_permissions(),|c|c.input);
-            let max_input=control.as_ref().map_or_else(||permissions.input_permissions(),|c|c.max_input);
-            let fps=control.as_ref().map_or(0,|c|c.fps);
-            let bitrate_kbps=control.as_ref().map_or(0,|c|c.bitrate_kbps);
-            let display=control.as_ref().and_then(|c|c.display);
-            let displays=control.map_or_else(Vec::new,|c|c.displays);
-            SessionView{id,name,status,input,max_input,fps,bitrate_kbps,display,displays}
-        }).collect()
-    }
     pub(super) fn session_summary(&self) -> crate::host_sessions::Summary {
         let Some(access)=&self.access else {return Default::default();};
         let sessions=access.sessions.sessions();
@@ -501,21 +472,6 @@ impl HostUi {
                 ui.weak(uu_i18n::text("主机管理尚未就绪。"));
             }
         }
-    }
-    pub fn set_session_input(&self, session:&str, input:InputPermissions) -> anyhow::Result<()> {
-        let access=self.access.as_ref().ok_or_else(||anyhow::anyhow!("{}", uu_i18n::format!("本机共享未运行")))?;
-        access.sessions.set_session_input(session,input)
-    }
-    pub fn set_session_quality(&self, session:&str, update:uu_core::native_quality::Update) -> anyhow::Result<()> {
-        let access=self.access.as_ref().ok_or_else(||anyhow::anyhow!("{}", uu_i18n::format!("本机共享未运行")))?;
-        access.sessions.set_session_quality(session,update)
-    }
-    pub fn set_session_display(&self, session:&str, id:i32) -> anyhow::Result<()> {
-        let access=self.access.as_ref().ok_or_else(||anyhow::anyhow!("{}", uu_i18n::format!("本机共享未运行")))?;
-        access.sessions.set_session_display(session,id)
-    }
-    pub fn disconnect_session(&self, id:&str) {
-        if let Some(access)=&self.access {access.sessions.disconnect_session(id);}
     }
     pub fn pairing_open(&self) -> bool {
         self.access.as_ref().is_some_and(|a| a.pairing.is_open())
