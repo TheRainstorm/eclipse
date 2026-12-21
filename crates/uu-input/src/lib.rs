@@ -101,6 +101,16 @@ pub enum InputEvent {
 
 pub trait InputInjector: Send {
     fn inject(&mut self, event: InputEvent) -> Result<(), InputError>;
+    /// Independent motion and clicks. The keyboard keeps the desktop focus.
+    fn supports_independent_pointer(&self) -> bool { false }
+    /// Called on the injection thread after releasing the previous input state.
+    /// A failed activation must never be treated as ordinary mouse input.
+    fn set_independent_pointer(&mut self, enabled: bool) -> Result<(), InputError> {
+        if enabled {
+            return Err(InputError::Unavailable("independent pointer unavailable".into()));
+        }
+        Ok(())
+    }
     fn supports_text(&self) -> bool { false }
     /// Authorized text input stays on the injector's owning thread.
     fn text(&mut self, _value: &str) -> Result<(), InputError> {

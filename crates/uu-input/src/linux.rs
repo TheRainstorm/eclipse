@@ -1,6 +1,7 @@
 //! XTest input in the same authorized X11 session as desktop capture.
 //! This backend never opens /dev/uinput or controls native Wayland surfaces.
 use crate::{release_owned, HeldInput, InputError, InputEvent, InputInjector, MouseButton};
+mod pointer;
 use x11rb::{
     connection::Connection,
     protocol::{
@@ -18,6 +19,8 @@ fn backend(error: impl std::fmt::Display) -> InputError {
 
 pub struct XTestInjector {
     conn: RustConnection,
+    display: Option<String>,
+    pointer: Option<pointer::Master>,
     root: u32,
     width: i32,
     height: i32,
@@ -50,6 +53,8 @@ impl XTestInjector {
         );
         Ok(Self {
             conn,
+            display: display.map(str::to_owned).or_else(|| std::env::var("DISPLAY").ok()),
+            pointer: None,
             root,
             width,
             height,
@@ -58,7 +63,13 @@ impl XTestInjector {
         })
     }
     fn fake(&self, kind: u8, detail: u8, root: u32, x: i16, y: i16) -> Result<(), InputError> {
-        self.conn
+        // XISetClientPointer also changes the client's keyboard. Keep the
+        // original connection for keys so both users type at the active focus.
+        let conn = match (&self.pointer, kind) {
+            (_, KEY_PRESS_EVENT | KEY_RELEASE_EVENT) | (None, _) => &self.conn,
+            (Some(pointer), _) => pointer.connection()?,
+        };
+        conn
             .xtest_fake_input(kind, detail, 0, root, x, y, 0)
             .map_err(backend)?
             .check()
@@ -138,6 +149,22 @@ impl XTestInjector {
     }
 }
 impl InputInjector for XTestInjector {
+    fn supports_independent_pointer(&self) -> bool {
+        self.display.is_some() && pointer::supported(&self.conn)
+    }
+    fn set_independent_pointer(&mut self, enabled: bool) -> Result<(), InputError> {
+        if enabled != self.pointer.is_some() {
+            self.release_all()?;
+            if enabled {
+                let display = self.display.as_deref().ok_or_else(|| backend("missing X display"))?;
+                self.pointer = Some(pointer::Master::open(display, self.root)?);
+            } else if let Some(pointer) = self.pointer.as_mut() {
+                pointer.remove()?;
+                self.pointer = None;
+            }
+        }
+        Ok(())
+    }
     fn inject(&mut self, event: InputEvent) -> Result<(), InputError> {
         if !self.held.should_emit(event) {
             return Ok(());

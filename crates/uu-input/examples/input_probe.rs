@@ -9,6 +9,7 @@ fn main() -> anyhow::Result<()> {
     use x11rb::{
         connection::Connection,
         protocol::{
+            xinput::ConnectionExt as _,
             xproto::{
                 ConnectionExt as _, CreateWindowAux, EventMask, InputFocus, KeyButMask, WindowClass,
             },
@@ -160,8 +161,53 @@ fn main() -> anyhow::Result<()> {
         conn.get_input_focus()?.reply()?.focus == window,
         "owned fixture lost focus"
     );
+    conn.xinput_xi_query_version(2, 0)?.reply()?;
+    let masters =
+        || -> anyhow::Result<usize> { Ok(conn.xinput_xi_query_device(1u16)?.reply()?.infos.len()) };
+    let original = masters()?;
+    ensure!(input.supports_independent_pointer());
+    for _ in 0..2 {
+        input.set_independent_pointer(true)?;
+        ensure!(masters()? == original + 2);
+        input.inject(I::MouseMoveAbsolute { x: 165, y: 94 })?;
+        input.inject(I::MouseButton {
+            button: MouseButton::Left,
+            pressed: true,
+        })?;
+        other.inject(I::MouseMoveAbsolute { x: 25, y: 42 })?;
+        input.inject(I::MouseMoveRelative { dx: 3, dy: 4 })?;
+        input.inject(I::Key {
+            key: KeyCode::ENTER,
+            pressed: true,
+        })?;
+        input.set_independent_pointer(false)?;
+        let pointer = conn.query_pointer(root)?.reply()?;
+        ensure!(
+            (pointer.root_x, pointer.root_y) == (25, 42),
+            "physical pointer moved"
+        );
+        ensure!(masters()? == original, "secondary devices leaked");
+        let mut received = (false, false, false, false);
+        while let Some(event) = conn.poll_for_event()? {
+            match event {
+                Event::ButtonPress(e) if e.detail == 1 => {
+                    received.0 = (e.root_x, e.root_y) == (165, 94)
+                }
+                Event::ButtonRelease(e) if e.detail == 1 => {
+                    received.1 = (e.root_x, e.root_y) == (168, 98)
+                }
+                Event::KeyPress(e) if e.event == window => received.2 = true,
+                Event::KeyRelease(e) if e.event == window => received.3 = true,
+                _ => {}
+            }
+        }
+        ensure!(
+            received == (true, true, true, true),
+            "independent input edges: {received:?}"
+        );
+    }
     conn.destroy_window(window)?.check()?;
-    println!("{{\"input\":\"passed\",\"keys\":{},\"buttons\":{},\"absolute\":true,\"relative\":true,\"session_release\":true}}",keys.len(),buttons.len());
+    println!("{{\"input\":\"passed\",\"keys\":{},\"buttons\":{},\"absolute\":true,\"relative\":true,\"session_release\":true,\"independent_pointer\":true}}",keys.len(),buttons.len());
     Ok(())
 }
 #[cfg(not(target_os = "linux"))]
