@@ -1,0 +1,227 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http/httptest"
+	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"tailscale.com/net/netns"
+	"tailscale.com/tsnet"
+	"tailscale.com/tstest/integration"
+	"tailscale.com/tstest/integration/testcontrol"
+	"tailscale.com/types/logger"
+)
+
+func check(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+type testNode struct {
+	listener net.Listener
+	key      []byte
+	ip       netip.Addr
+}
+
+func testPair(t *testing.T) (testNode, testNode) {
+	netns.SetEnabled(false)
+	t.Cleanup(func() { netns.SetEnabled(true) })
+	for _, key := range []string{"TS_AUTHKEY", "TS_AUTH_KEY", "TS_CLIENT_ID", "TS_CLIENT_SECRET", "TS_ID_TOKEN", "TS_AUDIENCE", "TS_CONTROL_URL", "TSNET_FORCE_LOGIN"} {
+		t.Setenv(key, "")
+	}
+	t.Setenv("TS_NO_LOGS_NO_SUPPORT", "true")
+	server := &testcontrol.Server{
+		DERPMap:        integration.RunDERPAndSTUN(t, logger.Discard, "127.0.0.1"),
+		MagicDNSDomain: "fixture.test", Logf: logger.Discard,
+	}
+	server.HTTPTestServer = httptest.NewServer(server)
+	t.Cleanup(server.HTTPTestServer.Close)
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+	defer cancel()
+	makeNode := func(name string) testNode {
+		node := &tsnet.Server{Dir: t.TempDir(), Hostname: name, ControlURL: server.HTTPTestServer.URL, Logf: logger.Discard, UserLogf: logger.Discard}
+		t.Cleanup(func() { node.Close() })
+		_, err := node.Up(ctx)
+		check(t, err)
+		ip, _ := node.TailscaleIPs()
+		listener, err := net.Listen("tcp4", "127.0.0.1:0")
+		check(t, err)
+		t.Cleanup(func() { listener.Close() })
+		key := make([]byte, 32)
+		rand.Read(key)
+		service := bridge{node: node, key: key}
+		go service.run(listener)
+		return testNode{listener, key, ip}
+	}
+	a, b := makeNode("first"), makeNode("second")
+	for _, n := range []testNode{a, b} {
+		for {
+			var view snapshot
+			n.call(t, request{Op: "status"}, &view).Close()
+			if len(view.Peers) == 1 && view.Peers[0].ID != "" && view.URL == "" {
+				break
+			}
+			if ctx.Err() != nil {
+				t.Fatal("peer directory did not converge")
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+	return a, b
+}
+
+func readJSON(t *testing.T, c net.Conn, reply any) {
+	t.Helper()
+	var n uint32
+	check(t, binary.Read(c, binary.BigEndian, &n))
+	if n > 4<<20 {
+		t.Fatal("oversized reply")
+	}
+	data := make([]byte, n)
+	_, err := io.ReadFull(c, data)
+	check(t, err)
+	check(t, json.Unmarshal(data, reply))
+}
+
+func (n testNode) call(t *testing.T, req request, reply any) net.Conn {
+	t.Helper()
+	c, err := net.DialTimeout("tcp", n.listener.Addr().String(), time.Second)
+	check(t, err)
+	t.Cleanup(func() { c.Close() })
+	c.SetDeadline(time.Now().Add(12 * time.Second))
+	var client [32]byte
+	rand.Read(client[:])
+	_, err = c.Write(client[:])
+	check(t, err)
+	var hello [64]byte
+	_, err = io.ReadFull(c, hello[:])
+	check(t, err)
+	if !hmac.Equal(hello[32:], proof(n.key, 1, client[:], hello[:32], nil)) {
+		t.Fatal("identity mismatch")
+	}
+	raw, err := json.Marshal(req)
+	check(t, err)
+	_, err = c.Write(proof(n.key, 2, client[:], hello[:32], raw))
+	check(t, err)
+	check(t, send(c, req))
+	readJSON(t, c, reply)
+	return c
+}
+
+func TestBadProofRejected(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	done := make(chan error, 1)
+	go func() { _, err := authenticate(server, make([]byte, 32)); done <- err }()
+	client.SetDeadline(time.Now().Add(2 * time.Second))
+	client.Write(make([]byte, 32))
+	_, err := io.ReadFull(client, make([]byte, 64))
+	check(t, err)
+	client.Write(make([]byte, 32))
+	check(t, send(client, request{Op: "status"}))
+	if <-done == nil {
+		t.Fatal("invalid caller accepted")
+	}
+}
+
+func TestPrivateTailnet(t *testing.T) {
+	host, client := testPair(t)
+	const port = 48998
+	var listening struct{ Ready bool }
+	lease := host.call(t, request{Op: "listen", Port: port}, &listening)
+	if !listening.Ready {
+		t.Fatal("listen failed")
+	}
+	var clientSide, serverSide endpoints
+	outgoing := client.call(t, request{Op: "dial", Target: netip.AddrPortFrom(host.ip, port)}, &clientSide)
+	var incoming struct{ ID string }
+	readJSON(t, lease, &incoming)
+	accepted := host.call(t, request{Op: "take", ID: incoming.ID}, &serverSide)
+	if serverSide.Peer != clientSide.Local || clientSide.Peer != serverSide.Local || clientSide.Local == "" {
+		t.Fatal("wrong endpoint")
+	}
+	var refusal struct{ Error string }
+	host.call(t, request{Op: "take", ID: incoming.ID}, &refusal).Close()
+	if refusal.Error != "expired" {
+		t.Fatal("incoming connection claimed twice")
+	}
+	_, err := outgoing.Write([]byte("Eclipse"))
+	check(t, err)
+	p := make([]byte, 7)
+	_, err = io.ReadFull(accepted, p)
+	check(t, err)
+	if string(p) != "Eclipse" {
+		t.Fatal("TCP payload changed")
+	}
+	client.call(t, request{Op: "dial", Target: netip.MustParseAddrPort("127.0.0.1:80")}, &refusal).Close()
+	if refusal.Error != "unknown_node" {
+		t.Fatal("non-tailnet target accepted")
+	}
+	socket := func(n testNode, peer netip.Addr, port uint16) net.Conn {
+		var result struct{ Local string }
+		c := n.call(t, request{Op: "udp", Local: n.ip, Peer: peer, First: port, Last: port}, &result)
+		if result.Local != netip.AddrPortFrom(n.ip, port).String() {
+			t.Fatal("wrong UDP socket")
+		}
+		return c
+	}
+	a := socket(host, client.ip, 49001)
+	b := socket(client, host.ip, 49002)
+	frame := []byte{0, 5, 0, 0, 1, 2, 3}
+	for _, it := range []struct {
+		from, to net.Conn
+		src, dst uint16
+	}{{a, b, 49001, 49002}, {b, a, 49002, 49001}} {
+		binary.BigEndian.PutUint16(frame[2:], it.dst)
+		_, err := it.from.Write(frame)
+		check(t, err)
+		var received [7]byte
+		_, err = io.ReadFull(it.to, received[:])
+		check(t, err)
+		if binary.BigEndian.Uint16(received[2:]) != it.src || string(received[4:]) != string(frame[4:]) {
+			t.Fatal("datagram changed")
+		}
+	}
+}
+
+// Optional cross-language integration: only newly created fixture nodes and
+// new profiles are passed to the explicit local Rust test binary.
+func TestEclipseStream(t *testing.T) {
+	testBin := os.Getenv("ECLIPSE_TAILNET_TEST_BIN")
+	if testBin == "" {
+		t.Skip("set ECLIPSE_TAILNET_TEST_BIN to the uu-core test binary")
+	}
+	a, b := testPair(t)
+	root := t.TempDir()
+	for name, n := range map[string]testNode{"host": a, "viewer": b} {
+		dir := filepath.Join(root, name, "tailscale")
+		check(t, os.MkdirAll(dir, 0700))
+		payload, err := json.Marshal(map[string]any{"key": hex.EncodeToString(n.key), "port": n.listener.Addr().(*net.TCPAddr).Port})
+		check(t, err)
+		check(t, os.WriteFile(filepath.Join(dir, "endpoint.json"), payload, 0600))
+	}
+	cmd := exec.CommandContext(t.Context(), testBin, "--exact", "tailscale::tests::encrypted_stream_on_private_tailnet", "--ignored", "--test-threads=1")
+	cmd.Env = append(os.Environ(), "ECLIPSE_TEST_TAILNET="+root, "ECLIPSE_PROFILE_DIR="+filepath.Join(root, "profile"), "XDG_DOWNLOAD_DIR="+filepath.Join(root, "downloads"))
+	data, err := cmd.CombinedOutput()
+	t.Log(string(data))
+	check(t, err)
+	if !bytes.Contains(data, []byte("1 passed")) {
+		t.Fatal("the Rust integration test was not executed")
+	}
+}
