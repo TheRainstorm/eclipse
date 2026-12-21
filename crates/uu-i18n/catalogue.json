@@ -2974,6 +2974,7 @@
   "复制路径": "Copy path",
   "复制文件名": "Copy file name",
   "打开位置": "Open location",
+  "打开远端位置": "Open on remote desktop",
   "复制错误": "Copy error",
   "复制原因": "Copy reason",
   "连接后可将文件拖入串流窗口发送。": "After connecting, drag files into the stream window to send them.",

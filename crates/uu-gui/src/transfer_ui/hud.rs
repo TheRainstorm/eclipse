@@ -180,5 +180,5 @@ fn transfer_row(
         }
         _ => {}
     }
-    terminal_actions_ui(ui, snap);
+    terminal_actions_ui(ui, client, snap);
 }

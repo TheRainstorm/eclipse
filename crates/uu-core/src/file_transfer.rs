@@ -1,5 +1,8 @@
 //! High-throughput dual-mode file transfer (Direct P2P AES-256-GCM TCP stream + WebRTC DataChannel fallback).
 use anyhow::{anyhow, bail, ensure, Context, Result};
+mod location;
+#[cfg(windows)]
+pub use location::windows::{take_received_file, reveal_for_owner};
 use base64::Engine as _;
 use bytes::Bytes;
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
@@ -172,7 +175,11 @@ pub enum ControlMessage {
     Complete {
         transfer_id: u64,
         saved_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        receipt: Option<uuid::Uuid>,
     },
+    Reveal { transfer_id: u64, receipt: uuid::Uuid, request: uuid::Uuid },
+    Revealed { request: uuid::Uuid, error: Option<String> },
     Cancel {
         transfer_id: u64,
         reason: String,
@@ -875,6 +882,7 @@ struct TransferEntry {
     speed_bytes_per_sec: f64,
     mode: TransportMode,
     status: TransferStatus,
+    location: Option<location::Location>,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -940,6 +948,7 @@ pub struct Client {
     pending_list_dir: Mutex<Option<(u64, String)>>,
     listing: Mutex<RemoteListing>,
     transfers: Mutex<Vec<TransferEntry>>,
+    locations: Arc<Mutex<location::Viewer>>,
 }
 
 impl Default for Client {
@@ -960,6 +969,7 @@ impl Client {
             pending_list_dir: Mutex::new(None),
             listing: Mutex::new(RemoteListing::default()),
             transfers: Mutex::new(Vec::new()),
+            locations: Default::default(),
         }
     }
 
@@ -972,6 +982,7 @@ impl Client {
     }
 
     fn unavailable(&self, reason: &str) {
+        self.locations.lock().unwrap().retire();
         self.available.store(false, Ordering::Release);
         self.direct_active.store(false, Ordering::Release);
         self.pending_queue.lock().unwrap().clear();
@@ -984,6 +995,7 @@ impl Client {
     }
 
     pub fn stop(&self) {
+        self.locations.lock().unwrap().retire();
         self.stopped.store(true, Ordering::Release);
         self.available.store(false, Ordering::Release);
         self.direct_active.store(false, Ordering::Release);
@@ -1055,6 +1067,7 @@ impl Client {
                 TransportMode::Pending
             },
             status: TransferStatus::Queued,
+            location: None,
             cancelled: Arc::new(AtomicBool::new(false)),
         };
         self.transfers.lock().unwrap().push(entry);
@@ -1100,6 +1113,7 @@ impl Client {
                 TransportMode::Pending
             },
             status: TransferStatus::Queued,
+            location: None,
             cancelled: Arc::new(AtomicBool::new(false)),
         };
         self.transfers.lock().unwrap().push(entry);
@@ -1143,6 +1157,7 @@ impl Client {
             speed_bytes_per_sec: 0.0,
             mode: TransportMode::Pending,
             status: TransferStatus::Failed { reason: message },
+            location: None,
             cancelled: Arc::new(AtomicBool::new(false)),
         });
     }
@@ -1219,6 +1234,10 @@ impl Client {
     }
 
     fn update_status(&self, transfer_id: u64, status: TransferStatus, mode: Option<TransportMode>) {
+        self.update_with_location(transfer_id, status, mode, None)
+    }
+
+    fn update_with_location(&self, transfer_id: u64, status: TransferStatus, mode: Option<TransportMode>, location: Option<location::Location>) {
         let mut guard = self.transfers.lock().unwrap();
         if let Some(entry) = guard.iter_mut().find(|e| e.transfer_id == transfer_id) {
             if entry.status.is_terminal() {
@@ -1228,6 +1247,7 @@ impl Client {
                 entry.mode = m;
             }
             if matches!(status, TransferStatus::Completed { .. }) {
+                entry.location = location;
                 entry.transferred_bytes = entry.total_bytes;
                 if let Some(started) = entry.started_at {
                     let elapsed = started.elapsed().as_secs_f64();
@@ -1414,6 +1434,7 @@ async fn build_dir_listing(receive_dir: &Path, path: &str) -> ControlMessage {
 async fn handle_host_frame(
     raw: &[u8],
     receive_dir: &Path,
+    received: &location::Received,
     active: &mut HashMap<u64, ActiveReceive>,
     active_pulls: &mut HashMap<u64, tokio::sync::oneshot::Sender<Result<u64>>>,
     pull_cancels: &mut HashMap<u64, Arc<AtomicBool>>,
@@ -1567,7 +1588,7 @@ async fn handle_host_frame(
         }) => {
             if let Some(mut rx) = active.remove(&transfer_id) {
                 rx.file.flush().await?;
-                drop(rx.file);
+                let identity = location::Identity::read(&rx.file.into_std().await).ok();
                 let actual_sha = hex::encode(rx.hasher.finalize());
                 let expected = if !sha256.is_empty() {
                     sha256
@@ -1608,6 +1629,7 @@ async fn handle_host_frame(
                     .send(encode_control(&ControlMessage::Complete {
                         transfer_id,
                         saved_path: target.display().to_string(),
+                        receipt: received.remember(transfer_id, &target, identity),
                     })?)
                     .await;
             }
@@ -1872,7 +1894,9 @@ fn serve_channel(
             if channel.send(&Bytes::from(frame)).await.is_err() { return; }
         }
 
-        // Spawn direct listener task if bound.
+        // Direct uploads and fallback uploads share this channel's receipts.
+        let received = Arc::new(location::Received::default());
+        let direct_received = received.clone();
         let direct_receive_dir = receive_dir.clone();
         let direct_handle = direct_listener.map(|listener| {
             tokio::spawn(async move {
@@ -1883,10 +1907,11 @@ fn serve_channel(
                     };
                     configure_high_speed_tcp(&stream);
                     let dir = direct_receive_dir.clone();
+                    let received = direct_received.clone();
                     let claimed = claimed.clone();
                     tokio::spawn(async move {
                         if let Err(e) =
-                            run_direct_host_connection(stream, session_key, session_token, dir, claimed)
+                            run_direct_host_connection(stream, session_key, session_token, dir, claimed, received)
                                 .await
                         {
                             tracing::debug!(%peer_addr, error = %e, "direct file transfer connection ended");
@@ -1944,9 +1969,23 @@ fn serve_channel(
                 }
                 msg = dc_rx_rx.recv() => {
                     let Some(raw) = msg else { break; };
+                    if raw.first() == Some(&TAG_CONTROL_JSON) && raw.len() < 512 {
+                        if let Ok(WireFrame::Control(ControlMessage::Reveal { transfer_id, receipt, request })) = decode_frame(&raw) {
+                            let file = received.lookup(transfer_id, receipt);
+                            let result = tokio::task::spawn_blocking(move || {
+                                file.context("位置回执已失效")?.reveal()
+                            }).await.unwrap_or_else(|_| Err(anyhow!("文件管理器不可用")));
+                            let reply = ControlMessage::Revealed { request, error: result.err().map(|e| e.to_string()) };
+                            if let Ok(frame) = encode_control(&reply) {
+                                if reply_tx.send(frame).await.is_err() { break; }
+                            }
+                            continue;
+                        }
+                    }
                     if let Err(e) = handle_host_frame(
                         &raw,
                         &receive_dir,
+                        &received,
                         &mut active,
                         &mut active_pulls,
                         &mut pull_cancels,
@@ -2000,6 +2039,7 @@ async fn run_direct_host_connection(
     expected_token: [u8; 16],
     receive_dir: PathBuf,
     claimed: Arc<AtomicBool>,
+    received: Arc<location::Received>,
 ) -> Result<()> {
     let (mut reader, mut writer) = stream.into_split();
     let mut token_buf = [0u8; 16];
@@ -2044,7 +2084,7 @@ async fn run_direct_host_connection(
             };
             let Some(len) = len else { break; };
             handle_host_frame(
-                &scratch[..len], &receive_dir, &mut active, &mut active_pulls,
+                &scratch[..len], &receive_dir, &received, &mut active, &mut active_pulls,
                 &mut pull_cancels, &reply_tx, false, DIRECT_CHUNK_SIZE,
             ).await?;
         }
@@ -2120,7 +2160,31 @@ pub(crate) async fn viewer_channel(
 ) -> Result<Arc<RTCDataChannel>> {
     let channel = pc.create_data_channel(LABEL, None).await?;
     let (dc_rx_tx, mut dc_rx_rx) = mpsc::channel::<Vec<u8>>(256);
+    let (location_tx, mut location_rx) = mpsc::channel(1);
+    let locations = client.locations.clone();
+    locations.lock().unwrap().sender = Some(location_tx);
+    let location_dc = channel.clone();
+    let outgoing = locations.clone();
+    tasks.spawn("transfer_locations", |mut stop| async move {
+        loop {
+            let command = tokio::select! {
+                _ = stop.changed() => break,
+                command = location_rx.recv() => command,
+            };
+            let Some(command @ ControlMessage::Reveal { request, .. }) = command else { break };
+            let Ok(frame) = encode_control(&command) else { continue; };
+            if location_dc.send(&Bytes::from(frame)).await.is_err() {
+                outgoing.lock().unwrap().finish(request, Some("文件通道已关闭".into()));
+            }
+        }
+    });
     channel.on_message(Box::new(move |msg| {
+        if msg.data.first() == Some(&TAG_CONTROL_JSON) && msg.data.len() < 2048 {
+            if let Ok(WireFrame::Control(ControlMessage::Revealed { request, error })) = decode_frame(&msg.data) {
+                locations.lock().unwrap().finish(request, error);
+                return Box::pin(async {});
+            }
+        }
         let tx = dc_rx_tx.clone();
         Box::pin(async move {
             let _ = tx.send(msg.data.to_vec()).await;
@@ -2545,12 +2609,13 @@ async fn send_file_over_direct(
         match decode_frame(&scratch[..len]).context(UNCONFIRMED)? {
             WireFrame::Control(ControlMessage::Complete {
                 transfer_id: id,
-                saved_path,
+                saved_path, receipt,
             }) if id == transfer_id => {
-                client.update_status(
+                client.update_with_location(
                     transfer_id,
                     TransferStatus::Completed { saved_path },
                     Some(TransportMode::DirectP2p),
+                    receipt.map(location::Location::Remote),
                 );
                 return Ok(());
             }
@@ -2738,12 +2803,13 @@ async fn send_file_over_datachannel(
             match ctrl {
                 ControlMessage::Complete {
                     transfer_id: id,
-                    saved_path,
+                    saved_path, receipt,
                 } if id == transfer_id => {
-                    client.update_status(
+                    client.update_with_location(
                         transfer_id,
                         TransferStatus::Completed { saved_path },
                         Some(TransportMode::DataChannel),
+                        receipt.map(location::Location::Remote),
                     );
                     return Ok(());
                 }
@@ -2790,7 +2856,7 @@ pub async fn benchmark_direct_transfer(
     let server_task = tokio::spawn(async move {
         let (stream, _) = listener.accept().await?;
         configure_high_speed_tcp(&stream);
-        run_direct_host_connection(stream, key, token, recv_dir, Arc::default()).await
+        run_direct_host_connection(stream, key, token, recv_dir, Arc::default(), Arc::default()).await
     });
 
     let client = Arc::new(Client::new());
@@ -2962,7 +3028,7 @@ async fn pull_file_over_direct(
                     Some(TransportMode::DirectP2p),
                 );
                 file.flush().await?;
-                drop(file);
+                let identity = location::Identity::read(&file.into_std().await).ok();
                 let actual = hex::encode(hasher.finalize());
                 ensure!(actual == sha256, "下载文件 SHA-256 校验失败");
                 let target = unique_target_path(&target_dir, &final_name).await;
@@ -2971,11 +3037,13 @@ async fn pull_file_over_direct(
                 let complete = encode_control(&ControlMessage::Complete {
                     transfer_id,
                     saved_path: saved_path.clone(),
+                    receipt: None,
                 })?;
-                client.update_status(
+                client.update_with_location(
                     transfer_id,
                     TransferStatus::Completed { saved_path },
                     Some(TransportMode::DirectP2p),
+                    identity.map(|identity| location::Location::Local(location::Saved { path: target, identity })),
                 );
                 // A local rename is already final. A failed receipt retires
                 // the TCP stream, but must never replay this download.
@@ -3097,7 +3165,7 @@ async fn pull_file_over_datachannel(
                     Some(TransportMode::DataChannel),
                 );
                 file.flush().await?;
-                drop(file);
+                let identity = location::Identity::read(&file.into_std().await).ok();
                 let actual = hex::encode(hasher.finalize());
                 ensure!(actual == sha256, "下载文件 SHA-256 校验失败");
                 let target = unique_target_path(&target_dir, &final_name).await;
@@ -3106,12 +3174,14 @@ async fn pull_file_over_datachannel(
                 let complete = encode_control(&ControlMessage::Complete {
                     transfer_id,
                     saved_path: saved_path.clone(),
+                    receipt: None,
                 })?;
                 let _ = dc.send(&Bytes::from(complete)).await;
-                client.update_status(
+                client.update_with_location(
                     transfer_id,
                     TransferStatus::Completed { saved_path },
                     Some(TransportMode::DataChannel),
+                    identity.map(|identity| location::Location::Local(location::Saved { path: target, identity })),
                 );
                 return Ok(());
             }
@@ -3187,6 +3257,75 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn datachannel_upload_resumes_the_part_from_an_interrupted_direct_stream() {
         datachannel_upload(true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn sender_reveals_the_receivers_exact_collision_name_on_each_transport() {
+        use crate::native_media::NativePeer;
+        for direct in [false, true] {
+            let ip = "127.0.0.1".parse().unwrap();
+            let root = tempfile::tempdir().unwrap();
+            let dest = root.path().join("custom downloads");
+            std::fs::create_dir(&dest).unwrap();
+            let source = root.path().join("文件, sample.txt");
+            std::fs::write(&source, b"new").unwrap();
+            let original = dest.join("文件, sample.txt");
+            std::fs::write(&original, b"original").unwrap();
+            let mut host = NativePeer::new(ip, None, true).await.unwrap();
+            let mut viewer = NativePeer::new(ip, None, false).await.unwrap();
+            let (_sender, push) = mpsc::unbounded_channel();
+            let mut push = Some(push);
+            let dir = dest.clone();
+            let tasks = host.tasks.clone();
+            host.pc.on_data_channel(Box::new(move |channel| {
+                let push = push.take().unwrap();
+                let dir = dir.clone();
+                let tasks = tasks.clone();
+                Box::pin(async move { serve_channel(channel, dir, tasks, push, direct) })
+            }));
+            let client = Arc::new(Client::new());
+            let _channel = viewer_channel(&viewer.pc, client.clone(), Some(ip), viewer.tasks.clone()).await.unwrap();
+            host.remote(viewer.description(true).await.unwrap(), ip).await.unwrap();
+            viewer.remote(host.description(false).await.unwrap(), ip).await.unwrap();
+            tokio::try_join!(host.connected(), viewer.connected()).unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !client.available() { tokio::time::sleep(Duration::from_millis(5)).await; }
+                assert_eq!(client.direct_active(), direct);
+                let id = client.send_file(source.clone()).unwrap();
+                while !client.transfer(id).unwrap().status.is_terminal() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                let target = dest.join("文件, sample (1).txt");
+                assert_eq!(client.transfer(id).unwrap().status,
+                    TransferStatus::Completed { saved_path: target.display().to_string() });
+                assert_eq!(std::fs::read(&original).unwrap(), b"original");
+                assert_eq!(std::fs::read(&target).unwrap(), b"new");
+                // Leave both plausible wrong locations in place. A real
+                // round trip must report that the specific new file moved.
+                std::fs::rename(&target, dest.join("moved")).unwrap();
+                client.open_location(id);
+                while client.location_status(id).0 { tokio::time::sleep(Duration::from_millis(5)).await; }
+                assert_eq!(client.location_status(id).1.as_deref(), Some("文件已移动或删除"));
+                assert!(matches!(client.transfer(id).unwrap().status, TransferStatus::Completed { .. }));
+            }).await.unwrap();
+            host.close().await;
+            viewer.close().await;
+        }
+    }
+
+    #[test]
+    fn legacy_completion_displays_remote_text_without_authorizing_local_open() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let client = Client::new();
+        let id = client.send_file(file.path().to_owned()).unwrap();
+        let saved_path = file.path().display().to_string();
+        let message: ControlMessage = serde_json::from_value(serde_json::json!({
+            "type":"complete", "transfer_id":id, "saved_path":saved_path,
+        })).unwrap();
+        assert!(matches!(message, ControlMessage::Complete {receipt:None, ..}));
+        client.update_status(id, TransferStatus::Completed {saved_path}, None);
+        client.open_location(id);
+        assert!(client.location_status(id).1.unwrap().contains("远端没有提供位置回执"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3428,7 +3567,7 @@ mod tests {
         let remote_dir_clone = remote_dir.clone();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            run_direct_host_connection(stream, key, token, remote_dir_clone, Arc::default())
+            run_direct_host_connection(stream, key, token, remote_dir_clone, Arc::default(), Arc::default())
                 .await
                 .unwrap();
         });
@@ -3553,6 +3692,7 @@ mod tests {
                 speed_bytes_per_sec: 0.0,
                 mode: TransportMode::Pending,
                 status: TransferStatus::Queued,
+                location: None,
                 cancelled: cancelled.clone(),
             },
             TransferEntry {
@@ -3568,6 +3708,7 @@ mod tests {
                 speed_bytes_per_sec: 0.0,
                 mode: TransportMode::DataChannel,
                 status: TransferStatus::Completed { saved_path: "done.bin".into() },
+                location: None,
                 cancelled: cancelled.clone(),
             },
             TransferEntry {
@@ -3583,6 +3724,7 @@ mod tests {
                 speed_bytes_per_sec: 0.0,
                 mode: TransportMode::Pending,
                 status: TransferStatus::Failed { reason: "generated".into() },
+                location: None,
                 cancelled,
             },
         ]);
@@ -3698,7 +3840,7 @@ mod tests {
         let recv_dir_clone = recv_dir.clone();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            run_direct_host_connection(stream, key, token, recv_dir_clone, Arc::default())
+            run_direct_host_connection(stream, key, token, recv_dir_clone, Arc::default(), Arc::default())
                 .await
                 .unwrap();
         });

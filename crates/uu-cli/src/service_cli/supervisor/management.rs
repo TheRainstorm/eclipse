@@ -79,6 +79,16 @@ async fn connection(mut stream: NamedPipeServer) -> Result<()> {
     // This is a closed, bounded protocol. No command, executable, configuration
     // path, plugin payload or private-key export can be supplied through it.
     let response = match uu_core::service_admin::windows::request(request).await {
+        Ok(Response::ReceivedFile { path, session }) => {
+            // The local media worker resolved the short-lived receipt. Only
+            // the supervisor can launch Explorer as the signed-in owner.
+            match tokio::task::spawn_blocking(move ||
+                uu_core::file_transfer::reveal_for_owner(&path, session)
+            ).await? {
+                Ok(()) => Response::Applied,
+                Err(error) => Response::Error { message: error.to_string() },
+            }
+        }
         Ok(response) => response,
         Err(error)
             if error

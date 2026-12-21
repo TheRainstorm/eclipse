@@ -81,34 +81,12 @@ pub(super) fn format_eta(secs: f64) -> String {
     }
 }
 
-fn reveal_path(path: &str) {
-    let path = std::path::Path::new(path);
-    #[cfg(windows)]
-    {
-        let mut command = std::process::Command::new("explorer.exe");
-        if path.is_dir() {
-            command.arg(path);
-        } else {
-            command.arg(format!("/select,{}", path.display()));
-        }
-        let _ = command.spawn();
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let target = if path.is_dir() {
-            path
-        } else {
-            path.parent().unwrap_or(path)
-        };
-        let _ = std::process::Command::new("xdg-open").arg(target).spawn();
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TerminalAction {
     CopyPath,
     CopyFileName,
     Reveal,
+    RevealRemote,
     CopyError,
     CopyReason,
 }
@@ -119,6 +97,7 @@ impl TerminalAction {
             Self::CopyPath => uu_i18n::text("复制路径"),
             Self::CopyFileName => uu_i18n::text("复制文件名"),
             Self::Reveal => uu_i18n::text("打开位置"),
+            Self::RevealRemote => uu_i18n::text("打开远端位置"),
             Self::CopyError => uu_i18n::text("复制错误"),
             Self::CopyReason => uu_i18n::text("复制原因"),
         }
@@ -165,11 +144,11 @@ fn terminal_actions(
 ) -> Vec<TerminalAction> {
     match status {
         TransferStatus::Completed { .. } => {
-            let mut actions = vec![TerminalAction::CopyPath, TerminalAction::CopyFileName];
-            if direction == TransferDirection::Download {
-                actions.push(TerminalAction::Reveal);
-            }
-            actions
+            let reveal = match direction {
+                TransferDirection::Upload => TerminalAction::RevealRemote,
+                TransferDirection::Download => TerminalAction::Reveal,
+            };
+            vec![TerminalAction::CopyPath, TerminalAction::CopyFileName, reveal]
         }
         TransferStatus::Failed { .. } => vec![TerminalAction::CopyError],
         TransferStatus::Cancelled { .. } => vec![TerminalAction::CopyReason],
@@ -179,27 +158,32 @@ fn terminal_actions(
     }
 }
 
-fn terminal_actions_ui(ui: &mut egui::Ui, snapshot: &TransferSnapshot) {
+fn terminal_actions_ui(ui: &mut egui::Ui, client: &uu_core::file_transfer::Client, snapshot: &TransferSnapshot) {
     let actions = terminal_actions(snapshot.direction, &snapshot.status);
     if actions.is_empty() {
         return;
     }
+    let (opening, error) = client.location_status(snapshot.transfer_id);
     ui.horizontal_wrapped(|ui| {
         for action in actions {
-            if ui
-                .add(theme::ghost_button(action.label()).small())
-                .clicked()
-            {
-                if action == TerminalAction::Reveal {
-                    if let TransferStatus::Completed { saved_path } = &snapshot.status {
-                        reveal_path(saved_path);
-                    }
+            let reveal = matches!(action, TerminalAction::Reveal | TerminalAction::RevealRemote);
+            if ui.add_enabled(!opening || !reveal, theme::ghost_button(action.label()).small()).clicked() {
+                if reveal {
+                    client.open_location(snapshot.transfer_id);
+                    ui.ctx().request_repaint();
                 } else if let Some(text) = action.clipboard_text(snapshot) {
                     ui.ctx().copy_text(text.to_owned());
                 }
             }
         }
+        if opening {
+            ui.spinner();
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
+        }
     });
+    if let Some(error) = error {
+        ui.colored_label(theme::palette(ui.visuals()).warning, error);
+    }
 }
 
 impl App {
@@ -623,7 +607,7 @@ mod tests {
     }
 
     #[test]
-    fn terminal_actions_expose_copy_and_reveal_only_where_the_path_is_local() {
+    fn completed_transfers_reveal_on_the_receiving_side_only() {
         let download = snapshot(
             TransferDirection::Download,
             TransferStatus::Completed {
@@ -655,7 +639,7 @@ mod tests {
         );
         assert_eq!(
             terminal_actions(upload.direction, &upload.status),
-            [TerminalAction::CopyPath, TerminalAction::CopyFileName]
+            [TerminalAction::CopyPath, TerminalAction::CopyFileName, TerminalAction::RevealRemote]
         );
         assert_eq!(
             TerminalAction::CopyFileName.clipboard_text(&upload),

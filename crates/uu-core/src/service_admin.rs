@@ -28,6 +28,8 @@ pub enum Request {
     },
     Status,
     Endpoints,
+    /// Only a one-use key issued by the local media child, never a caller path.
+    RevealReceived { id: uuid::Uuid },
     ReconnectAccount { identity: crate::host_runtime::EndpointIdentity },
     CommunityMeshContact,
     CommunityBootstrap { points: Vec<crate::internet::community::mesh::Point> },
@@ -177,6 +179,8 @@ pub struct Pairing {
 #[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Response {
     AccountReconnectQueued,
+    /// Internal media-to-supervisor reply, consumed before the owner pipe.
+    ReceivedFile { path: std::path::PathBuf, session: u32 },
     ProfileStatus {
         profile: crate::service_profile::Info,
         response: Box<Response>,

@@ -247,6 +247,10 @@ async fn connection(
             }
         };
         match request {
+            Request::RevealReceived { id } => {
+                let (path, session) = uu_core::file_transfer::take_received_file(id)?;
+                Ok((Response::ReceivedFile { path, session }, false))
+            }
             Request::Endpoints => Ok((Response::Endpoints {
                 endpoints: endpoints.iter().map(|endpoint|endpoint.snapshot()).collect(),
             }, false)),
