@@ -48,12 +48,26 @@ func card(p *ipnstate.PeerStatus) peer {
 	return result
 }
 
+func starting(info *ipnstate.Status) bool {
+	return info.BackendState == "NoState" || info.BackendState == "Starting" ||
+		(info.BackendState == "Running" && (info.Self == nil || len(info.Self.TailscaleIPs) == 0))
+}
+
 func status(lc *local.Client, op string) (*snapshot, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	info, err := lc.Status(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if op == "status" || op == "login" {
+		for i := 0; i < 30 && starting(info); i++ {
+			time.Sleep(100 * time.Millisecond)
+			info, err = lc.Status(ctx)
+			if err != nil {
+				return nil, err
+			}
+		}
 	}
 	switch op {
 	case "login":

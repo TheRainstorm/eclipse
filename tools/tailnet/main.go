@@ -88,10 +88,28 @@ func start() error {
 }
 
 type bridge struct {
-	node    *tsnet.Server
-	key     []byte
-	mu      sync.Mutex
-	pending map[string]net.Conn
+	node       *tsnet.Server
+	key        []byte
+	mu         sync.Mutex
+	pending    map[string]net.Conn
+	loginUntil time.Time
+}
+
+func (b *bridge) idleWindow() time.Duration {
+	b.mu.Lock()
+	until := b.loginUntil
+	b.mu.Unlock()
+	wait := 30 * time.Second
+	if remaining := time.Until(until); remaining > wait {
+		return remaining
+	}
+	return wait
+}
+
+func (b *bridge) setLoginWindow(until time.Time) {
+	b.mu.Lock()
+	b.loginUntil = until
+	b.mu.Unlock()
 }
 
 // Keep the node while the launcher, a listener or a stream owns a connection.
@@ -144,7 +162,7 @@ func (b *bridge) run(listener net.Listener) error {
 				defer mu.Unlock()
 				owners--
 				if owners == 0 {
-					idle.Reset(30 * time.Second)
+					idle.Reset(b.idleWindow())
 				}
 			}()
 			c.SetDeadline(time.Now().Add(10 * time.Second))
@@ -248,6 +266,11 @@ func (b *bridge) handle(c net.Conn, req request, listener net.Listener) {
 		if err != nil {
 			reject(c, "status")
 			return
+		}
+		if req.Op == "login" && view.State != "Running" {
+			b.setLoginWindow(time.Now().Add(180 * time.Second))
+		} else if view.State == "Running" || req.Op == "logout" {
+			b.setLoginWindow(time.Time{})
 		}
 		send(c, view)
 		if req.Op == "logout" {

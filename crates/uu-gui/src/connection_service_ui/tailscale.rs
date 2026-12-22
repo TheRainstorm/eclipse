@@ -74,13 +74,20 @@ impl Source {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PollKind {
+    Starting,
+    Login,
+}
+
 #[derive(Default)]
 pub(crate) struct Panel {
     source: Option<Source>,
+    queried: bool,
     pending: Option<(Operation, Receiver<anyhow::Result<Snapshot>>)>,
     view: Option<Snapshot>,
     error: String,
-    poll: Option<(Instant, Instant)>,
+    poll: Option<(PollKind, Instant, Instant)>,
     confirm_logout: bool,
     filter: String,
 }
@@ -125,8 +132,23 @@ impl Panel {
                         self.poll = None;
                     } else if op == Operation::Login {
                         let now = Instant::now();
-                        self.poll =
-                            Some((now + Duration::from_secs(2), now + Duration::from_secs(180)));
+                        self.poll = Some((
+                            PollKind::Login,
+                            now + Duration::from_secs(2),
+                            now + Duration::from_secs(180),
+                        ));
+                    } else if snapshot.starting() {
+                        if !matches!(self.poll, Some((PollKind::Login, _, _))) {
+                            let now = Instant::now();
+                            let until = self
+                                .poll
+                                .map(|(_, _, until)| until)
+                                .unwrap_or_else(|| now + Duration::from_secs(15));
+                            self.poll =
+                                Some((PollKind::Starting, now + Duration::from_secs(1), until));
+                        }
+                    } else if matches!(self.poll, Some((PollKind::Starting, _, _))) {
+                        self.poll = None;
                     }
                     self.view = Some(snapshot);
                 }
@@ -137,12 +159,16 @@ impl Panel {
                 }
             }
         }
-        if let Some((next, until)) = self.poll {
+        if let Some((kind, next, until)) = self.poll {
             let now = Instant::now();
             if now >= until {
                 self.poll = None;
             } else if now >= next {
-                self.poll = Some((now + Duration::from_secs(2), until));
+                let interval = match kind {
+                    PollKind::Starting => Duration::from_secs(1),
+                    PollKind::Login => Duration::from_secs(2),
+                };
+                self.poll = Some((kind, now + interval, until));
                 self.start(ctx, Operation::Status);
             } else {
                 ctx.request_repaint_after(next - now)
@@ -168,13 +194,22 @@ impl Panel {
                 source,
                 ..Self::default()
             };
-            // An explicitly selected system directory or previously activated
-            // node can refresh itself. Never start a fresh node just by opening
-            // the host settings or initiate browser login without a click.
+        }
+        // An explicitly selected system directory, active service host or
+        // previously initialized node can refresh itself. Never start a fresh
+        // node just by opening settings or initiate browser login without a click.
+        if !self.queried
+            && self.source.is_some()
+            && self.pending.is_none()
+            && self.view.is_none()
+            && (!service || ui.is_enabled())
+        {
+            self.queried = true;
             if active
                 || mode == Mode::System
-                || (!service
-                    && config.is_some_and(|cfg| cfg.state_dir.join("tailscale/hostname").is_file()))
+                || service
+                || config
+                    .is_some_and(|cfg| uu_core::tailscale::embedded_initialized(&cfg.state_dir))
             {
                 self.start(ui.ctx(), Operation::Status);
             }
@@ -186,6 +221,10 @@ impl Panel {
         self.poll(ui.ctx());
         let busy = self.pending.is_some();
         let running = self.view.as_ref().is_some_and(Snapshot::running);
+        let waiting_login = matches!(self.poll, Some((PollKind::Login, _, _)));
+        let checking_status = (self.view.is_none() && busy)
+            || (self.view.as_ref().is_some_and(Snapshot::starting)
+                && matches!(self.poll, Some((PollKind::Starting, _, _))));
         let mut action = None;
         ui.horizontal_wrapped(|ui| {
             if let Some(view) = &self.view {
@@ -198,15 +237,17 @@ impl Panel {
                 } else {
                     let label = match view.state.as_str() {
                         "NeedsMachineAuth" => text("请在 Tailscale 管理台批准此设备"),
-                        "Starting" => text("正在连接…"),
-                        _ if self.poll.is_some() => text("等待浏览器授权…"),
+                        _ if view.starting() => text("正在连接…"),
+                        _ if waiting_login => text("等待浏览器授权…"),
                         _ => text("尚未登录"),
                     };
                     ui.weak(label);
                 }
+            } else if checking_status {
+                ui.weak(text("正在连接…"));
             }
-            if !running {
-                let label = if self.poll.is_some() {
+            if !running && !checking_status {
+                let label = if waiting_login {
                     text("重新打开登录页")
                 } else if mode == Mode::System && self.view.is_none() {
                     text("读取系统设备")
@@ -239,7 +280,7 @@ impl Panel {
             {
                 self.confirm_logout = true;
             }
-            if busy {
+            if busy || checking_status {
                 ui.spinner();
             }
         });
@@ -415,5 +456,83 @@ impl Panel {
         selection.mode = Mode::Embedded;
         selection.select(&view.peers[0]);
         self.view = Some(view);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    fn snapshot(state: &str, ips: &[&str]) -> Snapshot {
+        serde_json::from_value(serde_json::json!({
+            "state": state,
+            "self": {"id": "self-1", "name": "Node", "dns": "node.example.test", "ips": ips, "online": state == "Running"},
+            "peers": []
+        }))
+        .unwrap()
+    }
+
+    fn deliver(panel: &mut Panel, ctx: &egui::Context, op: Operation, view: Snapshot) {
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(view)).unwrap();
+        panel.pending = Some((op, rx));
+        panel.poll(ctx);
+    }
+
+    #[test]
+    fn starting_status_polls_until_running_and_stops_when_settled() {
+        let ctx = egui::Context::default();
+        let mut panel = Panel::default();
+
+        deliver(&mut panel, &ctx, Operation::Status, snapshot("NoState", &[]));
+        assert!(matches!(panel.poll, Some((PollKind::Starting, _, _))));
+
+        deliver(&mut panel, &ctx, Operation::Status, snapshot("Starting", &[]));
+        assert!(matches!(panel.poll, Some((PollKind::Starting, _, _))));
+
+        deliver(
+            &mut panel,
+            &ctx,
+            Operation::Status,
+            snapshot("Running", &["100.109.4.2"]),
+        );
+        assert!(panel.poll.is_none());
+        assert!(panel.view.as_ref().is_some_and(Snapshot::running));
+
+        deliver(&mut panel, &ctx, Operation::Status, snapshot("Starting", &[]));
+        assert!(matches!(panel.poll, Some((PollKind::Starting, _, _))));
+        deliver(
+            &mut panel,
+            &ctx,
+            Operation::Status,
+            snapshot("NeedsLogin", &[]),
+        );
+        assert!(panel.poll.is_none());
+    }
+
+    #[test]
+    fn login_poll_is_not_downgraded_by_starting_status() {
+        let ctx = egui::Context::default();
+        let mut panel = Panel::default();
+
+        deliver(
+            &mut panel,
+            &ctx,
+            Operation::Login,
+            snapshot("NeedsLogin", &[]),
+        );
+        assert!(matches!(panel.poll, Some((PollKind::Login, _, _))));
+
+        deliver(&mut panel, &ctx, Operation::Status, snapshot("Starting", &[]));
+        assert!(matches!(panel.poll, Some((PollKind::Login, _, _))));
+
+        deliver(
+            &mut panel,
+            &ctx,
+            Operation::Status,
+            snapshot("Running", &["100.109.4.2"]),
+        );
+        assert!(panel.poll.is_none());
     }
 }

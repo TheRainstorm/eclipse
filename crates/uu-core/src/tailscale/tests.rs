@@ -68,6 +68,36 @@ fn login_is_explicit_and_links_and_peer_addresses_are_not_debug_output() {
     }
 }
 
+#[test]
+fn snapshot_starting_covers_nostate_starting_and_addressless_running() {
+    let mut view = sample();
+    assert!(view.running() && !view.starting());
+    view.node.ips.clear();
+    assert!(!view.running() && view.starting());
+    view.state = "NoState".into();
+    assert!(!view.running() && view.starting());
+    view.state = "Starting".into();
+    assert!(!view.running() && view.starting());
+    view.state = "NeedsLogin".into();
+    assert!(!view.running() && !view.starting());
+    view.state = "NeedsMachineAuth".into();
+    assert!(!view.running() && !view.starting());
+}
+
+#[tokio::test]
+async fn uninitialized_embedded_status_reports_signed_out_without_creating_state() {
+    let root = std::env::temp_dir().join(format!("eclipse-ts-uninit-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    assert!(!embedded_initialized(&root));
+    let view = query(&root, Mode::Embedded, Operation::Status)
+        .await
+        .unwrap();
+    assert_eq!(view.state, "NeedsLogin");
+    assert!(!view.running() && !view.starting());
+    assert!(!root.join("tailscale").exists());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 // Started only by the Go test's private control server. No machine profile,
 // physical display, audio device, real account, or input injection is involved.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

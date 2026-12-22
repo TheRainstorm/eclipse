@@ -90,6 +90,66 @@ func TestInteractiveLoginAndLogout(t *testing.T) {
 	}
 }
 
+func TestColdRestartPersistsLoginAndStatusSettles(t *testing.T) {
+	server := testControl(t, true)
+	dir := t.TempDir()
+	first := &tsnet.Server{Dir: dir, Hostname: "persist-fixture", ControlURL: server.HTTPTestServer.URL, Logf: logger.Discard, UserLogf: logger.Discard}
+	lc, err := first.LocalClient()
+	check(t, err)
+	view, err := status(lc, "login")
+	check(t, err)
+	if view.URL == "" {
+		t.Fatal("no approval link")
+	}
+	if !server.CompleteAuth(view.URL) {
+		t.Fatal("test approval not accepted")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	_, err = first.Up(ctx)
+	check(t, err)
+	check(t, first.Close())
+
+	// Simulate reopening after the 30s idle exit: Start() alone without Up().
+	second := &tsnet.Server{Dir: dir, Hostname: "persist-fixture", ControlURL: server.HTTPTestServer.URL, Logf: logger.Discard, UserLogf: logger.Discard}
+	check(t, second.Start())
+	lc2, err := second.LocalClient()
+	check(t, err)
+	view, err = status(lc2, "status")
+	check(t, err)
+	if view.State != "Running" || len(view.Self.IPs) == 0 {
+		t.Fatalf("cold restart status did not settle to Running: state=%q ips=%v", view.State, view.Self.IPs)
+	}
+	check(t, second.Close())
+
+	// Calling login on a cold-restarting signed-in node must not emit an auth URL.
+	third := &tsnet.Server{Dir: dir, Hostname: "persist-fixture", ControlURL: server.HTTPTestServer.URL, Logf: logger.Discard, UserLogf: logger.Discard}
+	t.Cleanup(func() { third.Close() })
+	check(t, third.Start())
+	lc3, err := third.LocalClient()
+	check(t, err)
+	view, err = status(lc3, "login")
+	check(t, err)
+	if view.State != "Running" || view.URL != "" {
+		t.Fatalf("cold restart login triggered re-auth: state=%q url=%q", view.State, view.URL)
+	}
+}
+
+func TestIdleWindowExtendsDuringPendingLogin(t *testing.T) {
+	b := &bridge{}
+	if got := b.idleWindow(); got != 30*time.Second {
+		t.Fatalf("default idle window = %v, want 30s", got)
+	}
+	b.setLoginWindow(time.Now().Add(180 * time.Second))
+	if got := b.idleWindow(); got < 170*time.Second {
+		t.Fatalf("pending login idle window = %v, want ~180s", got)
+	}
+	b.setLoginWindow(time.Time{})
+	if got := b.idleWindow(); got != 30*time.Second {
+		t.Fatalf("cleared idle window = %v, want 30s", got)
+	}
+}
+
 func testPair(t *testing.T) (testNode, testNode) {
 	server := testControl(t, false)
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)

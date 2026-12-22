@@ -66,6 +66,26 @@ impl Snapshot {
         self.state == "Running" && !self.node.ips.is_empty()
     }
 
+    pub fn starting(&self) -> bool {
+        matches!(self.state.as_str(), "NoState" | "Starting")
+            || (self.state == "Running" && self.node.ips.is_empty())
+    }
+
+    fn signed_out() -> Self {
+        Self {
+            state: "NeedsLogin".into(),
+            node: Peer {
+                id: String::new(),
+                name: String::new(),
+                dns: String::new(),
+                ips: Vec::new(),
+                online: false,
+            },
+            peers: Vec::new(),
+            url: None,
+        }
+    }
+
     /// Only official browser login links are opened by Eclipse. System
     /// installations with a custom control server can use their own client.
     pub fn login_url(&self) -> Option<&str> {
@@ -145,9 +165,21 @@ pub fn tailnet_ip(ip: IpAddr) -> bool {
     }
 }
 
+pub fn embedded_initialized(data_dir: &Path) -> bool {
+    let dir = data_dir.join("tailscale");
+    dir.join("hostname").is_file()
+        || dir.join("node").is_dir()
+        || dir.join("endpoint.json").is_file()
+}
+
 pub async fn query(data_dir: &Path, mode: Mode, operation: Operation) -> Result<Snapshot> {
     let mut view = match mode {
-        Mode::Embedded => Bridge::open(data_dir).await?.query(operation).await?,
+        Mode::Embedded => {
+            if operation != Operation::Login && !embedded_initialized(data_dir) {
+                return Ok(Snapshot::signed_out());
+            }
+            Bridge::open(data_dir).await?.query(operation).await?
+        }
         Mode::System => {
             let arg = match operation {
                 Operation::Status => "system-status",

@@ -180,7 +180,7 @@ impl Bridge {
             if view.running() {
                 return Ok(view);
             }
-            if start.elapsed() >= Duration::from_secs(8)
+            if start.elapsed() >= Duration::from_secs(15)
                 || matches!(
                     view.state.as_str(),
                     "NeedsLogin" | "NeedsMachineAuth" | "Stopped"
