@@ -1,5 +1,2 @@
-# AOCI baselines exact raw bytes, so a checkout must be byte-identical on
-# every platform: text always checks out LF, overriding any autocrlf rewrite
-# (the Windows default) that would otherwise mark the whole tree stale.
-# Binaries are auto-detected and left untouched.
+# Keep text checkouts consistent across platforms. Git detects binary files automatically.
 * text=auto eol=lf

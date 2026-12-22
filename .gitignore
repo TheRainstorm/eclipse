@@ -51,7 +51,7 @@ server-identity.json
 paired-devices.json
 authorized-clients.json
 
-# AOCI agent host integration (machine-bound; do not commit)
+# Machine-local Codex settings and backups
 .codex/config.toml
 .codex/config.toml.backup.*
 
