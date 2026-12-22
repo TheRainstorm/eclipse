@@ -52,7 +52,10 @@ impl Authority {
         id: Option<&str>,
     ) -> Result<Self> {
         let bridge = if mode == Mode::Embedded {
-            Some(Bridge::open(data).await?)
+            let Some(node) = super::open_embedded(data, false).await? else {
+                anyhow::bail!("内置 Tailscale 尚未就绪，请登录或在管理台批准此节点");
+            };
+            Some(node)
         } else {
             None
         };

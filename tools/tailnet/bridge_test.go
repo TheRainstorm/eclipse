@@ -150,6 +150,51 @@ func TestIdleWindowExtendsDuringPendingLogin(t *testing.T) {
 	}
 }
 
+func TestClientListenerAllowsClientOpsAndRejectsHostOps(t *testing.T) {
+	server := testControl(t, false)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	node := &tsnet.Server{Dir: t.TempDir(), Hostname: "client-scope", ControlURL: server.HTTPTestServer.URL, Logf: logger.Discard, UserLogf: logger.Discard}
+	t.Cleanup(func() { node.Close() })
+	_, err := node.Up(ctx)
+	check(t, err)
+	ip, _ := node.TailscaleIPs()
+	hostListener, err := net.Listen("tcp4", "127.0.0.1:0")
+	check(t, err)
+	t.Cleanup(func() { hostListener.Close() })
+	clientListener, err := net.Listen("tcp4", "127.0.0.1:0")
+	check(t, err)
+	t.Cleanup(func() { clientListener.Close() })
+	hostKey := make([]byte, 32)
+	clientKey := make([]byte, 32)
+	rand.Read(hostKey)
+	rand.Read(clientKey)
+	service := bridge{node: node, key: hostKey, clientKey: clientKey}
+	go service.run(hostListener, clientListener)
+
+	client := testNode{clientListener, clientKey, ip}
+	var ping struct{ Ready bool }
+	client.call(t, request{Op: "ping"}, &ping).Close()
+	if !ping.Ready {
+		t.Fatal("client ping failed")
+	}
+	var view snapshot
+	client.call(t, request{Op: "status"}, &view).Close()
+	if view.State != "Running" || len(view.Self.IPs) == 0 {
+		t.Fatalf("client status failed: state=%q", view.State)
+	}
+	var refusal struct{ Error string }
+	client.call(t, request{Op: "listen", Port: 48998}, &refusal).Close()
+	if refusal.Error != "forbidden" {
+		t.Fatalf("client listen error = %q, want forbidden", refusal.Error)
+	}
+	refusal.Error = ""
+	client.call(t, request{Op: "take", ID: "00000000000000000000000000000000"}, &refusal).Close()
+	if refusal.Error != "forbidden" {
+		t.Fatalf("client take error = %q, want forbidden", refusal.Error)
+	}
+}
+
 func testPair(t *testing.T) (testNode, testNode) {
 	server := testControl(t, false)
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
@@ -166,7 +211,7 @@ func testPair(t *testing.T) (testNode, testNode) {
 		key := make([]byte, 32)
 		rand.Read(key)
 		service := bridge{node: node, key: key}
-		go service.run(listener)
+		go service.run(listener, nil)
 		return testNode{listener, key, ip}
 	}
 	a, b := makeNode("first"), makeNode("second")

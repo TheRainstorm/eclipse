@@ -7,7 +7,7 @@
   "Eclipse 内置登录": "Built-in Tailscale",
   "内置节点共享": "Share via built-in node",
   "允许 IP 连接": "Allow IP connections",
-  "后台服务单独登录，客户端账号不会自动共享。": "The background service signs in separately from the desktop client.",
+  "后台服务运行时，连接服务与添加设备共用同一个内置节点。": "While the background service is running, connection settings and Add Device share the same built-in node.",
   "已安装系统 Tailscale 时可直接使用 IP 直连。内置节点使用相同服务端口，无需安装系统客户端。": "With Tailscale installed, use the IP connection above. The built-in node uses the same service port and requires no separate installation.",
   "登录 Tailscale": "Sign in to Tailscale",
   "确认退出": "Confirm sign-out",

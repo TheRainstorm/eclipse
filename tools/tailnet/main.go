@@ -45,6 +45,7 @@ func main() {
 
 type config struct {
 	Key       string `json:"key"`
+	ClientKey string `json:"client_key,omitempty"`
 	Directory string `json:"directory"`
 	Hostname  string `json:"hostname"`
 }
@@ -57,6 +58,13 @@ func start() error {
 	key, err := hex.DecodeString(cfg.Key)
 	if err != nil || len(key) != 32 || !filepath.IsAbs(cfg.Directory) || cfg.Hostname == "" {
 		return errors.New("invalid profile")
+	}
+	var clientKey []byte
+	if cfg.ClientKey != "" {
+		clientKey, err = hex.DecodeString(cfg.ClientKey)
+		if err != nil || len(clientKey) != 32 {
+			return errors.New("invalid client key")
+		}
 	}
 	lock := flock.New(filepath.Join(cfg.Directory, "node.lock"))
 	if ok, err := lock.TryLock(); err != nil || !ok {
@@ -80,16 +88,33 @@ func start() error {
 		return err
 	}
 	defer listener.Close()
-	if err := json.NewEncoder(os.Stdout).Encode(listener.Addr().(*net.TCPAddr).Port); err != nil {
-		return err
+	var clientListener net.Listener
+	if len(clientKey) == 32 {
+		clientListener, err = net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			return err
+		}
+		defer clientListener.Close()
+		out := map[string]int{
+			"port":        listener.Addr().(*net.TCPAddr).Port,
+			"client_port": clientListener.Addr().(*net.TCPAddr).Port,
+		}
+		if err := json.NewEncoder(os.Stdout).Encode(out); err != nil {
+			return err
+		}
+	} else {
+		if err := json.NewEncoder(os.Stdout).Encode(listener.Addr().(*net.TCPAddr).Port); err != nil {
+			return err
+		}
 	}
-	b := &bridge{node: node, key: key}
-	return b.run(listener)
+	b := &bridge{node: node, key: key, clientKey: clientKey}
+	return b.run(listener, clientListener)
 }
 
 type bridge struct {
 	node       *tsnet.Server
 	key        []byte
+	clientKey  []byte
 	mu         sync.Mutex
 	pending    map[string]net.Conn
 	loginUntil time.Time
@@ -114,61 +139,85 @@ func (b *bridge) setLoginWindow(until time.Time) {
 
 // Keep the node while the launcher, a listener or a stream owns a connection.
 // A crashed caller loses its sockets and cannot leave a shared node running.
-func (b *bridge) run(listener net.Listener) error {
+func (b *bridge) run(listener, clientListener net.Listener) error {
 	var mu sync.Mutex
 	owners := 0
 	done := false
+	closeAll := func() {
+		listener.Close()
+		if clientListener != nil {
+			clientListener.Close()
+		}
+	}
 	idle := time.AfterFunc(30*time.Second, func() {
 		mu.Lock()
 		defer mu.Unlock()
 		if owners == 0 {
 			done = true
-			listener.Close()
+			closeAll()
 		}
 	})
 	defer idle.Stop()
 	limit := make(chan struct{}, 128)
-	for {
-		c, err := listener.Accept()
-		if err != nil {
-			if errors.Is(err, net.ErrClosed) {
-				return nil
-			}
-			return err
-		}
-		select {
-		case limit <- struct{}{}:
-		default:
-			c.Close()
-			continue
-		}
-		go func() {
-			defer func() { <-limit; c.Close() }()
-			c.SetDeadline(time.Now().Add(4 * time.Second))
-			req, err := authenticate(c, b.key)
+	serve := func(l net.Listener, key []byte, full bool) error {
+		for {
+			c, err := l.Accept()
 			if err != nil {
-				return
-			}
-			mu.Lock()
-			if done {
-				mu.Unlock()
-				return
-			}
-			owners++
-			idle.Stop()
-			mu.Unlock()
-			defer func() {
-				mu.Lock()
-				defer mu.Unlock()
-				owners--
-				if owners == 0 {
-					idle.Reset(b.idleWindow())
+				if errors.Is(err, net.ErrClosed) {
+					return nil
 				}
+				return err
+			}
+			select {
+			case limit <- struct{}{}:
+			default:
+				c.Close()
+				continue
+			}
+			go func() {
+				defer func() { <-limit; c.Close() }()
+				c.SetDeadline(time.Now().Add(4 * time.Second))
+				req, err := authenticate(c, key)
+				if err != nil {
+					return
+				}
+				mu.Lock()
+				if done {
+					mu.Unlock()
+					return
+				}
+				owners++
+				idle.Stop()
+				mu.Unlock()
+				defer func() {
+					mu.Lock()
+					defer mu.Unlock()
+					owners--
+					if owners == 0 {
+						idle.Reset(b.idleWindow())
+					}
+				}()
+				c.SetDeadline(time.Now().Add(10 * time.Second))
+				b.handle(c, req, closeAll, full)
 			}()
-			c.SetDeadline(time.Now().Add(10 * time.Second))
-			b.handle(c, req, listener)
+		}
+	}
+	var wg sync.WaitGroup
+	var clientErr error
+	if clientListener != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			clientErr = serve(clientListener, b.clientKey, false)
 		}()
 	}
+	err := serve(listener, b.key, true)
+	closeAll()
+	wg.Wait()
+	if err != nil {
+		return err
+	}
+	return clientErr
 }
 
 type request struct {
@@ -242,7 +291,11 @@ func send(c io.Writer, data any) error {
 func reject(c net.Conn, code string) {
 	send(c, map[string]string{"error": code})
 }
-func (b *bridge) handle(c net.Conn, req request, listener net.Listener) {
+func (b *bridge) handle(c net.Conn, req request, closeAll func(), full bool) {
+	if !full && (req.Op == "listen" || req.Op == "take") {
+		reject(c, "forbidden")
+		return
+	}
 	if req.Op == "ping" {
 		send(c, map[string]bool{"ready": true})
 		return
@@ -277,7 +330,7 @@ func (b *bridge) handle(c net.Conn, req request, listener net.Listener) {
 			// Retire the old node's listeners and UDP leases too. The next
 			// account must not inherit sockets or an online status.
 			c.Close()
-			listener.Close()
+			closeAll()
 		}
 		return
 	}

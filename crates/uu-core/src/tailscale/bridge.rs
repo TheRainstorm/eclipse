@@ -55,11 +55,37 @@ pub(super) fn command() -> Result<Command> {
     Ok(cmd)
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientEndpoint {
+    pub port: u16,
+    pub key: Zeroizing<String>,
+}
+
+impl std::fmt::Debug for ClientEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientEndpoint")
+            .field("port", &self.port)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Endpoint {
     port: u16,
     key: Zeroizing<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client_key: Option<Zeroizing<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StartupPorts {
+    Split { port: u16, client_port: u16 },
+    Single(u16),
 }
 
 #[derive(Clone)]
@@ -69,18 +95,31 @@ pub(crate) struct Bridge {
 }
 
 impl Bridge {
-    fn from_endpoint(endpoint: &Endpoint) -> Result<Self> {
-        ensure!(
-            endpoint.port != 0 && endpoint.key.len() == 64,
-            "无效的 Tailscale 本地端点"
-        );
-        let key = Zeroizing::new(hex::decode(endpoint.key.as_bytes())?);
+    fn from_parts(port: u16, key_hex: &str) -> Result<Self> {
+        ensure!(port != 0 && key_hex.len() == 64, "无效的 Tailscale 本地端点");
+        let key = Zeroizing::new(hex::decode(key_hex.as_bytes())?);
         Ok(Self {
-            port: endpoint.port,
+            port,
             key: Arc::new(hmac::Key::new(hmac::HMAC_SHA256, &key)),
         })
     }
+    fn from_endpoint(endpoint: &Endpoint) -> Result<Self> {
+        Self::from_parts(endpoint.port, endpoint.key.as_str())
+    }
+    #[cfg(windows)]
+    pub(crate) fn from_client_endpoint(endpoint: &ClientEndpoint) -> Result<Self> {
+        Self::from_parts(endpoint.port, endpoint.key.as_str())
+    }
     pub(crate) async fn open(data: &Path) -> Result<Self> {
+        Ok(Self::open_inner(data, false).await?.0)
+    }
+    pub(crate) async fn open_client_endpoint(data: &Path) -> Result<ClientEndpoint> {
+        Self::open_inner(data, true)
+            .await?
+            .1
+            .context("内置 Tailscale 缺少客户端共享端点")
+    }
+    async fn open_inner(data: &Path, require_client: bool) -> Result<(Self, Option<ClientEndpoint>)> {
         let dir = data.join("tailscale");
         crate::private_file::private_directory(&dir)?;
         let dir = dir.canonicalize()?;
@@ -103,6 +142,11 @@ impl Bridge {
             let endpoint: Endpoint =
                 serde_json::from_slice(&crate::device_trust::read_private(&path)?)?;
             let old = Self::from_endpoint(&endpoint)?;
+            let client = endpoint
+                .client_port
+                .zip(endpoint.client_key)
+                .filter(|(port, key)| *port != 0 && key.len() == 64)
+                .map(|(port, key)| ClientEndpoint { port, key });
             if let Ok(Ok((_, reply))) = timeout(
                 Duration::from_secs(2),
                 old.call::<Value>(json!({"op":"ping"})),
@@ -110,7 +154,10 @@ impl Bridge {
             .await
             {
                 if reply["ready"] == true {
-                    return Ok(old);
+                    if !require_client || client.is_some() {
+                        return Ok((old, client));
+                    }
+                    bail!("内置 Tailscale 组件版本过旧，请重启后台服务");
                 }
             }
         }
@@ -124,6 +171,7 @@ impl Bridge {
             }
         }
         let key = Zeroizing::new(hex::encode(nonce()?));
+        let client_key = Zeroizing::new(hex::encode(nonce()?));
         let hostname = format!("eclipse-{}", uuid::Uuid::new_v4().simple());
         // Stable across restarts, with a different label for each private profile.
         let label = dir.join("hostname");
@@ -140,30 +188,33 @@ impl Bridge {
         );
         let mut child = command()?.stdin(Stdio::piped()).spawn()?;
         let mut stdin = child.stdin.take().context("missing component input")?;
-        let config = Zeroizing::new(serde_json::to_vec(
-            &json!({"directory":dir,"hostname":name,"key":key.as_str()}),
-        )?);
+        let config = Zeroizing::new(serde_json::to_vec(&json!({
+            "directory": dir,
+            "hostname": name,
+            "key": key.as_str(),
+            "client_key": client_key.as_str()
+        }))?);
         stdin.write_all(&config).await?;
         drop(stdin);
         let mut stdout = child.stdout.take().context("missing component output")?;
-        let mut port = Vec::new();
+        let mut line = Vec::new();
         let read = timeout(Duration::from_secs(10), async {
             loop {
                 let b = stdout.read_u8().await?;
                 if b == b'\n' {
                     break;
                 }
-                ensure!(
-                    b.is_ascii_digit() && port.len() < 5,
-                    "无效的 Tailscale 本地端口"
-                );
-                port.push(b);
+                ensure!(line.len() < 256, "无效的 Tailscale 本地端口");
+                line.push(b);
             }
-            Ok::<_, anyhow::Error>(serde_json::from_slice::<u16>(&port)?)
+            Ok::<_, anyhow::Error>(serde_json::from_slice::<StartupPorts>(&line)?)
         })
         .await;
-        let port = match read {
-            Ok(Ok(port)) => port,
+        let (port, client_port) = match read {
+            Ok(Ok(StartupPorts::Split { port, client_port })) if port != 0 && client_port != 0 => {
+                (port, Some(client_port))
+            }
+            Ok(Ok(StartupPorts::Single(port))) if port != 0 => (port, None),
             _ => {
                 let _ = child.kill().await;
                 bail!("内置 Tailscale 启动失败，请检查配置目录和组件版本")
@@ -174,10 +225,19 @@ impl Bridge {
         tokio::spawn(async move {
             let _ = child.wait().await;
         });
-        let endpoint = Endpoint { port, key };
+        let client = client_port.map(|port| ClientEndpoint {
+            port,
+            key: client_key.clone(),
+        });
+        let endpoint = Endpoint {
+            port,
+            key,
+            client_port,
+            client_key: client_port.map(|_| client_key),
+        };
         let bridge = Self::from_endpoint(&endpoint)?;
         crate::private_file::write_atomic(&path, &Zeroizing::new(serde_json::to_vec(&endpoint)?))?;
-        Ok(bridge)
+        Ok((bridge, client))
     }
 
     pub(super) async fn query(&self, op: Operation) -> Result<Snapshot> {

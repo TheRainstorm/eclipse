@@ -84,6 +84,18 @@ fn snapshot_starting_covers_nostate_starting_and_addressless_running() {
     assert!(!view.running() && !view.starting());
 }
 
+#[test]
+fn client_endpoint_debug_redacts_secret_and_default_mode_is_embedded() {
+    assert_eq!(Mode::default(), Mode::Embedded);
+    let ep = ClientEndpoint {
+        port: 49123,
+        key: zeroize::Zeroizing::new("ab".repeat(32)),
+    };
+    let debug = format!("{ep:?}");
+    assert!(debug.contains("49123"));
+    assert!(!debug.contains("abab"));
+}
+
 #[tokio::test]
 async fn uninitialized_embedded_status_reports_signed_out_without_creating_state() {
     let root = std::env::temp_dir().join(format!("eclipse-ts-uninit-{}", uuid::Uuid::new_v4()));

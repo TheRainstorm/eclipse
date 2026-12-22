@@ -29,6 +29,7 @@ pub enum Request {
     Status,
     Endpoints,
     Tailscale { operation: crate::tailscale::Operation },
+    TailscaleBridge { allow_start: bool },
     /// Only a one-use key issued by the local media child, never a caller path.
     RevealReceived { id: uuid::Uuid },
     ReconnectAccount { identity: crate::host_runtime::EndpointIdentity },
@@ -75,7 +76,9 @@ impl Request {
         if let Self::Scoped { request, .. } = self { return request.response_timeout(); }
         if self.is_mutation() { return None; }
         Some(match self {
-            Self::Tailscale { .. } => std::time::Duration::from_secs(35),
+            Self::Tailscale { .. } | Self::TailscaleBridge { .. } => {
+                std::time::Duration::from_secs(35)
+            }
             Self::Firewall { repair: false } => crate::firewall::OPERATION_TIMEOUT + std::time::Duration::from_secs(10),
             _ => std::time::Duration::from_secs(5),
         })
@@ -87,6 +90,7 @@ impl Request {
         match self {
             Self::Status
             | Self::Tailscale { operation: crate::tailscale::Operation::Status }
+            | Self::TailscaleBridge { .. }
             | Self::Endpoints
             | Self::ConnectionHistory { .. }
             | Self::HostReportIndex | Self::HostReport { .. }
@@ -182,6 +186,7 @@ pub struct Pairing {
 #[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Response {
     Tailscale { snapshot: crate::tailscale::Snapshot },
+    TailscaleBridge { endpoint: Option<crate::tailscale::ClientEndpoint> },
     AccountReconnectQueued,
     /// Internal media-to-supervisor reply, consumed before the owner pipe.
     ReceivedFile { path: std::path::PathBuf, session: u32 },

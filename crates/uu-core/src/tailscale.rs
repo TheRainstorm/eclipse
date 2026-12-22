@@ -3,6 +3,7 @@
 mod bridge;
 mod transport;
 
+pub use bridge::ClientEndpoint;
 pub(crate) use bridge::Bridge;
 pub(crate) use transport::{Authority, Listener};
 
@@ -18,8 +19,8 @@ use tokio::{io::AsyncReadExt, time::timeout};
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
-    #[default]
     System,
+    #[default]
     Embedded,
 }
 
@@ -172,13 +173,76 @@ pub fn embedded_initialized(data_dir: &Path) -> bool {
         || dir.join("endpoint.json").is_file()
 }
 
+pub async fn open_client_endpoint(data_dir: &Path) -> Result<ClientEndpoint> {
+    Bridge::open_client_endpoint(data_dir).await
+}
+
+#[cfg(windows)]
+fn same_state_dir(a: &Path, b: &Path) -> bool {
+    let key = |p: &Path| {
+        crate::service_profile::directory_key(p)
+            .ok()
+            .unwrap_or_else(|| p.to_string_lossy().to_lowercase())
+    };
+    key(a) == key(b)
+}
+
+#[cfg(windows)]
+async fn open_service_bridge(state_dir: &Path, allow_start: bool) -> Option<Result<Option<Bridge>>> {
+    let current = crate::Config::from_env().ok()?;
+    if !same_state_dir(&current.state_dir, state_dir) {
+        return None;
+    }
+    use crate::service_admin::{windows::request_owner, Request, Response};
+    match request_owner(Request::TailscaleBridge { allow_start }).await {
+        Ok(Response::TailscaleBridge { endpoint }) => Some(
+            endpoint
+                .as_ref()
+                .map(Bridge::from_client_endpoint)
+                .transpose(),
+        ),
+        _ => None,
+    }
+}
+
+pub(crate) async fn open_embedded(data_dir: &Path, allow_start: bool) -> Result<Option<Bridge>> {
+    #[cfg(windows)]
+    if let Some(result) = open_service_bridge(data_dir, allow_start).await {
+        return result;
+    }
+    if !allow_start && !embedded_initialized(data_dir) {
+        return Ok(None);
+    }
+    Ok(Some(Bridge::open(data_dir).await?))
+}
+
+pub async fn query_local(data_dir: &Path, mode: Mode, operation: Operation) -> Result<Snapshot> {
+    query_inner(data_dir, mode, operation, false).await
+}
+
 pub async fn query(data_dir: &Path, mode: Mode, operation: Operation) -> Result<Snapshot> {
+    query_inner(data_dir, mode, operation, true).await
+}
+
+async fn query_inner(
+    data_dir: &Path,
+    mode: Mode,
+    operation: Operation,
+    allow_service_bridge: bool,
+) -> Result<Snapshot> {
     let mut view = match mode {
         Mode::Embedded => {
-            if operation != Operation::Login && !embedded_initialized(data_dir) {
+            let bridge = if allow_service_bridge {
+                open_embedded(data_dir, operation == Operation::Login).await?
+            } else if operation != Operation::Login && !embedded_initialized(data_dir) {
+                None
+            } else {
+                Some(Bridge::open(data_dir).await?)
+            };
+            let Some(bridge) = bridge else {
                 return Ok(Snapshot::signed_out());
-            }
-            Bridge::open(data_dir).await?.query(operation).await?
+            };
+            bridge.query(operation).await?
         }
         Mode::System => {
             let arg = match operation {

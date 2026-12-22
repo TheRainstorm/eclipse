@@ -182,7 +182,6 @@ impl Panel {
         config: Option<&Config>,
         mode: Mode,
         service: bool,
-        active: bool,
     ) {
         let source = config.map(|config| Source {
             mode,
@@ -195,9 +194,8 @@ impl Panel {
                 ..Self::default()
             };
         }
-        // An explicitly selected system directory, active service host or
-        // previously initialized node can refresh itself. Never start a fresh
-        // node just by opening settings or initiate browser login without a click.
+        // Operation::Status never starts an uninitialized embedded node or
+        // opens a browser login page, so refreshing once per source is safe.
         if !self.queried
             && self.source.is_some()
             && self.pending.is_none()
@@ -205,14 +203,7 @@ impl Panel {
             && (!service || ui.is_enabled())
         {
             self.queried = true;
-            if active
-                || mode == Mode::System
-                || service
-                || config
-                    .is_some_and(|cfg| uu_core::tailscale::embedded_initialized(&cfg.state_dir))
-            {
-                self.start(ui.ctx(), Operation::Status);
-            }
+            self.start(ui.ctx(), Operation::Status);
         }
         if self.source.is_none() && self.view.is_none() {
             ui.weak(text("当前配置不可用"));
@@ -321,10 +312,10 @@ impl Panel {
         });
         ui.weak(text("已安装系统 Tailscale 时可直接使用 IP 直连。内置节点使用相同服务端口，无需安装系统客户端。"));
         if service {
-            ui.weak(text("后台服务单独登录，客户端账号不会自动共享。"));
+            ui.weak(text("后台服务运行时，连接服务与添加设备共用同一个内置节点。"));
         }
         ui.add_space(4.);
-        self.account(ui, config, Mode::Embedded, service, *enabled);
+        self.account(ui, config, Mode::Embedded, service);
     }
 
     pub fn picker(
@@ -336,7 +327,7 @@ impl Panel {
     ) {
         let before = choice.mode;
         ui.horizontal_wrapped(|ui| {
-            for mode in [Mode::System, Mode::Embedded] {
+            for mode in [Mode::Embedded, Mode::System] {
                 theme::tab_value(ui, &mut choice.mode, mode, mode_name(mode));
             }
         });
@@ -344,7 +335,7 @@ impl Panel {
             choice.peer = None;
         }
         ui.add_space(6.);
-        self.account(ui, config, choice.mode, false, choice.peer.is_some());
+        self.account(ui, config, choice.mode, false);
         if self
             .pending
             .as_ref()
@@ -534,5 +525,11 @@ mod tests {
             snapshot("Running", &["100.109.4.2"]),
         );
         assert!(panel.poll.is_none());
+    }
+
+    #[test]
+    fn default_tailscale_mode_is_embedded() {
+        assert_eq!(Mode::default(), Mode::Embedded);
+        assert_eq!(Selection::default().mode, Mode::Embedded);
     }
 }

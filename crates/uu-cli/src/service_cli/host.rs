@@ -250,11 +250,22 @@ async fn connection(
             Request::Tailscale { operation } => {
                 let config = Paths::discover()?.runtime_config()?;
                 let mut snapshot = tokio::runtime::Handle::current().block_on(
-                    uu_core::tailscale::query(&config.state_dir, uu_core::tailscale::Mode::Embedded, operation)
+                    uu_core::tailscale::query_local(&config.state_dir, uu_core::tailscale::Mode::Embedded, operation)
                 )?;
                 // The owner only needs this host's status, never its peer directory.
                 snapshot.peers.clear();
                 Ok((Response::Tailscale { snapshot }, false))
+            }
+            Request::TailscaleBridge { allow_start } => {
+                let config = Paths::discover()?.runtime_config()?;
+                let endpoint = if !allow_start && !uu_core::tailscale::embedded_initialized(&config.state_dir) {
+                    None
+                } else {
+                    Some(tokio::runtime::Handle::current().block_on(
+                        uu_core::tailscale::open_client_endpoint(&config.state_dir)
+                    )?)
+                };
+                Ok((Response::TailscaleBridge { endpoint }, false))
             }
             Request::RevealReceived { id } => {
                 let (path, session) = uu_core::file_transfer::take_received_file(id)?;
