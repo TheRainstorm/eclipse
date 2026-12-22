@@ -37,9 +37,20 @@ pub(crate) fn private_directory(path: &Path) -> anyhow::Result<()> {
         ensure!(
             meta.is_dir() && meta.file_attributes() & 0x400 == 0,
             "{}", uu_i18n::format!("本机通信目录无效"));
-        // Owner Rights only, inherited by the private endpoint and lock files.
+        // Inside the Windows background service (SYSTEM), match the service's
+        // protected DACL (SYSTEM + Administrators) so service upgrades verify
+        // the directory cleanly. Ordinary user profiles use Owner Rights only.
         // https://learn.microsoft.com/windows/win32/secauthz/security-descriptor-string-format
-        let descriptor: Vec<u16> = "D:P(A;OICI;FA;;;OW)\0".encode_utf16().collect();
+        let is_system = crate::service_admin::windows::process_user(unsafe {
+            windows_sys::Win32::System::Threading::GetCurrentProcess()
+        })
+        .is_ok_and(|sid| sid == "S-1-5-18");
+        let sddl = if is_system {
+            "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)\0"
+        } else {
+            "D:P(A;OICI;FA;;;OW)\0"
+        };
+        let descriptor: Vec<u16> = sddl.encode_utf16().collect();
         let mut raw = std::ptr::null_mut();
         ensure!(
             unsafe {

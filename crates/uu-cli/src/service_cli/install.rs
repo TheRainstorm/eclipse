@@ -59,7 +59,7 @@ use windows_sys::Win32::{
     System::{RemoteDesktop::*, Threading::*},
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum AclKind {
     Protected,
     ServiceDirectory,
@@ -155,6 +155,13 @@ fn verify_acl(path: &[u16], kind: AclKind) -> Result<()> {
         let sid = ptr::addr_of!(allowed.SidStart).cast_mut().cast();
         let sid = sid_string(sid)?;
         if trusted(&sid) {
+            continue;
+        }
+        // Earlier builds created private subdirectories under the service state
+        // tree with OWNER RIGHTS (S-1-3-4). Because owner was already verified
+        // to be SYSTEM or Administrators above, S-1-3-4 grants access only to
+        // that trusted owner before protect_with normalizes the DACL below.
+        if kind == AclKind::Protected && sid == "S-1-3-4" {
             continue;
         }
         // Only an exact-path read for the version manifest and traverse
