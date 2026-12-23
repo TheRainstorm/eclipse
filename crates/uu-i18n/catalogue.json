@@ -3155,5 +3155,20 @@
   "全屏显示": "Enter fullscreen",
   "FEC 纠错比例必须在 0%–50% 之间": "FEC redundancy must be between 0% and 50%",
   "抗丢包纠错 (FEC)": "Packet-loss protection (FEC)",
-  "Reed-Solomon 前向纠错：默认 20%，Wi-Fi 或跨网丢包时调高至 30%–50% 可无重传直接恢复连续丢包，略增带宽占用；重新连接后生效。": "Reed-Solomon forward error correction. Defaults to 20%; raising to 30%–50% recovers consecutive packet drops without waiting for retransmits at the cost of extra bandwidth. Applies on next connection."
+  "Reed-Solomon 前向纠错：默认 20%，Wi-Fi 或跨网丢包时调高至 30%–50% 可无重传直接恢复连续丢包，略增带宽占用；重新连接后生效。": "Reed-Solomon forward error correction. Defaults to 20%; raising to 30%–50% recovers consecutive packet drops without waiting for retransmits at the cost of extra bandwidth. Applies on next connection.",
+  "等待后台端口转发隧道就绪超时": "Timed out waiting for background port-forwarding tunnel",
+  "被控端拒绝了后台端口转发请求": "The host rejected the background port-forwarding request",
+  "请升级远端 Eclipse 以支持独立后台端口转发": "Update the remote Eclipse host to support background port forwarding",
+  "后台端口转发仅支持已配对的设备": "Background port forwarding requires a paired device",
+  "设备尚未完成配对，无法自动建立后台端口转发": "Device is not paired yet; cannot start background port forwarding",
+  "当前设备未被授予端口转发权限": "This device does not have port-forwarding permission on the host",
+  "该连接方式暂不支持后台自动端口转发": "This connection route does not support background port forwarding yet",
+  "连接已断开，等待自动重连": "Disconnected, waiting to reconnect automatically",
+  "本地 127.0.0.1 → 远端设备 · 勾选「自动开启」后打开软件即在后台自动建连，无需打开串流画面": "Local 127.0.0.1 → Remote host · Rules with “Auto-start” connect automatically in the background without opening a stream window",
+  "后台隧道已连接 · {active} 条规则运行中": "Background tunnel connected · {active} active rules",
+  "后台隧道正在连接…": "Background tunnel connecting…",
+  "后台隧道等待重连（{retry_in_secs}s）：{message}": "Background tunnel reconnecting in {retry_in_secs}s: {message}",
+  "立即重连": "Reconnect now",
+  "尚未配置端口转发规则。添加规则并勾选「自动开启」后，打开 Eclipse 即可在后台自动建立加密隧道。": "No port-forwarding rules yet. Add a rule with “Auto-start” enabled to establish an encrypted background tunnel automatically when Eclipse opens.",
+  "{} 连接 · ↑{tx} ↓{rx}": "{} conn · ↑{tx} ↓{rx}"
 }

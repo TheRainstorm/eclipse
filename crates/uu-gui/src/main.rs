@@ -676,6 +676,9 @@ impl App {
             }
         }else{
             app.status=uu_i18n::text("选择连接方式").into();
+            if let Some(config) = app.config.clone() {
+                app.workspace.start_port_forward_daemon(config);
+            }
             if let Some(error)=storage_relocation::take_restart_error() {
                 app.settings_storage_error=true;
                 app.set_settings_notice(error);

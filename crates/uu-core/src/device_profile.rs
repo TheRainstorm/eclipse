@@ -34,7 +34,9 @@ pub async fn view(
     let book = profiles.read()?;
     let name = book.sharing.name.clone();
     if let Ok(profile) = book.device(&launch.profile) {
-        if !profile.forward_rules.is_empty() {
+        if !profile.forward_rules.is_empty()
+            && !crate::port_forward::daemon::is_device_active(&launch.profile)
+        {
             stats
                 .port_forward
                 .set_auto_start_rules(profile.forward_rules.clone());
@@ -151,4 +153,165 @@ pub async fn view(
         Destination::Unavailable(_)=>anyhow::bail!("{}",uu_i18n::text("请先安装并启用此连接方式的插件")),
     };
     crate::internet::view(settings, config, frames, stats, stop, input).await
+}
+
+/// Establish a headless port-forwarding tunnel to a saved, already-paired device
+/// without creating a video/audio stream session.
+pub async fn run_port_forward_tunnel(
+    profile_id: &str,
+    config: Config,
+    client: Arc<crate::port_forward::Client>,
+    mut stop: watch::Receiver<bool>,
+) -> Result<()> {
+    let store = TrustStore::open(config.at("device-trust"))?;
+    let profiles = Store::open(config.at("device-trust"))?;
+    let book = profiles.read()?;
+    let profile = book.device(profile_id)?.clone();
+    let route = profile.route()?.clone();
+    let name = book.sharing.name.clone();
+    let expected = profile
+        .peer
+        .clone()
+        .context(uu_i18n::text("后台端口转发仅支持已配对的设备"))?;
+    ensure!(
+        store.peer(&expected)?.is_some_and(|p| !p.revoked),
+        "{}",
+        uu_i18n::text("设备尚未完成配对，无法自动建立后台端口转发")
+    );
+    match &route.destination {
+        Destination::Tailscale {
+            mode,
+            node,
+            address,
+        } => {
+            let mut bootstrap = tokio::select! {
+                result = async {
+                    let resolved = crate::tailscale::Authority::resolve(
+                        &config.state_dir,
+                        *mode,
+                        *address,
+                        Some(node),
+                    )
+                    .await?;
+                    crate::native_lan::connect_tunnel_route(
+                        &resolved.target.to_string(),
+                        &store,
+                        &name,
+                        Some(&expected),
+                        None,
+                        book.sharing.stream_udp_ports.ip,
+                        Some(&resolved),
+                    )
+                    .await
+                } => result?,
+                _ = cancelled(&mut stop) => return Ok(()),
+            };
+            let result = bootstrap.run_port_forward(client, stop).await;
+            bootstrap.close().await;
+            result
+        }
+        Destination::Ip {
+            address,
+            legacy_device,
+        } => {
+            let legacy = legacy_device
+                .as_ref()
+                .map(|id| {
+                    let book = crate::native_lan_store::Devices::open(
+                        &config.at("native-lan/paired-devices.json"),
+                    )?;
+                    let device = book
+                        .paired(id)
+                        .context(uu_i18n::text("原有 IP 配对已经移除，请重新配对"))?
+                        .clone();
+                    Ok::<_, anyhow::Error>(device)
+                })
+                .transpose()?;
+            let mut bootstrap = tokio::select! {
+                result = crate::native_lan::connect_tunnel_route(
+                    address,
+                    &store,
+                    &name,
+                    Some(&expected),
+                    legacy.as_ref(),
+                    book.sharing.stream_udp_ports.ip,
+                    None,
+                ) => result?,
+                _ = cancelled(&mut stop) => return Ok(()),
+            };
+            let result = bootstrap.run_port_forward(client, stop).await;
+            bootstrap.close().await;
+            result
+        }
+        Destination::Vps { service, device } => {
+            let server = book
+                .services
+                .iter()
+                .find(|s| s.id == *service)
+                .context(uu_i18n::text("缺少服务器配置快照"))?;
+            let settings = Settings {
+                provider: Provider::SelfHosted,
+                server: server.address.clone(),
+                device: device.clone(),
+                insecure_skip_verify: server.insecure_skip_verify,
+                server_token: server.token_file.clone(),
+                server_ca: server.certificate.clone(),
+                device_auth: true,
+                expected_peer: Some(expected),
+                profile: Some(profile_id.to_owned()),
+                path_policy: route.turn_path,
+                ..Default::default()
+            };
+            let endpoint = settings.self_hosted()?;
+            let mut connection = tokio::select! {
+                result = crate::internet::self_hosted::join(&endpoint, &settings.device) => result?,
+                _ = cancelled(&mut stop) => return Ok(()),
+            };
+            connection.ice = connection.ice.with_path(settings.path_policy)?;
+            crate::device_internet::run_tunnel_via(connection, &settings, &config, client, stop)
+                .await
+        }
+        Destination::Plugin { plugin, device } => {
+            let settings = Settings {
+                provider: Provider::Plugin(plugin.clone()),
+                device: device.clone(),
+                device_auth: true,
+                expected_peer: Some(expected),
+                profile: Some(profile_id.to_owned()),
+                ..Default::default()
+            };
+            let provider = crate::plugins::registry().get(plugin)?;
+            let mut connection = tokio::select! {
+                result = provider.join(&config, device, false) => result?,
+                _ = cancelled(&mut stop) => return Ok(()),
+            };
+            connection.ice = connection.ice.with_path(settings.path_policy)?;
+            crate::device_internet::run_tunnel_via(connection, &settings, &config, client, stop)
+                .await
+        }
+        Destination::Community { contact } => {
+            let peer = contact.device.id();
+            ensure!(expected == peer, "社区设备码与已配对的设备身份不一致");
+            let seeds = crate::internet::community::configured_seeds(
+                &config,
+                &book.sharing.community_mesh,
+            )?;
+            let connection = tokio::select! {
+                result = crate::internet::community::join(contact, store.directory(), &seeds) => result?,
+                _ = cancelled(&mut stop) => return Ok(()),
+            };
+            let settings = Settings {
+                expected_peer: Some(peer),
+                profile: Some(profile_id.to_owned()),
+                ..Default::default()
+            };
+            crate::device_internet::run_tunnel_via(connection, &settings, &config, client, stop)
+                .await
+        }
+        Destination::Assistance { .. }
+        | Destination::LegacyInternet { .. }
+        | Destination::Unavailable(_) => {
+            anyhow::bail!("{}", uu_i18n::text("该连接方式暂不支持后台自动端口转发"))
+        }
+    }
 }

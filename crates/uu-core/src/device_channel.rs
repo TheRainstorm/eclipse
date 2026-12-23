@@ -234,13 +234,19 @@ fn binding(session: &str, offer: &Value, answer: &Value) -> Result<Vec<u8>> {
 }
 
 impl Bootstrap {
-    pub async fn viewer(mut connection: Connection) -> Result<Self> {
+    pub async fn viewer(connection: Connection) -> Result<Self> {
+        Self::viewer_with_tunnel(connection, false).await
+    }
+    pub async fn viewer_with_tunnel(mut connection: Connection, tunnel_only: bool) -> Result<Self> {
         let mut peer = Peer(NativePeer::new_direct(&connection.ice, None, false).await?);
         let dc = peer.pc.create_data_channel(LABEL, None).await?;
         let mut io = DataIo::attach(dc);
         let mut offer = envelope(peer.description(true).await?);
         if connection.ice.path() == PathPolicy::DirectOnly {
             offer["payload"]["direct_only"] = json!(true);
+        }
+        if tunnel_only {
+            offer["payload"]["tunnel_only"] = json!(true);
         }
         connection.transport.send(offer.clone()).await?;
         let answer = tokio::time::timeout(Duration::from_secs(30), connection.transport.receive())
@@ -319,6 +325,87 @@ impl Bootstrap {
     }
     pub async fn reject_media(&mut self) {
         let _=AuthIo::send(&mut self.io,json!({"stage":"media-rejected"})).await;
+    }
+    pub async fn ready_tunnel(&mut self, host: bool) -> Result<()> {
+        if host {
+            self.io.authenticated.store(true, Ordering::Release);
+            AuthIo::send(&mut self.io, json!({"stage":"tunnel-ready"})).await?;
+        } else {
+            let ready =
+                tokio::time::timeout(Duration::from_secs(15), AuthIo::receive(&mut self.io))
+                    .await
+                    .context(uu_i18n::text("等待后台端口转发隧道就绪超时"))??;
+            if ready["stage"] == "tunnel-rejected" {
+                let reason = ready["reason"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| uu_i18n::text("被控端拒绝了后台端口转发请求"));
+                anyhow::bail!("{reason}");
+            }
+            ensure!(
+                ready == json!({"stage":"tunnel-ready"}),
+                "{}",
+                uu_i18n::text("请升级远端 Eclipse 以支持独立后台端口转发")
+            );
+            self.io.authenticated.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+    pub async fn reject_tunnel(&mut self, reason: &str) {
+        let _ = AuthIo::send(&mut self.io, json!({"stage":"tunnel-rejected","reason":reason})).await;
+    }
+    /// Host-side headless port-forwarding session over the authenticated bootstrap peer.
+    /// Does not create video/audio tracks, capture, input, or screen lock leases.
+    pub async fn serve_port_forward(&mut self, mut stop: watch::Receiver<bool>) -> Result<()> {
+        let tasks = Arc::new(crate::native_tasks::Tasks::default());
+        let registered = Arc::new(AtomicBool::new(false));
+        let tasks_for_dc = tasks.clone();
+        self.peer.0.pc.on_data_channel(Box::new(move |dc| {
+            let tasks = tasks_for_dc.clone();
+            let registered = registered.clone();
+            Box::pin(async move {
+                if crate::port_forward::accepts(&dc) && !registered.swap(true, Ordering::AcqRel) {
+                    crate::port_forward::host_channel(dc, tasks);
+                } else {
+                    let _ = dc.close().await;
+                }
+            })
+        }));
+        self.ready_tunnel(true).await?;
+        let mut peer_states = self.peer.0.states.clone();
+        let mut dc_closed = self.io.state.clone();
+        let mut provider_closed = self.provider.closed.clone();
+        tokio::select! {
+            _ = stop.wait_for(|v| *v) => {}
+            _ = peer_states.wait_for(|s| matches!(s, RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed | RTCPeerConnectionState::Disconnected)) => {}
+            _ = dc_closed.wait_for(|v| *v) => {}
+            _ = provider_closed.wait_for(|v| *v) => {}
+        }
+        tasks.finish().await;
+        Ok(())
+    }
+    /// Viewer-side headless port-forwarding session over the authenticated bootstrap peer.
+    pub async fn run_port_forward(
+        &mut self,
+        client: Arc<crate::port_forward::Client>,
+        mut stop: watch::Receiver<bool>,
+    ) -> Result<()> {
+        self.ready_tunnel(false).await?;
+        let tasks = Arc::new(crate::native_tasks::Tasks::default());
+        let dc = crate::port_forward::viewer_channel(&self.peer.0.pc, client.clone(), tasks.clone()).await?;
+        let mut peer_states = self.peer.0.states.clone();
+        let mut dc_closed = self.io.state.clone();
+        let mut provider_closed = self.provider.closed.clone();
+        tokio::select! {
+            _ = stop.wait_for(|v| *v) => {}
+            _ = peer_states.wait_for(|s| matches!(s, RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed | RTCPeerConnectionState::Disconnected)) => {}
+            _ = dc_closed.wait_for(|v| *v) => {}
+            _ = provider_closed.wait_for(|v| *v) => {}
+        }
+        let _ = dc.close().await;
+        client.stop();
+        tasks.finish().await;
+        Ok(())
     }
     pub async fn close(&mut self) {
         let _ = self.io.dc.close().await;

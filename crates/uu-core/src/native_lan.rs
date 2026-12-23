@@ -13,7 +13,7 @@ pub use client::{
     connect, connect_device, connect_with_udp_range, inspect, pair, pair_with_udp_range,
     verify_address, DeviceConnection, Found, MediaSession,
 };
-pub(crate) use client::{connect_device_with_udp_range, connect_route};
+pub(crate) use client::{connect_device_with_udp_range, connect_route, connect_tunnel_route};
 use crate::stream_ports::UdpRange;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

@@ -1,4 +1,5 @@
 //! Multiplexed TCP port forwarding over an authenticated session channel (`eclipse-portfwd-v1`).
+pub mod daemon;
 use anyhow::{bail, ensure, Result};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -885,5 +886,104 @@ mod tests {
         host_task.abort();
         client_task.abort();
         echo_task.abort();
+    }
+
+    #[tokio::test]
+    async fn headless_port_forward_tunnel_works_without_video_session() {
+        use crate::{device_channel::Bootstrap, direct_ice::InternetIce, internet::{Connection, Transport}};
+        struct MemTransport {
+            tx: tokio::sync::mpsc::UnboundedSender<serde_json::Value>,
+            rx: tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>,
+        }
+        #[async_trait::async_trait]
+        impl Transport for MemTransport {
+            async fn send(&mut self, value: serde_json::Value) -> Result<()> {
+                self.tx.send(value).map_err(|_| anyhow::anyhow!("closed"))
+            }
+            async fn receive(&mut self) -> Result<serde_json::Value> {
+                self.rx.recv().await.ok_or_else(|| anyhow::anyhow!("closed"))
+            }
+            async fn close(&mut self) {}
+        }
+
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = echo_listener.accept().await {
+                let mut buf = [0u8; 64];
+                if let Ok(n) = sock.read(&mut buf).await {
+                    let _ = sock.write_all(&buf[..n]).await;
+                }
+            }
+        });
+
+        let (v2h_tx, v2h_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (h2v_tx, h2v_rx) = tokio::sync::mpsc::unbounded_channel();
+        let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let route = crate::direct_ice::IpRoute {
+            local: ip,
+            peer: ip,
+            browser: false,
+            pair_only: false,
+            cleartext: false,
+        };
+        let viewer_conn = Connection {
+            transport: Box::new(MemTransport { tx: v2h_tx, rx: h2v_rx }),
+            session: "tunnel-test-session".into(),
+            ice: InternetIce::for_ip(route),
+        };
+        let mut host_conn = Connection {
+            transport: Box::new(MemTransport { tx: h2v_tx, rx: v2h_rx }),
+            session: "tunnel-test-session".into(),
+            ice: InternetIce::for_ip(route),
+        };
+
+        let host_task = tokio::spawn(async move {
+            let offer = host_conn.transport.receive().await.unwrap();
+            assert_eq!(offer["payload"]["tunnel_only"], true);
+            Bootstrap::host(host_conn, offer).await.unwrap()
+        });
+        let mut viewer_boot = Bootstrap::viewer_with_tunnel(viewer_conn, true).await.unwrap();
+        let mut host_boot = host_task.await.unwrap();
+
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let host_stop = stop_rx.clone();
+        let host_serve = tokio::spawn(async move {
+            let res = host_boot.serve_port_forward(host_stop).await;
+            host_boot.close().await;
+            res
+        });
+
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let client = Arc::new(Client::new());
+        client.set_auto_start_rules(vec![ForwardRule::new("Echo", local_port, echo_port, true).unwrap()]);
+        let viewer_client = client.clone();
+        let viewer_stop = stop_rx.clone();
+        let viewer_run = tokio::spawn(async move {
+            let res = viewer_boot.run_port_forward(viewer_client, viewer_stop).await;
+            viewer_boot.close().await;
+            res
+        });
+
+        let mut stream = None;
+        for _ in 0..80 {
+            if let Ok(s) = TcpStream::connect(("127.0.0.1", local_port)).await {
+                stream = Some(s);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let mut stream = stream.expect("headless tunnel listener did not open");
+        stream.write_all(b"headless-ok").await.unwrap();
+        let mut reply = [0u8; 11];
+        stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"headless-ok");
+
+        stop_tx.send_replace(true);
+        let _ = host_serve.await;
+        let _ = viewer_run.await;
     }
 }

@@ -287,6 +287,88 @@ pub(crate) async fn connect_route(
         found,
     })
 }
+pub(crate) async fn connect_tunnel_route(
+    endpoint: &str,
+    store: &TrustStore,
+    name: &str,
+    expected: Option<&str>,
+    legacy: Option<&store::Device>,
+    udp_range: crate::stream_ports::UdpRange,
+    tailnet: Option<&crate::tailscale::Authority>,
+) -> Result<Bootstrap> {
+    let found = inspect_route(endpoint, legacy.map(|d| d.certificate.as_slice()), tailnet).await?;
+    let device = found.device.id();
+    ensure!(
+        expected.is_none_or(|id| id == device),
+        "IP host identity does not match the saved device"
+    );
+    ensure!(
+        store.peer(&device)?.is_some_and(|p| !p.revoked),
+        "{}",
+        uu_i18n::text("设备尚未完成配对，无法自动建立后台端口转发")
+    );
+    if let Some(pin) = remembered_pin(store, &device, None)? {
+        ensure!(
+            pin == found.certificate,
+            "paired device IP certificate changed"
+        );
+    }
+    let (mut ws, mut route) = bounded_endpoint(endpoint, async {
+        open(dial(&found.address.to_string(), tailnet).await?, &found.certificate).await
+    })
+    .await?;
+    route.pair_only = false;
+    let reply = bounded_endpoint(endpoint, async {
+        wire::send(
+            &mut ws,
+            &wire::First::Join {
+                version: 2,
+                device: device.clone(),
+                pair_only: false,
+            },
+        )
+        .await?;
+        wire::receive(&mut ws, 4096).await
+    })
+    .await?;
+    let wire::Welcome::Session {
+        session,
+        stun,
+        turn,
+    } = reply
+    else {
+        anyhow::bail!("IP host refused rendezvous")
+    };
+    ensure!(
+        uuid::Uuid::parse_str(&session).is_ok() && stun.is_empty() && turn.is_empty(),
+        "invalid IP rendezvous response"
+    );
+    let mut connection = wire::connection(ws, session, route, udp_range, false);
+    connection.ice.tailnet = tailnet.and_then(|node| node.bridge.clone());
+    let mut bootstrap = Bootstrap::viewer_with_tunnel(connection, true).await?;
+    let display = PairingDisplay::default();
+    let result = async {
+        let authorized = crate::device_auth::client(
+            &mut bootstrap.io,
+            store,
+            name,
+            &bootstrap.binding,
+            Some(&device),
+            false,
+            &display,
+        )
+        .await?;
+        remembered_pin(store, &authorized.device.id(), Some(&found.certificate))?;
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    if let Err(e) = result {
+        bootstrap.close().await;
+        return Err(e);
+    }
+    Ok(bootstrap)
+}
+
 pub async fn pair(
     endpoint: &str,
     trust_dir: &Path,

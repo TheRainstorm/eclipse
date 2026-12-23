@@ -241,6 +241,7 @@ pub(super) struct Workspace {
     menus:device_menus::State,
     device_name_edit: Option<device_details::NameEdit>,
     forward_draft: super::transfer_ui::ForwardDraft,
+    port_forward_daemon: Option<uu_core::port_forward::daemon::Manager>,
     connection_draft:Option<connection_settings::Draft>,
     last_read: Instant,
     book_reader: Option<BookReader>,
@@ -1831,6 +1832,7 @@ impl Workspace {
             menus:Default::default(),
             device_name_edit: None,
             forward_draft: super::transfer_ui::ForwardDraft::default(),
+            port_forward_daemon: None,
             connection_draft:None,
             last_read: Instant::now(),
             book_reader: None,
@@ -1943,6 +1945,21 @@ impl Workspace {
         }
     }
 
+    pub(super) fn start_port_forward_daemon(&mut self, config: uu_core::Config) {
+        if self.port_forward_daemon.is_some() {
+            return;
+        }
+        match uu_core::port_forward::daemon::Manager::start(config) {
+            Ok(manager) => {
+                manager.sync();
+                self.port_forward_daemon = Some(manager);
+            }
+            Err(err) => {
+                eprintln!("background port-forward daemon unavailable: {err:#}");
+            }
+        }
+    }
+
     fn apply_book(&mut self, result: anyhow::Result<ClientCatalogue>) {
         match result {
             Ok((book, presets)) => {
@@ -1957,6 +1974,9 @@ impl Workspace {
                 }
                 self.book = book;
                 self.shared_presets = presets;
+                if let Some(daemon) = &self.port_forward_daemon {
+                    daemon.sync();
+                }
             }
             Err(e) => self.feedback.error(
                 super::ui_feedback::Scope::Devices,

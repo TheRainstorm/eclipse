@@ -126,6 +126,56 @@ pub(crate) async fn view_via(
     result
 }
 
+pub(crate) async fn run_tunnel_via(
+    mut connection: Connection,
+    settings: &Settings,
+    config: &Config,
+    client: Arc<crate::port_forward::Client>,
+    mut stop: watch::Receiver<bool>,
+) -> Result<()> {
+    let store = crate::device_trust::TrustStore::open(config.at("device-trust"))?;
+    let book = device_book::Store::open(config.at("device-trust"))?;
+    let sharing = book.read()?.sharing;
+    let name = sharing.name;
+    if matches!(settings.provider, Provider::SelfHosted) {
+        connection.ice = connection
+            .ice
+            .with_udp_range(sharing.stream_udp_ports.account_range());
+    }
+    let expected = settings
+        .expected_peer
+        .as_deref()
+        .context(uu_i18n::text("后台端口转发仅支持已配对的设备"))?;
+    ensure!(
+        store.peer(expected)?.is_some_and(|p| !p.revoked),
+        "{}",
+        uu_i18n::text("设备尚未完成配对，无法自动建立后台端口转发")
+    );
+    let mut bootstrap = tokio::select! {
+        result = Bootstrap::viewer_with_tunnel(connection, true) => result?,
+        _ = cancelled(&mut stop) => return Ok(()),
+    };
+    let display = crate::device_auth::PairingDisplay::default();
+    let result = async {
+        let _remote = tokio::select! {
+            result = device_auth::client(
+                &mut bootstrap.io,
+                &store,
+                &name,
+                &bootstrap.binding,
+                Some(expected),
+                false,
+                &display,
+            ) => result?,
+            _ = cancelled(&mut stop) => return Ok(()),
+        };
+        bootstrap.run_port_forward(client, stop).await
+    }
+    .await;
+    bootstrap.close().await;
+    result
+}
+
 pub async fn serve_connection(
     connection: Connection,
     sharing: SharingConfig,
@@ -170,6 +220,7 @@ async fn serve_authenticated_connection(
     if first["payload"]["direct_only"] == true {
         connection.ice = connection.ice.with_path(crate::internet::PathPolicy::DirectOnly)?;
     }
+    let tunnel_only = first["payload"]["tunnel_only"] == true;
     let browser = connection.transport.browser_grant().map(|grant| {
         (grant.viewer.to_owned(), zeroize::Zeroizing::new(grant.key.to_vec()), grant.profile.cloned())
     });
@@ -202,6 +253,55 @@ async fn serve_authenticated_connection(
             AuthIo::send(&mut bootstrap.io,serde_json::json!({"stage":"paired"})).await?;
             let ack=tokio::time::timeout(Duration::from_secs(5),AuthIo::receive(&mut bootstrap.io)).await??;
             ensure!(ack==serde_json::json!({"stage":"paired-ack"}),"invalid IP pairing receipt");
+            return Ok(native::HostReport::default());
+        }
+        if tunnel_only {
+            drop(pending_authentication);
+            let allowed = authorized.temporary.is_none()
+                && authorized.permissions.details().port_forward
+                && access
+                    .store
+                    .peer(&peer)?
+                    .is_some_and(|p| !p.revoked && p.inbound.is_some());
+            if !allowed {
+                bootstrap
+                    .reject_tunnel(uu_i18n::text("当前设备未被授予端口转发权限"))
+                    .await;
+                return Ok(native::HostReport::default());
+            }
+            let (tunnel_stop_tx, tunnel_stop_rx) = watch::channel(false);
+            let watch_access = access.clone();
+            let watch_peer = peer.clone();
+            let mut app_stop = stop.clone();
+            let guard_task = tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_millis(500));
+                loop {
+                    if *app_stop.borrow() {
+                        break;
+                    }
+                    tokio::select! {
+                        _ = app_stop.changed() => break,
+                        _ = tick.tick() => {
+                            let still_ok = watch_access
+                                .store
+                                .peer(&watch_peer)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|p| {
+                                    !p.revoked
+                                        && p.inbound.is_some_and(|perm| perm.details().port_forward)
+                                });
+                            if !still_ok {
+                                break;
+                            }
+                        }
+                    }
+                }
+                tunnel_stop_tx.send_replace(true);
+            });
+            let served = bootstrap.serve_port_forward(tunnel_stop_rx).await;
+            guard_task.abort();
+            served?;
             return Ok(native::HostReport::default());
         }
         drop(pending_authentication);

@@ -369,13 +369,72 @@ impl Workspace {
     }
 
     fn device_port_forwarding(&mut self, ui: &mut egui::Ui, profile: &Profile) {
-        muted(ui, uu_i18n::text("本地 127.0.0.1 → 远端设备"));
+        let palette = *theme::palette(ui.visuals());
+        muted(
+            ui,
+            uu_i18n::text("本地 127.0.0.1 → 远端设备 · 勾选「自动开启」后打开软件即在后台自动建连，无需打开串流画面"),
+        );
+        let tunnel_status = self
+            .port_forward_daemon
+            .as_ref()
+            .and_then(|d| d.status(&profile.id));
+        if let Some(status) = &tunnel_status {
+            use uu_core::port_forward::daemon::TunnelState;
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                let (dot_color, label) = match &status.state {
+                    TunnelState::Connected => {
+                        let active = status.rules.iter().filter(|r| r.active).count();
+                        (
+                            palette.success,
+                            uu_i18n::format!("后台隧道已连接 · {active} 条规则运行中"),
+                        )
+                    }
+                    TunnelState::Connecting => {
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_millis(300));
+                        (palette.accent, uu_i18n::text("后台隧道正在连接…").to_owned())
+                    }
+                    TunnelState::Waiting {
+                        message,
+                        retry_in_secs,
+                    } => {
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_millis(800));
+                        (
+                            palette.warning,
+                            uu_i18n::format!(
+                                "后台隧道等待重连（{retry_in_secs}s）：{message}"
+                            ),
+                        )
+                    }
+                };
+                let (dot_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                ui.painter().circle_filled(dot_rect.center(), 4.0, dot_color);
+                ui.colored_label(dot_color, label);
+                if matches!(status.state, TunnelState::Waiting { .. }) {
+                    if ui
+                        .add(theme::secondary_button(uu_i18n::text("立即重连")).small())
+                        .clicked()
+                    {
+                        if let Some(daemon) = &self.port_forward_daemon {
+                            daemon.reconnect(&profile.id);
+                        }
+                    }
+                }
+            });
+            ui.add_space(4.0);
+        }
         if profile.forward_rules.is_empty() {
             ui.weak(uu_i18n::text(
-                "尚未配置端口转发规则。添加规则并勾选「自动开启」后，连接此设备时会自动建立加密隧道。",
+                "尚未配置端口转发规则。添加规则并勾选「自动开启」后，打开 Eclipse 即可在后台自动建立加密隧道。",
             ));
         } else {
             for rule in &profile.forward_rules {
+                let live = tunnel_status
+                    .as_ref()
+                    .and_then(|s| s.rules.iter().find(|r| r.rule.id == rule.id));
                 ui.push_id(&rule.id, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.strong(rule.display_name());
@@ -383,6 +442,21 @@ impl Workspace {
                             ui,
                             uu_i18n::format!("127.0.0.1:{} → 远端:{}", rule.local_port, rule.remote_port),
                         );
+                        if let Some(live) = live {
+                            if let Some(err) = &live.error {
+                                ui.colored_label(palette.danger, err);
+                            } else if live.active {
+                                let tx = super::super::transfer_ui::format_bytes(live.bytes_tx);
+                                let rx = super::super::transfer_ui::format_bytes(live.bytes_rx);
+                                ui.colored_label(
+                                    palette.success,
+                                    uu_i18n::format!(
+                                        "{} 连接 · ↑{tx} ↓{rx}",
+                                        live.active_connections
+                                    ),
+                                );
+                            }
+                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
                                 .add_enabled(
