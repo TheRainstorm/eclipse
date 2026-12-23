@@ -81,7 +81,7 @@ pub(crate) async fn authenticate(
             .as_ref()
             .is_err_and(|e| e.downcast_ref::<Rejection>().is_none())
     {
-        return result.context(uu_i18n::text("远程协助认证中断，请核对临时密码和设备身份。如果被控端撤销过授权，请在被控端确认本次协助"));
+        return result.context(uu_i18n::text("远程协助认证中断，请核对临时密码和设备身份"));
     }
     result
 }
@@ -152,16 +152,6 @@ async fn authenticate_scoped(
         uu_i18n::text("目标设备身份发生变化，请核实后重新配对")
     );
     ensure!(card.id() != remote.id(), "不能远程协助本机");
-    // Never accept a revoked host or browser identity. Only the local owner
-    // can explicitly re-authorize one verified native assistance request.
-    let may_review = host && matches!(purpose, Purpose::Assistance);
-    if !may_review {
-        ensure!(
-            !store.peer(&remote.id())?.is_some_and(|p| p.revoked),
-            "{}",
-            uu_i18n::text("设备授权已撤销，请先在本机重新确认对方身份")
-        );
-    }
     let ctx = if host {
         context(binding, &remote, &card, &remote_nonce, &our_nonce)?
     } else {
@@ -202,13 +192,6 @@ async fn authenticate_scoped(
             anyhow::bail!("缺少协助设备签名")
         };
         remote.verify(&proof(&ctx, false, None)?, &signature)?;
-        if store.peer(&remote.id())?.is_some_and(|peer| peer.revoked) {
-            ensure!(may_review, Rejection::AssistanceDeclined);
-            host_pairing
-                .context("missing host approval channel")?
-                .confirm_assistance(remote.clone(), io)
-                .await?;
-        }
         send(io, our_tag).await?;
         send(io, our_proof).await?;
     }

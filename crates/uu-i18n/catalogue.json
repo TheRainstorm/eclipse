@@ -151,6 +151,7 @@
   "请输入 8 位临时密码，包含字母和数字": "Enter the eight-character temporary password with letters and digits",
   "9 位协助 ID，例如 123 456 789": "9-digit assistance ID, e.g. 123 456 789",
   "8 位字母和数字": "8 letters and digits",
+  "远程协助认证中断，请核对临时密码和设备身份": "Assistance authentication was interrupted. Check the temporary password and device identity.",
   "远程协助认证中断，请核对临时密码和设备身份。如果被控端撤销过授权，请在被控端确认本次协助": "Assistance authentication was interrupted. Check the temporary password and device identity. If access was revoked, ask the host to approve this session.",
   "已验证的公钥指纹 {}": "Verified public key fingerprint {}",
   "这次协助请求已结束": "This assistance request has ended",
@@ -3104,5 +3105,7 @@
   "更换登录账号": "Change account",
   "连接 TURN 服务器": "Connect to a TURN server",
   "使用服务器地址和账号将本机加入网络。": "Use your server address and account to join this device to the network.",
-  "仅管理网络时，不会更改本机的登录账号。": "Managing the network alone does not change this device’s account."
+  "仅管理网络时，不会更改本机的登录账号。": "Managing the network alone does not change this device’s account.",
+  "内置节点已登录，但“内置节点共享”尚未开启；打开开关并保存重启服务后，其他设备才能通过 Tailscale 连接本机。": "The built-in node is signed in, but built-in node sharing is still off. Turn it on, save, and restart the service before other devices can connect over Tailscale.",
+  "内置节点已登录，但“内置节点共享”尚未开启；打开开关并保存后，其他设备才能通过 Tailscale 连接本机。": "The built-in node is signed in, but built-in node sharing is still off. Turn it on and save before other devices can connect over Tailscale."
 }

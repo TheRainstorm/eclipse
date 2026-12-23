@@ -316,6 +316,21 @@ impl Panel {
         }
         ui.add_space(4.);
         self.account(ui, config, Mode::Embedded, service);
+        if self.sharing_disabled_hint(*enabled) {
+            ui.add_space(4.);
+            ui.colored_label(
+                theme::palette(ui.visuals()).warning,
+                text(if service {
+                    "内置节点已登录，但“内置节点共享”尚未开启；打开开关并保存重启服务后，其他设备才能通过 Tailscale 连接本机。"
+                } else {
+                    "内置节点已登录，但“内置节点共享”尚未开启；打开开关并保存后，其他设备才能通过 Tailscale 连接本机。"
+                }),
+            );
+        }
+    }
+
+    fn sharing_disabled_hint(&self, enabled: bool) -> bool {
+        !enabled && self.view.as_ref().is_some_and(Snapshot::running)
     }
 
     pub fn picker(
@@ -531,5 +546,29 @@ mod tests {
     fn default_tailscale_mode_is_embedded() {
         assert_eq!(Mode::default(), Mode::Embedded);
         assert_eq!(Selection::default().mode, Mode::Embedded);
+    }
+
+    #[test]
+    fn signed_in_host_warns_when_embedded_sharing_is_disabled() {
+        let ctx = egui::Context::default();
+        let mut panel = Panel::default();
+        assert!(!panel.sharing_disabled_hint(false));
+
+        deliver(
+            &mut panel,
+            &ctx,
+            Operation::Status,
+            snapshot("NeedsLogin", &[]),
+        );
+        assert!(!panel.sharing_disabled_hint(false));
+
+        deliver(
+            &mut panel,
+            &ctx,
+            Operation::Status,
+            snapshot("Running", &["100.109.4.2"]),
+        );
+        assert!(panel.sharing_disabled_hint(false));
+        assert!(!panel.sharing_disabled_hint(true));
     }
 }

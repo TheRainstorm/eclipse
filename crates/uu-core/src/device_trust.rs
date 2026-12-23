@@ -302,9 +302,13 @@ impl TrustStore {
         if !path.try_exists().with_context(|| format!("检查设备授权文件失败：{}", path.display()))? {
             return Ok(Book::default());
         }
-        let book: Book = serde_json::from_slice(&read_private(&path)?)
+        let mut book: Book = serde_json::from_slice(&read_private(&path)?)
             .map_err(|_| anyhow::anyhow!("{}", uu_i18n::format!("设备授权配置损坏，原文件已保留")))?;
         book.validate()?;
+        // Legacy v2 files may still contain `revoked: true` tombstones.
+        // Revocation returns a device to unpaired stranger state; drop them
+        // on load so they neither linger nor require manual cleanup.
+        book.peers.retain(|peer| !peer.revoked);
         Ok(book)
     }
     fn update(&self, change: impl FnOnce(&mut Book) -> Result<()>) -> Result<()> {
@@ -363,13 +367,9 @@ impl TrustStore {
     }
     pub fn revoke(&self, id: &str) -> Result<()> {
         self.update(|b| {
-            let peer = b
-                .peers
-                .iter_mut()
-                .find(|p| p.device.id() == id)
-                .context(uu_i18n::text("未找到设备授权"))?;
-            peer.inbound = None;
-            peer.revoked = true;
+            let before = b.peers.len();
+            b.peers.retain(|p| p.device.id() != id);
+            ensure!(b.peers.len() < before, "{}", uu_i18n::text("未找到设备授权"));
             Ok(())
         })
     }
@@ -462,19 +462,49 @@ mod tests {
         assert!(a_card.verify(b"another session", &proof).is_err());
         assert!(c_card.verify(b"new session", &proof).is_err());
         host.revoke(&a_card.id()).unwrap();
-        assert!(host.peer(&a_card.id()).unwrap().unwrap().inbound.is_none());
+        assert!(host.peer(&a_card.id()).unwrap().is_none());
+        assert_eq!(host.peers().unwrap().len(), 1);
         assert_eq!(
             host.peer(&c_card.id()).unwrap().unwrap().inbound,
             Some(Permissions::VIEW)
         );
         host.remember(a_card.clone()).unwrap();
         let record = host.peer(&a_card.id()).unwrap().unwrap();
-        assert!(record.revoked && record.inbound.is_none());
+        assert!(!record.revoked && record.inbound.is_none());
         assert!(!std::fs::read_to_string(host.directory().join("peers.json")).unwrap().contains("legacy_ids"));
         assert!(
             a.peer(&public.id()).unwrap().is_none(),
             "inbound grant is not reverse authorization"
         );
+        // Legacy revoked tombstones on disk are treated as unpaired strangers
+        // and cleaned up on the next update, while corrupt revoked+inbound
+        // entries are still rejected.
+        let legacy = serde_json::json!({
+            "version": 2,
+            "peers": [
+                { "device": a_card, "inbound": null, "revoked": true },
+                { "device": c_card, "inbound": Permissions::VIEW, "revoked": false }
+            ]
+        });
+        fs::write(
+            host.directory().join("peers.json"),
+            serde_json::to_vec_pretty(&legacy).unwrap(),
+        )
+        .unwrap();
+        assert!(host.peer(&a_card.id()).unwrap().is_none());
+        assert_eq!(host.peers().unwrap().len(), 1);
+        host.authorize(c_card.clone(), Permissions::CONTROL).unwrap();
+        assert!(!fs::read_to_string(host.directory().join("peers.json")).unwrap().contains(&a_card.public_key));
+        let corrupt = serde_json::json!({
+            "version": 2,
+            "peers": [{ "device": a_card, "inbound": Permissions::VIEW, "revoked": true }]
+        });
+        fs::write(
+            host.directory().join("peers.json"),
+            serde_json::to_vec_pretty(&corrupt).unwrap(),
+        )
+        .unwrap();
+        assert!(host.peers().is_err());
         let identity = fs::read(root.join("host/identity.pk8")).unwrap();
         fs::write(root.join("host/identity.pk8"), b"corrupt").unwrap();
         assert!(TrustStore::open(root.join("host")).is_err());

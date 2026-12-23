@@ -1,13 +1,12 @@
 //! Owner-only decisions. A pending prompt is never an access grant.
-use super::{AuthIo, PairingControl, Rejection};
+use super::PairingControl;
 use crate::device_trust::PublicDevice;
-use anyhow::{ensure, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::{
     sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
-use tokio::sync::oneshot;
 use uuid::Uuid;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -15,12 +14,6 @@ use uuid::Uuid;
 pub struct AssistanceReview {
     pub id: Uuid,
     pub device: PublicDevice,
-}
-
-struct Decision {
-    prompt: AssistanceReview,
-    reply: oneshot::Sender<bool>,
-    until: Instant,
 }
 
 /// A notification on one authenticated signaling socket. It carries no grant
@@ -41,7 +34,6 @@ struct Notice {
 
 #[derive(Default)]
 pub(super) struct Inbox {
-    decision: Mutex<Option<Decision>>,
     notice: Mutex<Option<Notice>>,
 }
 
@@ -79,59 +71,14 @@ impl PairingControl {
         slot.as_ref().map(|n| n.message.clone())
     }
 
-    /// Only the owning desktop may read or answer this, never host_admin.
+    /// Retained for admin wire compatibility; assistance no longer requires a
+    /// secondary host review after temporary password verification.
     pub fn assistance_review(&self) -> Option<AssistanceReview> {
-        let mut slot = self.assistance_inbox.decision.lock().unwrap();
-        if slot
-            .as_ref()
-            .is_some_and(|d| d.reply.is_closed() || Instant::now() >= d.until)
-        {
-            slot.take();
-        }
-        slot.as_ref().map(|d| d.prompt.clone())
+        None
     }
 
-    pub fn review_assistance(&self, id: Uuid, allow: bool) -> Result<()> {
-        let mut slot = self.assistance_inbox.decision.lock().unwrap();
-        ensure!(
-            slot.as_ref()
-                .is_some_and(|d| d.prompt.id == id && Instant::now() < d.until),
-            "{}",
-            uu_i18n::text("这次协助请求已结束")
-        );
-        let decision = slot.take().unwrap();
-        decision
-            .reply
-            .send(allow)
-            .map_err(|_| anyhow::anyhow!("{}", uu_i18n::text("这次协助请求已结束")))
-    }
-
-    /// Called only after the password and the requesting device's signature
-    /// have both been verified on this connection. Dropping the future closes
-    /// the receiver, invalidating replies even if the UI still has a snapshot.
-    pub(super) async fn confirm_assistance(
-        &self,
-        device: PublicDevice,
-        io: &mut dyn AuthIo,
-    ) -> Result<()> {
-        let _slot = self.reserve()?;
-        self.assistance_inbox.notice.lock().unwrap().take();
-        let (reply, answer) = oneshot::channel();
-        let id = Uuid::new_v4();
-        let wait = Duration::from_secs(90);
-        *self.assistance_inbox.decision.lock().unwrap() = Some(Decision {
-            prompt: AssistanceReview { id, device },
-            reply,
-            until: Instant::now() + wait,
-        });
-        let allowed = tokio::select! {
-            biased;
-            _ = io.receive() => false,
-            result = tokio::time::timeout(wait, answer) => matches!(result, Ok(Ok(true))),
-        };
-        self.assistance_inbox.decision.lock().unwrap().take();
-        ensure!(allowed && self.is_open(), Rejection::AssistanceDeclined);
-        Ok(())
+    pub fn review_assistance(&self, _id: Uuid, _allow: bool) -> Result<()> {
+        anyhow::bail!("{}", uu_i18n::text("这次协助请求已结束"))
     }
 }
 
