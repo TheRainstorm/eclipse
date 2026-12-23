@@ -3209,5 +3209,9 @@
   "离线安装包校验或安装失败。": "Offline package verification or installation failed.",
   "仅支持从标准 Eclipse 安装包启动的实例执行离线原地更新。": "Offline in-place updates are only supported when running from a packaged Eclipse installation.",
   "选择本地安装包…": "Choose local package…",
-  "选择 Eclipse 离线安装包": "Choose Eclipse offline package"
+  "选择 Eclipse 离线安装包": "Choose Eclipse offline package",
+  "内置节点已登录，但“内置节点共享”尚未开启；未开启时节点会在空闲 30 秒后离线，且其他设备无法通过 Tailscale 连接本机。": "Embedded node is signed in, but “Embedded node sharing” is off. Without it, the node goes offline after 30 s idle and other devices cannot connect via Tailscale.",
+  "内置节点已登录，但“内置节点共享”尚未开启；未开启时其他设备无法通过 Tailscale 连接本机。": "Embedded node is signed in, but “Embedded node sharing” is off. Other devices cannot connect via Tailscale until it is enabled.",
+  "立即开启共享并重启服务": "Enable sharing & restart service",
+  "立即开启内置节点共享": "Enable embedded node sharing"
 }

@@ -1209,10 +1209,20 @@ impl Manager {
                 });
                 section_frame(ui, |ui| {
                     let old = self.draft.tailscale_enabled;
-                    ui.add_enabled_ui(enabled, |ui| {
-                        self.tailnet.host(ui,self.client_config.as_ref(),true,&mut self.draft.tailscale_enabled);
-                    });
+                    let quick_apply = ui
+                        .add_enabled_ui(enabled, |ui| {
+                            self.tailnet.host(
+                                ui,
+                                self.client_config.as_ref(),
+                                true,
+                                &mut self.draft.tailscale_enabled,
+                            )
+                        })
+                        .inner;
                     self.dirty |= self.draft.tailscale_enabled != old;
+                    if quick_apply && enabled {
+                        self.request_action(Confirmation::Restart);
+                    }
                 });
                 if let Some(request)=self.service_connections.show(ui,enabled,self.client_config.as_ref()) {
                     self.submit(Job::Rpc(Request::Connections{request}));

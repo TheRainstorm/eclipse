@@ -299,13 +299,16 @@ impl Panel {
         }
     }
 
+    /// Returns `true` when the user clicks the one-click action to enable
+    /// embedded Tailscale sharing and apply/restart the host service.
     pub fn host(
         &mut self,
         ui: &mut egui::Ui,
         config: Option<&Config>,
         service: bool,
         enabled: &mut bool,
-    ) {
+    ) -> bool {
+        let mut quick_apply = false;
         ui.horizontal_wrapped(|ui| {
             theme::section_title(ui, "Tailscale");
             theme::compact_switch(ui, enabled, text("内置节点共享"));
@@ -315,18 +318,33 @@ impl Panel {
             ui.weak(text("后台服务运行时，连接服务与添加设备共用同一个内置节点。"));
         }
         ui.add_space(4.);
+        let was_waiting_login = matches!(self.poll, Some((PollKind::Login, _, _)));
         self.account(ui, config, Mode::Embedded, service);
+        if !was_waiting_login && matches!(self.poll, Some((PollKind::Login, _, _))) {
+            *enabled = true;
+        }
         if self.sharing_disabled_hint(*enabled) {
             ui.add_space(4.);
             ui.colored_label(
                 theme::palette(ui.visuals()).warning,
                 text(if service {
-                    "内置节点已登录，但“内置节点共享”尚未开启；打开开关并保存重启服务后，其他设备才能通过 Tailscale 连接本机。"
+                    "内置节点已登录，但“内置节点共享”尚未开启；未开启时节点会在空闲 30 秒后离线，且其他设备无法通过 Tailscale 连接本机。"
                 } else {
-                    "内置节点已登录，但“内置节点共享”尚未开启；打开开关并保存后，其他设备才能通过 Tailscale 连接本机。"
+                    "内置节点已登录，但“内置节点共享”尚未开启；未开启时其他设备无法通过 Tailscale 连接本机。"
                 }),
             );
+            ui.add_space(4.);
+            let button_label = if service {
+                text("立即开启共享并重启服务")
+            } else {
+                text("立即开启内置节点共享")
+            };
+            if ui.add(theme::primary_button(button_label).small()).clicked() {
+                *enabled = true;
+                quick_apply = true;
+            }
         }
+        quick_apply
     }
 
     fn sharing_disabled_hint(&self, enabled: bool) -> bool {

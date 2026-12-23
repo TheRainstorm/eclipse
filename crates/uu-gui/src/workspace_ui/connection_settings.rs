@@ -139,11 +139,19 @@ impl Workspace {
                 );
             });
         });
+        let mut tailscale_quick_apply = false;
         card(ui, |ui| {
-            ui.add_enabled_ui(!locked, |ui| {
-                self.tailnet_host.host(ui,self.service_config.as_ref(),false,&mut draft.tailscale_enabled);
-            });
-            self.endpoint_state(ui,&uu_core::host_runtime::EndpointIdentity::Tailscale);
+            tailscale_quick_apply = ui
+                .add_enabled_ui(!locked, |ui| {
+                    self.tailnet_host.host(
+                        ui,
+                        self.service_config.as_ref(),
+                        false,
+                        &mut draft.tailscale_enabled,
+                    )
+                })
+                .inner;
+            self.endpoint_state(ui, &uu_core::host_runtime::EndpointIdentity::Tailscale);
         });
         #[cfg(not(windows))]
         {
@@ -286,6 +294,13 @@ impl Workspace {
                 });
             }
         });
+        if tailscale_quick_apply && !locked && self.save_connection_settings(true) {
+            actions.push(if self.host.running() {
+                Action::RestartSharing
+            } else {
+                Action::StartSharing
+            });
+        }
         if dirty {
             muted(ui, uu_i18n::text("有未保存的修改"));
         }
