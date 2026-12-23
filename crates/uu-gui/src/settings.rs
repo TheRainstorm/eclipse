@@ -119,6 +119,8 @@ pub struct Settings {
     /// restores the user's own URL.
     #[serde(default="legacy_wallpaper_api")]
     pub wallpaper_api: String,
+    #[serde(default)]
+    pub update: super::software_update::UpdateConfig,
 }
 fn legacy_wallpaper_api()->String {PHOTOGRAPHY_WALLPAPER.into()}
 impl Default for Settings {
@@ -127,7 +129,7 @@ impl Default for Settings {
             lan_service_port:uu_core::native_discovery::SERVICE_PORT,
             lan_discovery_port:uu_core::native_discovery::DISCOVERY_PORT,
             device_view:DeviceView::Cards, devices_hidden:false, device_icon_size:230.0, device_text_size:17.0, wallpaper_enabled:true, app_autostart:false,start_service_on_open:Some(true),close_to_tray:true,virtual_display_presets:Default::default(),
-            wallpaper_source:WallpaperSource::Photography, wallpaper_refresh:WallpaperRefresh::EveryHours,wallpaper_refresh_hours:24,wallpaper_plugin:None,wallpaper_favorite:None, wallpaper_api:PHOTOGRAPHY_WALLPAPER.into() }
+            wallpaper_source:WallpaperSource::Photography, wallpaper_refresh:WallpaperRefresh::EveryHours,wallpaper_refresh_hours:24,wallpaper_plugin:None,wallpaper_favorite:None, wallpaper_api:PHOTOGRAPHY_WALLPAPER.into(), update:Default::default() }
     }
 }
 impl std::ops::Deref for Settings {
@@ -178,6 +180,7 @@ impl Settings {
             anyhow::ensure!(matches!(url.scheme(),"http"|"https")&&url.host_str().is_some()&&url.username().is_empty()&&url.password().is_none(),"{}", uu_i18n::format!("壁纸接口须为不含登录凭据的 HTTP / HTTPS 图片地址"));
         }
         if let Some(source)=&self.wallpaper_plugin {source.validate()?;}
+        self.update.validate()?;
         Ok(())
     }
     fn capture_values(&self)->((u32,bool,bool,bool),(usize,u32,usize,[u32;2]),bool,CodecPreference,bool,bool,u32) {

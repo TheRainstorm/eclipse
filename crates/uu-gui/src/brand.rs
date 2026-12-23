@@ -97,7 +97,12 @@ impl super::App {
         }
         if self.stream_target.is_none() && self.workspace_tabs.is_none() {
             ui.add_space(12.0);
-            self.software_updates.show(ui);
+            if self.software_updates.show(ui, &mut self.preferences.update) {
+                self.settings_draft.update = self.preferences.update.clone();
+                if self.preferences.update.validate().is_ok() {
+                    self.persist_preferences();
+                }
+            }
         }
     }
 

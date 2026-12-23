@@ -1561,7 +1561,7 @@ impl App {
     fn update_frame(&mut self,ctx:&egui::Context,cpu_usage:Option<f32>) {
         self.drag_route.picture = None;
         if !cfg!(test) && self.stream_target.is_none() && self.workspace_tabs.is_none() && !self.exit_requested {
-            self.software_updates.tick(ctx);
+            self.software_updates.tick(ctx, &self.preferences.update);
         }
         if self.stream_target.is_none() && self.workspace_tabs.is_none() && self.storage.poll(ctx) {
             // Only the prepared helper may turn this into a real exit rather
