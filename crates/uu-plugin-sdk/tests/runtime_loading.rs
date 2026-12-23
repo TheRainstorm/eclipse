@@ -7,11 +7,33 @@ async fn separate_library_loads_only_after_opt_in_and_shares_async_and_ui_owners
     let root=std::env::temp_dir().join(format!("eclipse-dll-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
     std::fs::create_dir(&root).unwrap();
     let deps=std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+    let profile_dir = deps.parent().unwrap();
+    let sdk_lib = [deps.join("libuu_plugin_sdk.so"), profile_dir.join("libuu_plugin_sdk.so")]
+        .into_iter()
+        .find(|p| p.is_file())
+        .or_else(|| {
+            std::fs::read_dir(&deps).ok()?.flatten().map(|e| e.path()).find(|p| {
+                p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("libuu_plugin_sdk-") && n.ends_with(".so"))
+            })
+        })
+        .expect("libuu_plugin_sdk.so not found alongside test binary");
+    // When built with an explicit `--target <triple>`, target crates live in
+    // `target/<triple>/<profile>/deps` while host proc-macro crates live in
+    // `target/<profile>/deps`. Add both so `rustc` resolves transitive proc-macros.
+    let host_deps = profile_dir
+        .file_name()
+        .and_then(|profile| profile_dir.parent()?.parent().map(|root| root.join(profile).join("deps")))
+        .filter(|p| p != &deps && p.is_dir());
     let addon=root.join("plugins/example-addon");std::fs::create_dir_all(&addon).unwrap();
     let library=addon.join("libexample.so");
-    let output=std::process::Command::new("rustc").args(["--edition=2021","--crate-type=cdylib","-C","prefer-dynamic"])
-        .arg("-L").arg(format!("dependency={}",deps.display())).arg("--extern")
-        .arg(format!("uu_plugin_sdk={}",deps.join("libuu_plugin_sdk.so").display()))
+    let mut cmd = std::process::Command::new("rustc");
+    cmd.args(["--edition=2021","--crate-type=cdylib","-C","prefer-dynamic"])
+        .arg("-L").arg(format!("dependency={}",deps.display()));
+    if let Some(host_deps) = &host_deps {
+        cmd.arg("-L").arg(format!("dependency={}", host_deps.display()));
+    }
+    let output = cmd.arg("--extern")
+        .arg(format!("uu_plugin_sdk={}",sdk_lib.display()))
         .arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/extension.rs"))
         .arg("-o").arg(&library).output().unwrap();
     assert!(output.status.success(),"{}",String::from_utf8_lossy(&output.stderr));
