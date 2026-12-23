@@ -15,6 +15,38 @@ def git(root, *arguments):
     return subprocess.check_output(['git', *arguments], cwd=root, text=True).strip()
 
 
+DOC_ONLY_EXACT = {
+    'README.md',
+    'CHANGELOG.md',
+    'SECURITY.md',
+    'LICENSE',
+    'LICENSE-MIT',
+    'LICENSE-APACHE',
+    'THIRD-PARTY-NOTICES.txt',
+    '.github/workflows/pages.yml',
+}
+DOC_ONLY_PREFIXES = ('docs/', 'site/')
+
+
+def is_doc_only_commit(root, source):
+    parents = subprocess.run(
+        ['git', 'rev-list', '--parents', '-n', '1', source],
+        cwd=root, capture_output=True, text=True,
+    )
+    if parents.returncode != 0 or len(parents.stdout.strip().split()) < 2:
+        return False
+    diff = subprocess.run(
+        ['git', 'diff-tree', '--no-commit-id', '--name-only', '-r', source],
+        cwd=root, capture_output=True, text=True,
+    )
+    if diff.returncode != 0:
+        return False
+    files = [line.strip() for line in diff.stdout.splitlines() if line.strip()]
+    if not files:
+        return False
+    return all(f in DOC_ONLY_EXACT or f.startswith(DOC_ONLY_PREFIXES) for f in files)
+
+
 def resolve(root, *, event, ref, revision, release_tag=''):
     tag = release_tag or (ref.removeprefix('refs/tags/') if ref.startswith('refs/tags/') else '')
     if tag:
@@ -53,6 +85,10 @@ def resolve(root, *, event, ref, revision, release_tag=''):
             # its tag workflow. Branch source checks still run normally.
             build_required = False
             owner = expected
+    if build_required and event == 'push' and ref == 'refs/heads/master' and not tag and is_doc_only_commit(root, source):
+        # Documentation and GitHub Pages commits are validated by pages.yml;
+        # skip the 45-minute native binary matrix on doc-only branch pushes.
+        build_required = False
     return dict(source_commit=source, release_tag=tag, build_required=build_required, build_owner=owner)
 
 

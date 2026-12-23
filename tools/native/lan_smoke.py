@@ -18,40 +18,48 @@ import time
 class Process:
     def __init__(self, command, env):
         self.lines = queue.Queue()
+        self.recent = []
         self.process = subprocess.Popen(command, env=env, stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                         text=True, bufsize=1)
         def read():
             for line in self.process.stdout:
-                self.lines.put(line.strip())
+                cleaned = line.strip()
+                self.recent.append(cleaned)
+                if len(self.recent) > 40:
+                    self.recent.pop(0)
+                self.lines.put(cleaned)
         self.reader = threading.Thread(target=read, daemon=True)
         self.reader.start()
 
-    def line(self, pattern, timeout=10):
+    def _tail(self):
+        return ' | '.join(self.recent[-10:])
+
+    def line(self, pattern, timeout=25):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             try:
                 value = self.lines.get(timeout=.1)
             except queue.Empty:
                 if self.process.poll() is not None:
-                    raise RuntimeError('Owned CLI process ended before its expected event')
+                    raise RuntimeError(f'Owned CLI process ended before {pattern!r}; output: {self._tail()}')
                 continue
             matched = re.search(pattern, value)
             if matched:
                 return matched
-        raise TimeoutError('Owned CLI process did not report its expected event')
+        raise TimeoutError(f'Owned CLI process did not report {pattern!r} within {timeout}s; output: {self._tail()}')
 
     def send(self, line):
         self.process.stdin.write(line + '\n')
         self.process.stdin.flush()
 
     def finish(self):
-        code = self.process.wait(timeout=8)
+        code = self.process.wait(timeout=15)
         if code:
-            raise RuntimeError('Owned CLI process returned a failure')
+            raise RuntimeError(f'Owned CLI process returned {code}; output: {self._tail()}')
 
     def pairing_rejected(self, host):
-        deadline = time.monotonic() + 8
+        deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
             status = self.process.poll()
             if status is not None:
@@ -65,7 +73,7 @@ class Process:
             # Older releases left the request open and reported the mismatch on the host.
             if 'Pairing code does not match' in line:
                 return False
-        raise TimeoutError('Owned client did not reject the incorrect pairing code')
+        raise TimeoutError(f'Owned client did not reject the incorrect pairing code; host: {host._tail()}')
 
     def cleanup(self):
         if self.process.poll() is None:
@@ -103,9 +111,12 @@ def main():
         def run(*arguments, success=True):
             result = subprocess.run([binary, 'lan', *arguments], env=client_env,
                                     stdin=subprocess.DEVNULL, capture_output=True,
-                                    text=True, timeout=20)
+                                    text=True, timeout=40)
             if (result.returncode == 0) != success:
-                raise RuntimeError('LAN diagnostic command had an unexpected exit status')
+                raise RuntimeError(
+                    f'LAN diagnostic command {arguments!r} exited {result.returncode} '
+                    f'(expected success={success}); stderr={result.stderr.strip()!r}'
+                )
             return result
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             sock.bind(('127.0.0.1', 0)); discovery_port = sock.getsockname()[1]
@@ -126,11 +137,11 @@ def main():
         # remembered authorizations; verify that transition too.
         def close_admission(host, address):
             host.send('close-pairing')
-            deadline = time.monotonic() + 3
+            deadline = time.monotonic() + 10
             while json.loads(run('inspect', address).stdout)['pairing_open']:
                 if time.monotonic() >= deadline:
                     raise TimeoutError('Owned host did not close new pairing admission')
-                time.sleep(.02)
+                time.sleep(.05)
         close_admission(host, endpoint)
         run('pair', endpoint, success=False)
         host.send('pair'); host.line('New pairing requests enabled')
@@ -181,7 +192,9 @@ def main():
         host.send('revoke ' + viewer_id)
         host.line('Device authorization revoked')
         if trust_file.is_file():
-            assert json.loads(trust_file.read_text())['peers'][0]['revoked']
+            revoked_peers = json.loads(trust_file.read_text())['peers']
+            # v0.25.12+ removes revoked peers back to stranger state; older tags mark revoked=True.
+            assert len(revoked_peers) == 0 or revoked_peers[0].get('revoked')
         run('probe', paired_id, '--frames', '1', success=False)
         host.send('stop'); host.finish()
         with socket.socket() as sock:

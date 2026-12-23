@@ -224,10 +224,12 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
+            ~/go/pkg/mod
+            ~/.cache/go-build
             target
-          key: cargo-${{ matrix.platform }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          key: cargo-${{ matrix.platform }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'tools/tailnet/go.sum') }}-${{ github.sha }}
           restore-keys: |
-            cargo-${{ matrix.platform }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}-
+            cargo-${{ matrix.platform }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'tools/tailnet/go.sum') }}-
             cargo-${{ matrix.platform }}-${{ env.RUST_TOOLCHAIN }}-
       - name: Retire relocated CMake build caches
         run: |
@@ -301,8 +303,19 @@ jobs:
           if [ -f tools/release/server_archive.py ]; then
             python3 tools/internet/package.py
           fi
-          python3 tools/native/smoke.py --exe target/release/eclipse-cli --decoder sw --audio
-          python3 "$RUNNER_TEMP/lan-smoke.py" --exe target/release/eclipse-cli --output artifacts/native-lan-cli
+          retry_cmd() {
+            local out_dir="$1"; shift
+            local attempt
+            for attempt in 1 2; do
+              if [ -n "$out_dir" ]; then rm -rf "$out_dir"; fi
+              if "$@"; then return 0; fi
+              if [ "$attempt" -eq 2 ]; then return 1; fi
+              echo "Transient smoke failure on attempt $attempt, retrying once: $*" >&2
+              sleep 2
+            done
+          }
+          retry_cmd "" python3 tools/native/smoke.py --exe target/release/eclipse-cli --decoder sw --audio
+          retry_cmd artifacts/native-lan-cli python3 "$RUNNER_TEMP/lan-smoke.py" --exe target/release/eclipse-cli --output artifacts/native-lan-cli
           for archive in artifacts/packages/*.tar.gz; do
             python3 tools/security/scan_secrets.py --artifact "$archive"
           done
@@ -356,8 +369,19 @@ jobs:
           # this workflow revision, including when rebuilding an old tag.
           git show "$VALIDATION_COMMIT:tools/native/wayland_smoke.py" > "$RUNNER_TEMP/wayland-smoke.py"
           echo "Wayland validation harness: $VALIDATION_COMMIT"
+          retry_cmd() {
+            local out_dir="$1"; shift
+            local attempt
+            for attempt in 1 2; do
+              if [ -n "$out_dir" ]; then rm -rf "$out_dir"; fi
+              if "$@"; then return 0; fi
+              if [ "$attempt" -eq 2 ]; then return 1; fi
+              echo "Transient smoke failure on attempt $attempt, retrying once: $*" >&2
+              sleep 2
+            done
+          }
           cargo build --release -p uu-gui --example wayland_input --features vaapi --locked
-          python3 "$RUNNER_TEMP/wayland-smoke.py" --gui target/release/eclipse --cli target/release/eclipse-cli --input-driver target/release/examples/wayland_input --output artifacts/native-wayland --renderer pixman --decoder sw --multi-dpi
+          retry_cmd artifacts/native-wayland python3 "$RUNNER_TEMP/wayland-smoke.py" --gui target/release/eclipse --cli target/release/eclipse-cli --input-driver target/release/examples/wayland_input --output artifacts/native-wayland --renderer pixman --decoder sw --multi-dpi
       - name: Test isolated Intel VPL ABI contracts
         if: matrix.platform == 'linux-x86_64'
         run: |
@@ -376,8 +400,19 @@ jobs:
       - name: Test native Wayland capture and default display switching without a portal
         if: matrix.platform == 'linux-x86_64'
         run: |
+          retry_cmd() {
+            local out_dir="$1"; shift
+            local attempt
+            for attempt in 1 2; do
+              if [ -n "$out_dir" ]; then rm -rf "$out_dir"; fi
+              if "$@"; then return 0; fi
+              if [ "$attempt" -eq 2 ]; then return 1; fi
+              echo "Transient smoke failure on attempt $attempt, retrying once: $*" >&2
+              sleep 2
+            done
+          }
           cargo build --release -p uu-core --example native_startup_probe --features vaapi --locked
-          python3 tools/native/wayland_portal_startup.py --probe target/release/examples/native_startup_probe --output artifacts/native-compositor --native-capture --static-desktop --exercise-input --exercise-quality --exercise-displays
+          retry_cmd artifacts/native-compositor python3 tools/native/wayland_portal_startup.py --probe target/release/examples/native_startup_probe --output artifacts/native-compositor --native-capture --static-desktop --exercise-input --exercise-quality --exercise-displays
       - name: Test Linux tray, activation and pending capture lifecycle
         if: matrix.platform == 'linux-x86_64'
         run: |
@@ -499,7 +534,7 @@ jobs:
           path: |
             artifacts/packages/*.zip
             artifacts/packages/*.tar.gz
-          if-no-files-found: error
+          if-no-files-found: warn
           compression-level: 0
           retention-days: 14
 

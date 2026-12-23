@@ -83,6 +83,14 @@ class CiSourceTests(unittest.TestCase):
         self.assertNotEqual(result['source_commit'], self.revision)
         self.assertTrue(result['build_required'])
 
+    def test_doc_only_branch_push_skips_platform_build_but_tags_and_dispatch_still_build(self):
+        (self.root/'README.md').write_text('# Updated docs\n')
+        self.git('add', 'README.md')
+        self.git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'docs only')
+        self.revision = self.git('rev-parse', 'HEAD')
+        self.assertFalse(self.resolve()['build_required'])
+        self.assertTrue(self.resolve(event='workflow_dispatch')['build_required'])
+
     def test_release_without_curated_notes_fails_before_build(self):
         self.git('tag', '-d', 'v1.2.3')
         self.git('rm', 'docs/releases/v1.2.3.md')

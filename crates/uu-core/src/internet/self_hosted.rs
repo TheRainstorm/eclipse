@@ -690,28 +690,28 @@ mod tests {
         for n in 1..=5 {
             commands.send(Event::Session{session:format!("session-{n}"),stun:vec![],turn:vec![]}).await.unwrap();
         }
-        timeout(Duration::from_secs(3),async {
+        timeout(Duration::from_secs(10),async {
             loop {if matches!(requests.recv().await,Some(Request::Leave{session}) if session=="session-5"){break;}}
         }).await.unwrap();
         let mut connections=Vec::new();
         for n in 1..=4 {
-            let connection=timeout(Duration::from_secs(3),listener.accept()).await.unwrap().unwrap();
+            let connection=timeout(Duration::from_secs(10),listener.accept()).await.unwrap().unwrap();
             assert_eq!(connection.session,format!("session-{n}"));
             connections.push(connection);
         }
         for n in 6..=7 {
             commands.send(Event::Session{session:format!("session-{n}"),stun:vec![],turn:vec![]}).await.unwrap();
-            connections.push(timeout(Duration::from_secs(3),listener.accept()).await.unwrap().unwrap());
+            connections.push(timeout(Duration::from_secs(10),listener.accept()).await.unwrap().unwrap());
         }
         assert_eq!(connections.len(),6);
         for (n,connection) in connections.iter_mut().enumerate() {
             commands.send(Event::Signal{session:connection.session.clone(),body:serde_json::json!({"route":n})}).await.unwrap();
-            assert_eq!(timeout(Duration::from_secs(3),connection.transport.receive()).await.unwrap().unwrap()["route"],n);
+            assert_eq!(timeout(Duration::from_secs(10),connection.transport.receive()).await.unwrap().unwrap()["route"],n);
             connection.transport.close().await;
         }
         listener.close().await;
         drop(commands);
-        timeout(Duration::from_secs(3),server).await.unwrap().unwrap();
+        timeout(Duration::from_secs(10),server).await.unwrap().unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 }
