@@ -5,49 +5,201 @@
 <section class="hero">
   <div class="shell herogrid">
     <div class="hero-copy">
-      <a class="version" href="{{ href(release) }}"><i></i> Eclipse {{ version }} <span>版本说明 ↗</span></a>
+      <a class="version" href="{{ href(release) }}"><i></i> Eclipse v{{ version }} <span>最新版本说明 ↗</span></a>
       <h1>远端，<br><em>如在眼前。</em></h1>
-      <p>适用于 Windows 与 Linux 的开源远程桌面。<br class="wide-only">在多块屏幕间工作，或将游戏画面串流到手边的电脑。</p>
-      <div class="actions"><a class="button bright" href="{{ repo }}/releases">下载 Eclipse <b aria-hidden="true">↗</b></a><a class="button subtle" href="{{ href('docs/guides/device-connection-and-trust.html') }}">开始连接 <b aria-hidden="true">→</b></a></div>
+      <p>用 Rust 构建的开源低延迟远程桌面工作台。<br class="wide-only">多屏标签、双指针同屏协作、RS 抗丢包、Tailscale 与独立后台端口转发，集于一端。</p>
+      <div class="actions">
+        <a class="button bright" href="{{ repo }}/releases">下载 Eclipse <b aria-hidden="true">↗</b></a>
+        <a class="button subtle" href="{{ href('docs/guides/getting-started.html') }}">30 秒上手 <b aria-hidden="true">→</b></a>
+        <a class="button ghost" href="#showcase">查看界面</a>
+      </div>
     </div>
     <div class="eclipse-art" aria-hidden="true"><div class="stars"></div><div class="orbit o1"></div><div class="orbit o2"></div><div class="haze"></div><div class="corona"></div><div class="moon"></div><div class="glint"></div><div class="satellite"></div></div>
   </div>
 </section>
-<div class="spec-strip"><div class="shell specs"><span>原生平台 <b>Windows / Linux</b></span><span>视频编码 <b>H.264 · HEVC · AV1</b></span><span>传输路径 <b>IP · DHT · TURN</b></span></div></div>
-<section class="shell choices" aria-labelledby="route-heading">
-  <div class="section-head"><div><p class="kicker">连接方式</p><h2 id="route-heading">从哪里找到你的电脑？</h2></div><a class="textlink" href="{{ href('docs/guides/dht-turn-network.html') }}">查看连接指南 <b>→</b></a></div>
-  <p class="section-desc">同一局域网可以直接发现设备或输入 IP。跨网连接时，可按自己的网络条件选择入口。</p>
-  <div class="route-grid">
-    <article class="route dht"><div class="route-head"><span class="protocol">DHT</span><span class="route-type">社区发现</span></div>
-      <div class="schematic" aria-label="社区节点协助两端会合，画面在设备之间直连"><span>控制端</span><i></i><span class="hub">P2P 直连</span><i></i><span>被控端</span></div>
-      <h3>分享设备码，直接串流</h3><p>社区节点帮助设备找到彼此。无需账号，媒体只在两端之间传输。首次连接时，在被控端核对配对码并授权。</p>
-      <a class="textlink" href="{{ href('docs/guides/dht-turn-network.html') }}#一使用-dht-社区网络">用设备码连接 <b>→</b></a>
+
+<div class="spec-strip">
+  <div class="shell specs">
+    <span>原生双端 <b>Windows · Linux</b></span>
+    <span>视频管线 <b>H.264 · HEVC · AV1 · HDR10</b></span>
+    <span>抗丢包 <b>RS FEC 0–50%</b></span>
+    <span>自由组网 <b>IP · Tailscale · DHT · TURN</b></span>
+  </div>
+</div>
+
+<section id="showcase" class="showcase">
+  <div class="shell">
+    <div class="section-head">
+      <div>
+        <p class="kicker">界面预览</p>
+        <h2>为高强度多屏远程而生。</h2>
+      </div>
+      <div class="showcase-tabs" role="tablist" aria-label="界面视图切换">
+        <button type="button" role="tab" aria-selected="true" class="tab-btn active" data-shot="devices">设备工作台</button>
+        <button type="button" role="tab" aria-selected="false" class="tab-btn" data-shot="streaming">串流 HUD 与菜单</button>
+        <button type="button" role="tab" aria-selected="false" class="tab-btn" data-shot="settings">设置与插件</button>
+      </div>
+    </div>
+    <div class="window-frame">
+      <div class="window-bar" aria-hidden="true">
+        <span class="dots"><i></i><i></i><i></i></span>
+        <span class="window-title" id="showcase-title">Eclipse · 设备列表与壁纸工作台</span>
+        <span class="window-pill">v{{ version }}</span>
+      </div>
+      <div class="window-stage">
+        <figure class="shot active" data-shot="devices" data-title="Eclipse · 设备列表与壁纸工作台">
+          <img src="{{ href('docs/images/eclipse-devices.webp') }}" alt="Eclipse 设备列表与壁纸工作台" loading="eager">
+          <figcaption>统一管理 IP、Tailscale、社区码与自建账号设备；支持逐设备画质预设、后台自动端口转发与原生动态壁纸。</figcaption>
+        </figure>
+        <figure class="shot" data-shot="streaming" data-title="Eclipse · 低延迟串流、悬浮菜单与诊断 HUD" hidden>
+          <img src="{{ href('docs/images/eclipse-streaming.webp') }}" alt="Eclipse 串流 HUD 与展开的悬浮菜单" loading="lazy">
+          <figcaption>可贴边半透明悬浮菜单内置静音、截屏、HUD 与系统操作；实时观测编码、解码、渲染与 RS FEC 恢复曲线。</figcaption>
+        </figure>
+        <figure class="shot" data-shot="settings" data-title="Eclipse · 应用设置、镜像更新与独立插件" hidden>
+          <img src="{{ href('docs/images/eclipse-settings.webp') }}" alt="Eclipse 应用设置与独立插件模块" loading="lazy">
+          <figcaption>清晰分类的全局设置；内置国内加速镜像与本地离线包一键更新，UU 兼容与壁纸插件按需开关。</figcaption>
+        </figure>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="shell bento-section" aria-labelledby="bento-heading">
+  <div class="section-head">
+    <div>
+      <p class="kicker">核心亮点</p>
+      <h2 id="bento-heading">不止于“能连上”，更要好用、顺手、可控。</h2>
+    </div>
+    <a class="textlink" href="{{ href('docs/architecture/index.html') }}">查看核心架构 <b>→</b></a>
+  </div>
+  <div class="bento-grid">
+    <article class="bento-card featured">
+      <span class="badge">多屏 &amp; 虚拟屏</span>
+      <h3>多设备多屏标签工作区</h3>
+      <p>同一窗口以标签页切换多台电脑与多块屏幕，支持拆出独立窗口放到副屏全屏、跨屏连续拖动，以及 Windows 原生驱动 / Linux 无头 Sway 按需创建临时或持久虚拟显示器。</p>
+      <a class="textlink" href="{{ href('docs/guides/displays-and-sessions.html') }}">了解多屏与虚拟屏 <b>→</b></a>
     </article>
-    <article class="route turn"><div class="route-head"><span class="protocol">TURN</span><span class="route-type">私人账号网络</span></div>
-      <div class="schematic" aria-label="默认优先直连，必要时使用自有服务器中继"><span>控制端</span><i></i><span class="hub">按需中继</span><i></i><span>被控端</span></div>
-      <h3>管理设备，保留中继路径</h3><p>登录自建服务器，在授权目录中选择电脑。默认优先直连，打洞失败时可经服务器中继，还可按分区管理来宾权限。</p>
-      <a class="textlink" href="{{ href('docs/guides/connection-service.html') }}">加入账号网络 <b>→</b></a>
+    <article class="bento-card">
+      <span class="badge">低延迟 · 0-RTT 纠错</span>
+      <h3>Reed-Solomon 抗丢包 + HDR10</h3>
+      <p>支持 H.264 / HEVC / AV1 硬编解码、编码器能力缓存提速首帧与 Windows Late-Latch 迟锁呈现；0%–50% 可调 RS 分组纠错，弱网连续丢多包也能免重传直接还原画面。</p>
+      <a class="textlink" href="{{ href('docs/guides/streaming-and-hud.html') }}">画质与 FEC 指南 <b>→</b></a>
+    </article>
+    <article class="bento-card">
+      <span class="badge">协作 &amp; 权控</span>
+      <h3>同屏双指针协作与会话中心</h3>
+      <p>按屏幕开启主机与客户端各持一支独立鼠标、共享键盘焦点的同屏协作；远端会话中心随时按客户端开关键鼠/手柄权限，支持「共享游戏厅」房主优先模式。</p>
+      <a class="textlink" href="{{ href('docs/architecture/input-and-sessions.html') }}">输入与协作架构 <b>→</b></a>
+    </article>
+    <article class="bento-card">
+      <span class="badge">无画面隧道</span>
+      <h3>独立后台加密端口转发</h3>
+      <p>在设备详情勾选「自动开启」后，打开 Eclipse 即可在后台通过 Ed25519 加密通道自动映射 SSH、数据库或内网服务到本地 <code>127.0.0.1</code>，无需开启串流画面，断线自动重连。</p>
+      <a class="textlink" href="{{ href('docs/guides/getting-started.html') }}#3-独立后台端口转发无需串流画面">配置后台转发 <b>→</b></a>
+    </article>
+    <article class="bento-card">
+      <span class="badge">全场景组网</span>
+      <h3>IP · Tailscale · DHT · 自建 TURN</h3>
+      <p>内置 <code>tsnet</code> 节点开箱登录 Tailscale（自动命名 <code>eclipse-&lt;设备名&gt;</code>，支持 UDP 转发）；也可局域网直连、社区设备码打洞或部署自己的 VPS，所有路由共用 Ed25519 端到端信任。</p>
+      <a class="textlink" href="{{ href('docs/guides/getting-started.html') }}#2-四种连接方式">选择连接方式 <b>→</b></a>
+    </article>
+    <article class="bento-card">
+      <span class="badge">隐私 &amp; 运维</span>
+      <h3>隐私锁键鼠 · 国内镜像 · 离线更新</h3>
+      <p>Windows 后台服务支持锁屏被控；隐私模式可同步屏蔽远端实体键鼠；内置锁屏/重启/截屏操作；软件内支持自动切国内加速镜像或直接上传本地压缩包一键原地更新。</p>
+      <a class="textlink" href="{{ href('docs/guides/getting-started.html') }}#4-软件更新国内加速镜像-离线压缩包">更新与托管说明 <b>→</b></a>
     </article>
   </div>
 </section>
-<section class="deploy"><div class="shell deploy-grid">
-  <div><p class="kicker">统一部署</p><h2>一个 VPS，<br>一份服务配置。</h2>
-    <p>在 Linux VPS 上运行 <code>eclipse-signal</code>。在 <code>server.yaml</code> 中配置账号服务的证书、数据库和 TURN 公网地址，通过 <code>community.enabled</code> 决定是否同时运营社区节点。</p>
-    <div class="actions"><a class="button dark" href="{{ href('docs/guides/turn-accounts.html') }}">部署自己的服务器 <b>→</b></a><a class="textlink" href="{{ href('assets/server.example.yaml') }}" download>下载 YAML 示例 ↓</a></div>
+
+<section class="shell compare-section" aria-labelledby="compare-heading">
+  <div class="section-head">
+    <div>
+      <p class="kicker">定位对比</p>
+      <h2 id="compare-heading">它和其他方案有什么不同？</h2>
+    </div>
   </div>
-  <div class="terminal"><div class="filebar"><span><i></i> server.yaml</span><small>关键配置节选</small></div>
-  <pre><span class="code-key">turn</span>:
+  <div class="compare-wrap">
+    <table class="compare-table">
+      <thead>
+        <tr>
+          <th>特性维度</th>
+          <th class="col-eclipse">Eclipse · 日蚀</th>
+          <th>Sunshine + Moonlight</th>
+          <th>商业远控（UU / ToDesk）</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>开源与架构</strong></td>
+          <td class="col-eclipse">Rust 单应用兼任主被控 · MIT / Apache-2.0</td>
+          <td>主机与客户端分离 · 开源</td>
+          <td>闭源商业客户端与云端</td>
+        </tr>
+        <tr>
+          <td><strong>账号与组网</strong></td>
+          <td class="col-eclipse">零账号绑定 · IP / 内置 Tailscale / DHT / 自建 VPS</td>
+          <td>局域网配对，外网需另配 VPN 或转发</td>
+          <td>强依赖官方账号与商业中继</td>
+        </tr>
+        <tr>
+          <td><strong>多屏与协作</strong></td>
+          <td class="col-eclipse">多屏拆合、Win/Linux 虚拟屏、双指针同屏协作</td>
+          <td>侧重单人游戏串流</td>
+          <td>常规多屏与协助（部分付费）</td>
+        </tr>
+        <tr>
+          <td><strong>弱网与工具</strong></td>
+          <td class="col-eclipse">0–50% 可调 RS FEC · 独立后台端口转发 · 隐私锁键鼠</td>
+          <td>固定 20% RS FEC</td>
+          <td>商业私有协议，无独立后台转发</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section class="deploy">
+  <div class="shell deploy-grid">
+    <div>
+      <p class="kicker">自由自托管</p>
+      <h2>一台 VPS，<br>掌控自己的连接网络。</h2>
+      <p>在 Linux VPS 运行单个 <code>eclipse-signal</code> 二进制，一份 <code>server.yaml</code> 同时提供私有 WSS 账号目录、分区权限控制、TURN/UDP 中继、跨账号远程协助与可选社区 DHT 节点。</p>
+      <div class="actions">
+        <a class="button dark" href="{{ href('docs/guides/turn-accounts.html') }}">部署自己的服务器 <b>→</b></a>
+        <a class="textlink" href="{{ href('assets/server.example.yaml') }}" download>下载 server.yaml 示例 ↓</a>
+      </div>
+    </div>
+    <div class="terminal">
+      <div class="filebar"><span><i></i> /etc/eclipse-signal/server.yaml</span><small>核心配置节选</small></div>
+      <pre><span class="code-key">version</span>: <span class="code-value">1</span>
+<span class="code-key">turn</span>:
+  <span class="code-key">bind</span>: <span class="code-value">"0.0.0.0:9443"</span>
   <span class="code-key">relay</span>:
     <span class="code-key">public_ip</span>: <span class="code-value">203.0.113.10</span>
-
+    <span class="code-key">bind</span>: <span class="code-value">"0.0.0.0:3478"</span>
 <span class="code-key">community</span>:
-  <span class="code-key">enabled</span>: <span class="code-bool">true</span></pre><p>部署时将示例地址替换为 VPS 的公网 IPv4。</p></div>
-</div></section>
-<section class="shell explore"><div class="section-head"><div><p class="kicker">文档</p><h2>把桌面调到顺手。</h2></div><a class="textlink" href="{{ href('docs/index.html') }}">全部文档 <b>→</b></a></div>
-<div class="features">{% for title,desc,dest in [
- ('多屏工作区','切换、拆分与合并远端显示器标签。','docs/guides/multiple-displays.html'),
- ('画质与延迟','选择编码器、调整码率，读懂串流 HUD。','docs/guides/streaming-quality.html'),
- ('共享与授权','管理输入控制、会话权限和设备配对。','docs/guides/host-session-control.html'),
- ('浏览器控制端','通过统一 WSS 连接 IP、账号设备或单次只读链接。','docs/guides/browser-controller.html')] %}
-<a href="{{ href(dest) }}"><h3>{{ title }} <span>↗</span></h3><p>{{ desc }}</p></a>{% endfor %}</div>
-</section></main>{% endblock %}
+  <span class="code-key">enabled</span>: <span class="code-bool">true</span></pre>
+      <p>将 <code>public_ip</code> 替换为 VPS 公网 IPv4，即可同时运行私有中继与社区发现。</p>
+    </div>
+  </div>
+</section>
+
+<section class="shell explore">
+  <div class="section-head">
+    <div>
+      <p class="kicker">精简文档</p>
+      <h2>少而精，直接解决实际问题。</h2>
+    </div>
+    <a class="textlink" href="{{ href('docs/index.html') }}">浏览全部文档 <b>→</b></a>
+  </div>
+  <div class="features">{% for title,desc,dest in [
+    ('快速上手与更新','安装、IP / Tailscale / DHT、后台端口转发与国内/离线更新。','docs/guides/getting-started.html'),
+    ('多屏与会话控制','标签拆合、Win/Linux 虚拟屏、双指针协作与隐私模式。','docs/guides/displays-and-sessions.html'),
+    ('核心技术架构','模块所有权、Ed25519 安全传输、RS FEC 与低延迟管线。','docs/architecture/index.html'),
+    ('插件与浏览器端','随包 UU / 壁纸插件、独立 Web 控制端与本地 MCP。','docs/guides/plugins-and-extensions.html')] %}
+    <a href="{{ href(dest) }}"><h3>{{ title }} <span>↗</span></h3><p>{{ desc }}</p></a>{% endfor %}
+  </div>
+</section>
+</main>
+{% endblock %}

@@ -2,7 +2,7 @@
 
 完整包还需要可从终端运行的 Go 工具链。安装支持自动选择工具链的 Go 后，打包脚本会按 `tools/tailnet/go.mod` 选用 Go 1.27.4，首次构建需要下载模块。脚本为目标平台构建并校验 Tailscale 组件，附带对应许可文本。单独执行 Cargo 构建时不会生成该组件，使用 Tailscale 请运行完整包。可在 `tools/tailnet` 下运行 `go test -mod=readonly -tags=ts_omit_logtail ./...` 验证本地测试网。
 
-主程序可直接检出构建；完整打包时按源码锁定文件获取 UU 插件，并同时附带匹配 SDK 的 UU 与壁纸合集，两者默认关闭。UU 源码仍在独立仓库维护，无需手工复制到主工作区。[插件说明](../guides/plugins.md)
+主程序可直接检出构建；完整打包时按源码锁定文件获取 UU 插件，并同时附带匹配 SDK 的 UU 与壁纸合集，两者默认关闭。UU 源码仍在独立仓库维护，无需手工复制到主工作区。[插件说明](../guides/plugins-and-extensions.md)
 
 在仓库根目录执行，支持 Linux 交叉编译及 Windows 本机 GNU 编译。脚本使用 Python 3.11+ 标准库，无需安装 pip 依赖。
 Windows x64 包包括 GUI、CLI、MinGW 运行库、Intel VPL dispatcher、安装器、使用说明、双许可与第三方通知、版本校验清单。
@@ -81,6 +81,6 @@ python3 -m unittest discover -s tools/windows -p 'test_*.py' -v
 
 Windows 还可运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/windows/test_installer.ps1`。它只在独立临时目录生成测试包，验证共享冲突回滚、配置保留与旧包兼容，不修改已有安装。
 
-PyroWave 运行库同样要求 CMake 3.27+（包括 Linux 上的 Windows 交叉构建），通过 Git 获取固定的上游和最小 Granite 依赖，使用预生成 shader。无需安装 Vulkan SDK 或 shader 编译器；GPU 功能由运行时驱动提供。完整包包含 `libpyrowave-shared-1.dll` 和许可；构建来源、限制与生成图复测见 [PyroWave](../architecture/pyrowave.md)。
+PyroWave 运行库同样要求 CMake 3.27+（包括 Linux 上的 Windows 交叉构建），通过 Git 获取固定的上游和最小 Granite 依赖，使用预生成 shader。无需安装 Vulkan SDK 或 shader 编译器；GPU 功能由运行时驱动提供。完整包包含 `libpyrowave-shared-1.dll` 和许可；构建来源与限制见 [采集、编解码与低延迟呈现](../architecture/media-pipeline.md)。
 
 开发分支的 GUI 文件名为 `eclipse.exe`，CLI 为 `eclipse-cli.exe`。打包会在分发副本上删除不需要的符号，保留 DLL 导出与运行时依赖；Cargo 构建目录保留完整符号用于排障。旧版本的文件名和包格式仍按其原清单校验。

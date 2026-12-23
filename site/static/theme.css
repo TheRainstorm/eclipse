@@ -1184,3 +1184,225 @@ img {
     padding-block: 15px;
   }
 }
+
+
+/* === Product Showcase, Bento Highlights & Comparison (v0.25.12+) === */
+.button.ghost {
+  color: #bad3cc;
+  padding-inline: 10px;
+}
+.button.ghost:hover {
+  color: #ffffff;
+  text-decoration: underline;
+}
+.showcase {
+  background: linear-gradient(180deg, #102026 0%, #102026 230px, var(--paper) 230px, var(--paper) 100%);
+  padding: 58px 0 36px;
+}
+.showcase .kicker {
+  color: #85d2b7;
+}
+.showcase h2 {
+  color: #f3f8f4;
+}
+.showcase-tabs {
+  display: inline-flex;
+  gap: 6px;
+  padding: 5px;
+  border-radius: 10px;
+  background: #172d34;
+  border: 1px solid #2b454c;
+  flex-wrap: wrap;
+}
+.tab-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: #b7ccc7;
+  font: 600 13px/1 var(--sans);
+  padding: 10px 14px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: background 0.16s ease, color 0.16s ease;
+}
+.tab-btn:hover {
+  color: #f4fbf8;
+}
+.tab-btn.active {
+  background: var(--amber);
+  color: #21190c;
+}
+.window-frame {
+  margin-top: 26px;
+  border-radius: 14px;
+  overflow: hidden;
+  border: 1px solid #2a3e44;
+  background: #0e1a1f;
+  box-shadow: 0 28px 64px -22px #09151985;
+}
+.window-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 16px;
+  background: #14262d;
+  border-bottom: 1px solid #243940;
+  color: #c2d4cf;
+  font: 500 12px var(--mono);
+}
+.window-bar .dots {
+  display: inline-flex;
+  gap: 7px;
+}
+.window-bar .dots i {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #3d565b;
+}
+.window-bar .dots i:nth-child(1) { background: #d6766c; }
+.window-bar .dots i:nth-child(2) { background: #dfb464; }
+.window-bar .dots i:nth-child(3) { background: #6cb88f; }
+.window-pill {
+  padding: 2px 9px;
+  border-radius: 100px;
+  border: 1px solid #355057;
+  color: #9ddbc5;
+  font-size: 11px;
+}
+.window-stage {
+  background: #0a1418;
+}
+.window-stage .shot {
+  margin: 0;
+}
+.window-stage .shot img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+.window-stage figcaption {
+  padding: 14px 20px;
+  background: #112026;
+  border-top: 1px solid #21343a;
+  color: #b7ccc6;
+  font-size: 14px;
+}
+.bento-section,
+.compare-section {
+  padding-block: 60px;
+}
+.bento-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 18px;
+  margin-top: 28px;
+}
+.bento-card {
+  display: flex;
+  flex-direction: column;
+  padding: 26px 26px 24px;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  background: #ffffff;
+  transition: transform 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+}
+.bento-card:hover {
+  transform: translateY(-2px);
+  border-color: #9dbab0;
+  box-shadow: 0 14px 32px -20px #102a2e45;
+}
+.bento-card.featured {
+  background: linear-gradient(155deg, #ecf5ef 0%, #f8fbf6 100%);
+  border-color: #b5cfc4;
+}
+.bento-card .badge {
+  display: inline-block;
+  align-self: flex-start;
+  margin-bottom: 14px;
+  padding: 4px 10px;
+  border-radius: 100px;
+  background: #e6f1ec;
+  color: #125d56;
+  font: 650 11px/1.3 var(--mono);
+  letter-spacing: 0.03em;
+}
+.bento-card h3 {
+  font-size: 20px;
+  line-height: 1.3;
+  letter-spacing: -0.025em;
+  margin: 0 0 10px;
+}
+.bento-card p {
+  color: var(--muted);
+  font-size: 14.5px;
+  margin: 0 0 18px;
+  flex: 1;
+}
+.bento-card code {
+  font-family: var(--mono);
+  font-size: 0.88em;
+  background: #eef3ef;
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+.compare-wrap {
+  margin-top: 24px;
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: #ffffff;
+}
+.compare-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14.5px;
+  text-align: left;
+}
+.compare-table th,
+.compare-table td {
+  padding: 15px 18px;
+  border-bottom: 1px solid #e6ede8;
+  vertical-align: top;
+}
+.compare-table thead th {
+  background: #f1f5f0;
+  font-weight: 700;
+  color: var(--ink);
+}
+.compare-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+.compare-table .col-eclipse {
+  background: #eef7f3;
+  color: #0f3a36;
+  font-weight: 600;
+}
+.compare-table thead th.col-eclipse {
+  background: #133136;
+  color: #a8e4ce;
+}
+@media (max-width: 960px) {
+  .bento-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 720px) {
+  .showcase {
+    background: linear-gradient(180deg, #102026 0%, #102026 190px, var(--paper) 190px, var(--paper) 100%);
+    padding: 40px 0 24px;
+  }
+  .bento-section,
+  .compare-section {
+    padding-block: 40px;
+  }
+  .bento-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .window-bar .window-title {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}

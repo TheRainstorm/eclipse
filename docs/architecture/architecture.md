@@ -1,111 +1,61 @@
-# 架构与资源所有权
+# 总体架构与资源所有权
 
-Eclipse 使用同一个引擎支持 GUI、CLI、Windows 主机服务及独立协议插件。模块边界围绕连接、设备和媒体资源的所有者组织；一个模块不对应一个线程。
+Eclipse 使用同一个 Rust 核心引擎同时驱动桌面 GUI、CLI、Windows 后台服务、自建信令服务以及独立的运行时插件。代码边界围绕**资源所有权与生命周期**划分，而非简单按线程拆分。
 
 ## 工作区分层
 
-| 模块 | 责任 |
+| Crate | 职责 |
 |---|---|
-| `uu-gui` | 设备与设置编辑、窗口归组、逐会话呈现、客户端连接状态、GUI 输入归属 |
-| `uu-cli` | 命令入口、信令服务、Windows 安装及主机进程监督 |
-| `uu-core` | 设备身份和授权、连接准入、会话与媒体编排、显示管理、恢复和观测 |
-| `uu-capture` | 平台采集、源身份、物理输入映射与生成源 |
-| `uu-input` | 统一 HID 事件、注入接口、成功按下的跟踪及平台适配 |
-| `uu-media` | 编解码、声音、像素与颜色转换、GPU 图像租约及平台呈现能力 |
-| `uu-proto` | 提供方无关的共享媒体契约 |
-| `uu-clipboard` | 系统剪贴板适配；通过核心接口接入，不让核心直接持有 GUI 剪贴板对象 |
-| `uu-plugin-sdk` | 插件契约、加载、共享引擎类型与主题控件 |
-| `animal-island-ui` | 只依赖 egui 的可复用控件，不持有业务状态 |
+| `uu-gui` | 桌面主窗口、多屏串流标签工作区、GPU 渲染呈现、输入捕获与本地设置 |
+| `uu-cli` | CLI 命令入口、`eclipse-signal` 信令/TURN/DHT 服务端、Windows 服务托管与监督 |
+| `uu-core` | 设备密钥与授权、连接准入、多路由传输、RS FEC、后台端口转发、媒体与虚拟屏编排 |
+| `uu-capture` | 跨平台画面采集（DXGI / GDI 回退 / X11 / Wayland Portal / PipeWire）与光标捕获 |
+| `uu-input` | 统一 HID 输入建模、平台注入、按键抬起跟踪、Windows/X11 同屏双指针与隐私输入屏蔽 |
+| `uu-media` | 软硬件编解码（NVENC / AMF / Intel VPL / Media Foundation / VA-API / OpenH264 / PyroWave）、Opus 音频与 D3D 呈现 |
+| `uu-clipboard` | 跨平台剪贴板文本与图片（RGBA/PNG）读写适配 |
+| `uu-proto` | 协议无关的媒体、音频与控制数据结构 |
+| `uu-plugin-sdk` | 通用插件契约、动态库加载器、共享引擎类型与主题控件 |
+| `animal-island-ui` | 纯 egui 可复用基础控件，不持有业务状态 |
 
-GUI 和 CLI 组织用户操作；核心通过采集、媒体和输入接口使用平台能力。具体协议插件经 SDK 复用引擎，主工作区不静态依赖某个提供方。
+外置协议或扩展能力通过 `uu-plugin-sdk` 动态库接入，主仓库不静态绑定任何第三方协议提供方。SDK 要求主程序、标准库与插件按同一源码提交和工具链精确匹配构建，完整安装包随包附带已校验的默认关闭插件。
 
-SDK 是 Rust 动态库，要求主程序、运行库和插件精确匹配源码、编译器、目标、特性与 flags。它不承诺稳定的 Rust ABI；内部重构后仍需交付完整匹配包。[插件契约与部署](../guides/plugins.md)
+## 主机服务与会话所有权
 
-## 主机、连接与媒体阶段
+`host_runtime` 统一 GUI 前台共享与 Windows 后台服务的启动路径，`shared_host` 持有全局配置所有权、授权状态与活动会话表。
 
-`host_runtime` 组织 GUI 和后台主机的共同启动路径，注入剪贴板等平台能力，运行连接入口并拥有收尾。`shared_host` 为这些入口共享配置所有权、授权和活动会话登记。
+一个已认证连接可跨越多次媒体阶段（如切换显示器或单路控制恢复）：替换采集、编码与 WebRTC 媒体轨道时，连接身份和虚拟屏租约保持连续。
 
-一个已授权连接可以跨多个媒体阶段：切换显示源时替换采集、编码和 WebRTC 媒体状态，但显示使用记录和连接作用域的虚拟屏租约继续存在。不能把一次媒体换代当成整个连接已经结束。
-
-| 所有者 | 完成条件 |
+| 所有者 | 生命周期边界 |
 |---|---|
-| `HostOwner` | 同一配置仅有一个活动主机，入口及接受的设备操作完成后才释放 |
-| `SessionGate` / `SessionLease` | 撤销先请求取消，实际会话完成清理后才解除活动登记 |
-| `native::capture_worker::Worker` | 关闭输出、请求停止、等待采集编码工作及其采集所有者结束 |
-| Windows `shared_capture::Owner` | 同一物理输出只保留一个 duplication；最后一个订阅退出后才释放源 |
-| `NativePeer` | 封闭辅助任务注册，关闭传输，等待任务及 socket 所有者退役 |
-| `ControllerHandle` | 输入释放、传输关闭和 runtime 退出后才把 `stopped` 设为真 |
-
-`cancel`、关闭消息和超时是请求或观察结果，不能代替完成回执。已接受的驱动变更需要等到实际结束，不能靠丢弃 future 声称取消成功。
-
-## 客户端会话与窗口
-
-`stream_workspace` 持有逐屏会话，原生窗口只呈现一组视图。拆窗、合并和重排保留会话标识、控制器、解码器和媒体连接；输入归当前活动会话，客户端命令的按键抬起归窗口。[窗口生命周期](window-lifecycle.md) · [多显示器行为](../guides/multiple-displays.md)
-
-客户端连接由 `connection::Controller` 维护一个状态来源：
+| `HostOwner` | 同一配置仅允许一个活动主机实例；所有监听入口与挂起设备操作收尾后才释放 |
+| `SessionGate` / `SessionLease` | 撤权或断开先发取消信号，等待实际会话清理完成后再从活动表注销 |
+| `shared_capture::Owner` | Windows 同一物理显示器仅维护一份 DXGI duplication，多客户端共享只读帧租约，最后一个订阅退出后释放 |
+| `NativePeer` | 封闭子任务注册表，关闭传输并等待所有辅助任务和 socket 退役 |
+| `connection::Controller` | 控制端状态机：`Idle → Live → Closing → Idle`；`Closing` 阶段丢弃晚到帧，确认 `stopped` 后才执行重连或清理 |
 
 ```mermaid
 stateDiagram-v2
     [*] --> Idle
     Idle --> Live: 安装控制器
-    Live --> Closing: 释放GUI输入并请求关闭
-    Live --> Idle: 核心意外结束且完成退役
-    Closing --> Idle: 核心确认stopped，完成GUI清理
-    Idle --> Live: 关闭后动作要求重连
+    Live --> Closing: 释放输入并请求断开
+    Live --> Idle: 核心异常结束并完成退役
+    Closing --> Idle: 核心确认 stopped
+    Idle --> Live: 执行挂起的重连动作
 ```
 
-Closing 继续持有控制器，允许完成输入和资源释放，但不再处理晚到画面、目录或连接进度。关闭后的动作与 Closing 一起保存；用户明确断开会取消待重连，不能被晚到的重连请求反转。窗口退出意图仍由窗口层管理。
+## Windows 服务与数据隔离
 
-预算控制器 `stream_workspace::budget` 只接收会话快照并输出码率及延后连接决策。窗口层负责采样统计、应用画质和真正发起连接。刷新节拍、逐流拥塞历史和分配规则在同一个模块维护，不接触窗口或执行 IO。推荐曲线和设备内分配由核心设置模块提供。[带宽分配](../guides/bitrate-recommendations.md)
+- **便携默认**：Windows 默认在程序旁创建 `eclipse-data/` 保存 `data/`（配置、设备、密钥、主机副本）与 `state/`（日志、缓存）。
+- **受保护运行态**：Windows 后台服务在 `%ProgramData%\EclipseRemoteHost\profiles\<id>\` 中以受限 ACL 独立运行，GUI 通过受保护命名管道 IPC 管理服务、读写状态与下发设置。
+- **独立后台版本**：`tools/windows/service-version.txt` 记录随包后台版本，客户端更新后可在空闲时安全部署或按需手动更新后台，不中断正在进行的串流。
 
-## 采集编码与帧交付
+## 验证原则
 
-`native` 负责原生协议协商和主机/观看端编排。独立的 `capture_worker` 同时供原生会话与插件采编 facade 使用，拥有阻塞采编循环、质量变更、生产统计和停止收尾。Windows 物理屏先进入 `shared_capture`：一个源所有者执行 DXGI duplication，按源身份和最新帧槽向多个会话分发 immutable `RawFrame` 租约；每个会话继续拥有自己的编码器、画质和传输。关闭一个订阅只移除该槽，最后一个订阅退出才停止源所有者。HDR 模式属于已打开的物理源，后加入会话不会重新打开同一输出。
-
-采编输出使用容量为 2 的有界通道；帧信封携带图像、追踪身份和可选采集租约。原生与插件调用同一个有效性判定。采集代次退休后，旧结果不能重新当作当前桌面发送。
-
-共享采集先提供设备和尺寸，等消费者确定 CPU 或 GPU 输入格式后才采集首图，避免静止桌面的唯一首帧被格式切换清空。暂时暂停时保留源线程并清空旧图槽；恢复后只发布新桌面的图像，最后一个订阅者退出时仍能唤醒并结束尚未开始取帧的线程。
-
-Windows 的有效 DXGI duplication 如果一直没有首图，SDR 普通采集会改为读取当前桌面的 GDI 图像，同时继续探测 DXGI，恢复后切回。兼容路径每次核对显示器身份与几何，不重放旧图；光标继续独立传输，没有合成器时间戳时端到端源图像信息保持未知。HDR 和要求纯 GPU 的实验路径保留原等待行为。
-
-媒体和呈现遵守以下界限：
-
-- 原始未编码图像和已解码显示图像可以使用最新值策略；压缩参考帧依赖解码链，不能为了清队列任意丢弃。
-- GPU 表面通过类型租约和平台同步交接，纹理引用不等于完整的样本所有权。
-- 编解码器及图形上下文的线程亲和性属于平台接口契约，不能随意搬进可迁移任务。
-- 控制和配置可以分模块组织；分层不应引入逐帧阻塞、拷贝、分配或额外线程。
-
-[采集](native-capture.md) · [编码与回退](native-encoding.md) · [恢复与统计](../guides/streaming-quality.md)
-
-## 虚拟显示器
-
-`virtual_display::Manager` 统一管理显示定义、活设备、claim 和会话使用者。`policy` 持久化启用意图和属性；Windows backend 操作精确设备与拓扑。保存配置和创建 Windows 设备是两个步骤。[用户操作说明](../guides/virtual-displays.md)
-
-`inspection` 是独立的管理读模型：一次刷新持有同一管理条目锁，读取一次 backend 库存和一份保存记录，生成状态、显示列表和槽位。本机与远程管理都从这个结果生成原有协议响应，远程可见性由协议边界处理。单项 `status/list/slots` API 保留，但组合响应应使用 `inspect`。
-
-这保证一次响应使用同一份管理观察，不表示 Windows 外部热插拔是原子事务。刷新不会创建、安装、恢复或自动重试设备。
-
-## Windows 服务管理前端
-
-服务页面保留编辑草稿、导航、确认和反馈，执行责任分为：
-
-- `service_ui::worker`：有界请求和事件通道、后台运行时、IPC 及周期读取、退出信号。
-- `service_ui::deployment`：完整包核验、自动更新的空闲准入、配置准备和提权 helper 结果。
-- `service_ui::connections`：自建连接条目的编辑状态。
-
-服务导航使用类型化页签，操作结果仍归发起页签。关闭 GUI 只请求结束其管理 worker，不能停止系统主机服务。配置来源和服务归属仍由核心管理边界检查。[服务与配置归属](../guides/windows-background-service.md) · [配置存储](../guides/configuration-storage.md)
-
-本机 GUI 通过受保护 IPC 管理主机和逐屏设置。原生控制通道另行通告远端会话中心能力。主机按当前媒体实例、活动会话及原始和现行授权校验请求，按会话号解析目标设备。远端命令限会话查看、临时输入、断开、游戏厅和请求本机选文件，不接受文件路径、长期授权或完整主机设置。普通管理查询仍只读。
-
-## 修改与验证
-
-先确定行为、状态和所有权，再修改共同路径；平台例外留在平台边界。抽象应减少重复规则或明确资源归属，不为文件长度增加转发层。公共协议、配置字段、默认值及插件入口的变化需要独立说明。
-
-在本机建立并保留基线，按模块运行相关测试，最后检查工作区与另一平台的编译。原生网络夹具共享生产十端口池，应串行执行：
+修改公共路径后，应在本机运行对应模块单元测试并检查跨平台编译；原生网络测试共享固定本地端口池，须串行执行：
 
 ```sh
 cargo test --workspace --lib --bins --locked -- --test-threads=1
 cargo check --workspace --all-targets --target x86_64-pc-windows-gnu --locked
 ```
 
-Windows 动态 SDK 的测试程序采用项目 release 配置，避免 debug 大量导出触及 PE 限制。生成媒体、模拟 backend、状态测试和编译检查各自只能证明对应边界，不能替代真实多屏、驱动、声音、HDR、UAC 或物理延迟验收。性能结论需要同硬件、同画质及相同测量口径。
+更多构建与发布细节见 [Windows 构建](../development/windows-build.md)、[Linux 构建](../development/linux-client.md) 与 [CI 与发布](../development/ci.md)。

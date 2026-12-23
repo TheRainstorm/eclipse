@@ -1,5 +1,29 @@
 "use strict";
 
+const tabButtons = Array.from(document.querySelectorAll(".tab-btn"));
+if (tabButtons.length) {
+  const shots = Array.from(document.querySelectorAll(".window-stage .shot"));
+  const titleEl = document.getElementById("showcase-title");
+  tabButtons.forEach((button) => {
+    button.addEventListener("click", () => {
+      const target = button.dataset.shot;
+      tabButtons.forEach((b) => {
+        const active = b === button;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-selected", active ? "true" : "false");
+      });
+      shots.forEach((fig) => {
+        const active = fig.dataset.shot === target;
+        fig.hidden = !active;
+        fig.classList.toggle("active", active);
+        if (active && titleEl && fig.dataset.title) {
+          titleEl.textContent = fig.dataset.title;
+        }
+      });
+    });
+  });
+}
+
 const input = document.getElementById("doc-search");
 if (input) {
   const collections = Array.from(document.querySelectorAll(".collection"));
@@ -31,7 +55,7 @@ if (input) {
     status.textContent = terms.length
       ? total
         ? `找到 ${total} 篇文档`
-        : "没有找到匹配项，试试 DHT、画质或配对。"
+        : "没有找到匹配项，试试 Tailscale、FEC、端口转发或配对。"
       : "";
   }
   input.addEventListener("input", filter);

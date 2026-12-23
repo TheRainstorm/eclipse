@@ -27,17 +27,20 @@ SITE = Path(__file__).resolve().parent
 ROOT = SITE.parent
 REPO = "https://github.com/TheRainstorm/eclipse"
 GROUPS = {
-    "guides": ("使用指南", "连接、画质、多屏和主机共享"),
-    "architecture": ("架构与实现", "原生协议、媒体管线与输入"),
-    "development": ("构建与开发", "Windows、Linux 构建和工程验证"),
-    "performance": ("性能与测量", "追踪帧、诊断延迟和比较采样"),
-    "compatibility": ("兼容性研究", "UU 独立插件与协议研究"),
-    "releases": ("版本记录", "按版本查阅改动与升级说明"),
-    "legal": ("许可与依赖", "项目授权、第三方组件和分发条款"),
-    "project": ("项目方向", "产品愿景、计划和完成标准"),
+    "guides": ("使用指南", "安装、组网、多屏协作、画质与自托管"),
+    "architecture": ("核心架构", "模块所有权、传输安全、媒体管线与输入控制"),
+    "development": ("构建与发布", "Windows / Linux 编译打包与 CI 验证"),
+    "performance": ("性能与测量", "延迟统计口径与复现工具"),
+    "releases": ("版本记录", "最新稳定版说明与发版规范"),
+    "legal": ("许可与依赖", "项目授权、第三方组件与分发边界"),
+    "project": ("路线图", "演进方向与待办规划"),
 }
-# Only these already-public figures are referenced by the documentation.
-FIGURES = {"docs/assets/latency-profiling/final-results.svg", "docs/images/moonlight-latency-reference.png"}
+# Only these already-public figures are referenced by the site and documentation.
+FIGURES = {
+    "docs/images/eclipse-devices.webp",
+    "docs/images/eclipse-streaming.webp",
+    "docs/images/eclipse-settings.webp",
+}
 MERMAID_VERSION = "12.4.0"
 MERMAID_SHA512 = "j2gvsGUFeS/53WdYLl9H5G2YtMZX9G/PlCvV3E5Pf4j5XSnK19DwazU6wki7OTcKeYKed7+qujRDLhy8NV2zBg=="
 TEMPLATES = Environment(loader=FileSystemLoader(SITE / "templates"), autoescape=select_autoescape(["html"]))
