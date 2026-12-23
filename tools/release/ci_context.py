@@ -87,9 +87,16 @@ def resolve(root, *, event, ref, revision, release_tag=''):
             owner = expected
     if build_required and event == 'push' and ref == 'refs/heads/master' and not tag and is_doc_only_commit(root, source):
         # Documentation and GitHub Pages commits are validated by pages.yml;
-        # skip the 45-minute native binary matrix on doc-only branch pushes.
+        # skip the native build matrix on doc-only branch pushes.
         build_required = False
-    return dict(source_commit=source, release_tag=tag, build_required=build_required, build_owner=owner)
+    release_build = bool(tag) or event == 'workflow_dispatch'
+    return dict(
+        source_commit=source,
+        release_tag=tag,
+        build_required=build_required,
+        release_build=release_build,
+        build_owner=owner,
+    )
 
 
 def main():

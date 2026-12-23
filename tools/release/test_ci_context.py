@@ -37,11 +37,17 @@ class CiSourceTests(unittest.TestCase):
     def test_new_branch_commit_and_pull_request_still_build(self):
         self.git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-qm', 'next')
         self.revision = self.git('rev-parse', 'HEAD')
-        self.assertTrue(self.resolve()['build_required'])
-        self.assertTrue(self.resolve(event='pull_request', ref='refs/pull/1/merge')['build_required'])
+        branch = self.resolve()
+        self.assertTrue(branch['build_required'])
+        self.assertFalse(branch['release_build'])
+        pr = self.resolve(event='pull_request', ref='refs/pull/1/merge')
+        self.assertTrue(pr['build_required'])
+        self.assertFalse(pr['release_build'])
 
     def test_manual_checks_are_never_suppressed_by_an_existing_tag(self):
-        self.assertTrue(self.resolve(event='workflow_dispatch')['build_required'])
+        manual = self.resolve(event='workflow_dispatch')
+        self.assertTrue(manual['build_required'])
+        self.assertTrue(manual['release_build'])
 
     def test_pull_request_revision_is_fetched_when_checkout_has_only_workflow_source(self):
         remote = Path(self.temp.name)/'remote.git'

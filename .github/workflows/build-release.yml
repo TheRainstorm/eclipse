@@ -28,6 +28,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_TOOLCHAIN: 1.95.0
+  LINUX_TARGET: x86_64-unknown-linux-gnu
 
 jobs:
   source:
@@ -37,6 +38,7 @@ jobs:
     outputs:
       source_commit: ${{ steps.context.outputs.source_commit }}
       build_required: ${{ steps.context.outputs.build_required }}
+      release_build: ${{ steps.context.outputs.release_build }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -73,67 +75,6 @@ jobs:
           python3 -m unittest discover -s tools/windows -p 'test_*.py' -v
           python3 -m unittest discover -s tools/release -p 'test_*.py' -v
 
-  linux-media:
-    name: Linux media quick validation
-    needs: source
-    if: needs.source.outputs.build_required == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          ref: ${{ needs.source.outputs.source_commit }}
-      - name: Install media development libraries
-        run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y build-essential pkg-config cmake nasm libva-dev libgbm-dev libdrm-dev libclang-dev libasound2-dev libpulse-dev
-      - name: Select Rust toolchain
-        run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
-          rustup default "$RUST_TOOLCHAIN"
-          echo "SOURCE_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
-          echo "LD_LIBRARY_PATH=$(rustc --print target-libdir):$PWD/target/release:$PWD/target/release/deps:$PWD/target/release/examples" >> "$GITHUB_ENV"
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: cargo-linux-x86_64-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
-          restore-keys: |
-            cargo-linux-x86_64-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}-
-            cargo-linux-x86_64-${{ env.RUST_TOOLCHAIN }}-
-      - name: Validate and build only the media probe
-        run: |
-          python3 tools/security/scan_secrets.py
-          cargo test -p uu-input --lib --release --locked
-          cc -Wall -Wextra -Werror crates/uu-input/src/gamepad/uhid.c tools/native/uhid_contract_smoke.c -o target/uhid-contract-smoke
-          target/uhid-contract-smoke
-          # Check VPL without VA-API, then the software-only feature set.
-          cargo check -p uu-media --locked
-          cargo check -p uu-media --no-default-features --features h264 --locked
-          cargo test -p uu-media --lib --release --features vaapi --locked
-          cargo build -p uu-media --example vaapi_readback_probe --release --features vaapi --locked
-          python3 - <<'PY'
-          import hashlib, json, os, pathlib, shutil
-          out = pathlib.Path('artifacts/media-fast')
-          out.mkdir(parents=True)
-          probe = out / 'vaapi_readback_probe'
-          shutil.copy2('target/release/examples/vaapi_readback_probe', probe)
-          (out / 'provenance.json').write_text(json.dumps({
-              'source_commit': os.environ['SOURCE_COMMIT'], 'features': ['vaapi'],
-              'sha256': {probe.name: hashlib.sha256(probe.read_bytes()).hexdigest()},
-              'scope': 'media-only; full platform validation is still required',
-          }, indent=2) + '\n')
-          PY
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: linux-media-validation-fast
-          path: artifacts/media-fast/*
-          if-no-files-found: error
-          retention-days: 14
-
   windows-installer:
     name: Windows installer validation
     needs: source
@@ -160,65 +101,34 @@ jobs:
         shell: powershell
         run: '& ./tools/windows/test_installer.ps1 -Installer $env:INSTALLER | Out-Host'
 
-  build:
-    name: Build ${{ matrix.platform }}
+  fast-ci:
+    name: Fast CI (Linux tests & Windows check)
     needs: source
-    if: needs.source.outputs.build_required == 'true'
+    if: needs.source.outputs.build_required == 'true' && needs.source.outputs.release_build == 'false'
     runs-on: ubuntu-24.04
-    # A cold Linux run also installs the compositor/audio stack and links each
-    # release binary; the previous 45-minute budget expired during packaging.
-    timeout-minutes: 75
-    strategy:
-      fail-fast: false
-      matrix:
-        platform: [linux-x86_64, windows-x64]
+    timeout-minutes: 25
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C prefer-dynamic -C link-arg=-Wl,-rpath,$ORIGIN -C link-arg=-fuse-ld=lld"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
           persist-credentials: false
           ref: ${{ needs.source.outputs.source_commit }}
-      - name: Check pinned UU plugin source
-        run: |
-          # Fail before installing toolchains or building if the source commit
-          # has not been published. Older product tags keep their own inputs.
-          if [ -f tools/release/uu-plugin.json ]; then
-            python3 tools/release/package_uu.py --check-source
-          fi
-      - name: Load matching validation harness
-        env:
-          WORKFLOW_SHA: ${{ github.workflow_sha }}
-        run: |
-          # Product files stay untouched; standalone harnesses use this workflow.
-          git fetch --no-tags origin "$WORKFLOW_SHA"
-          git show "$WORKFLOW_SHA:tools/native/lan_smoke.py" > "$RUNNER_TEMP/lan-smoke.py"
-      - name: Test the embedded Tailscale transport
-        if: matrix.platform == 'linux-x86_64' && hashFiles('tools/tailnet/go.mod') != ''
-        working-directory: tools/tailnet
-        run: GOWORK=off GOTOOLCHAIN=auto CGO_ENABLED=0 go test -mod=readonly -tags=ts_omit_logtail -timeout=2m ./...
-      - name: Install build dependencies
+      - name: Install build and test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y build-essential pkg-config cmake nasm libssl-dev
-      - name: Install Linux development libraries
-        if: matrix.platform == 'linux-x86_64'
-        run: |
-          sudo apt-get install --no-install-recommends -y libasound2-dev libpulse-dev pulseaudio pulseaudio-utils libva-dev libgbm-dev libdrm-dev libepoxy-dev libwayland-dev libwayland-bin libclang-dev libxext-dev libxkbcommon-dev libxkbcommon-x11-dev libpipewire-0.3-dev pipewire pipewire-bin libpipewire-0.3-modules python3-dbus python3-gi python3-yaml dbus-daemon sway foot grim xvfb libegl1 libgl1-mesa-dri
-      - name: Install Windows cross toolchain
-        if: matrix.platform == 'windows-x64'
-        run: |
-          sudo apt-get install --no-install-recommends -y gcc-mingw-w64-x86-64-win32 g++-mingw-w64-x86-64-win32 binutils-mingw-w64-x86-64
+          sudo apt-get install --no-install-recommends -y build-essential lld pkg-config cmake nasm libssl-dev libasound2-dev libpulse-dev libva-dev libgbm-dev libdrm-dev libepoxy-dev libwayland-dev libwayland-bin libclang-dev libxext-dev libxkbcommon-dev libxkbcommon-x11-dev libpipewire-0.3-dev gcc-mingw-w64-x86-64-win32 g++-mingw-w64-x86-64-win32 binutils-mingw-w64-x86-64
           sudo update-alternatives --set x86_64-w64-mingw32-gcc /usr/bin/x86_64-w64-mingw32-gcc-win32
           sudo update-alternatives --set x86_64-w64-mingw32-g++ /usr/bin/x86_64-w64-mingw32-g++-win32
       - name: Select Rust toolchain
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
           rustup default "$RUST_TOOLCHAIN"
-          echo "SOURCE_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
-          echo "LD_LIBRARY_PATH=$(rustc --print target-libdir):$PWD/target/release:$PWD/target/release/deps:$PWD/target/release/examples" >> "$GITHUB_ENV"
-          if [ '${{ matrix.platform }}' = windows-x64 ]; then
-            rustup target add x86_64-pc-windows-gnu
-          fi
+          rustup target add x86_64-pc-windows-gnu
+          echo "LD_LIBRARY_PATH=$(rustc --target "$LINUX_TARGET" --print target-libdir):$PWD/target/$LINUX_TARGET/debug:$PWD/target/$LINUX_TARGET/debug/deps" >> "$GITHUB_ENV"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -227,10 +137,131 @@ jobs:
             ~/go/pkg/mod
             ~/.cache/go-build
             target
-          key: cargo-${{ matrix.platform }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'tools/tailnet/go.sum') }}-${{ github.sha }}
+          key: cargo-fast-v1-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'tools/tailnet/go.sum') }}
           restore-keys: |
-            cargo-${{ matrix.platform }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'tools/tailnet/go.sum') }}-
-            cargo-${{ matrix.platform }}-${{ env.RUST_TOOLCHAIN }}-
+            cargo-fast-v1-${{ env.RUST_TOOLCHAIN }}-
+      - name: Test the embedded Tailscale transport
+        if: hashFiles('tools/tailnet/go.mod') != ''
+        working-directory: tools/tailnet
+        run: GOWORK=off GOTOOLCHAIN=auto CGO_ENABLED=0 go test -mod=readonly -tags=ts_omit_logtail -timeout=2m ./...
+      - name: Run workspace unit tests, UHID contract, and Windows cross-check
+        run: |
+          mkdir -p target
+          cc -Wall -Wextra -Werror crates/uu-input/src/gamepad/uhid.c tools/native/uhid_contract_smoke.c -o target/uhid-contract-smoke
+          target/uhid-contract-smoke
+          cargo test --workspace --lib --bins --tests --target "$LINUX_TARGET" --features vaapi --locked -- --test-threads=1
+          cargo test --manifest-path vendor/webrtc-srtp/Cargo.toml --target "$LINUX_TARGET" --target-dir target
+          cargo check --locked -p uu-gui -p uu-cli --target x86_64-pc-windows-gnu
+          cargo check -p uu-media --no-default-features --features h264 --target "$LINUX_TARGET" --locked
+
+  linux-media:
+    name: Linux media quick validation
+    needs: source
+    if: needs.source.outputs.build_required == 'true' && needs.source.outputs.release_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C prefer-dynamic -C link-arg=-Wl,-rpath,$ORIGIN -C link-arg=-fuse-ld=lld"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.source.outputs.source_commit }}
+      - name: Install media development libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y build-essential lld pkg-config cmake nasm libva-dev libgbm-dev libdrm-dev libclang-dev libasound2-dev libpulse-dev
+      - name: Select Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+          echo "SOURCE_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$(rustc --target "$LINUX_TARGET" --print target-libdir):$PWD/target/$LINUX_TARGET/release:$PWD/target/$LINUX_TARGET/release/deps:$PWD/target/$LINUX_TARGET/release/examples" >> "$GITHUB_ENV"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-release-linux-v2-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'tools/tailnet/go.sum') }}
+          restore-keys: |
+            cargo-release-linux-v2-${{ env.RUST_TOOLCHAIN }}-
+      - name: Validate and build only the media probe
+        run: |
+          python3 tools/security/scan_secrets.py
+          cargo test -p uu-input --lib --release --target "$LINUX_TARGET" --locked
+          cc -Wall -Wextra -Werror crates/uu-input/src/gamepad/uhid.c tools/native/uhid_contract_smoke.c -o target/uhid-contract-smoke
+          target/uhid-contract-smoke
+          # Check VPL without VA-API, then the software-only feature set.
+          cargo check -p uu-media --target "$LINUX_TARGET" --locked
+          cargo check -p uu-media --no-default-features --features h264 --target "$LINUX_TARGET" --locked
+          cargo test -p uu-media --lib --release --target "$LINUX_TARGET" --features vaapi --locked
+          cargo build -p uu-media --example vaapi_readback_probe --release --target "$LINUX_TARGET" --features vaapi --locked
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, shutil
+          out = pathlib.Path('artifacts/media-fast')
+          out.mkdir(parents=True)
+          probe = out / 'vaapi_readback_probe'
+          shutil.copy2('target/' + os.environ['LINUX_TARGET'] + '/release/examples/vaapi_readback_probe', probe)
+          (out / 'provenance.json').write_text(json.dumps({
+              'source_commit': os.environ['SOURCE_COMMIT'], 'features': ['vaapi'],
+              'sha256': {probe.name: hashlib.sha256(probe.read_bytes()).hexdigest()},
+              'scope': 'media-only; full platform validation is still required',
+          }, indent=2) + '\n')
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-media-validation-fast
+          path: artifacts/media-fast/*
+          if-no-files-found: error
+          retention-days: 14
+
+  build-linux:
+    name: Build linux-x86_64
+    needs: source
+    if: needs.source.outputs.build_required == 'true' && needs.source.outputs.release_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C prefer-dynamic -C link-arg=-Wl,-rpath,$ORIGIN -C link-arg=-fuse-ld=lld"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ needs.source.outputs.source_commit }}
+      - name: Check pinned UU plugin source
+        run: |
+          if [ -f tools/release/uu-plugin.json ]; then
+            python3 tools/release/package_uu.py --check-source
+          fi
+      - name: Load matching validation harness
+        env:
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          git fetch --no-tags origin "$WORKFLOW_SHA"
+          git show "$WORKFLOW_SHA:tools/native/lan_smoke.py" > "$RUNNER_TEMP/lan-smoke.py"
+      - name: Install build and Linux development libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y build-essential lld pkg-config cmake nasm libssl-dev libasound2-dev libpulse-dev pulseaudio pulseaudio-utils libva-dev libgbm-dev libdrm-dev libepoxy-dev libwayland-dev libwayland-bin libclang-dev libxext-dev libxkbcommon-dev libxkbcommon-x11-dev libpipewire-0.3-dev pipewire pipewire-bin libpipewire-0.3-modules python3-dbus python3-gi python3-yaml dbus-daemon sway foot grim xvfb libegl1 libgl1-mesa-dri
+      - name: Select Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+          echo "SOURCE_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$(rustc --target "$LINUX_TARGET" --print target-libdir):$PWD/target/$LINUX_TARGET/release:$PWD/target/$LINUX_TARGET/release/deps:$PWD/target/$LINUX_TARGET/release/examples" >> "$GITHUB_ENV"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/go/pkg/mod
+            ~/.cache/go-build
+            target
+          key: cargo-release-linux-v2-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'tools/tailnet/go.sum') }}
+          restore-keys: |
+            cargo-release-linux-v2-${{ env.RUST_TOOLCHAIN }}-
       - name: Retire relocated CMake build caches
         run: |
           python3 - <<'PYCODE'
@@ -240,25 +271,24 @@ jobs:
                              if line.startswith('CMAKE_CACHEFILE_DIR:INTERNAL='))
               recorded = entries.get('CMAKE_CACHEFILE_DIR:INTERNAL')
               if recorded is None or pathlib.Path(recorded).resolve() != cache.parent.resolve():
-                  # Derived CMake outputs only; preserve the verified source archive and Cargo cache.
                   shutil.rmtree(cache.parent)
           PYCODE
       - name: Pin registry inputs for the immutable 0.25.1 consumer
         if: github.event_name == 'workflow_dispatch' && inputs.release_tag == 'v0.25.1'
         env:
           WORKFLOW_SHA: ${{ github.workflow_sha }}
-          TARGET: ${{ matrix.platform == 'linux-x86_64' && 'x86_64-unknown-linux-gnu' || 'x86_64-pc-windows-gnu' }}
+          TARGET: x86_64-unknown-linux-gnu
         run: |
           git show "$WORKFLOW_SHA:tools/release/consumer_lock.py" > "$RUNNER_TEMP/consumer_lock.py"
           python3 "$RUNNER_TEMP/consumer_lock.py" --engine "$PWD" --target "$TARGET" --vendor "$RUNNER_TEMP/approved-registry"
+      - name: Test the embedded Tailscale transport
+        if: hashFiles('tools/tailnet/go.mod') != ''
+        working-directory: tools/tailnet
+        run: GOWORK=off GOTOOLCHAIN=auto CGO_ENABLED=0 go test -mod=readonly -tags=ts_omit_logtail -timeout=2m ./...
       - name: Test and package Linux
-        if: matrix.platform == 'linux-x86_64'
         env:
           WORKFLOW_SHA: ${{ github.workflow_sha }}
         run: |
-          # Repair compatible test fixtures when validating an immutable release.
-          # Keep older fixtures when the production portion differs, and restore
-          # the tagged file before building any distributable binary.
           python3 - <<'PY'
           import os, pathlib, subprocess
           path = pathlib.Path('crates/uu-gui/src/background.rs')
@@ -275,34 +305,42 @@ jobs:
               print('Retaining original wallpaper tests: production source differs')
           PY
           trap 'git restore -- crates/uu-gui/src/background.rs' EXIT
-          # Native network fixtures share the production ten-port pool. Run
-          # them serially so concurrent tests cannot consume each other's slots.
-          cargo test --workspace --lib --bins --tests --release --features vaapi --locked -- --test-threads=1
+          # Using --target "$LINUX_TARGET" shares one release dependency graph
+          # across unit tests, package.py, server packaging, and all probe builds.
+          cargo test --workspace --lib --bins --tests --release --target "$LINUX_TARGET" --features vaapi --locked -- --test-threads=1
           git restore -- crates/uu-gui/src/background.rs
           trap - EXIT
-          cargo test --workspace --doc --release --features vaapi --locked
-          cargo build --release -p uu-media --example vaapi_readback_probe --features vaapi --locked
-          cargo build --release -p uu-gui --example video_dma_probe --features vaapi --locked
+          cargo test --workspace --doc --release --target "$LINUX_TARGET" --features vaapi --locked
+          cargo test --manifest-path vendor/webrtc-srtp/Cargo.toml --release --target "$LINUX_TARGET" --target-dir target
+          # Package first (builds uu-gui + uu-cli + uu-plugin-sdk into target/$LINUX_TARGET/release).
+          python3 tools/linux/package.py
+          if [ -f tools/release/server_archive.py ]; then
+            python3 tools/internet/package.py
+          fi
+          # Batch-build all Linux validation probes in two Cargo calls instead of 14 serial builds.
+          cargo build --release --target "$LINUX_TARGET" --features vaapi --locked \
+            -p uu-media --example vaapi_readback_probe --example audio_capture_probe --example vpl_contract_probe \
+            -p uu-core --example native_control_probe --example native_display_probe --example native_startup_probe \
+            -p uu-gui --example video_dma_probe --example x11_destroyed_window_probe --example video_renderer_probe --example native_clipboard_probe --example wayland_input
+          extra_capture=()
+          if [ -f crates/uu-capture/examples/wayland_recovery_probe.rs ]; then
+            extra_capture+=(--example wayland_recovery_probe)
+          fi
+          cargo build --release --target "$LINUX_TARGET" --locked \
+            -p uu-input --example input_probe \
+            -p uu-capture --example portal_probe "${extra_capture[@]}"
           python3 - <<'PY'
           import hashlib, json, os, pathlib, shutil
           out = pathlib.Path('artifacts/gpu-validation')
           out.mkdir(parents=True)
           probe = out / 'video_dma_probe'
-          shutil.copy2('target/release/examples/video_dma_probe', probe)
+          shutil.copy2('target/' + os.environ['LINUX_TARGET'] + '/release/examples/video_dma_probe', probe)
           (out / 'provenance.json').write_text(json.dumps({
               'source_commit': os.environ['SOURCE_COMMIT'],
               'sha256': {probe.name: hashlib.sha256(probe.read_bytes()).hexdigest()},
               'scope': 'built in CI; actual DMA-BUF rendering requires a GPU validation host',
           }, indent=2) + '\n')
           PY
-          cargo test --manifest-path vendor/webrtc-srtp/Cargo.toml --release --target-dir target
-          # cargo test builds test harnesses; the production native binaries need their own build.
-          cargo build --release -p uu-gui -p uu-cli --features vaapi --locked
-          python3 tools/linux/package.py
-          # Build the VPS attachment when it belongs to this product source.
-          if [ -f tools/release/server_archive.py ]; then
-            python3 tools/internet/package.py
-          fi
           retry_cmd() {
             local out_dir="$1"; shift
             local attempt
@@ -314,59 +352,49 @@ jobs:
               sleep 2
             done
           }
-          retry_cmd "" python3 tools/native/smoke.py --exe target/release/eclipse-cli --decoder sw --audio
-          retry_cmd artifacts/native-lan-cli python3 "$RUNNER_TEMP/lan-smoke.py" --exe target/release/eclipse-cli --output artifacts/native-lan-cli
+          BIN_DIR="target/$LINUX_TARGET/release"
+          retry_cmd "" python3 tools/native/smoke.py --exe "$BIN_DIR/eclipse-cli" --decoder sw --audio
+          retry_cmd artifacts/native-lan-cli python3 "$RUNNER_TEMP/lan-smoke.py" --exe "$BIN_DIR/eclipse-cli" --output artifacts/native-lan-cli
           for archive in artifacts/packages/*.tar.gz; do
             python3 tools/security/scan_secrets.py --artifact "$archive"
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: matrix.platform == 'linux-x86_64'
         with:
           name: linux-media-validation
-          path: target/release/examples/vaapi_readback_probe
+          path: target/x86_64-unknown-linux-gnu/release/examples/vaapi_readback_probe
           if-no-files-found: error
           retention-days: 14
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: matrix.platform == 'linux-x86_64'
         with:
           name: linux-gpu-validation
           path: artifacts/gpu-validation/*
           if-no-files-found: error
           retention-days: 14
       - name: Test authorized X11 input and owned window lifecycle
-        if: matrix.platform == 'linux-x86_64'
         run: |
-          cargo build --release -p uu-input --example input_probe --locked
-          python3 tools/native/input_smoke.py --probe target/release/examples/input_probe --output artifacts/input-x11
-          cargo build --release -p uu-core --example native_control_probe --features vaapi --locked
-          python3 tools/native/input_smoke.py --probe target/release/examples/native_control_probe --output artifacts/native-input-authorized
-          python3 tools/native/input_smoke.py --probe target/release/examples/native_control_probe --probe-arg=--read-only --output artifacts/native-input-readonly
-          cargo build --release -p uu-gui --example x11_destroyed_window_probe --features vaapi --locked
-          python3 tools/native/input_smoke.py --probe target/release/examples/x11_destroyed_window_probe --report-field window --output artifacts/x11-destroyed-window
+          EX="target/$LINUX_TARGET/release/examples"
+          python3 tools/native/input_smoke.py --probe "$EX/input_probe" --output artifacts/input-x11
+          python3 tools/native/input_smoke.py --probe "$EX/native_control_probe" --output artifacts/native-input-authorized
+          python3 tools/native/input_smoke.py --probe "$EX/native_control_probe" --probe-arg=--read-only --output artifacts/native-input-readonly
+          python3 tools/native/input_smoke.py --probe "$EX/x11_destroyed_window_probe" --report-field window --output artifacts/x11-destroyed-window
       - name: Test planar video rendering on an owned GL framebuffer
-        if: matrix.platform == 'linux-x86_64'
         run: |
-          cargo build --release -p uu-gui --example video_renderer_probe --features vaapi --locked
-          python3 tools/native/input_smoke.py --probe target/release/examples/video_renderer_probe --report-field video --output artifacts/video-renderer
-          python3 tools/native/input_smoke.py --probe target/release/examples/video_renderer_probe --report-field video --probe-arg=--benchmark --output artifacts/video-upload-planar
-          python3 tools/native/input_smoke.py --probe target/release/examples/video_renderer_probe --report-field video --probe-arg=--benchmark --probe-arg=--rgba-reference --output artifacts/video-upload-rgba
+          EX="target/$LINUX_TARGET/release/examples"
+          python3 tools/native/input_smoke.py --probe "$EX/video_renderer_probe" --report-field video --output artifacts/video-renderer
+          python3 tools/native/input_smoke.py --probe "$EX/video_renderer_probe" --report-field video --probe-arg=--benchmark --output artifacts/video-upload-planar
+          python3 tools/native/input_smoke.py --probe "$EX/video_renderer_probe" --report-field video --probe-arg=--benchmark --probe-arg=--rgba-reference --output artifacts/video-upload-rgba
       - name: Test native text clipboard on two owned desktops
-        if: matrix.platform == 'linux-x86_64'
         run: |
-          cargo build --release -p uu-gui --example native_clipboard_probe --features vaapi --locked
-          python3 tools/native/clipboard_smoke.py --probe target/release/examples/native_clipboard_probe --output artifacts/native-clipboard
+          EX="target/$LINUX_TARGET/release/examples"
+          python3 tools/native/clipboard_smoke.py --probe "$EX/native_clipboard_probe" --output artifacts/native-clipboard
       - name: Test system-output audio against an owned null sink
-        if: matrix.platform == 'linux-x86_64'
         run: |
-          cargo build --release -p uu-media --example audio_capture_probe --locked
-          python3 tools/native/audio_smoke.py --probe target/release/examples/audio_capture_probe --output artifacts/native-audio
+          EX="target/$LINUX_TARGET/release/examples"
+          python3 tools/native/audio_smoke.py --probe "$EX/audio_capture_probe" --output artifacts/native-audio
       - name: Test isolated Wayland viewer and mixed DPI
-        if: matrix.platform == 'linux-x86_64'
         env:
           VALIDATION_COMMIT: ${{ github.workflow_sha }}
         run: |
-          # Product binaries stay on release_tag; repaired validation follows
-          # this workflow revision, including when rebuilding an old tag.
           git show "$VALIDATION_COMMIT:tools/native/wayland_smoke.py" > "$RUNNER_TEMP/wayland-smoke.py"
           echo "Wayland validation harness: $VALIDATION_COMMIT"
           retry_cmd() {
@@ -380,25 +408,21 @@ jobs:
               sleep 2
             done
           }
-          cargo build --release -p uu-gui --example wayland_input --features vaapi --locked
-          retry_cmd artifacts/native-wayland python3 "$RUNNER_TEMP/wayland-smoke.py" --gui target/release/eclipse --cli target/release/eclipse-cli --input-driver target/release/examples/wayland_input --output artifacts/native-wayland --renderer pixman --decoder sw --multi-dpi
+          BIN_DIR="target/$LINUX_TARGET/release"
+          retry_cmd artifacts/native-wayland python3 "$RUNNER_TEMP/wayland-smoke.py" --gui "$BIN_DIR/eclipse" --cli "$BIN_DIR/eclipse-cli" --input-driver "$BIN_DIR/examples/wayland_input" --output artifacts/native-wayland --renderer pixman --decoder sw --multi-dpi
       - name: Test isolated Intel VPL ABI contracts
-        if: matrix.platform == 'linux-x86_64'
         run: |
-          cargo build --release -p uu-media --example vpl_contract_probe --features vaapi --locked
-          python3 tools/native/vpl_contract_smoke.py --probe target/release/examples/vpl_contract_probe --cli target/release/eclipse-cli
+          BIN_DIR="target/$LINUX_TARGET/release"
+          python3 tools/native/vpl_contract_smoke.py --probe "$BIN_DIR/examples/vpl_contract_probe" --cli "$BIN_DIR/eclipse-cli"
       - name: Test portal capture, consent cancellation and owned input
-        if: matrix.platform == 'linux-x86_64'
         run: |
-          cargo build --release -p uu-capture --example portal_probe --locked
+          BIN_DIR="target/$LINUX_TARGET/release"
           for scenario in deny cancel cancel-select cancel-select-call cancel-init stream-view stream-input stream-no-input stream-keyboard-only stream-input-denied; do
-            python3 tools/native/portal_smoke.py --probe target/release/examples/portal_probe --case "$scenario"
+            python3 tools/native/portal_smoke.py --probe "$BIN_DIR/examples/portal_probe" --case "$scenario"
           done
-          python3 tools/native/portal_smoke.py --probe target/release/examples/portal_probe --cli target/release/eclipse-cli --case stream-native
-          cargo build --release -p uu-core --example native_display_probe --locked
-          python3 tools/native/portal_smoke.py --probe target/release/examples/native_display_probe --case stream-displays
+          python3 tools/native/portal_smoke.py --probe "$BIN_DIR/examples/portal_probe" --cli "$BIN_DIR/eclipse-cli" --case stream-native
+          python3 tools/native/portal_smoke.py --probe "$BIN_DIR/examples/native_display_probe" --case stream-displays
       - name: Test native Wayland capture and default display switching without a portal
-        if: matrix.platform == 'linux-x86_64'
         run: |
           retry_cmd() {
             local out_dir="$1"; shift
@@ -411,22 +435,18 @@ jobs:
               sleep 2
             done
           }
-          cargo build --release -p uu-core --example native_startup_probe --features vaapi --locked
-          retry_cmd artifacts/native-compositor python3 tools/native/wayland_portal_startup.py --probe target/release/examples/native_startup_probe --output artifacts/native-compositor --native-capture --static-desktop --exercise-input --exercise-quality --exercise-displays
+          EX="target/$LINUX_TARGET/release/examples"
+          retry_cmd artifacts/native-compositor python3 tools/native/wayland_portal_startup.py --probe "$EX/native_startup_probe" --output artifacts/native-compositor --native-capture --static-desktop --exercise-input --exercise-quality --exercise-displays
       - name: Test Linux tray, activation and pending capture lifecycle
-        if: matrix.platform == 'linux-x86_64'
         run: |
           if [ -f crates/uu-gui/src/tray/linux.rs ]; then
-            dbus-run-session -- env ECLIPSE_OWNED_DBUS_TEST=1 cargo test -p uu-gui --bin eclipse --release --features vaapi --locked private_session_bus_ -- --ignored --test-threads=1
+            dbus-run-session -- env ECLIPSE_OWNED_DBUS_TEST=1 cargo test -p uu-gui --bin eclipse --release --target "$LINUX_TARGET" --features vaapi --locked private_session_bus_ -- --ignored --test-threads=1
           fi
           if [ -f crates/uu-capture/examples/wayland_recovery_probe.rs ]; then
-            cargo build -p uu-capture --example wayland_recovery_probe --release --locked
-            python3 tools/native/wayland_capture_recovery.py --probe target/release/examples/wayland_recovery_probe --output artifacts/native-capture-recovery
+            python3 tools/native/wayland_capture_recovery.py --probe "target/$LINUX_TARGET/release/examples/wayland_recovery_probe" --output artifacts/native-capture-recovery
           fi
       - name: Test keyboard restore with an isolated configuration
-        if: matrix.platform == 'linux-x86_64'
         run: |
-          # Older immutable sources do not contain this regression fixture.
           if grep -q 'fn delivered_ui_keys_keep_single_modifier_owner_on_restore' crates/uu-gui/src/main.rs; then
             keyboard_root="$RUNNER_TEMP/keyboard-state"
             mkdir -p "$keyboard_root"
@@ -434,11 +454,105 @@ jobs:
             env ECLIPSE_KEYBOARD_TEST_ROOT="$keyboard_root" \
               XDG_DATA_HOME="$keyboard_root/data" XDG_STATE_HOME="$keyboard_root/state" \
               XDG_CONFIG_HOME="$keyboard_root/config" XDG_CACHE_HOME="$keyboard_root/cache" \
-              cargo test -p uu-gui --bin eclipse --release --features vaapi --locked \
+              cargo test -p uu-gui --bin eclipse --release --target "$LINUX_TARGET" --features vaapi --locked \
                 delivered_ui_keys_keep_single_modifier_owner_on_restore -- --ignored --test-threads=1
           fi
+      - name: Export and scan bundled plugins
+        run: |
+          python3 tools/release/bundled_plugins.py --application "artifacts/packages/eclipse-linux-x86_64-${SOURCE_COMMIT:0:12}" --output-dir artifacts/plugins
+          for archive in artifacts/plugins/*.zip; do
+            python3 tools/security/scan_secrets.py --artifact "$archive"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: plugin-linux-x86_64
+          path: artifacts/plugins/*.zip
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: diagnostics-linux-x86_64
+          path: |
+            artifacts/*/*.log
+            artifacts/*/result.json
+            artifacts/*/probe.json
+            artifacts/*/failed-windows.json
+            artifacts/*/wait-failure.json
+            artifacts/*/dpi-*.json
+            artifacts/*/*.png
+          if-no-files-found: ignore
+          retention-days: 14
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: eclipse-linux-x86_64
+          path: |
+            artifacts/packages/*.tar.gz
+          if-no-files-found: warn
+          compression-level: 0
+          retention-days: 14
+
+  build-windows:
+    name: Build windows-x64
+    needs: source
+    if: needs.source.outputs.build_required == 'true' && needs.source.outputs.release_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ needs.source.outputs.source_commit }}
+      - name: Check pinned UU plugin source
+        run: |
+          if [ -f tools/release/uu-plugin.json ]; then
+            python3 tools/release/package_uu.py --check-source
+          fi
+      - name: Install build dependencies and Windows cross toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y build-essential pkg-config cmake nasm libssl-dev gcc-mingw-w64-x86-64-win32 g++-mingw-w64-x86-64-win32 binutils-mingw-w64-x86-64
+          sudo update-alternatives --set x86_64-w64-mingw32-gcc /usr/bin/x86_64-w64-mingw32-gcc-win32
+          sudo update-alternatives --set x86_64-w64-mingw32-g++ /usr/bin/x86_64-w64-mingw32-g++-win32
+      - name: Select Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+          rustup target add x86_64-pc-windows-gnu
+          echo "SOURCE_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/go/pkg/mod
+            ~/.cache/go-build
+            target
+          key: cargo-release-windows-v2-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'tools/tailnet/go.sum') }}
+          restore-keys: |
+            cargo-release-windows-v2-${{ env.RUST_TOOLCHAIN }}-
+      - name: Retire relocated CMake build caches
+        run: |
+          python3 - <<'PYCODE'
+          import pathlib, shutil
+          for cache in pathlib.Path('target/vpl-runtime').glob('build-*/CMakeCache.txt'):
+              entries = dict(line.split('=', 1) for line in cache.read_text(errors='replace').splitlines()
+                             if line.startswith('CMAKE_CACHEFILE_DIR:INTERNAL='))
+              recorded = entries.get('CMAKE_CACHEFILE_DIR:INTERNAL')
+              if recorded is None or pathlib.Path(recorded).resolve() != cache.parent.resolve():
+                  shutil.rmtree(cache.parent)
+          PYCODE
+      - name: Pin registry inputs for the immutable 0.25.1 consumer
+        if: github.event_name == 'workflow_dispatch' && inputs.release_tag == 'v0.25.1'
+        env:
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          TARGET: x86_64-pc-windows-gnu
+        run: |
+          git show "$WORKFLOW_SHA:tools/release/consumer_lock.py" > "$RUNNER_TEMP/consumer_lock.py"
+          python3 "$RUNNER_TEMP/consumer_lock.py" --engine "$PWD" --target "$TARGET" --vendor "$RUNNER_TEMP/approved-registry"
       - name: Package Windows
-        if: matrix.platform == 'windows-x64'
         run: |
           python3 tools/windows/package.py
           for archive in artifacts/packages/*.zip; do
@@ -446,38 +560,35 @@ jobs:
           done
       - name: Export and scan bundled plugins
         run: |
-          # Each platform packager builds the pinned UU and wallpaper plugins
-          # against its staged SDK and includes them in the complete package.
-          # Cached complete packages can restore that asset without a build.
-          if [ '${{ matrix.platform }}' = windows-x64 ]; then
-            python3 tools/release/bundled_plugins.py --windows-archive "artifacts/packages/eclipse-windows-x64-${SOURCE_COMMIT:0:12}.zip" --output-dir artifacts/plugins
-          else
-            python3 tools/release/bundled_plugins.py --application "artifacts/packages/eclipse-linux-x86_64-${SOURCE_COMMIT:0:12}" --output-dir artifacts/plugins
-          fi
+          python3 tools/release/bundled_plugins.py --windows-archive "artifacts/packages/eclipse-windows-x64-${SOURCE_COMMIT:0:12}.zip" --output-dir artifacts/plugins
           for archive in artifacts/plugins/*.zip; do
             python3 tools/security/scan_secrets.py --artifact "$archive"
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: plugin-${{ matrix.platform }}
+          name: plugin-windows-x64
           path: artifacts/plugins/*.zip
           if-no-files-found: error
           retention-days: 14
       - name: Build Windows input and isolated clipboard validation
-        if: matrix.platform == 'windows-x64'
         run: |
-          cargo build -p uu-input --release --target x86_64-pc-windows-gnu --example windows_owned_probe --locked
-          cargo build -p uu-gui --release --target x86_64-pc-windows-gnu --example windows_clipboard_probe --locked
-          cargo build -p uu-media --release --target x86_64-pc-windows-gnu --example color_probe --locked
-          cargo build -p uu-gui --release --target x86_64-pc-windows-gnu --example video_renderer_probe --locked
+          # Reuse the exact CARGO_TARGET_DIR populated by tools/windows/package.py
+          # so all 350+ dependencies and uu-plugin-sdk are not compiled a second time.
+          WIN_TARGET_DIR="$(python3 -c "import pathlib, sys; sys.path.insert(0, 'tools/windows'); import package; print(package.package_target(pathlib.Path('target'), pathlib.Path('.').resolve()))")"
+          export CARGO_TARGET_DIR="$WIN_TARGET_DIR"
+          cargo build --release --target x86_64-pc-windows-gnu --locked \
+            -p uu-input --example windows_owned_probe \
+            -p uu-gui --example windows_clipboard_probe --example video_renderer_probe \
+            -p uu-media --example color_probe
           cargo test -p uu-input --release --target x86_64-pc-windows-gnu --lib --no-run --locked --message-format=json-render-diagnostics > artifacts/input-test-build.jsonl
           cargo test -p uu-gui --release --target x86_64-pc-windows-gnu --bin eclipse --no-run --locked --message-format=json-render-diagnostics > artifacts/gui-test-build.jsonl
           cargo test -p uu-core --release --target x86_64-pc-windows-gnu --lib --no-run --locked --message-format=json-render-diagnostics > artifacts/core-test-build.jsonl
           cargo test -p uu-media --release --target x86_64-pc-windows-gnu --lib --no-run --locked --message-format=json-render-diagnostics > artifacts/media-test-build.jsonl
           python3 - <<'PY'
-          import json
+          import json, os, shutil
           from pathlib import Path
-          import shutil
+          target_dir = Path(os.environ['CARGO_TARGET_DIR'])
+          examples = target_dir / 'x86_64-pc-windows-gnu' / 'release' / 'examples'
           messages = [json.loads(line) for line in Path('artifacts/input-test-build.jsonl').read_text().splitlines()]
           executables = [m['executable'] for m in messages if m.get('reason') == 'compiler-artifact' and m.get('profile', {}).get('test') and m.get('executable')]
           if len(executables) != 1:
@@ -485,9 +596,9 @@ jobs:
           destination = Path('artifacts/validation/input-tests.exe')
           destination.parent.mkdir(parents=True, exist_ok=True)
           shutil.copy2(executables[0], destination)
-          shutil.copy2('target/x86_64-pc-windows-gnu/release/examples/windows_clipboard_probe.exe', destination.parent / 'clipboard-probe.exe')
-          shutil.copy2('target/x86_64-pc-windows-gnu/release/examples/color_probe.exe', destination.parent / 'color-probe.exe')
-          shutil.copy2('target/x86_64-pc-windows-gnu/release/examples/video_renderer_probe.exe', destination.parent / 'video-renderer-probe.exe')
+          shutil.copy2(examples / 'windows_clipboard_probe.exe', destination.parent / 'clipboard-probe.exe')
+          shutil.copy2(examples / 'color_probe.exe', destination.parent / 'color-probe.exe')
+          shutil.copy2(examples / 'video_renderer_probe.exe', destination.parent / 'video-renderer-probe.exe')
           gui_messages = [json.loads(line) for line in Path('artifacts/gui-test-build.jsonl').read_text().splitlines()]
           gui_tests = [m['executable'] for m in gui_messages if m.get('reason') == 'compiler-artifact' and m.get('profile', {}).get('test') and m.get('executable')]
           if len(gui_tests) != 1:
@@ -505,7 +616,6 @@ jobs:
           shutil.copy2(media_tests[0], destination.parent / 'media-tests.exe')
           PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: matrix.platform == 'windows-x64'
         with:
           name: validation-windows-fixtures
           path: artifacts/validation/*.exe
@@ -514,7 +624,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
-          name: diagnostics-${{ matrix.platform }}
+          name: diagnostics-windows-x64
           path: |
             artifacts/*/*.log
             artifacts/*/result.json
@@ -526,21 +636,19 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        # Retain already-built packages for diagnosis when a later desktop
-        # validation fails. Publishing still requires every validation job.
         if: ${{ !cancelled() }}
         with:
-          name: eclipse-${{ matrix.platform }}
+          name: eclipse-windows-x64
           path: |
             artifacts/packages/*.zip
-            artifacts/packages/*.tar.gz
           if-no-files-found: warn
           compression-level: 0
           retention-days: 14
 
   windows-smoke:
     name: Windows executable smoke test
-    needs: [source, build, windows-installer]
+    needs: [source, build-windows, windows-installer]
+    if: needs.source.outputs.build_required == 'true' && needs.source.outputs.release_build == 'true'
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
@@ -629,7 +737,7 @@ jobs:
   release:
     name: Publish tagged release
     if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && inputs.publish_release)
-    needs: [source, build, windows-smoke, linux-media]
+    needs: [source, build-linux, build-windows, windows-smoke, linux-media]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
