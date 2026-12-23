@@ -75,6 +75,9 @@ mod service_ui;
 mod server_config_ui;
 mod remote_admin_ui;
 mod remote_lock_ui;
+mod remote_unlock;
+mod os_vault;
+mod device_login_secret;
 mod remote_privacy_ui;
 mod host_sessions;
 mod pairing_ui;
@@ -362,6 +365,7 @@ struct App {
     port_forward_open: bool,
     transfer_hud: transfer_ui::HudInput,
     pending_power_confirm: Option<uu_core::host_lock::SystemAction>,
+    remote_unlock: remote_unlock::State,
     screenshot_feedback: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
 }
 
@@ -664,6 +668,7 @@ impl App {
             port_forward_open: false,
             transfer_hud: Default::default(),
             pending_power_confirm: None,
+            remote_unlock: Default::default(),
             screenshot_feedback: None,
         };
         if let Some(target)=&app.stream_target {
@@ -1336,6 +1341,7 @@ impl App {
 
     fn stop_connection(&mut self, save_preview: bool, after: connection::AfterClose) {
         self.stream_center = Default::default();
+        self.remote_unlock.reset();
         self.finish_stream_report();
         if self.controller.closing() {
             self.controller.request_close(after);
@@ -1364,9 +1370,23 @@ impl App {
     }
 
 
+    fn active_device_id(&self) -> Option<&str> {
+        self.stream_target.as_ref().and_then(|target| match target.connection.base() {
+            sessions::ConnectionTarget::NativeProfile { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+    }
+
+    fn is_primary_stream_view(&self) -> bool {
+        self.stream_target
+            .as_ref()
+            .is_some_and(|target| target.connection.display().is_none() && target.connection.virtual_display().is_none())
+    }
+
     fn connect(&mut self) {
         self.connect_deferred=false;
         self.recorded_connection=false;
+        self.remote_unlock.reset();
         if self.controller.is_some(){return;}
         let Some(connection)=self.stream_target.as_ref().map(|t|&t.connection) else{return;};
         if let Err(error)=connection.validate(){self.status=error;return;}

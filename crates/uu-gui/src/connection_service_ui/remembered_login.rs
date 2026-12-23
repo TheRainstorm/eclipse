@@ -50,7 +50,6 @@ impl Key {
             .take(180)
             .collect()
     }
-    #[cfg(windows)]
     fn email(&self) -> &str {
         &self.email
     }

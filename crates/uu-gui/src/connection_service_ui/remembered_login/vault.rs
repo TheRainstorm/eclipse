@@ -1,10 +1,11 @@
-//! Desktop-only credential storage. No account password is serialized into
-//! a device book, a protected host profile, or a portable configuration.
+//! Desktop-only credential storage adapter for TURN account logins, backed by
+//! the shared OS vault.
 use super::Key;
-use anyhow::{ensure, Result};
+use crate::os_vault::{self, Vault as OsVault};
+use anyhow::Result;
 use zeroize::Zeroizing;
 
-pub(super) const MAX_PASSWORD: usize = 1024;
+pub(super) const MAX_PASSWORD: usize = os_vault::MAX_PASSWORD;
 
 pub(super) trait Vault {
     fn load(&self, key: &Key) -> Result<Option<Zeroizing<String>>>;
@@ -14,45 +15,26 @@ pub(super) trait Vault {
 }
 pub(super) struct System;
 
-impl Vault for System {
-    fn load(&self, key: &Key) -> Result<Option<Zeroizing<String>>> {
-        let password = platform::load(key)?;
-        if let Some(value) = &password {
-            ensure!(
-                !value.is_empty() && value.len() <= MAX_PASSWORD,
-                "invalid stored login credential"
-            );
-        }
-        Ok(password)
-    }
-    fn save(&self, key: &Key, password: &str) -> Result<()> {
-        ensure!(
-            !password.is_empty() && password.len() <= MAX_PASSWORD,
-            "invalid login credential length"
-        );
-        platform::save(key, password)
-    }
-    fn forget(&self, key: &Key) -> Result<()> {
-        platform::forget(key)
-    }
+fn with_entry<T>(key: &Key, f: impl FnOnce(&os_vault::Entry<'_>) -> T) -> T {
+    let target = key.target();
+    let label = key.label();
+    let entry = os_vault::Entry {
+        target: &target,
+        username: key.email(),
+        label: &label,
+        purpose: "turn-account-login",
+    };
+    f(&entry)
 }
 
-#[cfg(windows)]
-#[path = "vault_windows.rs"]
-mod platform;
-#[cfg(target_os = "linux")]
-#[path = "vault_linux.rs"]
-mod platform;
-#[cfg(not(any(windows, target_os = "linux")))]
-mod platform {
-    use super::*;
-    pub(super) fn load(_: &Key) -> Result<Option<Zeroizing<String>>> {
-        anyhow::bail!("system credential vault unavailable")
+impl Vault for System {
+    fn load(&self, key: &Key) -> Result<Option<Zeroizing<String>>> {
+        with_entry(key, |entry| os_vault::System.load(entry))
     }
-    pub(super) fn save(_: &Key, _: &str) -> Result<()> {
-        anyhow::bail!("system credential vault unavailable")
+    fn save(&self, key: &Key, password: &str) -> Result<()> {
+        with_entry(key, |entry| os_vault::System.save(entry, password))
     }
-    pub(super) fn forget(_: &Key) -> Result<()> {
-        anyhow::bail!("system credential vault unavailable")
+    fn forget(&self, key: &Key) -> Result<()> {
+        with_entry(key, |entry| os_vault::System.forget(entry))
     }
 }

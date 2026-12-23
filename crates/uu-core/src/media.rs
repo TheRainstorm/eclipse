@@ -83,6 +83,7 @@ pub struct MediaStats {
     pub capabilities:crate::capabilities::Capabilities,
     pub(crate) drag_surface: std::sync::Mutex<Option<(u64, uuid::Uuid)>>,
     pub native_input_available:std::sync::atomic::AtomicBool,
+    pub native_text_supported:std::sync::atomic::AtomicBool,
     /// Host-confirmed source target; zero when only the client's request is known.
     pub configured_fps:AtomicU32,
     /// Immutable per-session output policy, supplied before signalling starts.

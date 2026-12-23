@@ -5,7 +5,7 @@ use crate::{
     host_input::Collaboration,
     media::{ControlHealth, MediaStats},
     native_displays::hdr,
-    native_input::{InputCommand, NativeInputReceiver, NextInput},
+    native_input::{InputCommand, NativeInputReceiver, NextInput, QueuedInput},
 };
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -1849,13 +1849,22 @@ impl ViewerControl {
                         NextInput::Reset=>{if self.stats.capabilities.allows(Capability::Input){self.input(InputCommand::ReleaseAll{},None).await?;}},
                         NextInput::Command(envelope)=>{
                             if envelope.epoch==self.epoch.load(Ordering::Acquire)&&self.requested.load(Ordering::Acquire)&&self.stats.capabilities.allows(Capability::Input) {
-                                if let Some(surface) = envelope.drag_surface {
-                                    if self.stats.drag_surface().is_some() {
-                                        if let InputCommand::Absolute{x,y} = envelope.command {
-                                            send(&self.channel, Packet::DragAbsolute { surface, x, y }).await?;
+                                match envelope.payload {
+                                    QueuedInput::Command(command) => {
+                                        if let Some(surface) = envelope.drag_surface {
+                                            if self.stats.drag_surface().is_some() {
+                                                if let InputCommand::Absolute{x,y} = command {
+                                                    send(&self.channel, Packet::DragAbsolute { surface, x, y }).await?;
+                                                }
+                                            }
+                                        } else { self.input(command,Some(envelope.created)).await?; }
+                                    }
+                                    QueuedInput::Text(value) => {
+                                        if self.stats.native_text_supported.load(Ordering::Acquire) {
+                                            send(&self.channel, Packet::TextInput { value: (*value).clone() }).await?;
                                         }
                                     }
-                                } else { self.input(envelope.command,Some(envelope.created)).await?; }
+                                }
                             }
                         },
                         NextInput::Closed=>{

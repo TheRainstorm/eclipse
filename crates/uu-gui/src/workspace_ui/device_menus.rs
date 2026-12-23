@@ -504,6 +504,7 @@ impl Workspace {
                 let result = self.store.as_ref().ok_or_else(|| anyhow::anyhow!(uu_i18n::text("设备配置不可用"))).and_then(|store| store.forget(&id));
                 match result {
                     Ok(()) => {
+                        crate::device_login_secret::forget_in_background(self.service_config.clone(), vec![id.clone()]);
                         if matches!(&self.route.device, DeviceView::Details(current) if current == &id) { self.route.device = DeviceView::List; }
                         if matches!(&self.menus.configs, Some(ConfigManager::Device(owner)) if owner == &id) { self.menus.configs = None; }
                         if self.client_editor.as_ref().is_some_and(|editor| matches!(&editor.scope, ClientEditorScope::Device(owner) if owner == &id)) {

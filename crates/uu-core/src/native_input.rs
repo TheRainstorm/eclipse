@@ -75,29 +75,33 @@ pub struct NativeInputReceiver {
     pub(crate) requested: Arc<AtomicBool>,
     pub(crate) epoch: Arc<AtomicU64>,
 }
+pub(crate) enum QueuedInput {
+    Command(InputCommand),
+    Text(zeroize::Zeroizing<String>),
+}
 pub(crate) struct Envelope {
     pub drag_surface: Option<uuid::Uuid>,
     pub epoch: u64,
-    pub command: InputCommand,
+    pub payload: QueuedInput,
     pub created:std::time::Instant,
 }
 /// Collapse only adjacent motion already waiting in this ordered input stream.
-/// Buttons, keys, wheels, coordinate modes and grant epochs are barriers. No
+/// Buttons, keys, wheels, text, coordinate modes and grant epochs are barriers. No
 /// timer is added: an isolated motion is sent immediately. Keep the earliest
 /// timestamp for relative sums, whose displacement still includes that input.
 async fn next_motion(rx: &mut mpsc::Receiver<Envelope>, pending: &mut Option<Envelope>) -> Option<Envelope> {
     let mut current = match pending.take() {Some(value)=>value,None=>rx.recv().await?};
-    if !matches!(current.command,InputCommand::Absolute{..}|InputCommand::Relative{..}) {return Some(current);}
+    if !matches!(current.payload,QueuedInput::Command(InputCommand::Absolute{..}|InputCommand::Relative{..})) {return Some(current);}
     // A producer can refill the channel concurrently. Bound each drain so mode
     // and reset notifications get another select even under continuous motion.
     for _ in 0..255 {
         let Ok(next)=rx.try_recv() else {break;};
         if current.epoch==next.epoch && current.drag_surface==next.drag_surface {
-            match (current.command,next.command) {
-                (InputCommand::Absolute{..},InputCommand::Absolute{..})=>{current=next;continue;},
-                (InputCommand::Relative{dx,dy},InputCommand::Relative{dx:nx,dy:ny})=>{
-                    if let (Some(dx),Some(dy))=(dx.checked_add(nx),dy.checked_add(ny)) {
-                        current.command=InputCommand::Relative{dx,dy};
+            match (&current.payload,&next.payload) {
+                (QueuedInput::Command(InputCommand::Absolute{..}),QueuedInput::Command(InputCommand::Absolute{..}))=>{current=next;continue;},
+                (QueuedInput::Command(InputCommand::Relative{dx,dy}),QueuedInput::Command(InputCommand::Relative{dx:nx,dy:ny}))=>{
+                    if let (Some(dx),Some(dy))=(dx.checked_add(*nx),dy.checked_add(*ny)) {
+                        current.payload=QueuedInput::Command(InputCommand::Relative{dx,dy});
                         current.created=current.created.min(next.created);
                         continue;
                     }
@@ -132,8 +136,9 @@ impl NativeInputReceiver {
         loop {
             return Some(match self.next().await {
                 NextInput::Command(envelope)=>{
-                    if envelope.drag_surface.is_some() || envelope.epoch!=self.epoch.load(Ordering::Acquire)||!self.requested.load(Ordering::Acquire)||!envelope.command.validate(){continue;}
-                    if envelope.created.elapsed()>std::time::Duration::from_millis(250){ProtocolCommand::Reset}else{ProtocolCommand::Input(envelope.command)}
+                    let QueuedInput::Command(command) = envelope.payload else {continue;};
+                    if envelope.drag_surface.is_some() || envelope.epoch!=self.epoch.load(Ordering::Acquire)||!self.requested.load(Ordering::Acquire)||!command.validate(){continue;}
+                    if envelope.created.elapsed()>std::time::Duration::from_millis(250){ProtocolCommand::Reset}else{ProtocolCommand::Input(command)}
                 },
                 NextInput::Quality(id,value)=>ProtocolCommand::Quality(id,value),
                 NextInput::Display(id,value)=>ProtocolCommand::Display(id,value),
@@ -202,18 +207,26 @@ impl NativeInputSender {
         self.displays.try_send((request,id)).map_err(|_|InputQueueError)
     }
     pub fn send(&self, command: InputCommand) -> Result<(), InputQueueError> {
-        self.enqueue(command, None)
+        self.enqueue(QueuedInput::Command(command), None)
+    }
+    /// Send Unicode text in the same FIFO order as key commands (used by hosts
+    /// that negotiate `x-eclipse-web-text-v1`).
+    pub fn send_text(&self, text: zeroize::Zeroizing<String>) -> Result<(), InputQueueError> {
+        if text.is_empty() || text.len() > 1024 || text.chars().any(char::is_control) {
+            return Err(InputQueueError);
+        }
+        self.enqueue(QueuedInput::Text(text), None)
     }
     /// Continue a held mouse drag on another authenticated native view. Keep
     /// its position in the same FIFO as the initiating press and final lift.
     pub fn drag_absolute(&self, surface: uuid::Uuid, x: u16, y: u16) -> Result<(), InputQueueError> {
-        self.enqueue(InputCommand::Absolute { x, y }, Some(surface))
+        self.enqueue(QueuedInput::Command(InputCommand::Absolute { x, y }), Some(surface))
     }
-    fn enqueue(&self, command: InputCommand, drag_surface: Option<uuid::Uuid>) -> Result<(), InputQueueError> {
+    fn enqueue(&self, payload: QueuedInput, drag_surface: Option<uuid::Uuid>) -> Result<(), InputQueueError> {
         let envelope = Envelope {
             drag_surface,
             epoch: self.epoch.load(Ordering::Acquire),
-            command,
+            payload,
             created:std::time::Instant::now(),
         };
         self.tx.try_send(envelope).map_err(|_| {
@@ -268,7 +281,7 @@ mod tests {
         for (surface, x) in [(None, 0), (Some(left), 2), (Some(right), 3), (Some(left), 4)] {
             let NextInput::Command(event) = receiver.next().await else { panic!("expected motion") };
             assert_eq!(event.drag_surface, surface);
-            assert_eq!(event.command, InputCommand::Absolute { x, y: 0 });
+            assert!(matches!(event.payload, QueuedInput::Command(cmd) if cmd == InputCommand::Absolute { x, y: 0 }));
         }
         sender.drag_absolute(left, 5, 0).unwrap();
         sender.send(InputCommand::Button { button: MouseButton::Left, pressed: false }).unwrap();
@@ -301,7 +314,7 @@ mod tests {
         let (sender,mut receiver)=channel(true);
         sender.send(InputCommand::Absolute{x:1,y:1}).unwrap();
         sender.send(InputCommand::Key{usage:4,pressed:true}).unwrap();
-        assert!(matches!(receiver.next().await,NextInput::Command(Envelope{command:InputCommand::Absolute{..},..})));
+        assert!(matches!(receiver.next().await,NextInput::Command(Envelope{payload:QueuedInput::Command(InputCommand::Absolute{..}),..})));
         sender.set_quality(7,crate::native_quality::Update{fps:60,bitrate_kbps:None,rate_control:None}).unwrap();
         assert!(matches!(receiver.next().await,NextInput::Quality(7,_)));
         input_is(&mut receiver,InputCommand::Key{usage:4,pressed:true}).await;
@@ -323,15 +336,15 @@ mod tests {
         let older=std::time::Instant::now()-std::time::Duration::from_secs(1);
         let fresh=std::time::Instant::now();
         for (command,created) in [(InputCommand::Relative{dx:1,dy:0},older),(InputCommand::Relative{dx:2,dy:0},fresh)] {
-            sender.tx.try_send(Envelope{drag_surface:None,epoch:0,command,created}).unwrap();
+            sender.tx.try_send(Envelope{drag_surface:None,epoch:0,payload:QueuedInput::Command(command),created}).unwrap();
         }
         let relative=next_motion(&mut receiver.rx,&mut receiver.pending).await.unwrap();
-        assert_eq!(relative.command,InputCommand::Relative{dx:3,dy:0});assert_eq!(relative.created,older);
+        assert!(matches!(relative.payload,QueuedInput::Command(InputCommand::Relative{dx:3,dy:0})));assert_eq!(relative.created,older);
         for (command,created) in [(InputCommand::Absolute{x:1,y:0},older),(InputCommand::Absolute{x:2,y:0},fresh)] {
-            sender.tx.try_send(Envelope{drag_surface:None,epoch:0,command,created}).unwrap();
+            sender.tx.try_send(Envelope{drag_surface:None,epoch:0,payload:QueuedInput::Command(command),created}).unwrap();
         }
         let absolute=next_motion(&mut receiver.rx,&mut receiver.pending).await.unwrap();
-        assert_eq!(absolute.command,InputCommand::Absolute{x:2,y:0});assert_eq!(absolute.created,fresh);
+        assert!(matches!(absolute.payload,QueuedInput::Command(InputCommand::Absolute{x:2,y:0})));assert_eq!(absolute.created,fresh);
     }
     #[tokio::test]
     async fn protocol_adapters_share_reset_mode_and_stale_input_rules() {
@@ -346,7 +359,7 @@ mod tests {
         assert!(matches!(receiver.next_protocol().await,Some(ProtocolCommand::Reset)));
         sender.send(InputCommand::Key{usage:5,pressed:true}).unwrap();
         assert!(matches!(receiver.next_protocol().await,Some(ProtocolCommand::Input(InputCommand::Key{usage:5,pressed:true}))));
-        sender.tx.try_send(Envelope{drag_surface:None,epoch:sender.epoch.load(Ordering::Acquire),command:InputCommand::Key{usage:6,pressed:true},created:std::time::Instant::now()-std::time::Duration::from_secs(1)}).unwrap();
+        sender.tx.try_send(Envelope{drag_surface:None,epoch:sender.epoch.load(Ordering::Acquire),payload:QueuedInput::Command(InputCommand::Key{usage:6,pressed:true}),created:std::time::Instant::now()-std::time::Duration::from_secs(1)}).unwrap();
         assert!(matches!(receiver.next_protocol().await,Some(ProtocolCommand::Reset)));
         sender.set_enabled(false);
         let _=receiver.next_protocol().await;let _=receiver.next_protocol().await;
@@ -389,5 +402,25 @@ mod tests {
             r#"{"type":"release_all","command":"arbitrary"}"#
         )
         .is_err());
+    }
+    #[tokio::test]
+    async fn text_input_preserves_fifo_order_and_rejects_control_characters() {
+        let (sender, mut receiver) = channel(true);
+        assert!(sender.send_text(zeroize::Zeroizing::new(String::new())).is_err());
+        assert!(sender.send_text(zeroize::Zeroizing::new("bad\npass".into())).is_err());
+        assert!(sender.send_text(zeroize::Zeroizing::new("bad\0pass".into())).is_err());
+        sender.send(InputCommand::Key { usage: 0x2c, pressed: true }).unwrap();
+        sender.send_text(zeroize::Zeroizing::new("P@ssw0rd!中文".into())).unwrap();
+        sender.send(InputCommand::Key { usage: 0x28, pressed: true }).unwrap();
+        assert!(matches!(receiver.next().await, NextInput::Command(Envelope { payload: QueuedInput::Command(InputCommand::Key { usage: 0x2c, pressed: true }), .. })));
+        match receiver.next().await {
+            NextInput::Command(Envelope { payload: QueuedInput::Text(text), .. }) => assert_eq!(text.as_str(), "P@ssw0rd!中文"),
+            _ => panic!("expected text payload"),
+        }
+        input_is(&mut receiver, InputCommand::Key { usage: 0x28, pressed: true }).await;
+        // Protocol adapters skip native text items without failing.
+        sender.send_text(zeroize::Zeroizing::new("skip-me".into())).unwrap();
+        sender.send(InputCommand::Key { usage: 0x28, pressed: false }).unwrap();
+        input_is(&mut receiver, InputCommand::Key { usage: 0x28, pressed: false }).await;
     }
 }

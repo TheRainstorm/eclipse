@@ -1,7 +1,10 @@
 //! A centered, responsive device page. Identity details stay secondary to
 //! connecting, choosing a route, and editing the current streaming profile.
 use super::{card, muted, theme, Action, DeviceView, Profile, Workspace};
+use crate::device_login_secret::{self, UnlockPrefs};
 use eframe::egui::{self, RichText};
+use std::sync::mpsc;
+use zeroize::Zeroizing;
 
 #[derive(Clone)]
 pub(super) struct NameEdit {
@@ -10,6 +13,113 @@ pub(super) struct NameEdit {
     value: String,
     focus: bool,
     error: String,
+}
+
+enum WindowsLoginOutcome {
+    Saved(UnlockPrefs),
+    Forgotten,
+}
+
+#[derive(Default)]
+pub(super) struct WindowsLoginUi {
+    device_id: String,
+    password: Zeroizing<String>,
+    show_password: bool,
+    prefs: UnlockPrefs,
+    saved: bool,
+    job: Option<(u64, mpsc::Receiver<Result<WindowsLoginOutcome, String>>)>,
+    serial: u64,
+    error: String,
+    notice: String,
+}
+
+impl WindowsLoginUi {
+    pub(super) fn clear_draft(&mut self) {
+        if !self.password.is_empty() {
+            self.password = Zeroizing::new(String::new());
+        }
+        self.show_password = false;
+    }
+
+    fn sync(&mut self, config: Option<&uu_core::Config>, device_id: &str, ctx: &egui::Context) {
+        if self.device_id != device_id {
+            self.device_id = device_id.to_owned();
+            self.password = Zeroizing::new(String::new());
+            self.show_password = false;
+            self.serial = self.serial.wrapping_add(1);
+            self.job = None;
+            self.error.clear();
+            self.notice.clear();
+            match config.and_then(|cfg| device_login_secret::prefs(cfg, device_id)) {
+                Some(prefs) => {
+                    self.saved = true;
+                    self.prefs = prefs;
+                }
+                None => {
+                    self.saved = false;
+                    self.prefs = UnlockPrefs::default();
+                }
+            }
+        }
+        if let Some((serial, rx)) = self.job.as_ref() {
+            match rx.try_recv() {
+                Ok(result) => {
+                    let serial = *serial;
+                    self.job = None;
+                    if serial != self.serial {
+                        return;
+                    }
+                    match result {
+                        Ok(WindowsLoginOutcome::Saved(prefs)) => {
+                            self.saved = true;
+                            self.prefs = prefs;
+                            self.password = Zeroizing::new(String::new());
+                            self.show_password = false;
+                            self.error.clear();
+                            self.notice = uu_i18n::text("Windows 登录密码设置已保存到系统凭据库").into();
+                        }
+                        Ok(WindowsLoginOutcome::Forgotten) => {
+                            self.saved = false;
+                            self.prefs = UnlockPrefs::default();
+                            self.password = Zeroizing::new(String::new());
+                            self.show_password = false;
+                            self.error.clear();
+                            self.notice = uu_i18n::text("已从系统凭据库清除此设备的 Windows 登录密码").into();
+                        }
+                        Err(error) => {
+                            self.notice.clear();
+                            self.error = error;
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.job = None;
+                    self.notice.clear();
+                    self.error = uu_i18n::text("系统凭据库操作未返回结果，请重试。").into();
+                }
+            }
+        }
+    }
+
+    fn start(
+        &mut self,
+        ctx: &egui::Context,
+        work: impl FnOnce() -> Result<WindowsLoginOutcome, String> + Send + 'static,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        let serial = self.serial;
+        self.error.clear();
+        self.notice.clear();
+        std::thread::spawn(move || {
+            let _ = tx.send(work());
+            ctx.request_repaint();
+        });
+        self.job = Some((serial, rx));
+    }
 }
 
 impl Workspace {
@@ -111,6 +221,14 @@ impl Workspace {
                 }
                 card(ui, |ui| {
                     ui.push_id(("device-options", &profile.id), |ui| {
+                        if !profile.is_assistance() {
+                            self.windows_login.sync(self.service_config.as_ref(), &profile.id, ui.ctx());
+                            egui::CollapsingHeader::new(uu_i18n::text("Windows 自动登录密码"))
+                                .id_salt("windows-login")
+                                .default_open(self.windows_login.saved)
+                                .show(ui, |ui| self.device_windows_login(ui, &profile));
+                            ui.separator();
+                        }
                         egui::CollapsingHeader::new(uu_i18n::text("端口转发规则"))
                             .id_salt("forwarding")
                             .default_open(!profile.forward_rules.is_empty())
@@ -547,6 +665,145 @@ impl Workspace {
         });
         if !self.forward_draft.error.is_empty() {
             ui.colored_label(theme::palette(ui.visuals()).danger, &self.forward_draft.error);
+        }
+    }
+
+    fn device_windows_login(&mut self, ui: &mut egui::Ui, profile: &Profile) {
+        let palette = *theme::palette(ui.visuals());
+        let busy = self.windows_login.job.is_some();
+        let has_config = self.service_config.is_some();
+        ui.horizontal_wrapped(|ui| {
+            let (status_label, tone) = if self.windows_login.saved {
+                ("已保存在系统凭据库", theme::Tone::Success)
+            } else {
+                ("未设置", theme::Tone::Neutral)
+            };
+            theme::pill(ui, uu_i18n::text(status_label), tone);
+            muted(
+                ui,
+                uu_i18n::text("仅保存在本机系统凭据库中，不写入配置文件，也不会上传给远端。"),
+            );
+        });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            let hint = if self.windows_login.saved {
+                uu_i18n::text("输入新密码替换（留空则仅保存下方选项）")
+            } else {
+                uu_i18n::text("输入 Windows 登录密码或 PIN")
+            };
+            let width = ui.available_width().clamp(180.0, 320.0);
+            ui.add_enabled(
+                has_config && !busy,
+                theme::Input::new(&mut *self.windows_login.password)
+                    .hint_text(hint)
+                    .password(!self.windows_login.show_password)
+                    .desired_width(width),
+            );
+            let toggle_label = if self.windows_login.show_password {
+                uu_i18n::text("隐藏")
+            } else {
+                uu_i18n::text("显示")
+            };
+            if ui
+                .add_enabled(!busy, theme::ghost_button(toggle_label).small())
+                .clicked()
+            {
+                self.windows_login.show_password = !self.windows_login.show_password;
+            }
+        });
+        ui.add_space(6.0);
+        ui.add_enabled_ui(has_config && !busy, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                theme::switch(
+                    ui,
+                    &mut self.windows_login.prefs.auto_unlock,
+                    uu_i18n::text("连接锁屏时自动输入密码"),
+                )
+                .on_hover_text(uu_i18n::text(
+                    "连接远端 Windows 时若检测到处于锁屏状态，将自动唤醒锁屏并输入已保存的密码。",
+                ));
+                ui.add_space(12.0);
+                theme::switch(
+                    ui,
+                    &mut self.windows_login.prefs.press_enter,
+                    uu_i18n::text("输入后自动按回车提交"),
+                )
+                .on_hover_text(uu_i18n::text(
+                    "Windows 账户密码登录建议开启；Windows Hello PIN 通常输完自动登录，可按需关闭。",
+                ));
+            });
+        });
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            let can_save = has_config && !busy && (!self.windows_login.password.is_empty() || self.windows_login.saved);
+            let save_label = if self.windows_login.password.is_empty() && self.windows_login.saved {
+                uu_i18n::text("保存选项")
+            } else {
+                uu_i18n::text("保存密码")
+            };
+            if ui
+                .add_enabled(can_save, theme::primary_button(save_label).small())
+                .clicked()
+            {
+                let password = if self.windows_login.password.is_empty() {
+                    None
+                } else {
+                    Some(self.windows_login.password.clone())
+                };
+                if let Some(secret) = password.as_deref() {
+                    if let Err(err) = device_login_secret::validate_password(secret) {
+                        self.windows_login.notice.clear();
+                        self.windows_login.error = err.to_string();
+                        return;
+                    }
+                }
+                if let Some(config) = self.service_config.clone() {
+                    let device_id = profile.id.clone();
+                    let device_name = profile.name.clone();
+                    let prefs = self.windows_login.prefs;
+                    self.windows_login.start(ui.ctx(), move || {
+                        device_login_secret::save(
+                            &config,
+                            &device_id,
+                            &device_name,
+                            password.as_deref().map(String::as_str),
+                            prefs,
+                        )
+                        .map(|()| WindowsLoginOutcome::Saved(prefs))
+                        .map_err(|err| uu_i18n::format!("无法保存 Windows 登录密码：{err:#}"))
+                    });
+                }
+            }
+            if self.windows_login.saved {
+                if ui
+                    .add_enabled(
+                        has_config && !busy,
+                        theme::secondary_button(uu_i18n::text("忘记密码")).small(),
+                    )
+                    .clicked()
+                {
+                    if let Some(config) = self.service_config.clone() {
+                        let device_id = profile.id.clone();
+                        self.windows_login.start(ui.ctx(), move || {
+                            device_login_secret::forget(&config, &device_id)
+                                .map(|()| WindowsLoginOutcome::Forgotten)
+                                .map_err(|err| uu_i18n::format!("无法清除 Windows 登录密码：{err:#}"))
+                        });
+                    }
+                }
+            }
+            if busy {
+                ui.spinner();
+                ui.weak(uu_i18n::text("正在处理系统凭据库…"));
+            }
+        });
+        if !self.windows_login.notice.is_empty() {
+            ui.add_space(4.0);
+            ui.colored_label(palette.success, &self.windows_login.notice);
+        }
+        if !self.windows_login.error.is_empty() {
+            ui.add_space(4.0);
+            ui.colored_label(palette.danger, &self.windows_login.error);
         }
     }
 }

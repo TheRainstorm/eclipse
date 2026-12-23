@@ -1,6 +1,6 @@
 //! The desktop Secret Service is used through libsecret's public synchronous
 //! ABI. Callers run it off the render thread; there is no plaintext fallback.
-use super::{Key, MAX_PASSWORD};
+use super::{Entry, MAX_PASSWORD};
 use anyhow::{ensure, Context, Result};
 use libloading::Library;
 use std::{
@@ -112,14 +112,14 @@ struct Attributes {
     api: &'static Api,
 }
 impl Attributes {
-    fn new(api: &'static Api, key: &Key) -> Result<Self> {
+    fn new(api: &'static Api, entry: &Entry<'_>) -> Result<Self> {
         let strings = [
             "application",
             "eclipse",
             "purpose",
-            "turn-account-login",
+            entry.purpose,
             "identity",
-            &key.target(),
+            entry.target,
         ]
         .into_iter()
         .map(CString::new)
@@ -177,9 +177,12 @@ impl Drop for Cancellation {
         unsafe { (self.api.object_unref)(self.value) }
     }
 }
-fn operation<T>(key: &Key, f: impl FnOnce(&'static Api, Object, Object) -> Result<T>) -> Result<T> {
+fn operation<T>(
+    entry: &Entry<'_>,
+    f: impl FnOnce(&'static Api, Object, Object) -> Result<T>,
+) -> Result<T> {
     let api = api()?;
-    let attrs = Attributes::new(api, key)?;
+    let attrs = Attributes::new(api, entry)?;
     let value = unsafe { (api.cancel_new)() };
     ensure!(!value.is_null(), "cannot allocate credential cancellation");
     let cancel = Cancellation { value, api };
@@ -203,8 +206,8 @@ fn operation<T>(key: &Key, f: impl FnOnce(&'static Api, Object, Object) -> Resul
     })
 }
 
-pub(super) fn load(key: &Key) -> Result<Option<Zeroizing<String>>> {
-    operation(key, |api, attrs, cancel| {
+pub(super) fn load(entry: &Entry<'_>) -> Result<Option<Zeroizing<String>>> {
+    operation(entry, |api, attrs, cancel| {
         if !api.search(attrs, ALL, cancel)? {
             return Ok(None);
         }
@@ -228,9 +231,9 @@ pub(super) fn load(key: &Key) -> Result<Option<Zeroizing<String>>> {
     })
 }
 
-pub(super) fn save(key: &Key, password: &str) -> Result<()> {
-    operation(key, |api, attrs, cancel| {
-        let label = CString::new(key.label())?;
+pub(super) fn save(entry: &Entry<'_>, password: &str) -> Result<()> {
+    operation(entry, |api, attrs, cancel| {
+        let label = CString::new(entry.label)?;
         let mut encoded = Zeroizing::new(serde_json::to_vec(password)?);
         encoded.push(0);
         let mut error = ptr::null_mut();
@@ -254,8 +257,8 @@ pub(super) fn save(key: &Key, password: &str) -> Result<()> {
     })
 }
 
-pub(super) fn forget(key: &Key) -> Result<()> {
-    operation(key, |api, attrs, cancel| {
+pub(super) fn forget(entry: &Entry<'_>) -> Result<()> {
+    operation(entry, |api, attrs, cancel| {
         // libsecret's clear operation deletes unlocked items only. Unlock
         // the exact matches on this explicit user action and verify removal.
         if !api.search(attrs, ALL | UNLOCK, cancel)? {

@@ -368,6 +368,7 @@ impl Drop for ViewerLifetime {
         self.0.host_admin.disconnect();
         self.0.capabilities.enable(crate::capabilities::Capability::Input,false);
         self.0.native_input_available.store(false,Ordering::Release);
+        self.0.native_text_supported.store(false,Ordering::Release);
         self.0.audio.stop();crate::native_clipboard::stop(&self.0.clipboard);
         self.0.capabilities.enable(crate::capabilities::Capability::Audio,false);
         self.0.capabilities.enable(crate::capabilities::Capability::Quality,false);
@@ -1051,6 +1052,7 @@ async fn receive_session(
         crate::native_quality::put(&mut description, native_signaling::CONTROL_RENEWAL, &true)?;
     }
     stats.native_frame_trace_supported.store(false,Ordering::Release);
+    stats.native_text_supported.store(false,Ordering::Release);
     {let mut trace=stats.native_frame_trace.lock().unwrap();*stats.native_frame_trace_received.lock().unwrap()=None;*trace=None;}
     crate::frame_trace::advertise(&mut description);
     crate::video_e2e::advertise(&mut description);
@@ -1059,6 +1061,7 @@ async fn receive_session(
     crate::native_clipboard::advertise(&mut description);
     crate::native_gamepad::advertise(&mut description);
     crate::native_cursor::advertise(&mut description)?;
+    crate::native_quality::put(&mut description,crate::native_control::WEB_TEXT_ATTRIBUTE,&true)?;
     let mut quality_request=stats.native_quality_request.get().cloned();
     if let (Some(request),Some(current))=(quality_request.as_mut(),*stats.native_quality_current.lock().unwrap()) {
         // A source renewal keeps the latest applied live settings instead of
@@ -1144,6 +1147,8 @@ async fn receive_session(
     let clipboard_images=crate::native_clipboard::images_offered(&answer.sdp);
     let typed_gamepads=crate::native_gamepad::typed_offered(&answer.sdp);
     let cursor_available=crate::native_cursor::offered(&answer.sdp)?;
+    let text_available=crate::native_quality::get::<bool>(&answer.sdp,crate::native_control::WEB_TEXT_ATTRIBUTE)?.unwrap_or(false);
+    stats.native_text_supported.store(text_available,Ordering::Release);
     stats.native_cursor.reset(cursor_available);
     if let Some(response)=&quality {ensure!(response.codecs.contains(&answer.codec),"{}", uu_i18n::format!("主机实际编码与能力回报不一致"));}
     stats.capabilities.enable(crate::capabilities::Capability::Quality,quality.is_some());

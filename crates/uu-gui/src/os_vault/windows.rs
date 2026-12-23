@@ -1,6 +1,6 @@
-//! Per-user, local-machine Generic Credentials. The target identifies only
-//! Eclipse's own exact profile / server / account key.
-use super::{Key, MAX_PASSWORD};
+//! Per-user, local-machine Generic Credentials. Each target identifies only
+//! Eclipse's own exact scoped key.
+use super::{Entry, MAX_PASSWORD};
 use anyhow::{ensure, Result};
 use std::{io, ptr};
 use windows_sys::Win32::{
@@ -36,8 +36,8 @@ impl Drop for Credential {
     }
 }
 
-pub(super) fn load(key: &Key) -> Result<Option<Zeroizing<String>>> {
-    let target = wide(&key.target());
+pub(super) fn load(entry: &Entry<'_>) -> Result<Option<Zeroizing<String>>> {
+    let target = wide(entry.target);
     let mut credential = ptr::null_mut();
     if unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut credential) } == 0 {
         let error = io::Error::last_os_error();
@@ -62,10 +62,10 @@ pub(super) fn load(key: &Key) -> Result<Option<Zeroizing<String>>> {
     Ok(Some(Zeroizing::new(std::str::from_utf8(bytes)?.to_owned())))
 }
 
-pub(super) fn save(key: &Key, password: &str) -> Result<()> {
-    let mut target = wide(&key.target());
-    let mut username = wide(key.email());
-    let mut comment = wide(&key.label());
+pub(super) fn save(entry: &Entry<'_>, password: &str) -> Result<()> {
+    let mut target = wide(entry.target);
+    let mut username = wide(entry.username);
+    let mut comment = wide(entry.label);
     let mut secret = Zeroizing::new(password.as_bytes().to_vec());
     let mut credential: CREDENTIALW = unsafe { std::mem::zeroed() };
     credential.Type = CRED_TYPE_GENERIC;
@@ -82,8 +82,8 @@ pub(super) fn save(key: &Key, password: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn forget(key: &Key) -> Result<()> {
-    let target = wide(&key.target());
+pub(super) fn forget(entry: &Entry<'_>) -> Result<()> {
+    let target = wide(entry.target);
     if unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) } == 0 {
         let error = io::Error::last_os_error();
         if !absent(&error) {

@@ -240,6 +240,7 @@ pub(super) struct Workspace {
     management:device_management::State,
     menus:device_menus::State,
     device_name_edit: Option<device_details::NameEdit>,
+    windows_login: device_details::WindowsLoginUi,
     forward_draft: super::transfer_ui::ForwardDraft,
     port_forward_daemon: Option<uu_core::port_forward::daemon::Manager>,
     connection_draft:Option<connection_settings::Draft>,
@@ -1831,6 +1832,7 @@ impl Workspace {
             management:Default::default(),
             menus:Default::default(),
             device_name_edit: None,
+            windows_login: Default::default(),
             forward_draft: super::transfer_ui::ForwardDraft::default(),
             port_forward_daemon: None,
             connection_draft:None,
@@ -2247,6 +2249,7 @@ impl Workspace {
         if back || (self.device_name_edit.is_none() && crate::ui::back::take(ui.ctx(), None)) {
             self.route.device = DeviceView::List;
             self.device_name_edit = None;
+        self.windows_login.clear_draft();
             ui.ctx().request_repaint();
         }
     }
@@ -2272,6 +2275,7 @@ impl Workspace {
             return;
         }
         self.device_name_edit = None;
+        self.windows_login.clear_draft();
         if ui.ctx().input(|input|input.focused) && !ui.ctx().wants_keyboard_input(){
             if ui.ctx().input_mut(|i|i.consume_key(egui::Modifiers::NONE,egui::Key::F5)){actions.push(Action::NextWallpaper);}
             if ui.ctx().input_mut(|i|i.consume_key(egui::Modifiers::NONE,egui::Key::F6)){actions.push(Action::PreviousWallpaper);}

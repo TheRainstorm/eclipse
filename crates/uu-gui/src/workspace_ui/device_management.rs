@@ -102,6 +102,7 @@ impl Workspace {
             if deleting {
                 let ids: Vec<_> = self.management.selected.iter().cloned().collect();
                 store.forget_many(&ids)?;
+                crate::device_login_secret::forget_in_background(self.service_config.clone(), ids);
             } else if let Some((source, target, after)) = reorder {
                 store.reorder_device(&source, &target, after)?;
             }

@@ -44,13 +44,67 @@ impl crate::App {
         }
     }
     pub(super) fn remote_lock_menu(&mut self, ui: &mut egui::Ui) {
-        let Some(stats) = self.controller.as_ref().map(|h| h.stats.clone()) else {
+        let Some(handle) = self.controller.as_ref() else {
             return;
         };
+        let stats = handle.stats.clone();
         let status = stats.desktop_lock.status();
         let actions = stats.desktop_lock.system_actions();
-        if status.is_none() && actions.is_none() {
+        let device_id = self.active_device_id().map(str::to_owned);
+        let has_saved_login = self
+            .config
+            .as_ref()
+            .zip(device_id.as_deref())
+            .and_then(|(config, id)| crate::device_login_secret::prefs(config, id))
+            .is_some();
+        if status.is_none() && actions.is_none() && !has_saved_login {
             return;
+        }
+        if has_saved_login {
+            ui.separator();
+            let can_input = handle.native_input.is_some()
+                && stats.capabilities.allows(uu_core::capabilities::Capability::Input)
+                && stats
+                    .native_text_supported
+                    .load(std::sync::atomic::Ordering::Acquire);
+            let enabled = can_input && !self.remote_unlock.busy();
+            let hint = if !stats
+                .native_text_supported
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                "当前被控端不支持文本密码输入（需 Windows 被控端）。"
+            } else if !stats.capabilities.allows(uu_core::capabilities::Capability::Input) {
+                "当前会话没有远端键盘控制权限。"
+            } else {
+                "唤醒远端锁屏并自动输入保存在本机系统凭据库中的 Windows 登录密码。"
+            };
+            if crate::theme::menu_action(ui, enabled, uu_i18n::text("输入 Windows 登录密码"))
+                .on_hover_text(uu_i18n::text(hint))
+                .clicked()
+            {
+                self.release_all_keys();
+                self.release_pointer_capture(ui.ctx());
+                if let Some(handle) = self.controller.as_ref() {
+                    match self.remote_unlock.trigger_manual(
+                        ui.ctx(),
+                        self.config.as_ref(),
+                        device_id.as_deref(),
+                        handle,
+                    ) {
+                        Ok(message) => self.native_ui.feedback.report(
+                            crate::ui_feedback::Scope::Stream,
+                            crate::ui_feedback::Kind::Progress,
+                            message,
+                        ),
+                        Err(error) => self
+                            .native_ui
+                            .feedback
+                            .error(crate::ui_feedback::Scope::Stream, error),
+                    }
+                }
+                self.stream_menu.open = false;
+                ui.close_menu();
+            }
         }
         if let Some(status) = status {
             ui.separator();
@@ -117,10 +171,39 @@ impl crate::App {
     }
     pub(super) fn poll_remote_lock(&mut self, ctx: &egui::Context) {
         self.poll_screenshot_feedback(ctx);
-        let Some(stats) = self.controller.as_ref().map(|h| h.stats.clone()) else {
+        let device_id = self.active_device_id().map(str::to_owned);
+        let is_primary = self.is_primary_stream_view();
+        let Some(handle) = self.controller.as_ref() else {
             self.pending_power_confirm = None;
+            self.remote_unlock.reset();
             return;
         };
+        let stats = handle.stats.clone();
+        let frames_received = stats.decoded_total.load(std::sync::atomic::Ordering::Acquire);
+        if let Some(feedback) = self.remote_unlock.poll(
+            ctx,
+            self.config.as_ref(),
+            device_id.as_deref(),
+            is_primary,
+            handle,
+            frames_received,
+        ) {
+            match feedback {
+                crate::remote_unlock::Feedback::Progress(message) => self.native_ui.feedback.report(
+                    crate::ui_feedback::Scope::Stream,
+                    crate::ui_feedback::Kind::Progress,
+                    message,
+                ),
+                crate::remote_unlock::Feedback::Success(message) => self
+                    .native_ui
+                    .feedback
+                    .success(crate::ui_feedback::Scope::Stream, message),
+                crate::remote_unlock::Feedback::Error(error) => self
+                    .native_ui
+                    .feedback
+                    .error(crate::ui_feedback::Scope::Stream, error),
+            }
+        }
         if let Some(result) = stats.desktop_lock.take_result() {
             if let Some(error) = result.error {
                 self.native_ui
