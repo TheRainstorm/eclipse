@@ -184,6 +184,9 @@ pub struct ClientSettings {
     pub codec: CodecPreference,
     /// None follows the host default; explicit modes affect only this session.
     pub rate_control: Option<crate::native_quality::RateMode>,
+    /// Requested video FEC redundancy percentage (0 = off, 1..=50, default 20).
+    #[serde(default = "default_fec_percent")]
+    pub fec_percent: u8,
     pub volume: u32,
     pub muted: bool,
     pub view_only: bool,
@@ -222,10 +225,11 @@ fn preserve_display_layout<'de, D: serde::Deserializer<'de>>(d: D) -> Result<cra
 }
 fn default_network_budget()->u32 {100}
 fn default_true() -> bool { true }
+fn default_fec_percent() -> u8 { crate::native_fec::DEFAULT_FEC_PERCENT }
 impl Default for ClientSettings {
     fn default() -> Self {
         Self { fps:60, follow_remote_fps:true,follow_local_fps:false,limit_fps_to_local:true, display_mode:crate::screen_control::DisplayMode::Preserve,
-            bitrate:0,custom_mbps:55,network_budget_mbps:default_network_budget(),resolution:0,custom_resolution:[1920,1080],codec:CodecPreference::Auto,rate_control:None,
+            bitrate:0,custom_mbps:55,network_budget_mbps:default_network_budget(),resolution:0,custom_resolution:[1920,1080],codec:CodecPreference::Auto,rate_control:None,fec_percent:default_fec_percent(),
             volume:100,muted:false,view_only:false,remote_privacy:Default::default(),exit_lock:None,start_fullscreen:false,floating_menu:true,floating_menu_appearance:FloatingMenuAppearance::default(),show_session_center:true,hud:true,hud_appearance:HudAppearance::default(),hotkeys:crate::hotkeys::Bindings::default(),capture_keyboard:true,
             vsync:false,hdr:true,software_decoder:false,prefer_hevc:true,relative_mouse:false,
             cursor_mode:CursorMode::Both,clipboard:true,native_clipboard:true,gamepad:true,nested_shortcuts:false }
@@ -258,6 +262,7 @@ impl ClientSettings {
         self.hotkeys.validate()?;
         self.hud_appearance.validate()?;
         self.floating_menu_appearance.validate()?;
+        ensure!(self.fec_percent <= crate::native_fec::MAX_FEC_PERCENT, "{}", uu_i18n::format!("FEC 纠错比例必须在 0%–50% 之间"));
         ensure!((5..=240).contains(&self.fps) && self.bitrate<=6
             && (1..=1000).contains(&self.custom_mbps) && (1..=1000).contains(&self.network_budget_mbps) && self.resolution<=CUSTOM_RESOLUTION && self.volume<=100,
             "{}", uu_i18n::format!("客户端分辨率、帧率、码率或音量无效"));

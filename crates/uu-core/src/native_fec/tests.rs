@@ -158,6 +158,14 @@ fn negotiation_is_exact_optional_and_duplicate_attributes_do_not_enable_fec() {
     assert!(!supported(
         "a=x-eclipse-video-fec:future-unknown-version\r\n"
     ));
+    assert_eq!(parse_rs("v=0\r\n"), None);
+    assert_eq!(parse_rs(&format!("v=0\r\n{}\r\n", rs_attribute(30))), Some(30));
+    assert_eq!(
+        parse_rs(&format!("{}\r\n{}\r\n", rs_attribute(20), rs_attribute(30))),
+        None
+    );
+    assert_eq!(parse_rs("a=x-eclipse-video-fec-rs:rs2-p0-s62\r\n"), None);
+    assert_eq!(parse_rs("a=x-eclipse-video-fec-rs:rs2-p51-s62\r\n"), None);
 }
 
 #[test]

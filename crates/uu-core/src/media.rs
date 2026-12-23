@@ -166,6 +166,8 @@ pub struct MediaStats {
     pub rtx_packets: AtomicU64,
     pub rtx_drops: AtomicU64,
     pub fec_enabled: std::sync::atomic::AtomicBool,
+    pub fec_request: std::sync::OnceLock<u8>,
+    pub fec_percent: std::sync::atomic::AtomicU8,
     pub fec_packets: AtomicU64,
     pub fec_bytes: AtomicU64,
     pub fec_recovered: AtomicU64,

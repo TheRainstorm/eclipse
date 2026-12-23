@@ -210,7 +210,33 @@ fn encoding(ui:&mut egui::Ui,s:&mut Settings,state:&State<'_>) {
                     crate::theme::number_input(ui,egui::DragValue::new(&mut s.network_budget_mbps).range(1..=1000).suffix(" Mbps"));
                     ui.end_row();
                 }
+                if state.native || !state.streaming {
+                    ui.label(uu_i18n::text("抗丢包纠错 (FEC)"));
+                    ui.horizontal(|ui| {
+                        for (value, label) in [
+                            (0u8, uu_i18n::text("关闭")),
+                            (20, "20%"),
+                            (30, "30%"),
+                            (50, "50%"),
+                        ] {
+                            crate::theme::radio_value(ui, &mut s.fec_percent, value, label);
+                        }
+                        crate::theme::number_input(
+                            ui,
+                            egui::DragValue::new(&mut s.fec_percent)
+                                .range(0..=50)
+                                .suffix("%"),
+                        );
+                    });
+                    ui.end_row();
+                }
         });
+        if state.native || !state.streaming {
+            note(
+                ui,
+                uu_i18n::text("Reed-Solomon 前向纠错：默认 20%，Wi-Fi 或跨网丢包时调高至 30%–50% 可无重传直接恢复连续丢包，略增带宽占用；重新连接后生效。"),
+            );
+        }
         if state.native||!state.streaming {
             let mut effective=s.client.clone();
             effective.fps=s.resolved_fps_for_display(state.remote_refresh,state.local_display,state.max_fps);

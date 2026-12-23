@@ -3152,5 +3152,8 @@
   "预览 · {} · {}% · {:.0}% 不透明": "Preview · {} · {}% · {:.0}% opacity",
   "恢复悬浮菜单默认值": "Reset floating menu defaults",
   "HUD 统计信息": "HUD overlay",
-  "全屏显示": "Enter fullscreen"
+  "全屏显示": "Enter fullscreen",
+  "FEC 纠错比例必须在 0%–50% 之间": "FEC redundancy must be between 0% and 50%",
+  "抗丢包纠错 (FEC)": "Packet-loss protection (FEC)",
+  "Reed-Solomon 前向纠错：默认 20%，Wi-Fi 或跨网丢包时调高至 30%–50% 可无重传直接恢复连续丢包，略增带宽占用；重新连接后生效。": "Reed-Solomon forward error correction. Defaults to 20%; raising to 30%–50% recovers consecutive packet drops without waiting for retransmits at the cost of extra bandwidth. Applies on next connection."
 }

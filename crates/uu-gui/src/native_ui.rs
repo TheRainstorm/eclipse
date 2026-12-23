@@ -124,6 +124,7 @@ impl App {
         let _=stats.decoder_preference.set(kind);
         let _=stats.native_quality_request.set(self.native_quality_request());
         let _=stats.native_rate_request.set(uu_core::native_quality::RateRequest{selection:self.preferences.rate_control});
+        let _=stats.fec_request.set(self.preferences.fec_percent.min(50));
         let _=stats.native_hdr_requested.set(self.preferences.hdr);
         #[cfg(all(target_os="linux", feature="vaapi"))]
         {
