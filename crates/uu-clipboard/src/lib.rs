@@ -4,6 +4,47 @@
 use std::sync::Arc;
 use uu_core::clipboard::Clipboard;
 
+/// Write an RGBA image directly to the local system clipboard (e.g. for live screenshots).
+pub fn write_rgba_image(window: isize, width: u32, height: u32, rgba: Vec<u8>) -> Result<(), String> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| "截图尺寸超出范围".to_owned())?;
+    if width == 0 || height == 0 || rgba.len() != expected {
+        return Err("截图像素数据不完整".into());
+    }
+    #[cfg(windows)]
+    {
+        native::write_screenshot_image(window, width, height, &rgba)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = window;
+        static CLIPBOARD: std::sync::Mutex<Option<arboard::Clipboard>> = std::sync::Mutex::new(None);
+        let mut guard = CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(
+                arboard::Clipboard::new()
+                    .map_err(|e| format!("无法打开系统剪贴板：{e}"))?,
+            );
+        }
+        guard
+            .as_mut()
+            .unwrap()
+            .set_image(arboard::ImageData {
+                width: width as usize,
+                height: height as usize,
+                bytes: std::borrow::Cow::Owned(rgba),
+            })
+            .map_err(|e| format!("写入图片剪贴板失败：{e}"))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (window, width, height, rgba);
+        Err("当前平台暂不支持写入图片剪贴板".into())
+    }
+}
+
 pub fn start(control: Arc<Clipboard>, window: isize) -> std::io::Result<()> {
     start_following(
         control,
@@ -615,6 +656,68 @@ mod native {
                     GlobalFree(self.0);
                 }
             }
+        }
+    }
+    pub fn write_screenshot_image(
+        window: isize,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<(), String> {
+        use image::ImageEncoder;
+        let mut dib = vec![0u8; 124 + rgba.len()];
+        for (offset, value) in [
+            (0, 124u32),
+            (4, width),
+            (8, (height as i32).wrapping_neg() as u32),
+            (16, 3),
+            (20, rgba.len() as u32),
+            (40, 0x00ff0000),
+            (44, 0x0000ff00),
+            (48, 0x000000ff),
+            (52, 0xff000000),
+            (56, 0x73524742),
+            (108, 4),
+        ] {
+            dib[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+        for (src, dst) in rgba.chunks_exact(4).zip(dib[124..].chunks_exact_mut(4)) {
+            dst.copy_from_slice(&[src[2], src[1], src[0], src[3]]);
+        }
+        let mut png_bytes = Vec::new();
+        let _ = image::codecs::png::PngEncoder::new_with_quality(
+            &mut png_bytes,
+            image::codecs::png::CompressionType::Fast,
+            image::codecs::png::FilterType::Adaptive,
+        )
+        .write_image(rgba, width, height, image::ExtendedColorType::Rgba8);
+
+        let mut dib_alloc = Allocation::new(&dib).map_err(|_| "分配剪贴板位图内存失败".to_owned())?;
+        let mut png_alloc = if !png_bytes.is_empty() {
+            Allocation::new(&png_bytes).ok()
+        } else {
+            None
+        };
+        let owner = if window != 0 && unsafe { IsWindow(window as HWND) } != 0 {
+            window as HWND
+        } else {
+            std::ptr::null_mut()
+        };
+        if unsafe { OpenClipboard(owner) } == 0 {
+            return Err("无法打开 Windows 剪贴板".into());
+        }
+        let _open = Open;
+        if unsafe { EmptyClipboard() } == 0 {
+            return Err("清空 Windows 剪贴板失败".into());
+        }
+        let dib_ok = dib_alloc.publish(17);
+        let png_ok = png_alloc.as_mut().is_some_and(|a| a.publish(png_format()));
+        if dib_ok || png_ok {
+            Ok(())
+        } else {
+            Err("写入 Windows 剪贴板失败".into())
         }
     }
     pub fn write_image(

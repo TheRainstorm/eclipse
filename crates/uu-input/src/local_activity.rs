@@ -103,13 +103,123 @@ impl EscapeGate {
     }
 }
 
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct InputBlockGate {
+    armed: Mutex<Option<Arc<AtomicBool>>>,
+    active: AtomicBool,
+    modifiers: AtomicU32,
+    swallowing_unlock: AtomicBool,
+}
+#[cfg(any(windows, test))]
+impl InputBlockGate {
+    const LCTRL: u32 = 1 << 0;
+    const RCTRL: u32 = 1 << 1;
+    const CTRL: u32 = 1 << 2;
+    const LALT: u32 = 1 << 3;
+    const RALT: u32 = 1 << 4;
+    const ALT: u32 = 1 << 5;
+    const CTRL_MASK: u32 = Self::LCTRL | Self::RCTRL | Self::CTRL;
+    const ALT_MASK: u32 = Self::LALT | Self::RALT | Self::ALT;
+
+    fn modifier_bit(vk: u32) -> Option<u32> {
+        match vk {
+            0xA2 => Some(Self::LCTRL),
+            0xA3 => Some(Self::RCTRL),
+            0x11 => Some(Self::CTRL),
+            0xA4 => Some(Self::LALT),
+            0xA5 => Some(Self::RALT),
+            0x12 => Some(Self::ALT),
+            _ => None,
+        }
+    }
+
+    fn arm(&self, dismissed: Arc<AtomicBool>) -> bool {
+        let mut slot = self.armed.lock().unwrap();
+        if slot.is_some() {
+            return false;
+        }
+        *slot = Some(dismissed);
+        self.active.store(true, Ordering::Release);
+        true
+    }
+
+    fn disarm(&self, dismissed: &Arc<AtomicBool>) {
+        let mut slot = self.armed.lock().unwrap();
+        if slot.as_ref().is_some_and(|active| Arc::ptr_eq(active, dismissed)) {
+            slot.take();
+            self.active.store(false, Ordering::Release);
+        }
+    }
+
+    fn clear_on_unhook(&self) {
+        self.modifiers.store(0, Ordering::Release);
+        self.swallowing_unlock.store(false, Ordering::Release);
+        if let Some(dismissed) = self.armed.lock().unwrap().take() {
+            dismissed.store(true, Ordering::Release);
+        }
+        self.active.store(false, Ordering::Release);
+    }
+
+    /// Block physical keystrokes while armed, passing injected remote input through.
+    /// Physical Ctrl+Alt+Esc always unlocks immediately and notifies the owner.
+    fn keyboard(&self, vk: u32, injected: bool, down: bool) -> bool {
+        if injected {
+            return false;
+        }
+        if let Some(bit) = Self::modifier_bit(vk) {
+            if down {
+                self.modifiers.fetch_or(bit, Ordering::AcqRel);
+            } else {
+                self.modifiers.fetch_and(!bit, Ordering::AcqRel);
+            }
+        }
+        if self.swallowing_unlock.load(Ordering::Acquire) && vk == 0x1b {
+            if !down {
+                self.swallowing_unlock.store(false, Ordering::Release);
+            }
+            return true;
+        }
+        if !self.active.load(Ordering::Acquire) {
+            return false;
+        }
+        if vk == 0x1b && down {
+            let mods = self.modifiers.load(Ordering::Acquire);
+            if (mods & Self::CTRL_MASK) != 0 && (mods & Self::ALT_MASK) != 0 {
+                if let Some(dismissed) = self.armed.lock().unwrap().take() {
+                    dismissed.store(true, Ordering::Release);
+                }
+                self.active.store(false, Ordering::Release);
+                self.swallowing_unlock.store(true, Ordering::Release);
+                return true;
+            }
+        }
+        true
+    }
+
+    fn mouse(&self, injected: bool) -> bool {
+        !injected && self.active.load(Ordering::Acquire)
+    }
+}
+
 #[cfg(windows)]
-pub use windows::{start, Monitor, CurtainEscape};
+pub use windows::{start, Monitor, CurtainEscape, LocalInputBlock};
 #[cfg(not(windows))]
 pub struct Monitor;
 #[cfg(not(windows))]
 pub fn start() -> std::io::Result<Monitor> {
     Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "physical input observation is unavailable on this platform"))
+}
+#[cfg(not(windows))]
+pub struct LocalInputBlock;
+#[cfg(not(windows))]
+impl LocalInputBlock {
+    pub fn supported() -> bool { false }
+    pub fn acquire() -> std::io::Result<Self> {
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "local physical input blocking is unavailable on this platform"))
+    }
+    pub fn active(&self) -> bool { false }
+    pub fn dismissed_locally(&self) -> bool { false }
 }
 
 #[cfg(windows)]
@@ -122,6 +232,42 @@ mod windows {
     fn escape() -> &'static EscapeGate {
         static GATE: OnceLock<EscapeGate> = OnceLock::new();
         GATE.get_or_init(Default::default)
+    }
+    fn input_block() -> &'static InputBlockGate {
+        static GATE: OnceLock<InputBlockGate> = OnceLock::new();
+        GATE.get_or_init(Default::default)
+    }
+    pub struct LocalInputBlock {
+        dismissed: Arc<AtomicBool>,
+        _monitor: Monitor,
+    }
+    impl LocalInputBlock {
+        pub fn supported() -> bool {
+            true
+        }
+        pub fn acquire() -> io::Result<Self> {
+            let monitor = start()?;
+            if !snapshot().available {
+                return Err(io::Error::other("物理输入监听尚未就绪，暂无法禁用本地键鼠"));
+            }
+            let dismissed = Arc::new(AtomicBool::new(false));
+            if !input_block().arm(dismissed.clone()) {
+                return Err(io::Error::other("本地键鼠禁用已处于激活状态"));
+            }
+            ACTIVITY.clear_held();
+            Ok(Self { dismissed, _monitor: monitor })
+        }
+        pub fn active(&self) -> bool {
+            snapshot().available && !self.dismissed_locally()
+        }
+        pub fn dismissed_locally(&self) -> bool {
+            self.dismissed.load(Ordering::Acquire)
+        }
+    }
+    impl Drop for LocalInputBlock {
+        fn drop(&mut self) {
+            input_block().disarm(&self.dismissed);
+        }
     }
     pub struct CurtainEscape { dismissed: Arc<AtomicBool>, monitor: Option<Monitor> }
     impl CurtainEscape {
@@ -166,6 +312,9 @@ mod windows {
             let event = &*(data as *const KBDLLHOOKSTRUCT);
             let down = matches!(message as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
             let injected = event.flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED) != 0;
+            if input_block().keyboard(event.vkCode, injected, down) {
+                return 1;
+            }
             let fresh = ACTIVITY.observe(injected, Some((event.vkCode, down)), None);
             let (consume, wake) = escape().keyboard(event.vkCode, injected, down, fresh);
             if let Some(thread) = wake { PostThreadMessageW(thread, WM_NULL, 0, 0); }
@@ -176,6 +325,10 @@ mod windows {
     unsafe extern "system" fn mouse(code: i32, message: WPARAM, data: LPARAM) -> LRESULT {
         if code >= 0 {
             let event = &*(data as *const MSLLHOOKSTRUCT);
+            let injected = event.flags & LLMHF_INJECTED != 0;
+            if input_block().mouse(injected) {
+                return 1;
+            }
             let button = match message as u32 {
                 WM_LBUTTONDOWN | WM_LBUTTONUP => Some((1, message as u32 == WM_LBUTTONDOWN)),
                 WM_RBUTTONDOWN | WM_RBUTTONUP => Some((2, message as u32 == WM_RBUTTONDOWN)),
@@ -183,7 +336,7 @@ mod windows {
                 WM_XBUTTONDOWN | WM_XBUTTONUP => Some((if event.mouseData >> 16 == 1 { 8 } else { 16 }, message as u32 == WM_XBUTTONDOWN)),
                 _ => None,
             };
-            ACTIVITY.observe(event.flags & LLMHF_INJECTED != 0, None, button);
+            ACTIVITY.observe(injected, None, button);
         }
         CallNextHookEx(ptr::null_mut(), code, message, data)
     }
@@ -214,6 +367,7 @@ mod windows {
             UnhookWindowsHookEx(self.0); UnhookWindowsHookEx(self.1);
             ACTIVITY.clear_held();
             escape().release();
+            input_block().clear_on_unhook();
         } }
     }
     pub fn start() -> io::Result<Monitor> {
@@ -310,5 +464,36 @@ mod tests {
         state.observe(false, None, Some((1, false)));
         assert!(!state.snapshot().held);
         assert!(state.snapshot().last.is_some());
+    }
+    #[test]
+    fn input_block_swallows_physical_events_allows_injected_and_unlocks_on_ctrl_alt_esc() {
+        let gate = InputBlockGate::default();
+        let dismissed = Arc::new(AtomicBool::new(false));
+        assert!(!gate.keyboard(0x41, false, true));
+        assert!(!gate.mouse(false));
+
+        assert!(gate.arm(dismissed.clone()));
+        assert!(!gate.arm(Arc::new(AtomicBool::new(false))));
+
+        // Physical input is blocked; injected remote input passes through.
+        assert!(gate.keyboard(0x41, false, true));
+        assert!(gate.mouse(false));
+        assert!(!gate.keyboard(0x41, true, true));
+        assert!(!gate.mouse(true));
+
+        // Bare Esc or Ctrl+Esc does not unlock; Ctrl+Alt+Esc unlocks immediately.
+        assert!(gate.keyboard(0x1b, false, true));
+        assert!(!dismissed.load(Ordering::Acquire));
+        assert!(gate.keyboard(0xA2, false, true)); // LCtrl down
+        assert!(gate.keyboard(0x1b, false, true));
+        assert!(!dismissed.load(Ordering::Acquire));
+        assert!(gate.keyboard(0xA4, false, true)); // LAlt down
+        assert!(gate.keyboard(0x1b, false, true)); // Esc down -> unlocks & swallowed
+        assert!(dismissed.load(Ordering::Acquire));
+
+        // Matching Esc release is still swallowed, then normal input resumes.
+        assert!(gate.keyboard(0x1b, false, false));
+        assert!(!gate.keyboard(0x41, false, true));
+        assert!(!gate.mouse(false));
     }
 }

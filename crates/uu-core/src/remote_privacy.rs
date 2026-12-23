@@ -14,18 +14,21 @@ use tokio::sync::mpsc;
 pub enum Kind {
     Screen,
     Speaker,
+    Input,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
     pub blank_screen: bool,
     pub mute_speakers: bool,
+    pub block_local_input: bool,
 }
 impl Default for Preferences {
     fn default() -> Self {
         Self {
             blank_screen: false,
             mute_speakers: true,
+            block_local_input: false,
         }
     }
 }
@@ -34,18 +37,21 @@ impl Preferences {
         match kind {
             Kind::Screen => self.blank_screen = enabled,
             Kind::Speaker => self.mute_speakers = enabled,
+            Kind::Input => self.block_local_input = enabled,
         }
     }
     fn enabled(self, kind: Kind) -> bool {
         match kind {
             Kind::Screen => self.blank_screen,
             Kind::Speaker => self.mute_speakers,
+            Kind::Input => self.block_local_input,
         }
     }
-    fn requests(self) -> [(Kind, bool); 2] {
+    fn requests(self) -> [(Kind, bool); 3] {
         [
             (Kind::Screen, self.blank_screen),
             (Kind::Speaker, self.mute_speakers),
+            (Kind::Input, self.block_local_input),
         ]
     }
 }
@@ -67,18 +73,30 @@ pub struct Status {
     pub screen_epoch: u64,
     #[serde(default)]
     pub screen_dismissed: bool,
+    #[serde(default)]
+    pub input_supported: bool,
+    #[serde(default)]
+    pub input_owned: bool,
+    #[serde(default)]
+    pub input_active: bool,
+    #[serde(default)]
+    pub input_epoch: u64,
+    #[serde(default)]
+    pub input_dismissed: bool,
 }
 impl Status {
     pub fn owned(self, kind: Kind) -> bool {
         match kind {
             Kind::Screen => self.screen_owned,
             Kind::Speaker => self.mute_owned,
+            Kind::Input => self.input_owned,
         }
     }
     pub fn supported(self, kind: Kind) -> bool {
         match kind {
             Kind::Screen => self.screen_supported,
             Kind::Speaker => self.mute_supported && self.mute_preserves_stream,
+            Kind::Input => self.input_supported,
         }
     }
     pub fn permits(self, kind: Kind, enabled: bool) -> bool {
@@ -96,12 +114,15 @@ pub(crate) struct Command {
     pub operation: Operation,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screen_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_epoch: Option<u64>,
 }
 impl Command {
     pub(crate) const ANNOUNCE: Self = Self {
         id: 0,
         operation: Operation::Inspect,
         screen_epoch: None,
+        input_epoch: None,
     };
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -124,6 +145,7 @@ struct State {
     queued: std::collections::VecDeque<(Kind, bool)>,
     media_ready: bool,
     suppress_screen_default: bool,
+    suppress_input_default: bool,
     check_initial_permission: bool,
     status: Option<Status>,
     next: u64,
@@ -160,6 +182,9 @@ impl State {
             if kind == Kind::Screen && enabled && self.suppress_screen_default {
                 continue;
             }
+            if kind == Kind::Input && enabled && self.suppress_input_default {
+                continue;
+            }
             if enabled != status.owned(kind) && status.permits(kind, enabled) {
                 if let Err(error) = self.request(Operation::Set(kind, enabled)) {
                     self.error = Some(error.to_string());
@@ -190,6 +215,10 @@ impl State {
                     .status
                     .filter(|_| matches!(operation, Operation::Set(Kind::Screen, true)))
                     .map(|s| s.screen_epoch),
+                input_epoch: self
+                    .status
+                    .filter(|_| matches!(operation, Operation::Set(Kind::Input, true)))
+                    .map(|s| s.input_epoch),
             })?;
         let now = Instant::now();
         self.pending = Some((self.next, now));
@@ -208,6 +237,7 @@ impl Client {
             preferences: s.preferences,
             media_ready: s.media_ready,
             suppress_screen_default: s.suppress_screen_default,
+            suppress_input_default: s.suppress_input_default,
             check_initial_permission: s.media_ready,
             queued: s
                 .preferences
@@ -225,6 +255,7 @@ impl Client {
             next: s.next,
             preferences: s.preferences,
             suppress_screen_default: s.suppress_screen_default,
+            suppress_input_default: s.suppress_input_default,
             ..Default::default()
         };
     }
@@ -245,12 +276,26 @@ impl Client {
             status.screen_owned = newer.screen_owned;
             status.screen_active = newer.screen_active;
         }
+        if let Some(newer) = s
+            .status
+            .filter(|current| current.input_epoch > status.input_epoch)
+        {
+            status.input_epoch = newer.input_epoch;
+            status.input_dismissed = newer.input_dismissed;
+            status.input_owned = newer.input_owned;
+            status.input_active = newer.input_active;
+        }
         // Transport reconnection may allocate a new host session id. The same
         // open viewer still honors the host user's dismissal across that change.
         if status.screen_dismissed {
             s.suppress_screen_default = true;
         } else if status.screen_owned && status.screen_active {
             s.suppress_screen_default = false;
+        }
+        if status.input_dismissed {
+            s.suppress_input_default = true;
+        } else if status.input_owned && status.input_active {
+            s.suppress_input_default = false;
         }
         s.status = Some(status);
         if reply.id != 0 {
@@ -316,6 +361,8 @@ impl Client {
         s.request(Operation::Set(kind, enabled))?;
         if kind == Kind::Screen {
             s.suppress_screen_default = false;
+        } else if kind == Kind::Input {
+            s.suppress_input_default = false;
         }
         s.queued.retain(|(queued, _)| *queued != kind);
         if let Some(preferences) = s.preferences.as_mut() {
@@ -365,12 +412,15 @@ impl<T> Owners<T> {
     }
 }
 use uu_capture::privacy::ScreenBlank;
+use uu_input::local_activity::LocalInputBlock;
 use uu_media::audio_capture::SpeakerMute;
 #[derive(Default)]
 struct Guards {
     screen: Owners<ScreenBlank>,
     speaker: Owners<SpeakerMute>,
+    input: Owners<LocalInputBlock>,
     local: Dismissals,
+    local_input: Dismissals,
 }
 #[derive(Default)]
 struct Dismissals {
@@ -396,6 +446,8 @@ impl Guards {
     fn reconcile(&mut self) {
         self.local
             .reconcile(&mut self.screen, ScreenBlank::dismissed_locally);
+        self.local_input
+            .reconcile(&mut self.input, LocalInputBlock::dismissed_locally);
     }
     fn status(&self, id: &str, can_change: bool) -> Status {
         let mute_supported = SpeakerMute::supported();
@@ -410,6 +462,11 @@ impl Guards {
             mute_active: self.speaker.guard.as_ref().is_some_and(SpeakerMute::active),
             screen_epoch: self.local.epoch,
             screen_dismissed: self.local.sessions.contains(id),
+            input_supported: LocalInputBlock::supported(),
+            input_owned: self.input.ids.contains(id),
+            input_active: self.input.guard.as_ref().is_some_and(LocalInputBlock::active),
+            input_epoch: self.local_input.epoch,
+            input_dismissed: self.local_input.sessions.contains(id),
         }
     }
 }
@@ -418,13 +475,18 @@ pub(crate) struct Host(Mutex<Guards>);
 impl Host {
     /// The heartbeat only schedules a worker when a viewer has missed a local
     /// dismissal. Avoid probing DWM or permissions on every input-channel ping.
-    pub(crate) fn dismissal_changed(&self, announced: u64) -> bool {
+    pub(crate) fn dismissal_changed(&self, announced_screen: u64, announced_input: u64) -> bool {
         self.0.try_lock().is_ok_and(|s| {
-            s.local.epoch != announced
+            s.local.epoch != announced_screen
+                || s.local_input.epoch != announced_input
                 || s.screen
                     .guard
                     .as_ref()
                     .is_some_and(ScreenBlank::dismissed_locally)
+                || s.input
+                    .guard
+                    .as_ref()
+                    .is_some_and(LocalInputBlock::dismissed_locally)
         })
     }
     pub(crate) fn command(
@@ -464,6 +526,23 @@ impl Host {
                     .speaker
                     .apply(id, on, SpeakerMute::acquire, SpeakerMute::active)
             }
+            Operation::Set(Kind::Input, true)
+                if !state.local_input.accepts(id, command.input_epoch) =>
+            {
+                Ok(())
+            }
+            Operation::Set(Kind::Input, on) => {
+                let result = state.input.apply(
+                    id,
+                    on,
+                    || LocalInputBlock::acquire().map_err(anyhow::Error::from),
+                    |guard| guard.active() || guard.dismissed_locally(),
+                );
+                if result.is_ok() {
+                    state.local_input.sessions.remove(id);
+                }
+                result
+            }
         };
         state.reconcile();
         Some(Reply {
@@ -478,8 +557,10 @@ impl Host {
         let mut s = self.0.lock().unwrap();
         s.reconcile();
         s.local.sessions.remove(id);
+        s.local_input.sessions.remove(id);
         s.screen.release(id);
         s.speaker.release(id);
+        s.input.release(id);
     }
 }
 #[cfg(test)]
@@ -511,6 +592,7 @@ mod tests {
         client.configure(Preferences {
             blank_screen: true,
             mute_speakers: true,
+            block_local_input: false,
         });
         client.media_ready();
         let capable = Status {
@@ -631,6 +713,7 @@ mod tests {
         let preferences = Preferences {
             blank_screen: true,
             mute_speakers: true,
+            block_local_input: false,
         };
         client.configure(preferences);
         let early = Status {
@@ -798,10 +881,91 @@ mod tests {
             id: 1,
             operation: Operation::Set(Kind::Screen, true),
             screen_epoch: None,
+            input_epoch: None,
         };
         assert!(host.command("retired", set, || None).is_none());
         let reply = host.command("viewer", set, || Some(false)).unwrap();
         assert!(reply.error.is_some() && !reply.status.screen_owned);
+    }
+    #[test]
+    fn legacy_status_without_input_fields_deserializes_cleanly_and_blocks_input_toggle() {
+        let legacy_json = r#"{
+            "can_change": true,
+            "screen_supported": true,
+            "screen_owned": false,
+            "screen_active": false,
+            "screen_epoch": 0,
+            "screen_dismissed": false,
+            "mute_supported": true,
+            "mute_preserves_stream": true,
+            "mute_owned": false,
+            "mute_active": false
+        }"#;
+        let status: Status = serde_json::from_str(legacy_json).unwrap();
+        assert!(status.screen_supported);
+        assert!(!status.input_supported);
+        assert!(!status.input_owned);
+        assert!(!status.input_active);
+        assert_eq!(status.input_epoch, 0);
+        assert!(!status.input_dismissed);
+        assert!(!status.permits(Kind::Input, true));
+        assert!(!status.permits(Kind::Input, false));
+    }
+    #[test]
+    fn input_block_permission_and_dismissal_suppress_profile_reapply() {
+        let client = Client::default();
+        let mut commands = client.attach();
+        client.configure(Preferences {
+            blank_screen: false,
+            mute_speakers: false,
+            block_local_input: true,
+        });
+        let early = Status {
+            input_supported: true,
+            ..Default::default()
+        };
+        client.receive(Reply {
+            id: 0,
+            status: early,
+            error: None,
+        });
+        client.media_ready();
+        let inspect = commands.try_recv().unwrap();
+        let capable = Status {
+            can_change: true,
+            ..early
+        };
+        client.receive(Reply {
+            id: inspect.id,
+            status: capable,
+            error: None,
+        });
+        let enable = commands.try_recv().unwrap();
+        assert!(matches!(enable.operation, Operation::Set(Kind::Input, true)));
+        let active = Status {
+            input_owned: true,
+            input_active: true,
+            input_epoch: 1,
+            ..capable
+        };
+        client.receive(Reply {
+            id: enable.id,
+            status: active,
+            error: None,
+        });
+        // Host local Ctrl+Alt+Esc dismissal increments input_epoch and suppresses reapply.
+        client.receive(Reply {
+            id: 0,
+            status: Status {
+                input_owned: false,
+                input_active: false,
+                input_epoch: 2,
+                input_dismissed: true,
+                ..capable
+            },
+            error: None,
+        });
+        assert!(commands.try_recv().is_err());
     }
     #[test]
     fn a_new_explicit_request_can_replace_a_lost_platform_lease() {

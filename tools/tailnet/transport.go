@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
@@ -123,10 +124,17 @@ func (b *bridge) udp(c net.Conn, req request) {
 		return
 	}
 	c.SetDeadline(time.Time{})
+	if tc, ok := c.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+		_ = tc.SetReadBuffer(1 << 20)
+		_ = tc.SetWriteBuffer(1 << 20)
+	}
 	go udpInbound(c, socket, req.Peer)
+	reader := bufio.NewReaderSize(c, 256*1024)
 	frame := make([]byte, 65536)
+	peer := &net.UDPAddr{IP: req.Peer.AsSlice()}
 	for {
-		if _, err := io.ReadFull(c, frame[:4]); err != nil {
+		if _, err := io.ReadFull(reader, frame[:4]); err != nil {
 			return
 		}
 		n := int(binary.BigEndian.Uint16(frame)) - 2
@@ -134,10 +142,10 @@ func (b *bridge) udp(c net.Conn, req request) {
 		if n <= 0 || n > 65507 || port == 0 {
 			return
 		}
-		if _, err := io.ReadFull(c, frame[:n]); err != nil {
+		if _, err := io.ReadFull(reader, frame[:n]); err != nil {
 			return
 		}
-		peer := net.UDPAddrFromAddrPort(netip.AddrPortFrom(req.Peer, port))
+		peer.Port = int(port)
 		if _, err := socket.WriteTo(frame[:n], peer); err != nil {
 			return
 		}

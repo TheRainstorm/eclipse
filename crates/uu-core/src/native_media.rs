@@ -40,6 +40,8 @@ use webrtc::{
     util::vnet::{interface::Interface, net::Net},
 };
 
+mod codec_cache;
+
 #[cfg(all(test,target_os="linux"))]
 pub(crate) mod socket_lifetime_test;
 #[cfg(all(test,target_os="linux"))]
@@ -251,9 +253,34 @@ pub(crate) async fn receive_codecs(stats:&MediaStats)->Vec<VideoCodec>{
     };
     if stats.native_quality_request.get().is_some_and(|r|r.codec==Some(VideoCodec::Pyrowave)) {
         let (codec,available)=probe(VideoCodec::Pyrowave).await;if available{codecs.push(codec);}
+    }else if let Some(cached) = codec_cache::load_default(kind) {
+        if cached.d3d11va_av1_validated {
+            uu_media::mark_d3d11va_av1_validated(true);
+        }
+        if cached.hevc {
+            codecs.push(VideoCodec::Hevc);
+        }
+        if cached.av1 {
+            codecs.push(VideoCodec::Av1);
+        }
+        stats.diagnostics.record(serde_json::json!({
+            "event": "native_decoder_probe",
+            "cached": true,
+            "hevc": cached.hevc,
+            "av1": cached.av1,
+            "elapsed_us": 0u64,
+        }));
     }else{
         let (hevc,av1)=tokio::join!(probe(VideoCodec::Hevc),probe(VideoCodec::Av1));
         for (codec,available) in [hevc,av1] {if available {codecs.push(codec);}}
+        codec_cache::save_default(
+            kind,
+            &codec_cache::CachedCodecs {
+                hevc: hevc.1,
+                av1: av1.1,
+                d3d11va_av1_validated: uu_media::d3d11va_av1_validated(),
+            },
+        );
     }
     let _=stats.native_codec_capabilities.set(codecs.clone());codecs
 }
@@ -597,18 +624,29 @@ impl NativePeer {
             authenticated_ip: Mutex::new(None),
         })
     }
+    #[allow(dead_code)]
     pub async fn receiver(&self, frames: FrameSender, stats: Arc<MediaStats>) -> Result<()> {
+        self.install_receiver(frames, stats, true).await
+    }
+    /// Defer decoder creation until `prepare_video` knows the host's negotiated
+    /// codec, avoiding an unused H.264 hardware decoder open on HEVC/AV1 streams.
+    pub async fn receiver_deferred(&self, frames: FrameSender, stats: Arc<MediaStats>) -> Result<()> {
+        self.install_receiver(frames, stats, false).await
+    }
+    async fn install_receiver(&self, frames: FrameSender, stats: Arc<MediaStats>, eager_decoder: bool) -> Result<()> {
         self.fec.receiver(&self.pc).await?;
-        // Driver startup must finish before the peer can send video, otherwise
-        // the bounded AU queue can overflow while the first decoder boots.
-        // Hardware handles keep their COM/VA-API state on their own OS worker;
-        // moving this Send handle does not move any driver objects.
-        let kind=stats.decoder_kind();
-        let decoder = tokio::task::spawn_blocking(move ||uu_media::default_decoder_with_kind(kind))
-            .await
-            .context("native decoder initialization task failed")??;
-        stats.set_backend(decoder.backend_name());
-        *self.pending_decoder.lock().unwrap() = Some(crate::media::PreparedVideoDecoder{decoder,visible:None});
+        if eager_decoder {
+            // Driver startup must finish before the peer can send video, otherwise
+            // the bounded AU queue can overflow while the first decoder boots.
+            // Hardware handles keep their COM/VA-API state on their own OS worker;
+            // moving this Send handle does not move any driver objects.
+            let kind=stats.decoder_kind();
+            let decoder = tokio::task::spawn_blocking(move ||uu_media::default_decoder_with_kind(kind))
+                .await
+                .context("native decoder initialization task failed")??;
+            stats.set_backend(decoder.backend_name());
+            *self.pending_decoder.lock().unwrap() = Some(crate::media::PreparedVideoDecoder{decoder,visible:None});
+        }
         let prepared = self.pending_decoder.clone();
         let audio_claimed=Arc::new(AtomicBool::new(false));
         let weak = Arc::downgrade(&self.pc);
@@ -672,14 +710,31 @@ impl NativePeer {
         Ok(())
     }
     pub async fn prepare_video(&self, width: u32, height: u32, codec:VideoCodec,stats: &MediaStats) -> Result<()> {
-        let prepared = self.pending_decoder.lock().unwrap().take()
-            .context("native video decoder was already assigned")?;
-        let mut decoder=prepared.decoder;
-        let decoder = tokio::task::spawn_blocking(move || {
-            if decoder.codec()!=codec{decoder=uu_media::decoder_for_codec(codec)?;}
+        let started = std::time::Instant::now();
+        let kind = stats.decoder_kind();
+        let existing = self.pending_decoder.lock().unwrap().take();
+        let result = tokio::task::spawn_blocking(move || {
+            let mut decoder = match existing {
+                Some(prepared) if prepared.decoder.codec() == codec => prepared.decoder,
+                _ => uu_media::decoder_for_codec_with_kind(codec, kind)?,
+            };
             decoder.prepare(width, height)?;
             Ok::<_, uu_media::CodecError>(decoder)
-        }).await.context("native decoder preparation task failed")??;
+        }).await.context("native decoder preparation task failed")?;
+        let decoder = match result {
+            Ok(decoder) => decoder,
+            Err(error) => {
+                if codec != VideoCodec::H264 {
+                    codec_cache::invalidate_default();
+                }
+                return Err(error.into());
+            }
+        };
+        stats.diagnostics.record(serde_json::json!({
+            "event": "native_decoder_prepare",
+            "codec": codec,
+            "elapsed_us": started.elapsed().as_micros().min(u64::MAX as u128) as u64,
+        }));
         stats.set_backend(decoder.backend_name());
         *self.pending_decoder.lock().unwrap() = Some(crate::media::PreparedVideoDecoder{decoder,visible:Some([width,height])});
         Ok(())

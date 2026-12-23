@@ -1,4 +1,4 @@
-use super::Status;
+use super::{Status, SystemAction, SystemActionCapabilities};
 use anyhow::{ensure, Context, Result};
 use std::{
     sync::{Arc, Mutex, Weak},
@@ -8,14 +8,24 @@ use tokio::sync::{mpsc, oneshot};
 
 pub(crate) enum Command {
     Lock(u64),
+    SystemAction(u64, SystemAction),
 }
 pub struct Completion {
     pub disconnect: bool,
     pub error: Option<String>,
 }
+pub struct ActionCompletion {
+    pub action: SystemAction,
+    pub error: Option<String>,
+}
 struct Pending {
     id: u64,
     disconnect: bool,
+    since: Instant,
+}
+struct PendingAction {
+    id: u64,
+    action: SystemAction,
     since: Instant,
 }
 #[derive(Default)]
@@ -29,6 +39,9 @@ struct State {
     next: u64,
     pending: Option<Pending>,
     result: Option<Completion>,
+    system_actions: Option<SystemActionCapabilities>,
+    pending_action: Option<PendingAction>,
+    action_result: Option<ActionCompletion>,
     ended: Option<oneshot::Sender<()>>,
 }
 impl State {
@@ -60,6 +73,59 @@ impl Client {
     }
     pub fn busy(&self) -> bool {
         self.0.lock().unwrap().pending.is_some()
+    }
+    pub fn system_actions(&self) -> Option<SystemActionCapabilities> {
+        self.0.lock().unwrap().system_actions
+    }
+    pub fn action_busy(&self) -> bool {
+        self.0.lock().unwrap().pending_action.is_some()
+    }
+    pub fn request_system_action(&self, action: SystemAction) -> Result<()> {
+        let mut state = self.0.lock().unwrap();
+        let caps = state
+            .system_actions
+            .context(uu_i18n::text("请更新远端主机以使用此系统操作"))?;
+        let allowed = if action.requires_manage() {
+            caps.power
+        } else {
+            caps.sas
+        };
+        ensure!(allowed, "{}", uu_i18n::text("当前会话无权执行此系统操作"));
+        ensure!(
+            state.pending_action.is_none(),
+            "{}",
+            uu_i18n::text("正在等待远端确认系统操作")
+        );
+        state.next += 1;
+        let id = state.next;
+        state
+            .sender
+            .as_ref()
+            .context("控制通道未连接")?
+            .try_send(Command::SystemAction(id, action))
+            .context("系统操作请求未发送")?;
+        state.pending_action = Some(PendingAction {
+            id,
+            action,
+            since: Instant::now(),
+        });
+        state.action_result = None;
+        Ok(())
+    }
+    pub fn take_action_result(&self) -> Option<ActionCompletion> {
+        let mut state = self.0.lock().unwrap();
+        if state
+            .pending_action
+            .as_ref()
+            .is_some_and(|p| p.since.elapsed() >= Duration::from_secs(6))
+        {
+            let pending = state.pending_action.take().unwrap();
+            state.action_result = Some(ActionCompletion {
+                action: pending.action,
+                error: Some(uu_i18n::text("远端系统操作结果未确认，请检查主机状态").into()),
+            });
+        }
+        state.action_result.take()
     }
     pub fn lock(&self, disconnect: bool) -> Result<()> {
         let mut state = self.0.lock().unwrap();
@@ -116,6 +182,9 @@ impl Client {
         state.sender = Some(sender);
         state.pending = None;
         state.result = None;
+        state.system_actions = None;
+        state.pending_action = None;
+        state.action_result = None;
         state.ended = None;
         receiver
     }
@@ -124,6 +193,20 @@ impl Client {
     }
     pub(crate) fn exit_lock_advertised(&self) {
         self.0.lock().unwrap().exit_lock_supported = true;
+    }
+    pub(crate) fn system_actions_received(&self, capabilities: SystemActionCapabilities) {
+        self.0.lock().unwrap().system_actions = Some(capabilities);
+    }
+    pub(crate) fn system_action_done(&self, id: u64, error: Option<String>) {
+        let mut state = self.0.lock().unwrap();
+        if !state.pending_action.as_ref().is_some_and(|p| p.id == id) {
+            return;
+        }
+        let pending = state.pending_action.take().unwrap();
+        state.action_result = Some(ActionCompletion {
+            action: pending.action,
+            error,
+        });
     }
     pub(crate) fn locked(&self, id: u64, error: Option<String>) {
         let mut state = self.0.lock().unwrap();
@@ -146,6 +229,7 @@ impl Client {
         state.channel = None;
         state.status = None;
         state.exit_lock_supported = false;
+        state.system_actions = None;
         state.sender = None;
         state.ended = None;
     }
@@ -194,7 +278,9 @@ mod tests {
         }
         client.lock(true).unwrap();
         assert!(client.busy());
-        let Command::Lock(id) = receiver.try_recv().unwrap();
+        let Command::Lock(id) = receiver.try_recv().unwrap() else {
+            panic!("expected lock command");
+        };
         client.locked(id + 1, None);
         assert!(client.take_result().is_none());
         client.locked(id, Some("failure".into()));
@@ -202,9 +288,52 @@ mod tests {
         assert!(!result.disconnect);
         assert!(result.error.is_some());
         client.lock(true).unwrap();
-        let Command::Lock(id) = receiver.try_recv().unwrap();
+        let Command::Lock(id) = receiver.try_recv().unwrap() else {
+            panic!("expected lock command");
+        };
         client.locked(id, None);
         assert!(client.take_result().unwrap().disconnect);
+    }
+    #[test]
+    fn system_actions_enforce_capabilities_and_match_confirmations() {
+        let client = Client::default();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(4);
+        client.0.lock().unwrap().sender = Some(sender);
+        assert!(client.request_system_action(SystemAction::SendSas).is_err());
+
+        client.system_actions_received(SystemActionCapabilities {
+            sas: true,
+            power: false,
+        });
+        assert!(client.request_system_action(SystemAction::Reboot).is_err());
+        client.request_system_action(SystemAction::SendSas).unwrap();
+        assert!(client.action_busy());
+        assert!(client.request_system_action(SystemAction::SendSas).is_err());
+        let Command::SystemAction(id, action) = receiver.try_recv().unwrap() else {
+            panic!("expected system action command");
+        };
+        assert_eq!(action, SystemAction::SendSas);
+        client.system_action_done(id + 1, None);
+        assert!(client.take_action_result().is_none());
+        client.system_action_done(id, None);
+        let done = client.take_action_result().unwrap();
+        assert_eq!(done.action, SystemAction::SendSas);
+        assert!(done.error.is_none());
+        assert!(!client.action_busy());
+
+        client.system_actions_received(SystemActionCapabilities {
+            sas: true,
+            power: true,
+        });
+        client.request_system_action(SystemAction::Reboot).unwrap();
+        let Command::SystemAction(id, action) = receiver.try_recv().unwrap() else {
+            panic!("expected reboot command");
+        };
+        assert_eq!(action, SystemAction::Reboot);
+        client.system_action_done(id, Some("denied".into()));
+        let done = client.take_action_result().unwrap();
+        assert_eq!(done.action, SystemAction::Reboot);
+        assert_eq!(done.error.as_deref(), Some("denied"));
     }
     #[test]
     fn profile_exit_choice_only_reaches_a_capable_authorized_host_with_known_initial_state() {

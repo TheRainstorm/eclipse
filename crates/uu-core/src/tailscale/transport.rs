@@ -210,6 +210,9 @@ impl Bridge {
                 && (range.first..=range.last).contains(&bound.local.port()),
             "内置 Tailscale 绑定了错误的媒体端口"
         );
+        let sock = socket2::SockRef::from(&stream);
+        let _ = sock.set_recv_buffer_size(1 << 20);
+        let _ = sock.set_send_buffer_size(1 << 20);
         let (read, write) = stream.into_split();
         let codec = || {
             LengthDelimitedCodec::builder()

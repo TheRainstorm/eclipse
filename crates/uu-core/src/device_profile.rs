@@ -50,10 +50,15 @@ pub async fn view(
     let settings = match &launch.route.destination {
         Destination::Tailscale {mode,node,address} => {
             let connection = tokio::select! {
-                result=async {
-                    let route = crate::tailscale::Authority::resolve(&config.state_dir,*mode,*address,Some(node)).await?;
-                    crate::native_lan::connect_route(&route.target.to_string(),&store,&name,expected.as_deref(),
-                        None,true,&stats.pairing,book.sharing.stream_udp_ports.ip,Some(&route)).await
+                (result, _) = async {
+                    tokio::join!(
+                        async {
+                            let route = crate::tailscale::Authority::resolve(&config.state_dir,*mode,*address,Some(node)).await?;
+                            crate::native_lan::connect_route(&route.target.to_string(),&store,&name,expected.as_deref(),
+                                None,true,&stats.pairing,book.sharing.stream_udp_ports.ip,Some(&route)).await
+                        },
+                        crate::native_media::receive_codecs(&stats),
+                    )
                 } => result?,
                 _=cancelled(&mut stop)=>return Ok(()),
             };
@@ -79,8 +84,13 @@ pub async fn view(
                 })
                 .transpose()?;
             let connection = tokio::select! {
-                result=crate::native_lan::connect_device_with_udp_range(address,&store,&name,expected.as_deref(),
-                    legacy.as_ref(),true,&stats.pairing,book.sharing.stream_udp_ports.ip)=>result?,
+                (result, _) = async {
+                    tokio::join!(
+                        crate::native_lan::connect_device_with_udp_range(address,&store,&name,expected.as_deref(),
+                            legacy.as_ref(),true,&stats.pairing,book.sharing.stream_udp_ports.ip),
+                        crate::native_media::receive_codecs(&stats),
+                    )
+                } => result?,
                 _=cancelled(&mut stop)=>return Ok(()),
             };
             profiles.bind(&launch.profile,&connection.peer.id())?;

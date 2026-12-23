@@ -57,12 +57,13 @@ pub(crate) struct NativeImage {
     pub observation:Option<FrameObservation>,
     layout: native_scale::Layout,
 }
-/// Keep normal presentation unchanged until the client explicitly opts in.
+/// Late-latch latest same-source decoded frame before native GPU conversion.
+/// Set `ECLIPSE_EXPERIMENT_LATE_LATCH=0` to force the legacy early-take path.
 pub(super) fn late_latch_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     cfg!(windows)
         && *ENABLED
-            .get_or_init(|| std::env::var("ECLIPSE_EXPERIMENT_LATE_LATCH").as_deref() == Ok("1"))
+            .get_or_init(|| std::env::var("ECLIPSE_EXPERIMENT_LATE_LATCH").as_deref() != Ok("0"))
 }
 pub struct VideoTexture {
     continuity:Mutex<frame_continuity::Continuity>,
@@ -288,6 +289,57 @@ impl VideoTexture {
     pub fn set_native_cursor(&self,state:Option<uu_core::native_cursor::Snapshot>) {
         if let Some(gpu)=&self.gpu {gpu.lock().unwrap().cursor.state=state.clone();}
         *self.cursor.lock().unwrap()=state;
+    }
+    /// Non-destructive full-resolution capture of the current remote frame for
+    /// user screenshots (clipboard or PNG save). Unlike `snapshot()`, this never
+    /// tears down the active Windows native D3D11 composition pipeline.
+    pub fn screenshot(&self) -> Result<egui::ColorImage, String> {
+        if self.size.contains(&0) {
+            return Err(uu_i18n::text("尚无串流画面").into());
+        }
+        if let Some(gpu) = &self.gpu {
+            let mut state = gpu.lock().unwrap();
+            #[cfg(windows)]
+            if state.native_active {
+                let (frame, color, _) = state
+                    .pending
+                    .as_ref()
+                    .or(state.native_last.as_ref())
+                    .ok_or_else(|| uu_i18n::text("没有可保存的远端画面").to_owned())?;
+                if let Some(surface) = frame.d3d11.as_ref().filter(|_| frame.gpu) {
+                    let converter = uu_core::display_frames::d3d11_frame::Converter::new(surface)?;
+                    converter.convert(surface, *color)?;
+                    converter.synchronize()?;
+                    let mut pixels = converter.readback()?;
+                    for pixel in pixels.chunks_exact_mut(4) {
+                        pixel.swap(0, 2);
+                    }
+                    let [w, h] = converter.output_size();
+                    return Ok(egui::ColorImage::from_rgba_unmultiplied(
+                        [w as usize, h as usize],
+                        &pixels,
+                    ));
+                }
+                let (_, w, h, rgba) = uu_core::display_frames::DisplayImage::Decoded(
+                    0,
+                    frame.clone(),
+                    *color,
+                )
+                .into_rgba_with_white(self.source_white_nits);
+                return Ok(egui::ColorImage::from_rgba_unmultiplied(
+                    [w as usize, h as usize],
+                    &rgba,
+                ));
+            }
+            if state.pending.is_some() || state.size != [0, 0] {
+                return unsafe { state.snapshot(self.size, self.source_white_nits) };
+            }
+        }
+        let image = self
+            .fallback_pixels
+            .as_ref()
+            .ok_or(uu_i18n::text("没有可保存的远端画面"))?;
+        Ok((**image).clone())
     }
     /// Call on the UI thread with the window's current GL context, once at disconnect.
     /// This draws only remote pixels, including imported hardware frames.

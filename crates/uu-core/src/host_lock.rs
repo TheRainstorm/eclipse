@@ -234,10 +234,90 @@ impl Drop for Monitor {
         }
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemAction {
+    SendSas,
+    Reboot,
+    Shutdown,
+    Sleep,
+}
+impl SystemAction {
+    pub fn label(self) -> &'static str {
+        uu_i18n::text(match self {
+            Self::SendSas => "发送 Ctrl+Alt+Del",
+            Self::Reboot => "重启被控端",
+            Self::Shutdown => "关闭被控端",
+            Self::Sleep => "休眠被控端",
+        })
+    }
+    pub fn requires_manage(self) -> bool {
+        !matches!(self, Self::SendSas)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SystemActionCapabilities {
+    pub sas: bool,
+    pub power: bool,
+}
+
+#[allow(unused_variables)]
+pub(crate) fn system_action_capabilities(can_keyboard: bool, can_manage: bool) -> SystemActionCapabilities {
+    #[cfg(windows)]
+    {
+        SystemActionCapabilities {
+            sas: can_keyboard && windows::sas_supported(),
+            power: can_manage,
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        SystemActionCapabilities {
+            sas: false,
+            power: can_manage,
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (can_keyboard, can_manage);
+        SystemActionCapabilities::default()
+    }
+}
+
+pub(crate) fn execute_system_action(action: SystemAction) -> Result<()> {
+    #[cfg(windows)]
+    {
+        windows::execute_system_action(action)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let verb = match action {
+            SystemAction::SendSas => anyhow::bail!("{}", uu_i18n::text("当前系统不支持发送 Ctrl+Alt+Del")),
+            SystemAction::Reboot => "reboot",
+            SystemAction::Shutdown => "poweroff",
+            SystemAction::Sleep => "suspend",
+        };
+        std::thread::Builder::new()
+            .name("host-system-action".into())
+            .spawn(move || {
+                std::thread::sleep(Duration::from_millis(400));
+                let _ = std::process::Command::new("systemctl").arg(verb).status();
+            })?;
+        Ok(())
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = action;
+        anyhow::bail!("{}", uu_i18n::text("当前主机不支持此系统操作"))
+    }
+}
+
 mod client;
 #[cfg(windows)]
 mod windows;
 pub(crate) use client::Command;
-pub use client::{Client, Completion};
+pub use client::{ActionCompletion, Client, Completion};
 #[cfg(test)]
 mod tests;

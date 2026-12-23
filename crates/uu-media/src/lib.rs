@@ -138,6 +138,17 @@ pub fn decoder_for_codec_with_kind(codec:uu_proto::media::VideoCodec,kind:Decode
     if codec==uu_proto::media::VideoCodec::Av1 {Ok(Box::new(decoder::DisplaySizeDecoder::new(decoder)))}else{Ok(decoder)}
 }
 
+static D3D11VA_AV1_VALIDATED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn d3d11va_av1_validated() -> bool {
+    D3D11VA_AV1_VALIDATED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn mark_d3d11va_av1_validated(validated: bool) {
+    D3D11VA_AV1_VALIDATED.store(validated, std::sync::atomic::Ordering::Release);
+}
+
 fn decoder_for_codec_impl(codec:uu_proto::media::VideoCodec,kind:DecoderKind)->Result<Box<dyn VideoDecoder>,CodecError> {
     use uu_proto::media::VideoCodec;
     if codec == VideoCodec::H264 { return default_decoder_with_kind(kind); }
@@ -152,6 +163,12 @@ fn decoder_for_codec_impl(codec:uu_proto::media::VideoCodec,kind:DecoderKind)->R
     }
     #[cfg(all(windows, feature = "d3d11va"))]
     if codec == VideoCodec::Av1 && kind != DecoderKind::Software {
+        if d3d11va_av1_validated() {
+            if let Ok(decoder) = hw::d3d11va::D3d11VaDecoder::with_codec(codec) {
+                return Ok(Box::new(decoder));
+            }
+            mark_d3d11va_av1_validated(false);
+        }
         // A D3D11 device can open even when the AV1 MFT/runtime is absent.
         // Validate real output before committing to this backend, preserving
         // the existing Intel runtime as a same-codec fallback.
@@ -164,8 +181,12 @@ fn decoder_for_codec_impl(codec:uu_proto::media::VideoCodec,kind:DecoderKind)->R
                 hw::d3d11va::D3d11VaDecoder::with_codec(codec)
             });
         match candidate {
-            Ok(decoder) => return Ok(Box::new(decoder)),
+            Ok(decoder) => {
+                mark_d3d11va_av1_validated(true);
+                return Ok(Box::new(decoder));
+            }
             Err(reason) => {
+                mark_d3d11va_av1_validated(false);
                 #[cfg(feature = "intel-vpl")]
                 return Ok(Box::new(hw::vpl::VplAv1Decoder::new().map_err(|error|
                     CodecError::Backend(format!("AV1 D3D11: {reason}; Intel VPL: {error}")))?));

@@ -987,12 +987,16 @@ pub async fn view_with_input(invitation:&Invitation,frames:FrameSender,stats:Arc
 
 async fn view_session(invitation:&Invitation,frames:FrameSender,stats:Arc<MediaStats>,mut stop:watch::Receiver<bool>,mut input:Option<crate::native_input::NativeInputReceiver>)->Result<()> {
     let _lifetime=ViewerLifetime(stats.clone());
-    tokio::select! {_=crate::native_media::receive_codecs(&stats)=>{},_=cancelled(&mut stop)=>return Ok(())}
     stats.connection.set_service(uu_i18n::text("IP 直连"));
     stats.capabilities.set(0);
     stats.native_input_available.store(false,Ordering::Release);
     let stream = tokio::select! {
-        result=crate::native_pairing::connect(invitation)=>result?,
+        (result, _) = async {
+            tokio::join!(
+                crate::native_pairing::connect(invitation),
+                crate::native_media::receive_codecs(&stats),
+            )
+        } => result?,
         _=cancelled(&mut stop)=>return Ok(()),
     };
     let local_ip = stream.get_ref().0.local_addr()?.ip();
@@ -1031,7 +1035,7 @@ async fn receive_session(
     stats.native_media_retired.store(false,Ordering::Release);
     stats.video_e2e.begin(stats.native_media_epoch.load(Ordering::Acquire),false);
     let first_frame_baseline=stats.decoded_total.load(Ordering::Acquire);
-    peer.receiver(frames, stats.clone()).await?;
+    peer.receiver_deferred(frames, stats.clone()).await?;
     let channel = peer
         .pc
         .create_data_channel("eclipse-control-v1", None)

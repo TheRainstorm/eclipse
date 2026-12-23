@@ -195,7 +195,7 @@ impl App {
     /// A local modal must take ownership before the next egui frame. Merely
     /// setting the dialog flag leaves the Windows low-level hook swallowing keys
     /// for one frame, which can make IME and text input appear frozen.
-    fn suspend_stream_input_for_dialog(&mut self) {
+    pub(super) fn suspend_stream_input_for_dialog(&mut self) {
         self.stream_menu.open=false;self.displays.menu_open=false;
         self.context.memory_mut(|m|m.close_popup());
         self.release_all_keys();
@@ -383,6 +383,157 @@ impl App {
             .clicked()
         {
             self.open_port_forward_dialog();
+        }
+
+        ui.separator();
+
+        let has_frame = self
+            .textures
+            .get(&self.selected_track)
+            .is_some_and(|t| !t.size().contains(&0));
+        if ui
+            .add_enabled_ui(has_frame, |ui| {
+                super::stream_menu::menu_row(
+                    ui,
+                    uu_i18n::text("截图复制到剪贴板"),
+                    Some(Icon::Copy),
+                    false,
+                    false,
+                    "",
+                    false,
+                )
+            })
+            .inner
+            .on_hover_text(uu_i18n::text("将当前远端画面原分辨率复制到本地剪贴板。"))
+            .clicked()
+        {
+            self.capture_screenshot(ui.ctx(), false);
+            self.stream_menu.open = false;
+            ui.ctx().memory_mut(|m| m.close_popup());
+        }
+        if ui
+            .add_enabled_ui(has_frame, |ui| {
+                super::stream_menu::menu_row(
+                    ui,
+                    uu_i18n::text("截图保存到本地…"),
+                    Some(Icon::Picture),
+                    false,
+                    false,
+                    "",
+                    false,
+                )
+            })
+            .inner
+            .on_hover_text(uu_i18n::text("将当前远端画面原分辨率保存为 PNG 图片。"))
+            .clicked()
+        {
+            self.capture_screenshot(ui.ctx(), true);
+            self.stream_menu.open = false;
+            ui.ctx().memory_mut(|m| m.close_popup());
+        }
+    }
+
+    pub(super) fn capture_screenshot(&mut self, ctx: &egui::Context, save_file: bool) {
+        let Some(texture) = self.textures.get(&self.selected_track) else {
+            self.native_ui.feedback.error(
+                super::ui_feedback::Scope::Stream,
+                uu_i18n::text("尚无串流画面").to_owned(),
+            );
+            return;
+        };
+        let image = match texture.screenshot() {
+            Ok(image) => image,
+            Err(error) => {
+                self.native_ui
+                    .feedback
+                    .error(super::ui_feedback::Scope::Stream, error);
+                return;
+            }
+        };
+        let width = image.size[0] as u32;
+        let height = image.size[1] as u32;
+        let rgba: Vec<u8> = image.pixels.iter().flat_map(|c| c.to_array()).collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.screenshot_feedback = Some(rx);
+        self.native_ui.feedback.report(
+            super::ui_feedback::Scope::Stream,
+            super::ui_feedback::Kind::Progress,
+            uu_i18n::text("正在处理截图…"),
+        );
+        let ctx = ctx.clone();
+        let window_id = self
+            .clipboard_window
+            .load(std::sync::atomic::Ordering::Acquire);
+        std::thread::Builder::new()
+            .name("eclipse-screenshot".into())
+            .spawn(move || {
+                let result = if save_file {
+                    let now = time::OffsetDateTime::now_local()
+                        .unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+                    let default_name = format!(
+                        "eclipse-{:04}{:02}{:02}-{:02}{:02}{:02}.png",
+                        now.year(),
+                        now.month() as u8,
+                        now.day(),
+                        now.hour(),
+                        now.minute(),
+                        now.second(),
+                    );
+                    let dialog = rfd::FileDialog::new()
+                        .set_title(uu_i18n::text("保存远端截图"))
+                        .set_file_name(&default_name)
+                        .add_filter("PNG", &["png"]);
+                    match dialog.save_file() {
+                        Some(path) => match image::RgbaImage::from_raw(width, height, rgba) {
+                            Some(buf) => buf
+                                .save(&path)
+                                .map(|()| {
+                                    let display = path.display().to_string();
+                                    uu_i18n::format!("截图已保存：{display}")
+                                })
+                                .map_err(|e| format!("{e}")),
+                            None => Err("截图像素数据不完整".into()),
+                        },
+                        None => Ok(String::new()),
+                    }
+                } else {
+                    uu_clipboard::write_rgba_image(window_id, width, height, rgba)
+                        .map(|()| uu_i18n::text("截图已复制到剪贴板").to_owned())
+                };
+                let _ = tx.send(result);
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+
+    pub(super) fn poll_screenshot_feedback(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.screenshot_feedback else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(message)) => {
+                self.screenshot_feedback = None;
+                if message.is_empty() {
+                    self.native_ui.feedback.clear();
+                } else {
+                    self.native_ui
+                        .feedback
+                        .success(super::ui_feedback::Scope::Stream, message);
+                }
+            }
+            Ok(Err(error)) => {
+                self.screenshot_feedback = None;
+                self.native_ui
+                    .feedback
+                    .error(super::ui_feedback::Scope::Stream, error);
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.screenshot_feedback = None;
+                self.native_ui.feedback.clear();
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
         }
     }
 

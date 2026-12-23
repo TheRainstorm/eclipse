@@ -92,7 +92,12 @@ pub(crate) async fn view_via(
         ViewerEntrance::Community => uu_i18n::text("社区网络"),
     });
     let mut bootstrap = tokio::select! {
-        result=Bootstrap::viewer(connection)=>match result {
+        (result, _) = async {
+            tokio::join!(
+                Bootstrap::viewer(connection),
+                crate::native_media::receive_codecs(&stats),
+            )
+        } => match result {
             Err(error) if matches!(entrance, ViewerEntrance::Community) => return Err(error.context(uu_i18n::text(
                 "社区节点已通知对方，但设备间直连未建立。若网络限制直连，可使用自己的 TURN 服务器。"))),
             result => result?,

@@ -19,6 +19,7 @@ impl PrivacyRow {
         let active = match kind {
             Kind::Screen => state.screen_active,
             Kind::Speaker => state.mute_active,
+            Kind::Input => state.input_active,
         };
         let hint = if snapshot.status.is_none() {
             "当前连接未提供远端隐私控制"
@@ -36,6 +37,7 @@ impl PrivacyRow {
                     "遮蔽被控端物理显示器，控制端继续显示串流画面。断开后释放本次请求。"
                 }
                 Kind::Speaker => "静音被控端扬声器，控制端继续播放串流声音。断开后释放本次请求。",
+                Kind::Input => "屏蔽被控端物理键盘和鼠标输入，防止现场误触；被控端可随时按 Ctrl+Alt+Esc 或 Ctrl+Alt+Del 恢复，断开串流后自动恢复。",
             }
         };
         Self {
@@ -63,6 +65,7 @@ impl crate::App {
         for (kind, label) in [
             (Kind::Screen, "被控端屏幕黑屏"),
             (Kind::Speaker, "被控端扬声器静音"),
+            (Kind::Input, "禁用被控端本地键鼠"),
         ] {
             let row = PrivacyRow::from(&snapshot, kind);
             let mut selected = row.owned;

@@ -43,6 +43,9 @@ enum Packet {
     DesktopExitLockSupported,
     LockDesktop { request: u64 },
     DesktopLocked { request: u64, error: Option<String> },
+    SystemActionsSupported { capabilities: crate::host_lock::SystemActionCapabilities },
+    SystemAction { request: u64, action: crate::host_lock::SystemAction },
+    SystemActionDone { request: u64, error: Option<String> },
     SessionEnding,
     SessionEndingWithLock { lock: bool },
     SessionEndingAck,
@@ -658,6 +661,7 @@ pub(crate) struct HostControl {
     privacy_busy:AtomicBool,
     privacy_order: tokio::sync::Mutex<()>,
     privacy_announced: AtomicU64,
+    privacy_input_announced: AtomicU64,
     displays:Mutex<Option<Arc<crate::native_displays::Host>>>,
     capture_mapping: std::sync::OnceLock<uu_capture::DesktopMapping>,
     #[cfg(windows)]
@@ -803,11 +807,86 @@ impl HostControl {
             })
         }).await;
         if let Ok(Some(reply))=result {
-            let epoch = reply.status.screen_epoch;
+            let screen_epoch = reply.status.screen_epoch;
+            let input_epoch = reply.status.input_epoch;
             if send(&channel,Packet::PrivacyState{reply}).await.is_ok() {
-                self.privacy_announced.store(epoch, Ordering::Release);
+                self.privacy_announced.store(screen_epoch, Ordering::Release);
+                self.privacy_input_announced.store(input_epoch, Ordering::Release);
             }
         }
+    }
+    fn system_action_capabilities(&self) -> Option<crate::host_lock::SystemActionCapabilities> {
+        let context = self.session.lock().unwrap().clone()?;
+        let id = context.session_id.as_deref()?;
+        let manage = context.permissions.details().manage_server
+            && context
+                .access
+                .peer_permissions(&context.peer)
+                .ok()
+                .flatten()
+                .is_some_and(|(_, p)| p.details().manage_server);
+        let can_manage = context
+            .access
+            .sessions
+            .privacy_permission(id, &context.peer, manage)
+            .unwrap_or(false);
+        let can_keyboard = context
+            .access
+            .sessions
+            .privacy_permission(id, &context.peer, true)
+            .unwrap_or(false);
+        Some(crate::host_lock::system_action_capabilities(
+            can_keyboard,
+            can_manage,
+        ))
+    }
+    async fn system_action(
+        self: Arc<Self>,
+        channel: Arc<RTCDataChannel>,
+        request: u64,
+        action: crate::host_lock::SystemAction,
+    ) {
+        if self.admin_busy.swap(true, Ordering::AcqRel) {
+            let _ = send(
+                &channel,
+                Packet::SystemActionDone {
+                    request,
+                    error: Some(uu_i18n::text("另一项管理请求尚未完成").into()),
+                },
+            )
+            .await;
+            return;
+        }
+        struct Reset<'a>(&'a AtomicBool);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _reset = Reset(&self.admin_busy);
+        let allowed = self.system_action_capabilities().is_some_and(|caps| {
+            if action.requires_manage() {
+                caps.power
+            } else {
+                caps.sas
+            }
+        });
+        let result = if !allowed {
+            Err(anyhow::anyhow!("{}", uu_i18n::text("当前会话无权执行此系统操作")))
+        } else {
+            tokio::task::spawn_blocking(move || crate::host_lock::execute_system_action(action))
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r)
+        };
+        let _ = send(
+            &channel,
+            Packet::SystemActionDone {
+                request,
+                error: result.err().map(|e| e.to_string().chars().take(512).collect()),
+            },
+        )
+        .await;
     }
     async fn lock_desktop(self:Arc<Self>, channel:Arc<RTCDataChannel>, request:u64) {
         if self.admin_busy.swap(true,Ordering::AcqRel) {
@@ -1009,7 +1088,7 @@ impl HostControl {
             quality_state:Mutex::new(None),
             quality_error:Arc::default(),
             session:Mutex::new(None),server_managed:AtomicBool::new(false),admin_busy:AtomicBool::new(false),privacy_busy:AtomicBool::new(false),
-            privacy_order: Default::default(), privacy_announced: Default::default(),
+            privacy_order: Default::default(), privacy_announced: Default::default(), privacy_input_announced: Default::default(),
             displays:Mutex::new(None),
             capture_mapping: Default::default(),
             #[cfg(windows)]
@@ -1222,6 +1301,9 @@ impl HostControl {
                             if opened.desktop_status().is_some() {
                                 let _ = send(&channel, Packet::DesktopExitLockSupported).await;
                             }
+                            if let Some(capabilities) = opened.system_action_capabilities() {
+                                let _ = send(&channel, Packet::SystemActionsSupported { capabilities }).await;
+                            }
                             #[cfg(windows)]
                             if opened.hdr_capture_monitor().is_some() {
                                 let _ = send(&channel, Packet::DisplayHdrSupported).await;
@@ -1243,6 +1325,7 @@ impl HostControl {
                         match packet {
                             Some(Packet::PrivacyRequest{command}) if command.id!=0 => {tokio::spawn(host.clone().remote_privacy(channel.clone(),command));},
                             Some(Packet::LockDesktop{request})=>{tokio::spawn(host.clone().lock_desktop(channel.clone(),request));},
+                            Some(Packet::SystemAction{request,action})=>{tokio::spawn(host.clone().system_action(channel.clone(),request,action));},
                             #[cfg(windows)]
                             Some(Packet::DisplayHdrRequest { command }) => {
                                 tokio::spawn(host.clone().display_hdr(channel.clone(), command));
@@ -1288,7 +1371,10 @@ impl HostControl {
                                     host.pong_errors.fetch_add(1, Ordering::Relaxed);
                                 }
                                 if host.session.lock().unwrap().as_ref().is_some_and(|s| s.session_id.is_some()
-                                    && s.access.sessions.privacy.dismissal_changed(host.privacy_announced.load(Ordering::Acquire))) {
+                                    && s.access.sessions.privacy.dismissal_changed(
+                                        host.privacy_announced.load(Ordering::Acquire),
+                                        host.privacy_input_announced.load(Ordering::Acquire),
+                                    )) {
                                     tokio::spawn(host.clone().remote_privacy(channel.clone(), crate::remote_privacy::Command::ANNOUNCE));
                                 }
                                 if host.drag_requested.load(Ordering::Acquire) {
@@ -1301,6 +1387,7 @@ impl HostControl {
                                     let _ = send(&channel, Packet::SessionCenterSupported).await;
                                 }
                                 if let Some(status)=host.desktop_status(){let _=send(&channel,Packet::DesktopStatus{status}).await;}
+                                if let Some(capabilities)=host.system_action_capabilities(){let _=send(&channel,Packet::SystemActionsSupported{capabilities}).await;}
                                 let _ = send(&channel, Packet::ServerManaged{managed:host.server_managed()}).await;
                                 let _ = send(&channel,Packet::Telemetry{version:1,stages:host.timing.snapshot()}).await;
                                 if host.timing.video_e2e.enabled() {let _=send(&channel,Packet::InputTimingSupport{version:1}).await;}
@@ -1371,6 +1458,7 @@ impl HostControl {
                                     let _ = send(&channel, Packet::SessionCenterSupported).await;
                                 }
                                 if let Some(status)=host.desktop_status(){let _=send(&channel,Packet::DesktopStatus{status}).await;}
+                                if let Some(capabilities)=host.system_action_capabilities(){let _=send(&channel,Packet::SystemActionsSupported{capabilities}).await;}
                             }
                             Some(Packet::Input { event }) => {
                                 if !host
@@ -1536,6 +1624,8 @@ impl ViewerControl {
                 Some(Packet::DesktopStatus{status})=>incoming.desktop_lock.status_received(status),
                 Some(Packet::DesktopExitLockSupported)=>incoming.desktop_lock.exit_lock_advertised(),
                 Some(Packet::DesktopLocked{request,error})=>incoming.desktop_lock.locked(request,error),
+                Some(Packet::SystemActionsSupported{capabilities})=>incoming.desktop_lock.system_actions_received(capabilities),
+                Some(Packet::SystemActionDone{request,error})=>incoming.desktop_lock.system_action_done(request,error),
                 Some(Packet::PrivacyState{reply}) => incoming.remote_privacy.receive(reply),
                 Some(Packet::DisplayHdrSupported) => incoming.remote_hdr.advertise(),
                 Some(Packet::DisplayHdrResponse { reply }) => incoming.remote_hdr.receive(reply),
@@ -1731,7 +1821,10 @@ impl ViewerControl {
                         send(&self.channel,Packet::RequestInput{enabled:true}).await?;
                     }
                 },
-                Some(crate::host_lock::Command::Lock(request))=self.desktop.recv()=>send(&self.channel,Packet::LockDesktop{request}).await?,
+                Some(command)=self.desktop.recv()=>match command {
+                    crate::host_lock::Command::Lock(request)=>send(&self.channel,Packet::LockDesktop{request}).await?,
+                    crate::host_lock::Command::SystemAction(request,action)=>send(&self.channel,Packet::SystemAction{request,action}).await?,
+                },
                 Some(command)=self.admin.recv()=>{
                     send(&self.channel,Packet::AdminRequest{request:command.id,command:command.request}).await?;
                 },

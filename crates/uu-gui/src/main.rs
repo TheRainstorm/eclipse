@@ -361,6 +361,8 @@ struct App {
     forward_draft: transfer_ui::ForwardDraft,
     port_forward_open: bool,
     transfer_hud: transfer_ui::HudInput,
+    pending_power_confirm: Option<uu_core::host_lock::SystemAction>,
+    screenshot_feedback: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
 }
 
 /// Preserve saved legacy indices. Native recommendations are calculated by the
@@ -657,6 +659,8 @@ impl App {
             forward_draft: transfer_ui::ForwardDraft::default(),
             port_forward_open: false,
             transfer_hud: Default::default(),
+            pending_power_confirm: None,
+            screenshot_feedback: None,
         };
         if let Some(target)=&app.stream_target {
             app.view_only |= target.view_only || matches!(target.connection.base(),sessions::ConnectionTarget::NativeLoopback);
