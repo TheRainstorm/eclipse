@@ -768,10 +768,18 @@ impl super::App {
             let view_only_changed = self.preferences.view_only != self.settings_draft.view_only;
             let exit_lock_changed = self.preferences.exit_lock != self.settings_draft.exit_lock;
             let fullscreen_changed = self.preferences.start_fullscreen != self.settings_draft.start_fullscreen;
+            let session_center_changed = self.preferences.show_session_center != self.settings_draft.show_session_center;
+            let floating_appearance_changed = self.preferences.floating_menu_appearance != self.settings_draft.floating_menu_appearance;
             self.preferences=self.settings_draft.clone();
             if child {
                 if view_only_changed { self.set_stream_view_only(self.preferences.view_only); }
                 self.stream_menu.visible = self.preferences.floating_menu;
+                if floating_appearance_changed {
+                    self.stream_menu.apply_appearance(self.preferences.floating_menu_appearance);
+                }
+                if session_center_changed {
+                    self.stream_center.set_visible(self.preferences.show_session_center);
+                }
                 if fullscreen_changed && self.fullscreen != self.preferences.start_fullscreen {
                     self.toggle_fullscreen(ctx);
                 }

@@ -23,19 +23,45 @@ pub(super) struct FloatingHandle {
     pinned: bool,
     blur_since: Option<f64>,
     suppressed: bool,
+    appearance: uu_core::client_settings::FloatingMenuAppearance,
 }
 impl FloatingHandle {
+    pub(super) fn set_appearance(
+        &mut self,
+        appearance: uu_core::client_settings::FloatingMenuAppearance,
+    ) {
+        let edge_changed = self.appearance.edge != appearance.edge
+            || (self.appearance.position - appearance.position).abs() > 0.001;
+        self.appearance = appearance;
+        if edge_changed {
+            self.user_positioned = false;
+            self.position = None;
+            self.docked = None;
+        }
+        if !appearance.auto_dock {
+            self.docked = None;
+        }
+    }
+    fn default_anchor(&self, screen: Rect, size: egui::Vec2) -> Pos2 {
+        use uu_core::client_settings::FloatingMenuEdge;
+        let frac = self.appearance.position.clamp(0.05, 0.95);
+        match self.appearance.edge {
+            FloatingMenuEdge::Right => egui::pos2(screen.right() - size.x, screen.top() + screen.height() * frac),
+            FloatingMenuEdge::Left => egui::pos2(screen.left(), screen.top() + screen.height() * frac),
+            FloatingMenuEdge::Top => egui::pos2(screen.left() + (screen.width() - size.x).max(0.0) * frac, screen.top()),
+        }
+    }
     fn owns_input(&self, open: bool) -> bool { open && self.blur_since.is_none() }
     fn size(screen: Rect) -> egui::Vec2 {
         egui::vec2(HANDLE_SIZE.min(screen.width()), HANDLE_SIZE.min(screen.height()))
     }
     fn place(&mut self, screen: Rect) {
         let size = Self::size(screen);
+        let default = self.default_anchor(screen, size);
         if !self.user_positioned {
-            self.position=Some(egui::pos2(screen.right()-size.x,screen.top()+screen.height()*0.15));
+            self.position = Some(default);
         }
-        let position = self.position.get_or_insert(egui::pos2(
-            screen.right()-size.x, screen.top()+screen.height()*0.15));
+        let position = self.position.get_or_insert(default);
         position.x = position.x.clamp(screen.left(), screen.right()-size.x);
         position.y = position.y.clamp(screen.top(), screen.bottom()-size.y);
         match self.docked {
@@ -71,7 +97,11 @@ impl FloatingHandle {
         self.pinned=false;
         self.blur_since=None;
         self.suppressed=true;
-        self.docked=self.nearest_edge(screen);
+        self.docked = if self.appearance.auto_dock {
+            self.nearest_edge(screen)
+        } else {
+            None
+        };
     }
     fn show(&mut self, ctx: &egui::Context, open: &mut bool) -> (Rect,bool) {
         let screen=ctx.screen_rect();
@@ -79,8 +109,8 @@ impl FloatingHandle {
         let first_frame=self.position.is_none();
         if first_frame {self.idle_since=now;self.suppressed=true;}
         self.place(screen);
-        // Enter fullscreen already folded, including its first sizing pass.
-        if first_frame {self.docked=self.nearest_edge(screen);}
+        // Enter fullscreen already folded when auto-dock is enabled.
+        if first_frame && self.appearance.auto_dock {self.docked=self.nearest_edge(screen);}
         self.place(screen);
         let (_,hit)=self.rectangles(screen);
         let (hovered, down, focused)=ctx.input(|i|(
@@ -92,13 +122,14 @@ impl FloatingHandle {
             *open=true;
         }
         let busy=*open || hovered || down;
-        if busy || self.nearest_edge(screen).is_none() {self.idle_since=now;}
-        if self.docked.is_none() && !busy && self.nearest_edge(screen).is_some() {
+        if busy || self.nearest_edge(screen).is_none() || !self.appearance.auto_dock {self.idle_since=now;}
+        if self.appearance.auto_dock && self.docked.is_none() && !busy && self.nearest_edge(screen).is_some() {
             let remaining=DOCK_DELAY-(now-self.idle_since);
             if remaining<=0.0 {self.docked=self.nearest_edge(screen);self.place(screen);}
             else {ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining));}
         }
         let (full,hit)=self.rectangles(screen);
+        let opacity = self.appearance.opacity.clamp(0.35, 1.0);
         let response=egui::Area::new("floating-control-handle".into())
             .order(egui::Order::Foreground).constrain(false).movable(false).fixed_pos(hit.min)
             .show(ctx, |ui| {
@@ -107,14 +138,36 @@ impl FloatingHandle {
                 let painter=ui.painter().with_clip_rect(screen);
                 let palette=super::theme::palette(ui.visuals());
                 let accent=palette.accent;
-                let fill=if response.is_pointer_button_down_on(){palette.pressed}else if response.hovered(){palette.hover}else{palette.overlay};
-                painter.rect(full.shrink(0.75),super::theme::RADIUS,fill,
-                    Stroke::new(1.2,if response.hovered() || *open {accent}else{palette.control_border}));
-                if self.docked.is_none() {
+                let base_fill=if response.is_pointer_button_down_on(){palette.pressed}else if response.hovered(){palette.hover}else{palette.overlay};
+                let alpha = if self.docked.is_some() && !response.hovered() {
+                    (opacity * 0.72).clamp(0.28, 0.95)
+                } else {
+                    opacity
+                };
+                let fill = base_fill.linear_multiply(alpha);
+                let rounding = if self.docked.is_some() { 10.0 } else { HANDLE_SIZE * 0.44 };
+                painter.rect(full.shrink(0.75), rounding, fill,
+                    Stroke::new(1.2, if response.hovered() || *open { accent } else { palette.control_border.linear_multiply(alpha) }));
+                if let Some(edge) = self.docked {
+                    // Subtle accent grip bar on the docked edge tab.
+                    let grip_color = accent.linear_multiply(if response.hovered() { 1.0 } else { 0.8 });
+                    match edge {
+                        Edge::Right | Edge::Left => {
+                            let x = if edge == Edge::Right { rect.left() + 4.5 } else { rect.right() - 4.5 };
+                            let bar = Rect::from_center_size(egui::pos2(x, rect.center().y), egui::vec2(2.6, 12.0));
+                            painter.rect_filled(bar, 1.3, grip_color);
+                        }
+                        Edge::Top | Edge::Bottom => {
+                            let y = if edge == Edge::Top { rect.bottom() - 4.5 } else { rect.top() + 4.5 };
+                            let bar = Rect::from_center_size(egui::pos2(rect.center().x, y), egui::vec2(12.0, 2.6));
+                            painter.rect_filled(bar, 1.3, grip_color);
+                        }
+                    }
+                } else {
                     for y in [-4.0,4.0] {
                         let pill=Rect::from_center_size(full.center()+egui::vec2(0.0,y),egui::vec2(14.0,4.0));
-                        painter.rect_stroke(pill,2.0,Stroke::new(1.2,accent));
-                        painter.circle_filled(pill.center()+egui::vec2(if y<0.0 {-3.0}else{3.0},0.0),1.1,accent);
+                        painter.rect_stroke(pill,2.0,Stroke::new(1.3,accent));
+                        painter.circle_filled(pill.center()+egui::vec2(if y<0.0 {-3.0}else{3.0},0.0),1.3,accent);
                     }
                 }
                 response.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -206,8 +259,23 @@ fn popup_frame(ui: &mut egui::Ui) -> egui::Frame {
     // Root, children and detail panels use the same density in every theme.
     // Page controls retain their larger touch targets.
     super::theme::compact_menu_style(ui);
-    // The shared theme owns opacity, corners and shadow for every popup.
-    egui::Frame::popup(ui.style()).fill(super::theme::palette(ui.visuals()).overlay)
+    let palette = super::theme::palette(ui.visuals());
+    let opacity = ui
+        .ctx()
+        .data(|d| d.get_temp::<f32>(egui::Id::new("stream-menu-opacity")))
+        .unwrap_or(0.92)
+        .clamp(0.35, 1.0);
+    let fill = Color32::from_rgba_unmultiplied(
+        palette.overlay.r(),
+        palette.overlay.g(),
+        palette.overlay.b(),
+        (opacity * 255.0).round() as u8,
+    );
+    egui::Frame::popup(ui.style())
+        .fill(fill)
+        .rounding(egui::Rounding::same(12.0))
+        .stroke(Stroke::new(1.0, palette.border))
+        .inner_margin(egui::Margin::symmetric(6.0, 6.0))
 }
 
 pub(super) fn menu_row(
@@ -343,6 +411,9 @@ pub(super) struct StreamMenu {
 }
 impl StreamMenu {
     pub(super) fn with_visibility(visible: bool) -> Self { Self { visible, ..Default::default() } }
+    pub(super) fn apply_appearance(&mut self, appearance: uu_core::client_settings::FloatingMenuAppearance) {
+        self.floating.set_appearance(appearance);
+    }
 }
 impl Default for StreamMenu {
     fn default() -> Self {
@@ -932,6 +1003,170 @@ impl super::App {
         self.preferences.fps=fps;self.target_fps=fps;self.fps_draft=fps;
     }
 
+    fn stream_menu_quick_header(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let palette = super::theme::palette(ui.visuals());
+        let title = self
+            .stream_target
+            .as_ref()
+            .map(|t| t.alias.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Eclipse")
+            .to_owned();
+        let summary = self.controller.as_ref().map(|h| {
+            let (w, height) = h.stats.res();
+            let fps = self.fps.get(&self.selected_track).copied().unwrap_or(0.0).round() as u32;
+            let codec = h
+                .stats
+                .codec
+                .lock()
+                .unwrap()
+                .trim_start_matches("video/")
+                .to_ascii_uppercase();
+            let mut parts = Vec::new();
+            if w > 0 && height > 0 {
+                parts.push(format!("{w}×{height}"));
+            }
+            if fps > 0 {
+                parts.push(format!("{fps} FPS"));
+            }
+            if !codec.is_empty() {
+                parts.push(codec);
+            }
+            parts.join(" · ")
+        });
+        egui::Frame::none()
+            .fill(palette.card.linear_multiply(0.92))
+            .rounding(egui::Rounding::same(9.0))
+            .stroke(Stroke::new(1.0, palette.border))
+            .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(title)
+                                .font(super::theme::bold_font(ui, 13.5))
+                                .color(palette.text),
+                        )
+                        .truncate(),
+                    );
+                    if let Some(meta) = summary.filter(|s| !s.is_empty()) {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(meta).size(11.0).color(palette.muted),
+                                )
+                                .truncate(),
+                            );
+                        });
+                    }
+                });
+                ui.add_space(6.0);
+                let has_frame = self
+                    .textures
+                    .get(&self.selected_track)
+                    .is_some_and(|t| !t.size().contains(&0));
+                ui.columns(4, |cols| {
+                    let quick_btn = |ui: &mut egui::Ui,
+                                     kind: Icon,
+                                     active: bool,
+                                     enabled: bool,
+                                     tip: &str|
+                     -> bool {
+                        ui.add_enabled_ui(enabled, |ui| {
+                            let (rect, response) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width().max(32.0), 28.0),
+                                egui::Sense::click(),
+                            );
+                            let fill = if active {
+                                palette.accent.linear_multiply(0.18)
+                            } else if response.hovered() {
+                                palette.hover
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            let fg = if active {
+                                palette.accent
+                            } else {
+                                palette.text
+                            };
+                            ui.painter().rect(
+                                rect,
+                                7.0,
+                                fill,
+                                Stroke::new(
+                                    1.0,
+                                    if active {
+                                        palette.accent
+                                    } else {
+                                        palette.control_border
+                                    },
+                                ),
+                            );
+                            icon(ui.painter(), rect, kind, fg);
+                            response.on_hover_text(tip).clicked()
+                        })
+                        .inner
+                    };
+                    if quick_btn(
+                        &mut cols[0],
+                        if self.preferences.muted {
+                            Icon::Muted
+                        } else {
+                            Icon::Volume
+                        },
+                        self.preferences.muted,
+                        true,
+                        uu_i18n::text(if self.preferences.muted {
+                            "取消静音"
+                        } else {
+                            "静音"
+                        }),
+                    ) {
+                        self.preferences.muted = !self.preferences.muted;
+                        self.set_audio_playback(self.preferences.muted, self.preferences.volume);
+                        self.persist_preferences();
+                    }
+                    if quick_btn(
+                        &mut cols[1],
+                        Icon::Copy,
+                        false,
+                        has_frame,
+                        uu_i18n::text("截图复制到剪贴板"),
+                    ) {
+                        self.capture_screenshot(ctx, false);
+                        self.stream_menu.open = false;
+                        ctx.memory_mut(|m| m.close_popup());
+                    }
+                    if quick_btn(
+                        &mut cols[2],
+                        Icon::Info,
+                        self.hud,
+                        true,
+                        uu_i18n::text("启用 HUD"),
+                    ) {
+                        self.hud = !self.hud;
+                        self.preferences.hud = self.hud;
+                        self.persist_preferences();
+                    }
+                    if quick_btn(
+                        &mut cols[3],
+                        Icon::Max,
+                        self.fullscreen,
+                        true,
+                        uu_i18n::text(if self.fullscreen {
+                            "退出全屏"
+                        } else {
+                            "全屏显示"
+                        }),
+                    ) {
+                        self.stream_menu.open = false;
+                        ctx.memory_mut(|m| m.close_popup());
+                        self.toggle_fullscreen(ctx);
+                    }
+                });
+            });
+    }
+
     /// Draw first so the stream can exclude every control rectangle from input.
     pub(super) fn stream_controls(&mut self, ctx: &egui::Context) -> Vec<Rect> {
         let mut blocked = Vec::new();
@@ -959,6 +1194,12 @@ impl super::App {
             return blocked;
         }
         let screen = ctx.screen_rect();
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new("stream-menu-opacity"),
+                self.preferences.floating_menu_appearance.opacity.clamp(0.35, 1.0),
+            )
+        });
         let anchor = self.stream_menu.anchor;
         let menu_id=egui::Id::new("stream-control-menu");
         let mut pivot=egui::Align2::LEFT_TOP;
@@ -1006,6 +1247,8 @@ impl super::App {
                             ui.with_layout(
                                 egui::Layout::top_down_justified(egui::Align::Min),
                                 |ui| {
+                                    self.stream_menu_quick_header(ui, ctx);
+                                    separator(ui);
                                     {
                                     side_submenu(
                                         ui,

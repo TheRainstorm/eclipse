@@ -302,12 +302,82 @@ fn security(ui: &mut egui::Ui, s: &mut Settings) {
 fn stream(ui:&mut egui::Ui,s:&mut Settings) {
     group(ui, uu_i18n::text("串流界面"), |ui| {
         theme::switch(ui, &mut s.start_fullscreen, uu_i18n::text("新串流窗口以全屏打开"));
+        theme::switch(ui, &mut s.show_session_center, uu_i18n::text("显示远端会话中心悬浮球"));
+        note(
+            ui,
+            uu_i18n::text("默认显示在串流画面右侧；关闭后仍可通过工具菜单或快捷键随时打开。"),
+        );
+    });
+    group(ui, uu_i18n::text("悬浮菜单栏"), |ui| {
         theme::switch(ui, &mut s.floating_menu, uu_i18n::text("显示全屏悬浮入口"));
         note(
             ui,
-            &uu_i18n::format!("默认位于右边缘、距顶部 15%。悬停展开、离开收起，{} 隐藏或显示。",s.hotkeys.label(uu_core::hotkeys::Action::Menu)),
+            &uu_i18n::format!("悬停展开、离开收起，{} 可随时隐藏或显示。", s.hotkeys.label(uu_core::hotkeys::Action::Menu)),
         );
-        ui.add_space(8.0);
+        ui.add_space(6.0);
+        let enabled = s.floating_menu;
+        let appearance = &mut s.floating_menu_appearance;
+        ui.add_enabled_ui(enabled, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(uu_i18n::text("默认贴靠边缘"));
+                ui.add_space(8.0);
+                for edge in uu_core::client_settings::FloatingMenuEdge::ALL {
+                    crate::theme::radio_value(ui, &mut appearance.edge, edge, edge.label());
+                }
+            });
+            ui.add_space(4.0);
+            crate::theme::slider(
+                ui,
+                egui::Slider::new(&mut appearance.position, 0.05..=0.95)
+                    .step_by(0.01)
+                    .text(uu_i18n::text("边缘位置")),
+            );
+            crate::theme::slider(
+                ui,
+                egui::Slider::new(&mut appearance.opacity, 0.35..=1.0)
+                    .step_by(0.01)
+                    .text(uu_i18n::text("背景不透明度")),
+            );
+            theme::switch(ui, &mut appearance.auto_dock, uu_i18n::text("闲置时自动贴边收起"));
+            ui.add_space(6.0);
+            let palette = crate::theme::palette(ui.visuals());
+            let preview_fill = egui::Color32::from_rgba_unmultiplied(
+                palette.overlay.r(),
+                palette.overlay.g(),
+                palette.overlay.b(),
+                (appearance.opacity.clamp(0.35, 1.0) * 255.0).round() as u8,
+            );
+            egui::Frame::none()
+                .fill(preview_fill)
+                .rounding(egui::Rounding::same(10.0))
+                .stroke(egui::Stroke::new(1.0, palette.accent.linear_multiply(appearance.opacity)))
+                .inner_margin(egui::Margin::symmetric(12.0, 6.0))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                        ui.painter().circle_filled(dot_rect.center(), 4.0, palette.accent);
+                        ui.label(
+                            egui::RichText::new(uu_i18n::format!(
+                                "预览 · {} · {}% · {:.0}% 不透明",
+                                appearance.edge.label(),
+                                (appearance.position * 100.0).round() as u32,
+                                appearance.opacity * 100.0
+                            ))
+                            .size(12.0)
+                            .color(palette.text),
+                        );
+                    });
+                });
+            ui.add_space(6.0);
+            if ui
+                .add(crate::theme::secondary_button(uu_i18n::text("恢复悬浮菜单默认值")).small())
+                .clicked()
+            {
+                *appearance = Default::default();
+            }
+        });
+    });
+    group(ui, uu_i18n::text("HUD 统计信息"), |ui| {
         theme::switch(ui,&mut s.hud, uu_i18n::text("启用 HUD"));
         crate::theme::slider(ui,egui::Slider::new(&mut s.hud_appearance.vertical_position,0.0..=1.0).step_by(0.001).text(uu_i18n::text("HUD垂直位置")));
         note(ui,uu_i18n::text("0为画面顶部，1为底部；默认在1080高度下距顶部约36点，HUD始终保持在画面内。"));

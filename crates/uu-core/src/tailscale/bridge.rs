@@ -28,6 +28,111 @@ use zeroize::Zeroizing;
 
 pub(super) const MAX_RESPONSE: u64 = 4 * 1024 * 1024;
 
+fn default_hostname(device_name: &str, fallback_seed: &str) -> String {
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for ch in device_name.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if matches!(ch, '-' | '_' | ' ' | '.') && !slug.is_empty() && !last_dash {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    let suffix = if !slug.is_empty() {
+        if let Some(stripped) = slug.strip_prefix("eclipse-") {
+            if !stripped.is_empty() {
+                stripped.to_owned()
+            } else {
+                slug
+            }
+        } else if slug == "eclipse" {
+            let trimmed: String = fallback_seed
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .take(6)
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            if trimmed.is_empty() {
+                "node".into()
+            } else {
+                trimmed
+            }
+        } else {
+            slug
+        }
+    } else if !device_name.trim().is_empty() {
+        let digest = ring::digest::digest(&ring::digest::SHA256, device_name.trim().as_bytes());
+        hex::encode(&digest.as_ref()[..3])
+    } else {
+        let trimmed: String = fallback_seed
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(8)
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        if trimmed.is_empty() {
+            "node".into()
+        } else {
+            trimmed
+        }
+    };
+    let mut full = format!("eclipse-{suffix}");
+    if full.len() > 63 {
+        full.truncate(63);
+        while full.ends_with('-') {
+            full.pop();
+        }
+    }
+    full
+}
+
+fn is_legacy_random_hostname(name: &str) -> bool {
+    name.len() == 16
+        && name.starts_with("eclipse-")
+        && name[8..]
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+#[cfg(test)]
+mod hostname_tests {
+    use super::*;
+
+    #[test]
+    fn default_hostname_formats_device_name_as_eclipse_slug() {
+        assert_eq!(
+            default_hostname("DESKTOP-ABC123", "deadbeef"),
+            "eclipse-desktop-abc123"
+        );
+        assert_eq!(
+            default_hostname("My_Work PC.01", "deadbeef"),
+            "eclipse-my-work-pc-01"
+        );
+        assert_eq!(
+            default_hostname("Eclipse-Studio", "deadbeef"),
+            "eclipse-studio"
+        );
+        let cn = default_hostname("办公室电脑", "deadbeef");
+        assert!(cn.starts_with("eclipse-") && cn.len() == 14);
+        assert_eq!(cn, default_hostname("办公室电脑", "12345678"));
+        let long = default_hostname(&"a".repeat(80), "deadbeef");
+        assert!(long.len() <= 63 && !long.ends_with('-'));
+    }
+
+    #[test]
+    fn detects_legacy_random_hostname_without_touching_custom_names() {
+        assert!(is_legacy_random_hostname("eclipse-3a7f90c1"));
+        assert!(!is_legacy_random_hostname("eclipse-work-pc"));
+        assert!(!is_legacy_random_hostname("eclipse-desktop-abc123"));
+        assert!(!is_legacy_random_hostname("custom-node"));
+    }
+}
+
 pub(super) fn command() -> Result<Command> {
     let path = std::env::current_exe()?.with_file_name(if cfg!(windows) {
         "eclipse-tailnet.exe"
@@ -172,11 +277,18 @@ impl Bridge {
         }
         let key = Zeroizing::new(hex::encode(nonce()?));
         let client_key = Zeroizing::new(hex::encode(nonce()?));
-        let hostname = format!("eclipse-{}", uuid::Uuid::new_v4().simple());
-        // Stable across restarts, with a different label for each private profile.
+        let seed = uuid::Uuid::new_v4().simple().to_string();
+        let desired = default_hostname(&crate::config::local_device_name(), &seed);
+        // Stable across restarts, using `eclipse-<device>` by default.
         let label = dir.join("hostname");
         if !label.try_exists()? {
-            crate::private_file::write_atomic(&label, hostname[..16].as_bytes())?;
+            crate::private_file::write_atomic(&label, desired.as_bytes())?;
+        } else if let Ok(existing_bytes) = crate::device_trust::read_private(&label) {
+            if let Ok(existing) = std::str::from_utf8(&existing_bytes) {
+                if is_legacy_random_hostname(existing) && desired != existing {
+                    let _ = crate::private_file::write_atomic(&label, desired.as_bytes());
+                }
+            }
         }
         let name = crate::device_trust::read_private(&label)?;
         let name = std::str::from_utf8(&name)?;

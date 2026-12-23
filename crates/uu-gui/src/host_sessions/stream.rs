@@ -84,6 +84,28 @@ fn moved(area: Rect, rect: Rect, delta: Vec2) -> Vec2 {
 }
 
 impl Stream {
+    pub fn with_visible(visible: bool) -> Self {
+        Self {
+            visibility: if visible {
+                Visibility::Ball
+            } else {
+                Visibility::Hidden
+            },
+            ..Self::default()
+        }
+    }
+
+    pub fn set_visible(&mut self, visible: bool) {
+        if visible {
+            if self.visibility == Visibility::Hidden {
+                self.visibility = Visibility::Ball;
+            }
+        } else {
+            self.fold();
+            self.visibility = Visibility::Hidden;
+        }
+    }
+
     pub fn expanded(&self) -> bool {
         self.visibility == Visibility::Panel
     }

@@ -89,6 +89,57 @@ impl CodecPreference {
     pub fn label(self) -> &'static str { match self { Self::Auto => uu_i18n::text("自动协商"), Self::H264 => "H.264", Self::Hevc => "H.265 / HEVC", Self::Av1 => "AV1",Self::Pyrowave=>uu_i18n::text("PyroWave（实验性 / SDR）") } }
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FloatingMenuEdge {
+    #[default]
+    Right,
+    Left,
+    Top,
+}
+impl FloatingMenuEdge {
+    pub const ALL: [Self; 3] = [Self::Left, Self::Top, Self::Right];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Left => uu_i18n::text("左边缘"),
+            Self::Top => uu_i18n::text("顶边缘"),
+            Self::Right => uu_i18n::text("右边缘"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct FloatingMenuAppearance {
+    pub edge: FloatingMenuEdge,
+    /// Fraction along the chosen edge (0.05..=0.95).
+    pub position: f32,
+    /// Background opacity for the floating handle and popup menu (0.35..=1.0).
+    pub opacity: f32,
+    /// Automatically fold into a subtle edge tab after idle delay.
+    pub auto_dock: bool,
+}
+impl Default for FloatingMenuAppearance {
+    fn default() -> Self {
+        Self {
+            edge: FloatingMenuEdge::Right,
+            position: 0.15,
+            opacity: 0.92,
+            auto_dock: true,
+        }
+    }
+}
+impl FloatingMenuAppearance {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            (0.05..=0.95).contains(&self.position) && (0.35..=1.0).contains(&self.opacity),
+            "{}",
+            uu_i18n::format!("悬浮菜单栏位置或不透明度超出有效范围")
+        );
+        Ok(())
+    }
+}
+
 #[derive(Clone,Copy,Debug,Serialize,Deserialize,PartialEq)]
 #[serde(default)]
 pub struct HudAppearance {
@@ -141,6 +192,10 @@ pub struct ClientSettings {
     pub exit_lock: Option<bool>,
     pub start_fullscreen: bool,
     pub floating_menu: bool,
+    #[serde(default)]
+    pub floating_menu_appearance: FloatingMenuAppearance,
+    #[serde(default = "default_true")]
+    pub show_session_center: bool,
     pub hud: bool,
     pub hud_appearance: HudAppearance,
     pub hotkeys: crate::hotkeys::Bindings,
@@ -166,11 +221,12 @@ fn preserve_display_layout<'de, D: serde::Deserializer<'de>>(d: D) -> Result<cra
     Ok(crate::screen_control::DisplayMode::Preserve)
 }
 fn default_network_budget()->u32 {100}
+fn default_true() -> bool { true }
 impl Default for ClientSettings {
     fn default() -> Self {
         Self { fps:60, follow_remote_fps:true,follow_local_fps:false,limit_fps_to_local:true, display_mode:crate::screen_control::DisplayMode::Preserve,
             bitrate:0,custom_mbps:55,network_budget_mbps:default_network_budget(),resolution:0,custom_resolution:[1920,1080],codec:CodecPreference::Auto,rate_control:None,
-            volume:100,muted:false,view_only:false,remote_privacy:Default::default(),exit_lock:None,start_fullscreen:false,floating_menu:true,hud:true,hud_appearance:HudAppearance::default(),hotkeys:crate::hotkeys::Bindings::default(),capture_keyboard:true,
+            volume:100,muted:false,view_only:false,remote_privacy:Default::default(),exit_lock:None,start_fullscreen:false,floating_menu:true,floating_menu_appearance:FloatingMenuAppearance::default(),show_session_center:true,hud:true,hud_appearance:HudAppearance::default(),hotkeys:crate::hotkeys::Bindings::default(),capture_keyboard:true,
             vsync:false,hdr:true,software_decoder:false,prefer_hevc:true,relative_mouse:false,
             cursor_mode:CursorMode::Both,clipboard:true,native_clipboard:true,gamepad:true,nested_shortcuts:false }
     }
@@ -201,6 +257,7 @@ impl ClientSettings {
     pub fn validate(&self) -> Result<()> {
         self.hotkeys.validate()?;
         self.hud_appearance.validate()?;
+        self.floating_menu_appearance.validate()?;
         ensure!((5..=240).contains(&self.fps) && self.bitrate<=6
             && (1..=1000).contains(&self.custom_mbps) && (1..=1000).contains(&self.network_budget_mbps) && self.resolution<=CUSTOM_RESOLUTION && self.volume<=100,
             "{}", uu_i18n::format!("客户端分辨率、帧率、码率或音量无效"));

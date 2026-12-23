@@ -3136,5 +3136,21 @@
   "确定要让被控端进入休眠/睡眠状态吗？当前串流将断开。": "Put the remote host to sleep now? The current stream will disconnect.",
   "确认执行": "Confirm",
   "正在请求远端执行：{action}": "Requesting host action: {action}",
-  "已提交远端操作：{action}": "Host action submitted: {action}"
+  "已提交远端操作：{action}": "Host action submitted: {action}",
+  "左边缘": "Left edge",
+  "顶边缘": "Top edge",
+  "右边缘": "Right edge",
+  "悬浮菜单栏位置或不透明度超出有效范围": "Floating menu position or opacity is out of range",
+  "显示远端会话中心悬浮球": "Show remote session center floating ball",
+  "默认显示在串流画面右侧；关闭后仍可通过工具菜单或快捷键随时打开。": "Shown on the right of the stream by default. When disabled, you can still open it anytime from Tools or its hotkey.",
+  "悬浮菜单栏": "Floating menu bar",
+  "悬停展开、离开收起，{} 可随时隐藏或显示。": "Hover to expand, leave to collapse; {} toggles visibility anytime.",
+  "默认贴靠边缘": "Default dock edge",
+  "边缘位置": "Edge position",
+  "背景不透明度": "Background opacity",
+  "闲置时自动贴边收起": "Auto-dock to edge when idle",
+  "预览 · {} · {}% · {:.0}% 不透明": "Preview · {} · {}% · {:.0}% opacity",
+  "恢复悬浮菜单默认值": "Reset floating menu defaults",
+  "HUD 统计信息": "HUD overlay",
+  "全屏显示": "Enter fullscreen"
 }

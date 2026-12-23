@@ -641,13 +641,17 @@ impl App {
             cursor: cursor::Cursor::default(),
             input_capture: input_capture::Capture::default(),
             view_only: preferences.view_only,
-            stream_menu: stream_menu::StreamMenu::with_visibility(preferences.floating_menu),
+            stream_menu: {
+                let mut menu = stream_menu::StreamMenu::with_visibility(preferences.floating_menu);
+                menu.apply_appearance(preferences.floating_menu_appearance);
+                menu
+            },
             window_sizing: Default::default(),
             tray: None,
             #[cfg(windows)]
             launcher_restart: Default::default(),
             host_sessions: Default::default(),
-            stream_center: Default::default(),
+            stream_center: host_sessions::Stream::with_visible(preferences.show_session_center),
             virtual_display:Default::default(),
             tray_retry:None,
             tray_background:Default::default(),
