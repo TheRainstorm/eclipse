@@ -206,6 +206,9 @@ pub struct ClientSettings {
     pub vsync: bool,
     /// Prefer negotiated HDR10 when the current display and decoder support it.
     pub hdr: bool,
+    /// Real-time AI/GPU video enhancements (Super Resolution, Auto HDR, Frame Gen).
+    #[serde(default)]
+    pub video_enhance: uu_media::enhance::VideoEnhanceConfig,
     pub software_decoder: bool,
     pub prefer_hevc: bool,
     pub relative_mouse: bool,
@@ -231,7 +234,7 @@ impl Default for ClientSettings {
         Self { fps:60, follow_remote_fps:true,follow_local_fps:false,limit_fps_to_local:true, display_mode:crate::screen_control::DisplayMode::Preserve,
             bitrate:0,custom_mbps:55,network_budget_mbps:default_network_budget(),resolution:0,custom_resolution:[1920,1080],codec:CodecPreference::Auto,rate_control:None,fec_percent:default_fec_percent(),
             volume:100,muted:false,view_only:false,remote_privacy:Default::default(),exit_lock:None,start_fullscreen:false,floating_menu:true,floating_menu_appearance:FloatingMenuAppearance::default(),show_session_center:true,hud:true,hud_appearance:HudAppearance::default(),hotkeys:crate::hotkeys::Bindings::default(),capture_keyboard:true,
-            vsync:false,hdr:true,software_decoder:false,prefer_hevc:true,relative_mouse:false,
+            vsync:false,hdr:true,video_enhance:uu_media::enhance::VideoEnhanceConfig::default(),software_decoder:false,prefer_hevc:true,relative_mouse:false,
             cursor_mode:CursorMode::Both,clipboard:true,native_clipboard:true,gamepad:true,nested_shortcuts:false }
     }
 }
@@ -262,6 +265,7 @@ impl ClientSettings {
         self.hotkeys.validate()?;
         self.hud_appearance.validate()?;
         self.floating_menu_appearance.validate()?;
+        ensure!(self.video_enhance.valid(), "{}", uu_i18n::format!("画面增强参数超出有效范围"));
         ensure!(self.fec_percent <= crate::native_fec::MAX_FEC_PERCENT, "{}", uu_i18n::format!("FEC 纠错比例必须在 0%–50% 之间"));
         ensure!((5..=240).contains(&self.fps) && self.bitrate<=6
             && (1..=1000).contains(&self.custom_mbps) && (1..=1000).contains(&self.network_budget_mbps) && self.resolution<=CUSTOM_RESOLUTION && self.volume<=100,
@@ -511,5 +515,21 @@ mod bitrate_tests {
         assert_eq!(mixed[0],30_000);assert!(mixed[1]+mixed[2]<=70_000);assert!(mixed[1]<mixed[2]);
         let disabled=allocate_bitrate_budget(8_000,&[(1,None),(1,None),(1,None)]);
         assert!(disabled.iter().all(|kbps|*kbps>=1));assert!(disabled.iter().sum::<u32>()<=8_000);
+    }
+    #[test]
+    fn video_enhance_defaults_preserve_legacy_profiles_and_validate_bounds() {
+        let legacy: ClientSettings = serde_json::from_str(r#"{"fps":60,"hdr":true}"#).unwrap();
+        assert!(!legacy.video_enhance.any_enabled());
+        legacy.validate().unwrap();
+        let mut custom = ClientSettings::default();
+        custom.video_enhance.super_resolution.placement = uu_media::enhance::EnhancePlacement::Auto;
+        custom.video_enhance.auto_hdr.placement = uu_media::enhance::EnhancePlacement::Auto;
+        custom.video_enhance.frame_gen.placement = uu_media::enhance::EnhancePlacement::Client;
+        custom.validate().unwrap();
+        let roundtrip: ClientSettings = serde_json::from_slice(&serde_json::to_vec(&custom).unwrap()).unwrap();
+        assert_eq!(roundtrip.video_enhance, custom.video_enhance);
+        let mut invalid = ClientSettings::default();
+        invalid.video_enhance.auto_hdr.peak_nits = 50;
+        assert!(invalid.validate().is_err());
     }
 }

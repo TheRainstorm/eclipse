@@ -159,6 +159,186 @@ fn video(ui: &mut egui::Ui, s: &mut Settings, state: &State<'_>) {
         theme::switch(ui,&mut s.software_decoder, uu_i18n::text("使用软件解码"));
         note(ui, uu_i18n::text("默认优先使用硬件解码。更改后重新连接此设备生效。"));
     });
+    group(ui, uu_i18n::text("AI 画面增强（超分 / 自动 HDR / 补帧）"), |ui| {
+        use uu_core::video_enhance::{
+            AutoHdrMethod, EnhancePlacement, FrameGenMode, FrameGenQuality, SuperResolutionMethod,
+        };
+        let enhance = &mut s.video_enhance;
+
+        ui.label(RichText::new(uu_i18n::text("实时超分辨率")).strong());
+        egui::Grid::new("settings-enhance-sr-grid")
+            .num_columns(2)
+            .spacing([24.0, 10.0])
+            .show(ui, |ui| {
+                ui.label(uu_i18n::text("运行位置"));
+                combo(ui, "enhance-sr-place", enhance.super_resolution.placement.label(), |ui| {
+                    for place in EnhancePlacement::ALL {
+                        crate::theme::selectable_value(
+                            ui,
+                            &mut enhance.super_resolution.placement,
+                            place,
+                            place.label(),
+                        );
+                    }
+                });
+                ui.end_row();
+                if enhance.super_resolution.placement.is_enabled() {
+                    ui.label(uu_i18n::text("超分算法"));
+                    combo(ui, "enhance-sr-method", enhance.super_resolution.method.label(), |ui| {
+                        for method in SuperResolutionMethod::ALL {
+                            crate::theme::selectable_value(
+                                ui,
+                                &mut enhance.super_resolution.method,
+                                method,
+                                method.label(),
+                            );
+                        }
+                    });
+                    ui.end_row();
+                    ui.label(uu_i18n::text("锐化强度"));
+                    crate::theme::slider(
+                        ui,
+                        egui::Slider::new(&mut enhance.super_resolution.sharpness, 0.0..=1.0)
+                            .step_by(0.05)
+                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                    );
+                    ui.end_row();
+                    if matches!(
+                        enhance.super_resolution.method,
+                        SuperResolutionMethod::Auto | SuperResolutionMethod::NvidiaVsr
+                    ) {
+                        ui.label(uu_i18n::text("NVIDIA VSR 质量档位"));
+                        ui.horizontal(|ui| {
+                            for q in 1u8..=4 {
+                                crate::theme::radio_value(
+                                    ui,
+                                    &mut enhance.super_resolution.vsr_quality,
+                                    q,
+                                    format!("{q}"),
+                                );
+                            }
+                        });
+                        ui.end_row();
+                    }
+                }
+            });
+        note(
+            ui,
+            uu_i18n::text("自动模式优先在控制端执行（不增加网络带宽）：NVIDIA 优先 RTX VSR、Intel 核显优先 Intel VSR，AMD 及全平台自动使用 FSR 1.0 / CAS。选择被控端时在远端重连后生效。"),
+        );
+
+        ui.separator();
+        ui.label(RichText::new(uu_i18n::text("自动 HDR（SDR 转 HDR）")).strong());
+        egui::Grid::new("settings-enhance-hdr-grid")
+            .num_columns(2)
+            .spacing([24.0, 10.0])
+            .show(ui, |ui| {
+                ui.label(uu_i18n::text("运行位置"));
+                combo(ui, "enhance-hdr-place", enhance.auto_hdr.placement.label(), |ui| {
+                    for place in EnhancePlacement::ALL {
+                        crate::theme::selectable_value(
+                            ui,
+                            &mut enhance.auto_hdr.placement,
+                            place,
+                            place.label(),
+                        );
+                    }
+                });
+                ui.end_row();
+                if enhance.auto_hdr.placement.is_enabled() {
+                    ui.label(uu_i18n::text("自动 HDR 算法"));
+                    combo(ui, "enhance-hdr-method", enhance.auto_hdr.method.label(), |ui| {
+                        for method in AutoHdrMethod::ALL {
+                            crate::theme::selectable_value(
+                                ui,
+                                &mut enhance.auto_hdr.method,
+                                method,
+                                method.label(),
+                            );
+                        }
+                    });
+                    ui.end_row();
+                    ui.label(uu_i18n::text("峰值亮度目标"));
+                    crate::theme::slider(
+                        ui,
+                        egui::Slider::new(&mut enhance.auto_hdr.peak_nits, 250..=2000)
+                            .step_by(50.0)
+                            .suffix(" nits"),
+                    );
+                    ui.end_row();
+                    ui.label(uu_i18n::text("高光色彩饱和度"));
+                    crate::theme::slider(
+                        ui,
+                        egui::Slider::new(&mut enhance.auto_hdr.saturation, 0.80..=1.40)
+                            .step_by(0.02)
+                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                    );
+                    ui.end_row();
+                }
+            });
+        note(
+            ui,
+            uu_i18n::text("远端桌面为 SDR 且控制端支持 HDR 显示时生效。自动模式下，NVIDIA（RTX Video HDR）或 AMD 独显被控端在 10 位 HDR10 通道可用时会直接在被控端升级为 10 位 HDR10 串流；否则自动回退至控制端实时升级。"),
+        );
+
+        ui.separator();
+        ui.label(RichText::new(uu_i18n::text("实时光流补帧")).strong());
+        egui::Grid::new("settings-enhance-fg-grid")
+            .num_columns(2)
+            .spacing([24.0, 10.0])
+            .show(ui, |ui| {
+                ui.label(uu_i18n::text("运行位置"));
+                combo(ui, "enhance-fg-place", enhance.frame_gen.placement.label(), |ui| {
+                    for place in EnhancePlacement::ALL {
+                        crate::theme::selectable_value(
+                            ui,
+                            &mut enhance.frame_gen.placement,
+                            place,
+                            place.label(),
+                        );
+                    }
+                });
+                ui.end_row();
+                if enhance.frame_gen.placement.is_enabled() {
+                    ui.label(uu_i18n::text("补帧模式"));
+                    combo(ui, "enhance-fg-mode", enhance.frame_gen.mode.label(), |ui| {
+                        for mode in FrameGenMode::ALL {
+                            crate::theme::selectable_value(
+                                ui,
+                                &mut enhance.frame_gen.mode,
+                                mode,
+                                mode.label(),
+                            );
+                        }
+                    });
+                    ui.end_row();
+                    ui.label(uu_i18n::text("光流质量"));
+                    combo(ui, "enhance-fg-quality", enhance.frame_gen.quality.label(), |ui| {
+                        for quality in FrameGenQuality::ALL {
+                            crate::theme::selectable_value(
+                                ui,
+                                &mut enhance.frame_gen.quality,
+                                quality,
+                                quality.label(),
+                            );
+                        }
+                    });
+                    ui.end_row();
+                    ui.label(uu_i18n::text("输出帧率上限"));
+                    crate::theme::slider(
+                        ui,
+                        egui::Slider::new(&mut enhance.frame_gen.max_output_fps, 60..=240)
+                            .step_by(10.0)
+                            .suffix(" FPS"),
+                    );
+                    ui.end_row();
+                }
+            });
+        note(
+            ui,
+            uu_i18n::text("自动模式优先在控制端使用 GPU 双向光流补帧（如 60→120 FPS，不增加网络带宽）。补帧会引入约半帧的平滑延迟，竞技 FPS 游戏建议关闭；被控端补帧需重新连接后生效。"),
+        );
+    });
 }
 fn encoding(ui:&mut egui::Ui,s:&mut Settings,state:&State<'_>) {
     group(ui,uu_i18n::text("编码与码率"),|ui| {

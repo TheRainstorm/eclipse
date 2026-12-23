@@ -51,6 +51,9 @@ pub struct Tuning {
     /// Windows hardware MFT QualityVsSpeed: 0 = fastest, 100 = quality.
     /// None retains the best-effort low-latency default on older drivers.
     pub nvidia_quality_vs_speed: Option<u8>,
+    /// Per-session negotiated host-side GPU enhancements (never serialized into host config).
+    #[serde(skip)]
+    pub enhance: crate::enhance::HostEnhanceSettings,
 }
 
 impl Default for Tuning {
@@ -67,6 +70,7 @@ impl Default for Tuning {
             intel_vbv_frames: None,
             intel_mf_quality_vs_speed: None,
             nvidia_quality_vs_speed: None,
+            enhance: Default::default(),
         }
     }
 }
@@ -107,8 +111,8 @@ impl Tuning {
         Ok(())
     }
     pub fn allows_software_fallback(self) -> bool {
-        // A texture preference alone does not require a particular codec or driver.
-        Self { intel_gpu_input: true, ..self } == Self::default()
+        // A texture preference or optional post-processing alone does not require a particular driver.
+        Self { intel_gpu_input: true, enhance: Default::default(), ..self } == Self::default()
     }
 
     pub fn custom_intel(self) -> bool {

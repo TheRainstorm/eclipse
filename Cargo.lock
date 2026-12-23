@@ -5726,6 +5726,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tracing",
+ "uu-i18n",
  "uu-proto",
  "windows 0.62.2",
  "windows-core 0.62.2",

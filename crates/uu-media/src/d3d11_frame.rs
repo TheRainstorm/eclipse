@@ -29,3 +29,27 @@ impl Frame {
         Err("D3D11 display views are unavailable".into())
     }
 }
+
+#[cfg(not(all(windows, any(feature = "d3d11va", feature = "mf-encode"))))]
+pub fn primary_gpu_vendor_id() -> u32 {
+    0
+}
+
+#[cfg(not(all(windows, any(feature = "d3d11va", feature = "mf-encode"))))]
+#[derive(Default)]
+pub struct HostGpuFrameGen;
+
+#[cfg(not(all(windows, any(feature = "d3d11va", feature = "mf-encode"))))]
+impl HostGpuFrameGen {
+    pub fn new() -> Self {
+        Self
+    }
+    pub fn reset(&mut self) {}
+    pub fn step(
+        &mut self,
+        _: &crate::RawFrame,
+        _: crate::enhance::FrameGenQuality,
+    ) -> Option<crate::RawFrame> {
+        None
+    }
+}

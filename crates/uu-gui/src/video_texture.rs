@@ -55,6 +55,8 @@ pub(crate) struct NativeImage {
     pub consumed:Arc<std::sync::atomic::AtomicU64>,pub valid:Arc<std::sync::atomic::AtomicBool>,
     pub rect:[f32;4],pub source_white:f32,pub cursor:Option<uu_core::native_cursor::Snapshot>,
     pub observation:Option<FrameObservation>,
+    pub enhance: uu_core::video_enhance::CppEnhanceParams,
+    pub enhance_status: Arc<Mutex<uu_core::video_enhance::CppEnhanceStatus>>,
     layout: native_scale::Layout,
 }
 /// Late-latch latest same-source decoded frame before native GPU conversion.
@@ -65,10 +67,27 @@ pub(super) fn late_latch_enabled() -> bool {
         && *ENABLED
             .get_or_init(|| std::env::var("ECLIPSE_EXPERIMENT_LATE_LATCH").as_deref() != Ok("0"))
 }
+struct FrameGenPacer {
+    last_source_at: Option<std::time::Instant>,
+    interval_ema: std::time::Duration,
+    interp_emitted: bool,
+}
+impl Default for FrameGenPacer {
+    fn default() -> Self {
+        Self {
+            last_source_at: None,
+            interval_ema: std::time::Duration::from_micros(16_667),
+            interp_emitted: false,
+        }
+    }
+}
+
 pub struct VideoTexture {
     continuity:Mutex<frame_continuity::Continuity>,
     cursor:Mutex<Option<uu_core::native_cursor::Snapshot>>,
     fallback_cursor:Mutex<video_cursor::Fallback>,
+    fg_pacer: Mutex<FrameGenPacer>,
+    enhance_status: Arc<Mutex<uu_core::video_enhance::CppEnhanceStatus>>,
     size: [usize; 2],
     gpu: Option<Arc<Mutex<Planes>>>,
     fallback: Option<egui::TextureHandle>,
@@ -93,7 +112,8 @@ impl VideoTexture {
         Self::new_with_observation(ctx,gl,image,observation,source_white_nits)
     }
     fn new_with_observation(ctx:&egui::Context,gl:Option<&Arc<glow::Context>>,image:DisplayImage,observation:Option<FrameObservation>,source_white_nits:f32)->Self {
-        let gpu = gl.and_then(|gl| match unsafe { Planes::new(gl.clone()) } {
+        let enhance_status = Arc::new(Mutex::new(uu_core::video_enhance::CppEnhanceStatus::default()));
+        let gpu = gl.and_then(|gl| match unsafe { Planes::new(gl.clone(), enhance_status.clone()) } {
             Ok(p) => Some(Arc::new(Mutex::new(p))),
             Err(e) => {
                 eprintln!("planar video renderer unavailable, using RGBA: {e}");
@@ -103,6 +123,8 @@ impl VideoTexture {
         let mut texture = Self {
             continuity:Mutex::new(Default::default()),
             cursor:Mutex::new(None),fallback_cursor:Mutex::new(Default::default()),
+            fg_pacer: Mutex::new(FrameGenPacer::default()),
+            enhance_status,
             size: [0, 0],
             gpu,
             fallback: None,
@@ -157,6 +179,20 @@ impl VideoTexture {
         self.set_with_observation(ctx,image,observation)
     }
     fn set_with_observation(&mut self,ctx:&egui::Context,image:DisplayImage,observation:Option<FrameObservation>) {
+        {
+            let now = std::time::Instant::now();
+            let mut pacer = self.fg_pacer.lock().unwrap();
+            if let Some(prev) = pacer.last_source_at {
+                let dt = now.saturating_duration_since(prev);
+                if dt >= std::time::Duration::from_millis(4) && dt <= std::time::Duration::from_millis(100) {
+                    let ema_us = (pacer.interval_ema.as_micros() as f64 * 0.75
+                        + dt.as_micros() as f64 * 0.25) as u64;
+                    pacer.interval_ema = std::time::Duration::from_micros(ema_us.clamp(4_000, 100_000));
+                }
+            }
+            pacer.last_source_at = Some(now);
+            pacer.interp_emitted = false;
+        }
         if let DisplayImage::Decoded(_, frame, color) = &image {
             if let Some(gpu) = &self.gpu {
                 if valid(frame) || (frame.gpu && frame.is_consistent()) {
@@ -289,6 +325,47 @@ impl VideoTexture {
     pub fn set_native_cursor(&self,state:Option<uu_core::native_cursor::Snapshot>) {
         if let Some(gpu)=&self.gpu {gpu.lock().unwrap().cursor.state=state.clone();}
         *self.cursor.lock().unwrap()=state;
+    }
+    pub fn set_enhance_plan(
+        &self,
+        ctx: &egui::Context,
+        plan: uu_core::video_enhance::ClientPlan,
+    ) {
+        let mut params = plan.params;
+        if plan.frame_gen_active {
+            let now = std::time::Instant::now();
+            let mut pacer = self.fg_pacer.lock().unwrap();
+            let min_interval = std::time::Duration::from_secs_f64(
+                1.0 / plan.frame_gen_max_fps.clamp(60, 240) as f64,
+            );
+            let adaptive_skip = plan.frame_gen_mode == uu_core::video_enhance::FrameGenMode::Adaptive
+                && pacer.interval_ema <= min_interval.mul_f32(1.1);
+            if !adaptive_skip {
+                if let Some(last) = pacer.last_source_at {
+                    let half = (pacer.interval_ema / 2).max(min_interval);
+                    let elapsed = now.saturating_duration_since(last);
+                    if !pacer.interp_emitted {
+                        if elapsed >= half.mul_f32(0.75)
+                            && elapsed <= std::time::Duration::from_millis(120)
+                        {
+                            pacer.interp_emitted = true;
+                            params.fg_blend = 0.5;
+                        } else if elapsed < half {
+                            let wait = half
+                                .saturating_sub(elapsed)
+                                .max(std::time::Duration::from_millis(1));
+                            ctx.request_repaint_after(wait);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(gpu) = &self.gpu {
+            gpu.lock().unwrap().enhance = params;
+        }
+    }
+    pub fn enhance_status(&self) -> uu_core::video_enhance::CppEnhanceStatus {
+        *self.enhance_status.lock().unwrap()
     }
     /// Non-destructive full-resolution capture of the current remote frame for
     /// user screenshots (clipboard or PNG save). Unlike `snapshot()`, this never
@@ -503,6 +580,13 @@ struct Planes {
     hdr_output_uniform: Option<glow::UniformLocation>,
     sdr_white_uniform: Option<glow::UniformLocation>,
     source_white_uniform: Option<glow::UniformLocation>,
+    enhance_sr_mode_uniform: Option<glow::UniformLocation>,
+    enhance_sharpness_uniform: Option<glow::UniformLocation>,
+    enhance_auto_hdr_uniform: Option<glow::UniformLocation>,
+    enhance_peak_nits_uniform: Option<glow::UniformLocation>,
+    enhance_saturation_uniform: Option<glow::UniformLocation>,
+    enhance: uu_core::video_enhance::CppEnhanceParams,
+    enhance_status: Arc<Mutex<uu_core::video_enhance::CppEnhanceStatus>>,
     vao: glow::VertexArray,
     textures: [glow::Texture; 3],
     size: [u32; 2],
@@ -535,7 +619,10 @@ struct Planes {
     importer: Option<dma_buf_renderer::Importer>,
 }
 impl Planes {
-    unsafe fn new(gl: Arc<glow::Context>) -> Result<Self, String> {
+    unsafe fn new(
+        gl: Arc<glow::Context>,
+        enhance_status: Arc<Mutex<uu_core::video_enhance::CppEnhanceStatus>>,
+    ) -> Result<Self, String> {
         let header = if gl.version().is_embedded {
             "#version 300 es\nprecision highp float;\n"
         } else {
@@ -600,6 +687,11 @@ impl Planes {
         let hdr_output_uniform = gl.get_uniform_location(program, "hdr_output");
         let sdr_white_uniform = gl.get_uniform_location(program, "sdr_white");
         let source_white_uniform = gl.get_uniform_location(program, "source_white");
+        let enhance_sr_mode_uniform = gl.get_uniform_location(program, "enhance_sr_mode");
+        let enhance_sharpness_uniform = gl.get_uniform_location(program, "enhance_sharpness");
+        let enhance_auto_hdr_uniform = gl.get_uniform_location(program, "enhance_auto_hdr");
+        let enhance_peak_nits_uniform = gl.get_uniform_location(program, "enhance_peak_nits");
+        let enhance_saturation_uniform = gl.get_uniform_location(program, "enhance_saturation");
         let previous_program = gl.get_parameter_program(glow::CURRENT_PROGRAM);
         gl.use_program(Some(program));
         for (unit, name) in ["plane0", "plane1", "plane2"].iter().enumerate() {
@@ -624,6 +716,13 @@ impl Planes {
             hdr_output_uniform,
             sdr_white_uniform,
             source_white_uniform,
+            enhance_sr_mode_uniform,
+            enhance_sharpness_uniform,
+            enhance_auto_hdr_uniform,
+            enhance_peak_nits_uniform,
+            enhance_saturation_uniform,
+            enhance: uu_core::video_enhance::CppEnhanceParams::default(),
+            enhance_status,
             vao,
             textures: textures.try_into().unwrap(),
             size: [0, 0],
@@ -836,12 +935,19 @@ impl Planes {
         if self.native_disabled {
             return None;
         }
+        let force_rgb = self.enhance.sr_method != 0
+            || self.enhance.auto_hdr_method != 0
+            || self.enhance.fg_quality != 0;
         let wanted = |frame: &RawFrame, color: YuvColor| {
-            native_scale::output(
-                frame.format == PixelFormat::Nv12 && !color.hdr(),
-                [frame.width, frame.height],
-                rect,
-            )
+            if force_rgb {
+                native_scale::Layout::Original
+            } else {
+                native_scale::output(
+                    frame.format == PixelFormat::Nv12 && !color.hdr(),
+                    [frame.width, frame.height],
+                    rect,
+                )
+            }
         };
         // A static stream may receive no new decoded frame during a resize.
         // Reuse its retained exact image and observation to change output, not
@@ -906,11 +1012,14 @@ impl Planes {
                         // Keep the pending latest decoded image and the old
                         // converted image's exact ready/observation together.
                         return self.native_active.then(|| {
-                            self.native.as_ref().unwrap().image(
+                            let mut img = self.native.as_ref().unwrap().image(
                                 rect,
                                 source_white,
                                 self.cursor.state.clone(),
-                            )
+                            );
+                            img.enhance = self.enhance;
+                            img.enhance_status = self.enhance_status.clone();
+                            img
                         });
                     }
                     if let Some(event) = self
@@ -954,11 +1063,14 @@ impl Planes {
             }
         }
         self.native_active.then(|| {
-            self.native.as_ref().unwrap().image(
+            let mut img = self.native.as_ref().unwrap().image(
                 rect,
                 source_white,
                 self.cursor.state.clone(),
-            )
+            );
+            img.enhance = self.enhance;
+            img.enhance_status = self.enhance_status.clone();
+            img
         })
     }
     #[cfg(windows)]
@@ -1168,6 +1280,31 @@ impl Planes {
         gl.uniform_1_i32(self.hdr_output_uniform.as_ref(),i32::from(hdr_output));
         gl.uniform_1_f32(self.sdr_white_uniform.as_ref(),white_nits/80.);
         gl.uniform_1_f32(self.source_white_uniform.as_ref(),source_white);
+        let sr_gl_mode = match self.enhance.sr_method {
+            0 => 0,
+            5 => 1, // CAS
+            _ => 2, // FSR1 / Auto edge-adaptive sharpen on OpenGL
+        };
+        let auto_hdr_gl = i32::from(
+            self.enhance.auto_hdr_method != 0
+                && !(self.color.hdr() || self.layout == Some(PixelFormat::ScRgb16))
+                && hdr_output,
+        );
+        gl.uniform_1_i32(self.enhance_sr_mode_uniform.as_ref(), sr_gl_mode);
+        gl.uniform_1_f32(self.enhance_sharpness_uniform.as_ref(), self.enhance.sr_sharpness);
+        gl.uniform_1_i32(self.enhance_auto_hdr_uniform.as_ref(), auto_hdr_gl);
+        gl.uniform_1_f32(self.enhance_peak_nits_uniform.as_ref(), self.enhance.auto_hdr_peak_nits.max(250.0));
+        gl.uniform_1_f32(self.enhance_saturation_uniform.as_ref(), if self.enhance.auto_hdr_saturation > 0.0 { self.enhance.auto_hdr_saturation } else { 1.0 });
+        {
+            let mut st = self.enhance_status.lock().unwrap();
+            st.active_sr = match sr_gl_mode {
+                1 => 4, // CAS
+                2 => 3, // FSR 1.0
+                _ => 0,
+            };
+            st.active_auto_hdr = if auto_hdr_gl != 0 { 2 } else { 0 };
+            st.active_fg = 0;
+        }
         self.cursor.bind(gl);
         let configured=started.elapsed().as_secs_f64();
         gl.draw_arrays(glow::TRIANGLES, 0, 3);

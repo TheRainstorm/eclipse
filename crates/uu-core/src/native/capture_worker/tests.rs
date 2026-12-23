@@ -409,6 +409,7 @@ mod overlap_integration_tests {
             }),
             Arc::default(),
             Some(true),
+            None,
         );
         (worker, tx, observed, release, refresh)
     }
@@ -585,5 +586,81 @@ mod owner_pacing_idr_tests {
         refresh.store(true, Ordering::Release);
         apply_refresh_request(&refresh, &mut encoder);
         assert_eq!(encoder.requests, 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn host_frame_gen_synthesizes_midpoint_frames_with_monotonic_pts() {
+        struct RecordingEncoder(bool);
+        impl uu_media::VideoEncoder for RecordingEncoder {
+            fn backend_name(&self) -> &str {
+                "fg-test-encoder"
+            }
+            fn codec(&self) -> VideoCodec {
+                VideoCodec::H264
+            }
+            fn request_keyframe(&mut self) {
+                self.0 = true;
+            }
+            fn set_bitrate(&mut self, _: u32) -> Result<(), uu_media::CodecError> {
+                Ok(())
+            }
+            fn encode(
+                &mut self,
+                frame: &uu_media::RawFrame,
+            ) -> Result<Vec<uu_media::EncodedFrame>, uu_media::CodecError> {
+                Ok(vec![uu_media::EncodedFrame {
+                    data: vec![0u8].into(),
+                    pts: frame.pts,
+                    is_keyframe: std::mem::take(&mut self.0),
+                }])
+            }
+        }
+        let settings = uu_media::encoder::Settings {
+            hdr: false,
+            source_hdr: None,
+            tuning: Default::default(),
+            codec: VideoCodec::H264,
+            rate_control: Default::default(),
+            width: 64,
+            height: 64,
+            fps: 60,
+            bitrate_kbps: 1000,
+            preference: EncoderPreference::Software,
+        };
+        let capture = uu_capture::open(&CaptureSource::Synthetic {
+            width: 64,
+            height: 64,
+            fps: 60,
+        })
+        .unwrap();
+        let mut producer = Worker::start_with_frame_gen(
+            capture,
+            settings,
+            Arc::default(),
+            Box::new(RecordingEncoder(false)),
+            Arc::default(),
+            Some(uu_media::enhance::FrameGenQuality::Balanced),
+        );
+        let mut pts = Vec::new();
+        for _ in 0..5 {
+            let sample = timeout(Duration::from_secs(2), producer.frames.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            pts.push(sample.pts.0);
+        }
+        producer.stop().await.unwrap();
+        assert_eq!(pts.len(), 5);
+        for w in pts.windows(2) {
+            assert!(w[1] > w[0], "PTS must stay strictly monotonic: {pts:?}");
+        }
+        // Frame 0 is source#0, frame 1 is midpoint(source#0, source#1), frame 2 is source#1.
+        let half_a = pts[1] - pts[0];
+        let half_b = pts[2] - pts[1];
+        assert!(
+            half_a.abs_diff(half_b) <= 2,
+            "interpolated frame should sit at midpoint between source frames: {pts:?}"
+        );
     }
 }

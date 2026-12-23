@@ -1,5 +1,6 @@
 // DXGI presentation for a single native video window. MIT OR Apache-2.0.
 #include "d3d11_hdr_display.h"
+#include "d3d11_enhance.h"
 #include <d3d11.h>
 #include <d3d11_4.h>
 #include <d3dcompiler.h>
@@ -7,6 +8,7 @@
 #include <vector>
 #include <cstring>
 #include <cstdlib>
+#include <cmath>
 #include <d3d10.h>
 #include <dxgi1_5.h>
 #include <wrl/client.h>
@@ -385,9 +387,18 @@ struct NativePresentation:Presentation {
     bool debug_enabled=false;int debug_hdr=-1;float debug_white=0;uint64_t debug_serial=0;
     ComPtr<ID3D11Texture2D> debug_target;std::vector<uint16_t> debug_pixels;
     unsigned debug_width=0,debug_height=0;
+    EclipseEnhancer* enhancer=nullptr;
+    EclipseEnhanceParams enhance_params{};
+    EclipseEnhanceStatus enhance_status{};
+    ComPtr<ID3D11Texture2D> enhanced_tex;
+    ComPtr<ID3D11ShaderResourceView> enhanced_srv;
+    uint64_t last_fg_source=0,last_fg_ready=0;
+    unsigned image_width=0,image_height=0;
     struct alignas(16) Params {float rect[4]{},output[4]{},flags[4]{},cursor[4]{},levels[4]{},coeff[4]{},planes[4]{},ui_bounds[4]{};} params;
     explicit NativePresentation(HWND hwnd):Presentation(hwnd,true) {
         check(device.As(&modern),"query native presentation fence device");check(context.As(&commands),"query native presentation fence context");
+        enhancer=eclipse_enhancer_create(device.Get(),context.Get());
+        enhance_status.vendor_id=eclipse_enhancer_vendor_id(device.Get());
         std::fprintf(stderr,"{\"event\":\"native_composition\",\"ui_slots\":3}\n");
         const char shader[]=R"(
 Texture2D<float2> chroma:register(t4);
@@ -451,6 +462,7 @@ float4 ps_sdr(float4 pos:SV_Position):SV_Target{return float4(compose(pos),1);}
         check(device->CreateSamplerState(&sd,&linear),"create native video sampler");sd.Filter=D3D11_FILTER_MIN_MAG_MIP_POINT;check(device->CreateSamplerState(&sd,&nearest),"create native cursor sampler");
         D3D11_RASTERIZER_DESC rd{};rd.FillMode=D3D11_FILL_SOLID;rd.CullMode=D3D11_CULL_NONE;rd.DepthClipEnable=TRUE;check(device->CreateRasterizerState(&rd,&rasterizer),"create native composition rasterizer");
     }
+    ~NativePresentation(){if(enhancer){eclipse_enhancer_destroy(enhancer);enhancer=nullptr;}}
     void bind_target(unsigned w,unsigned h,DXGI_FORMAT format){
         // D3D11 keeps buffer zero's view usable across flips. All references
         // to the old buffer must be released before ResizeBuffers.
@@ -515,6 +527,8 @@ float4 ps_sdr(float4 pos:SV_Position):SV_Target{return float4(compose(pos),1);}
             chroma_view=std::move(next_chroma);
             params.planes[0]=chroma_view?1.f/desc.Width:0;
             params.planes[1]=chroma_view?1.f/desc.Height:0;
+            image_width=desc.Width;image_height=desc.Height;
+            enhanced_srv.Reset();enhanced_tex.Reset();
             image=next_image;image_view=next_view;ready=next_ready;consumed=next_consumed;source_id=id;
         }
         params.planes[2]=bounds?1.f:0.f;
@@ -538,16 +552,18 @@ float4 ps_sdr(float4 pos:SV_Position):SV_Target{return float4(compose(pos),1);}
         Presentation::deactivate();
         last_present_result=E_FAIL;
         chroma_view.Reset();image_view.Reset();image.Reset();ready.Reset();consumed.Reset();source_id=0;
+        enhanced_srv.Reset();enhanced_tex.Reset();last_fg_source=0;last_fg_ready=0;image_width=0;image_height=0;
         offered=false;submitted_return=0;params.flags[3]=0;
         for(auto& v:cursor_views)v.Reset();for(auto& c:cursors)c.Reset();cursor_width=cursor_height=0;
     }
     void begin(){offered=false;params.flags[3]=0;observation_ready=false;}
     DXGI_FORMAT desired_format() const {
         // info() refreshes the physical output in begin(), even with a cached
-        // scene. Unknown destinations, HDR and the linear FP16 pixel inspector
-        // all retain the floating-point path.
+        // scene. Unknown destinations, HDR, Auto HDR on an HDR display, and the
+        // linear FP16 pixel inspector all retain the floating-point path.
         const bool sdr_video=offered&&params.flags[0]==0;
-        return sdr_pixel&&sdr_video&&known_sdr_output&&!debug_enabled?sdr_format:scrgb_format;
+        const bool client_auto_hdr=enhance_params.auto_hdr_method!=0&&hdr;
+        return sdr_pixel&&sdr_video&&!client_auto_hdr&&known_sdr_output&&!debug_enabled?sdr_format:scrgb_format;
     }
     int present(unsigned index,bool vsync,bool unchanged){
         submitted_return=0;
@@ -559,12 +575,61 @@ float4 ps_sdr(float4 pos:SV_Position):SV_Target{return float4(compose(pos),1);}
         if(!admit_frame(vsync))return 2;
         if(desired!=buffer_format)configure_target(width,height,desired);
         if(offered)check(commands->Wait(ready.Get(),ready_value),"GPU wait for converted native video");
-        params.output[0]=float(width);params.output[1]=float(height);params.output[2]=(debug_enabled&&debug_white>0?debug_white:white)/80;params.flags[1]=(debug_enabled&&debug_hdr>=0?debug_hdr!=0:hdr)?1:0;params.flags[2]=offered?1:0;
+        const bool output_hdr=(debug_enabled&&debug_hdr>=0?debug_hdr!=0:hdr);
+        const float output_white=(debug_enabled&&debug_white>0?debug_white:white);
+        ID3D11ShaderResourceView* active_video_view=offered?image_view.Get():nullptr;
+        ID3D11ShaderResourceView* active_chroma_view=offered?chroma_view.Get():nullptr;
+        bool effective_source_hdr=(params.flags[0]>0.5f);
+        enhance_status={enhancer?eclipse_enhancer_vendor_id(device.Get()):0,0,0,0};
+        if(offered&&enhancer&&image&&image_view&&!chroma_view&&image_width>=2&&image_height>=2) {
+            const bool want_any=(enhance_params.sr_method!=0)||(enhance_params.auto_hdr_method!=0&&!effective_source_hdr&&output_hdr)||(enhance_params.fg_quality!=0);
+            if(want_any) {
+                unsigned dst_w=(unsigned)std::max(2.f,std::min(float(width),std::round(params.rect[2])));
+                unsigned dst_h=(unsigned)std::max(2.f,std::min(float(height),std::round(params.rect[3])));
+                ID3D11Texture2D* stage_tex=image.Get();
+                bool stage_hdr=effective_source_hdr;
+                if(ID3D11Texture2D* processed=eclipse_enhancer_process(
+                    enhancer,image.Get(),image_view.Get(),image_width,image_height,dst_w,dst_h,
+                    effective_source_hdr,output_hdr,output_white,enhance_params,&stage_hdr,&enhance_status)) {
+                    stage_tex=processed;
+                    effective_source_hdr=stage_hdr;
+                }
+                if(enhance_params.fg_quality!=0) {
+                    D3D11_TEXTURE2D_DESC sd{};stage_tex->GetDesc(&sd);
+                    if(source_id!=last_fg_source||ready_value!=last_fg_ready) {
+                        eclipse_enhancer_push_fg_frame(enhancer,stage_tex,sd.Width,sd.Height,sd.Format);
+                        last_fg_source=source_id;last_fg_ready=ready_value;
+                    }
+                    if(enhance_params.fg_blend>0.01f&&enhance_params.fg_blend<0.99f) {
+                        if(ID3D11Texture2D* interp=eclipse_enhancer_interpolate(enhancer,enhance_params.fg_quality,enhance_params.fg_blend,&enhance_status)) {
+                            stage_tex=interp;
+                        }
+                    } else {
+                        enhance_status.active_fg=1;
+                    }
+                }
+                if(stage_tex!=image.Get()) {
+                    if(enhanced_tex.Get()!=stage_tex||!enhanced_srv) {
+                        enhanced_srv.Reset();
+                        if(SUCCEEDED(device->CreateShaderResourceView(stage_tex,nullptr,&enhanced_srv))) {
+                            enhanced_tex=stage_tex;
+                        } else {
+                            enhanced_tex.Reset();
+                        }
+                    }
+                    if(enhanced_srv) {
+                        active_video_view=enhanced_srv.Get();
+                        active_chroma_view=nullptr;
+                    }
+                }
+            }
+        }
+        params.output[0]=float(width);params.output[1]=float(height);params.output[2]=output_white/80;params.flags[0]=effective_source_hdr?1:0;params.flags[1]=output_hdr?1:0;params.flags[2]=offered?1:0;
         context->UpdateSubresource(parameters.Get(),0,nullptr,&params,0,0);
         context->OMSetRenderTargets(1,render_target.GetAddressOf(),nullptr);context->OMSetBlendState(nullptr,nullptr,0xffffffff);context->OMSetDepthStencilState(nullptr,0);context->RSSetState(rasterizer.Get());
         D3D11_VIEWPORT viewport{0,0,float(width),float(height),0,1};context->RSSetViewports(1,&viewport);context->IASetInputLayout(nullptr);context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         context->VSSetShader(vertex.Get(),nullptr,0);context->PSSetShader(buffer_format==sdr_format?sdr_pixel.Get():pixel.Get(),nullptr,0);context->PSSetConstantBuffers(0,1,parameters.GetAddressOf());
-        ID3D11ShaderResourceView* views[5]={offered?image_view.Get():nullptr,overlay_views[index].Get(),cursor_views[0].Get(),cursor_views[1].Get(),offered?chroma_view.Get():nullptr};context->PSSetShaderResources(0,5,views);
+        ID3D11ShaderResourceView* views[5]={active_video_view,overlay_views[index].Get(),cursor_views[0].Get(),cursor_views[1].Get(),active_chroma_view};context->PSSetShaderResources(0,5,views);
         ID3D11SamplerState* samplers[2]={linear.Get(),nearest.Get()};context->PSSetSamplers(0,2,samplers);context->Draw(3,0);
         ID3D11ShaderResourceView* none[5]={};context->PSSetShaderResources(0,5,none);context->OMSetRenderTargets(0,nullptr,nullptr);
         if(offered){check(commands->Signal(consumed.Get(),return_value),"return native video image to producer");submitted_return=return_value;}
@@ -634,3 +699,5 @@ extern "C" void* eclipse_native_present_device(void* value){return ((NativePrese
 
 extern "C" int eclipse_native_present_deactivate(void* value,char* error,size_t capacity){try{((NativePresentation*)value)->deactivate();return 0;}catch(const std::exception& e){if(capacity)std::snprintf(error,capacity,"%s",e.what());return -1;}}
 extern "C" void eclipse_native_present_info(void* value,int* hdr,float* white){auto p=(NativePresentation*)value;p->refresh();*hdr=p->hdr?1:0;*white=p->white;}
+extern "C" void eclipse_native_present_enhance(void* value,const EclipseEnhanceParams* params){if(value&&params)((NativePresentation*)value)->enhance_params=*params;}
+extern "C" void eclipse_native_present_enhance_status(void* value,EclipseEnhanceStatus* status){if(value&&status)*status=((NativePresentation*)value)->enhance_status;}

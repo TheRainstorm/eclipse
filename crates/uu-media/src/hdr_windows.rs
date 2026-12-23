@@ -135,6 +135,8 @@ unsafe extern "C" {
     fn eclipse_native_present_frame(value:*mut c_void,index:u32,vsync:i32,unchanged:i32,submitted:*mut u64,error:*mut c_char,len:usize)->i32;
     fn eclipse_native_present_observe(value:*mut c_void,enabled:i32);
     fn eclipse_native_present_observation(value:*mut c_void,observation:*mut super::RawPresentObservation,size:usize)->i32;
+    fn eclipse_native_present_enhance(value:*mut c_void,params:*const crate::enhance::CppEnhanceParams);
+    fn eclipse_native_present_enhance_status(value:*mut c_void,status:*mut crate::enhance::CppEnhanceStatus);
 }
 /// D3D video and GL UI share the final scRGB composition; no video WGL import.
 /// All methods run on the owning native window's rendering thread.
@@ -210,5 +212,13 @@ impl NativePresentation {
         Some(([w,h],serial,pixels))
     }
     pub fn deactivate(&mut self)->Result<(),String>{let mut e=[0;1024];if unsafe{eclipse_native_present_deactivate(self.0.as_ptr(),e.as_mut_ptr(),e.len())}==0{Ok(())}else{Err(message(&e))}}
+    pub fn set_enhance(&mut self, params: crate::enhance::CppEnhanceParams) {
+        unsafe { eclipse_native_present_enhance(self.0.as_ptr(), &params); }
+    }
+    pub fn enhance_status(&self) -> crate::enhance::CppEnhanceStatus {
+        let mut status = crate::enhance::CppEnhanceStatus::default();
+        unsafe { eclipse_native_present_enhance_status(self.0.as_ptr(), &mut status); }
+        status
+    }
 }
 impl Drop for NativePresentation{fn drop(&mut self){unsafe{eclipse_native_present_close(self.0.as_ptr());}}}

@@ -398,6 +398,7 @@ pub(super) enum QualityDetail {
     FrameRate,
     CustomFrameRate,
     RateMode,
+    Enhance,
 }
 
 pub(super) struct StreamMenu {
@@ -723,11 +724,30 @@ impl super::App {
                 }
             });
             self.remote_hdr_menu(ui);
+            let enhance_hint = if self.preferences.video_enhance.any_enabled() {
+                uu_i18n::text("已开启")
+            } else {
+                uu_i18n::text("关闭")
+            };
+            let enhance_row = menu_row(
+                ui,
+                uu_i18n::text("AI 画面增强"),
+                None,
+                self.preferences.video_enhance.any_enabled(),
+                true,
+                enhance_hint,
+                self.stream_menu
+                    .quality_detail
+                    .is_some_and(|(kind, _)| kind == QualityDetail::Enhance),
+            );
+            if enhance_row.hovered() || enhance_row.clicked() {
+                self.stream_menu.quality_detail = Some((QualityDetail::Enhance, enhance_row.rect));
+            }
             separator(ui);
         }
         if managed {ui.label(uu_i18n::text("画质由被控端服务面板控制"));}
         else {
-        if self.stream_menu.quality_detail.is_some_and(|(kind,_)|!matches!(kind,QualityDetail::Resolution|QualityDetail::FrameRate|QualityDetail::CustomFrameRate)) {self.stream_menu.quality_detail=None;}
+        if self.stream_menu.quality_detail.is_some_and(|(kind,_)|!matches!(kind,QualityDetail::Resolution|QualityDetail::FrameRate|QualityDetail::CustomFrameRate|QualityDetail::Enhance)) {self.stream_menu.quality_detail=None;}
         let resolution = self.preferences.resolved_bounds(self.local_display())
             .map(|[width, height]| format!("{width} × {height}"))
             .unwrap_or_else(|| uu_i18n::text("远端").to_owned());
@@ -852,6 +872,283 @@ impl super::App {
             self.set_audio_playback(muted,volume);
         }
     }
+    fn enhance_menu(&mut self, ui: &mut egui::Ui) {
+        use uu_core::video_enhance::{
+            AutoHdrMethod, EnhancePlacement, FrameGenQuality, SuperResolutionMethod, VENDOR_NVIDIA,
+        };
+        let client_st = self
+            .textures
+            .get(&self.selected_track)
+            .map(|t| t.enhance_status())
+            .unwrap_or_default();
+        let host_ans = self
+            .controller
+            .as_ref()
+            .and_then(|h| *h.stats.native_enhance_response.lock().unwrap());
+        let mut active_parts: Vec<String> = Vec::new();
+        if let Some(sr) = client_st.sr_label() {
+            active_parts.push(format!("{}: {sr}", uu_i18n::text("控制端")));
+        }
+        if let Some(hdr) = client_st.auto_hdr_label() {
+            active_parts.push(format!("{}: {hdr}", uu_i18n::text("控制端")));
+        }
+        if let Some(fg) = client_st.fg_label() {
+            active_parts.push(format!("{}: {fg}", uu_i18n::text("控制端")));
+        }
+        if let Some(ans) = host_ans {
+            if ans.host_sr_active {
+                active_parts.push(format!("{}: SR", uu_i18n::text("被控端")));
+            }
+            if ans.host_auto_hdr_active {
+                let name = if ans.host_vendor_id == VENDOR_NVIDIA {
+                    "RTX Video HDR"
+                } else {
+                    "Auto HDR (ITM)"
+                };
+                active_parts.push(format!("{}: {name}", uu_i18n::text("被控端")));
+            }
+            if ans.host_frame_gen_active {
+                active_parts.push(format!("{}: 2× Optical Flow", uu_i18n::text("被控端")));
+            }
+        }
+        let status_text = if active_parts.is_empty() {
+            uu_i18n::text("未启用").to_owned()
+        } else {
+            active_parts.join(" · ")
+        };
+        menu_heading(ui, uu_i18n::text("AI 画面增强"), &status_text);
+
+        let mut changed = false;
+        let enhance = &mut self.preferences.video_enhance;
+
+        // 1) Super Resolution quick toggle + method + sharpness
+        let sr_on = enhance.super_resolution.placement.is_enabled();
+        if menu_toggle(
+            ui,
+            uu_i18n::text("实时超分辨率"),
+            sr_on,
+            enhance.super_resolution.placement.label(),
+        )
+        .clicked()
+        {
+            enhance.super_resolution.placement = if sr_on {
+                EnhancePlacement::Off
+            } else {
+                EnhancePlacement::Auto
+            };
+            changed = true;
+        }
+        if enhance.super_resolution.placement.is_enabled() {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.add_space(8.0);
+                for place in [
+                    EnhancePlacement::Auto,
+                    EnhancePlacement::Client,
+                    EnhancePlacement::Host,
+                ] {
+                    if crate::theme::radio_value(
+                        ui,
+                        &mut enhance.super_resolution.placement,
+                        place,
+                        place.label(),
+                    )
+                    .changed()
+                    {
+                        changed = true;
+                    }
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.add_space(8.0);
+                for method in [
+                    SuperResolutionMethod::Auto,
+                    SuperResolutionMethod::Fsr1,
+                    SuperResolutionMethod::Cas,
+                ] {
+                    if crate::theme::radio_value(
+                        ui,
+                        &mut enhance.super_resolution.method,
+                        method,
+                        match method {
+                            SuperResolutionMethod::Auto => uu_i18n::text("自动"),
+                            SuperResolutionMethod::Fsr1 => "FSR 1.0",
+                            SuperResolutionMethod::Cas => "CAS",
+                            _ => method.label(),
+                        },
+                    )
+                    .changed()
+                    {
+                        changed = true;
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                ui.label(uu_i18n::text("锐化"));
+                if crate::theme::slider(
+                    ui,
+                    egui::Slider::new(&mut enhance.super_resolution.sharpness, 0.0..=1.0)
+                        .step_by(0.05)
+                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                )
+                .changed()
+                {
+                    changed = true;
+                }
+            });
+        }
+
+        separator(ui);
+
+        // 2) Auto HDR quick toggle + placement + peak nits
+        let hdr_on = enhance.auto_hdr.placement.is_enabled();
+        if menu_toggle(
+            ui,
+            uu_i18n::text("自动 HDR"),
+            hdr_on,
+            enhance.auto_hdr.placement.label(),
+        )
+        .clicked()
+        {
+            enhance.auto_hdr.placement = if hdr_on {
+                EnhancePlacement::Off
+            } else {
+                EnhancePlacement::Auto
+            };
+            changed = true;
+        }
+        if enhance.auto_hdr.placement.is_enabled() {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.add_space(8.0);
+                for place in [
+                    EnhancePlacement::Auto,
+                    EnhancePlacement::Client,
+                    EnhancePlacement::Host,
+                ] {
+                    if crate::theme::radio_value(
+                        ui,
+                        &mut enhance.auto_hdr.placement,
+                        place,
+                        place.label(),
+                    )
+                    .changed()
+                    {
+                        changed = true;
+                    }
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.add_space(8.0);
+                for method in AutoHdrMethod::ALL {
+                    if crate::theme::radio_value(
+                        ui,
+                        &mut enhance.auto_hdr.method,
+                        method,
+                        match method {
+                            AutoHdrMethod::Auto => uu_i18n::text("自动"),
+                            AutoHdrMethod::NvidiaTrueHdr => "RTX HDR",
+                            AutoHdrMethod::InverseToneMap => uu_i18n::text("通用 ITM"),
+                        },
+                    )
+                    .changed()
+                    {
+                        changed = true;
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                ui.label(uu_i18n::text("峰值"));
+                if crate::theme::slider(
+                    ui,
+                    egui::Slider::new(&mut enhance.auto_hdr.peak_nits, 250..=2000)
+                        .step_by(50.0)
+                        .suffix(" nits"),
+                )
+                .changed()
+                {
+                    changed = true;
+                }
+            });
+        }
+
+        separator(ui);
+
+        // 3) Frame Generation quick toggle + placement + quality
+        let fg_on = enhance.frame_gen.placement.is_enabled();
+        if menu_toggle(
+            ui,
+            uu_i18n::text("实时光流补帧"),
+            fg_on,
+            enhance.frame_gen.placement.label(),
+        )
+        .clicked()
+        {
+            enhance.frame_gen.placement = if fg_on {
+                EnhancePlacement::Off
+            } else {
+                EnhancePlacement::Auto
+            };
+            changed = true;
+        }
+        if enhance.frame_gen.placement.is_enabled() {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.add_space(8.0);
+                for place in [
+                    EnhancePlacement::Auto,
+                    EnhancePlacement::Client,
+                    EnhancePlacement::Host,
+                ] {
+                    if crate::theme::radio_value(
+                        ui,
+                        &mut enhance.frame_gen.placement,
+                        place,
+                        place.label(),
+                    )
+                    .changed()
+                    {
+                        changed = true;
+                    }
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.add_space(8.0);
+                for quality in FrameGenQuality::ALL {
+                    if crate::theme::radio_value(
+                        ui,
+                        &mut enhance.frame_gen.quality,
+                        quality,
+                        quality.label(),
+                    )
+                    .changed()
+                    {
+                        changed = true;
+                    }
+                }
+            });
+        }
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(uu_i18n::text("控制端设置即时生效；切换被控端模式需重连生效。"))
+                        .small()
+                        .weak(),
+                )
+                .wrap(),
+            );
+        });
+
+        if changed {
+            self.persist_preferences();
+        }
+    }
+
     fn rate_mode_choices(&mut self,ui:&mut egui::Ui) {
         use uu_core::native_quality::RateMode;
         let response=self.controller.as_ref().and_then(|h|*h.stats.native_rate_response.lock().unwrap());
@@ -890,6 +1187,7 @@ impl super::App {
                         .max_height((screen.height()-24.).max(64.)).show(ui,|ui| {
                     ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
                         match kind {
+                            QualityDetail::Enhance => self.enhance_menu(ui),
                             QualityDetail::RateMode => self.rate_mode_choices(ui),
                             QualityDetail::Bitrate => {
                                 ui.add_space(5.0);

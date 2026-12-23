@@ -5,6 +5,7 @@
 #include <d3d10.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
+#include "d3d11_enhance.h"
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -241,7 +242,13 @@ struct Color {
     unsigned next_source=0;
     std::unique_ptr<GpuProfile> profile;
     unsigned long long pooled_frames=0,fresh_frames=0,target_allocations=0,source_view_allocations=0;
+    EclipseEnhancer* enhancer=nullptr;
+    EclipseEnhanceParams enhance_params{};
+    EclipseEnhanceStatus enhance_status{};
+    ComPtr<ID3D11Texture2D> enhanced_tex;
+    ComPtr<ID3D11ShaderResourceView> enhanced_srv;
     ~Color() {
+        eclipse_enhancer_destroy(enhancer);
         if(!decoder && std::getenv("UU_ENCODE_PROFILE"))std::fprintf(stderr,
             "uu-color-input pooled_frames=%llu fresh_frames=%llu target_allocations=%llu source_view_allocations=%llu output=%s\n",
             pooled_frames,fresh_frames,target_allocations,source_view_allocations,hdr?"P010":"NV12");
@@ -269,6 +276,7 @@ struct Color {
         check(device->CreateDepthStencilState(&dd,&depth),"create HDR depth state");
         const char* profiling=std::getenv("UU_GPU_ENCODE_PROFILE");
         if(!decoder&&profiling&&std::strcmp(profiling,"1")==0)profile=std::make_unique<GpuProfile>(device.Get());
+        if(!decoder){enhancer=eclipse_enhancer_create(device.Get(),context.Get());enhance_status.vendor_id=eclipse_enhancer_vendor_id(device.Get());}
         if(decoder){output=texture(half?DXGI_FORMAT_R10G10B10A2_UNORM:hdr?DXGI_FORMAT_R16G16B16A16_FLOAT:(shared>=2?DXGI_FORMAT_R8G8B8A8_UNORM:DXGI_FORMAT_B8G8R8A8_UNORM),output_width,output_height,shared);check(device->CreateRenderTargetView(output.Get(),nullptr,&target),"create decoder RGB output view");if(!hdr)prepare_source(w,h);}
     }
     ComPtr<ID3D11Texture2D> texture(DXGI_FORMAT format,unsigned w,unsigned h,unsigned exportable) {
@@ -312,7 +320,8 @@ struct Color {
         if(profile)profile->collect(context.Get());
         D3D11_TEXTURE2D_DESC td{};input->GetDesc(&td);
         ComPtr<ID3D11Device> owner;input->GetDevice(&owner);
-        if(owner.Get()!=device.Get()||index>=td.ArraySize||td.MipLevels!=1||td.SampleDesc.Count!=1||td.Width<width||td.Height<height)throw std::runtime_error("GPU source device/layout mismatch");
+        const bool allow_upscale=!decoder && enhance_params.sr_method!=0;
+        if(owner.Get()!=device.Get()||index>=td.ArraySize||td.MipLevels!=1||td.SampleDesc.Count!=1||(!allow_upscale && (td.Width<width||td.Height<height)))throw std::runtime_error("GPU source device/layout mismatch");
         float values[8]={(float)width,(float)height,(float)td.Width,(float)td.Height,matrix709?1.f:0.f,hdr?1.f:0.f,full?1.f:0.f,white};
         ComPtr<ID3D11ShaderResourceView> input_view;
         if(decoder) {
@@ -346,7 +355,26 @@ struct Color {
                 GpuProfile* profile;ID3D11DeviceContext* context;GpuProfile::Slot* slot;
                 ~EndTiming(){if(profile)profile->end(context,slot);}
             } timing{profile.get(),context.Get(),profile?profile->begin(context.Get()):nullptr};
-            ID3D11ShaderResourceView* view=input_view.Get();context->PSSetShaderResources(0,1,&view);
+            ID3D11ShaderResourceView* view=input_view.Get();
+            if(enhancer && (enhance_params.sr_method!=0 || (enhance_params.auto_hdr_method!=0 && hdr && td.Format==DXGI_FORMAT_B8G8R8A8_UNORM))) {
+                bool enhanced_hdr=(td.Format==DXGI_FORMAT_R16G16B16A16_FLOAT);
+                if(ID3D11Texture2D* enhanced=eclipse_enhancer_process(
+                    enhancer,input,input_view.Get(),td.Width,td.Height,width,height,
+                    td.Format==DXGI_FORMAT_R16G16B16A16_FLOAT,hdr,white,enhance_params,&enhanced_hdr,&enhance_status)) {
+                    if(enhanced_tex.Get()!=enhanced) {
+                        enhanced_tex=enhanced;
+                        enhanced_srv.Reset();
+                        if(FAILED(device->CreateShaderResourceView(enhanced,nullptr,&enhanced_srv))) {
+                            enhanced_tex.Reset();
+                        }
+                    }
+                    if(enhanced_srv) {
+                        view=enhanced_srv.Get();
+                        values[6]=enhanced_hdr?0.f:1.f;
+                    }
+                }
+            }
+            context->PSSetShaderResources(0,1,&view);
             for(unsigned plane=0;plane<2;plane++) {
                 D3D11_RENDER_TARGET_VIEW_DESC vd{};vd.ViewDimension=D3D11_RTV_DIMENSION_TEXTURE2D;
                 vd.Format=hdr?(plane?DXGI_FORMAT_R16G16_UNORM:DXGI_FORMAT_R16_UNORM):(plane?DXGI_FORMAT_R8G8_UNORM:DXGI_FORMAT_R8_UNORM);
@@ -391,4 +419,16 @@ extern "C" void* eclipse_color_convert(void* value,void* source,unsigned index,i
 extern "C" void* eclipse_color_convert_sdr(void* value,void* source,unsigned index,int full,int matrix709,char* error,size_t capacity) {
     try{auto p=(Color*)value;if(!p->decoder||p->hdr)throw std::runtime_error("SDR decoder conversion required");auto output=p->convert((ID3D11Texture2D*)source,index,full!=0,nullptr,matrix709!=0);return output.Detach();}
     catch(const std::exception& e){if(capacity)std::snprintf(error,capacity,"%s",e.what());return nullptr;}
+}
+extern "C" void eclipse_color_set_enhance(void* value,const EclipseEnhanceParams* params) {
+    if(!value||!params)return;
+    auto* p=(Color*)value;
+    struct Lock {ID3D10Multithread* m;Lock(ID3D10Multithread* v):m(v){if(m)m->Enter();}~Lock(){if(m)m->Leave();}} lock(p->threading.Get());
+    p->enhance_params=*params;
+}
+extern "C" void eclipse_color_enhance_status(void* value,EclipseEnhanceStatus* out_status) {
+    if(!value||!out_status)return;
+    auto* p=(Color*)value;
+    struct Lock {ID3D10Multithread* m;Lock(ID3D10Multithread* v):m(v){if(m)m->Enter();}~Lock(){if(m)m->Leave();}} lock(p->threading.Get());
+    *out_status=p->enhance_status;
 }

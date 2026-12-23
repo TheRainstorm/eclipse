@@ -19,6 +19,7 @@ pub mod encoder;
 pub mod color;
 #[cfg(feature="pyrowave")]
 pub mod pyrowave;
+pub mod enhance;
 pub mod hdr;
 pub mod convert;
 pub mod decoder;

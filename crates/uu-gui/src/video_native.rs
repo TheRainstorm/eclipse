@@ -50,6 +50,7 @@ struct Scene {
     output_hdr: bool,
     output_white: f32,
     vsync: bool,
+    enhance: uu_core::video_enhance::CppEnhanceParams,
 }
 struct NativePresenter {
     gl: Arc<glow::Context>,
@@ -400,6 +401,7 @@ impl Presenter for NativePresenter {
         // The video callback clears precisely this rectangle in the GL layer.
         // Outside it, earlier meshes and the clear color may still be visible.
         let full = [0., 0., self.size[0] as f32, self.size[1] as f32];
+        self.native.set_enhance(image.enhance);
         self.native.image_with_color(
             image.id,
             image.handles,
@@ -452,6 +454,7 @@ impl Presenter for NativePresenter {
             output_hdr: self.color.hdr,
             output_white: self.color.sdr_white_nits,
             vsync,
+            enhance: image.enhance,
         });
         let unchanged = self.reuse_ui && self.inspection.is_none()
             && scene.is_some() && scene == self.last_scene;
@@ -498,6 +501,9 @@ impl Presenter for NativePresenter {
             None
         };
         if let Some(image) = self.image.take() {
+            if matches!(result, Ok(PresentOutcome::Presented)) {
+                *image.enhance_status.lock().unwrap() = self.native.enhance_status();
+            }
             if submitted > 0 {
                 // The native call actually queued its image read and consumer
                 // signal. An offer or an admission-only Deferred cannot mark

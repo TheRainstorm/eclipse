@@ -590,3 +590,113 @@ impl Drop for Foundation {
         }
     }
 }
+
+unsafe extern "C" {
+    fn eclipse_primary_gpu_vendor_id() -> u32;
+    fn eclipse_host_fg_open(device: *mut c_void) -> *mut c_void;
+    fn eclipse_host_fg_close(fg: *mut c_void);
+    fn eclipse_host_fg_step(fg: *mut c_void, texture: *mut c_void, quality: u32, alpha: f32) -> *mut c_void;
+}
+
+/// Returns the PCI vendor ID of the primary DXGI adapter (`0x10DE` NVIDIA,
+/// `0x1002` AMD, `0x8086` Intel, or `0` if unavailable).
+pub fn primary_gpu_vendor_id() -> u32 {
+    unsafe { eclipse_primary_gpu_vendor_id() }
+}
+
+/// Host-side GPU bidirectional optical-flow frame generator operating directly
+/// on D3D11 capture textures (`BGRA8` or `ScRgb16`) without CPU readback.
+pub struct HostGpuFrameGen {
+    state: *mut c_void,
+    device_raw: *mut c_void,
+    last_pts: Option<crate::Timestamp>,
+}
+
+unsafe impl Send for HostGpuFrameGen {}
+
+impl HostGpuFrameGen {
+    pub fn new() -> Self {
+        Self {
+            state: std::ptr::null_mut(),
+            device_raw: std::ptr::null_mut(),
+            last_pts: None,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        if !self.state.is_null() {
+            unsafe { eclipse_host_fg_close(self.state) };
+            self.state = std::ptr::null_mut();
+            self.device_raw = std::ptr::null_mut();
+        }
+        self.last_pts = None;
+    }
+
+    /// Pushes `frame` into the GPU optical-flow ring. When a valid previous
+    /// frame exists within 200ms, returns a freshly synthesized GPU `RawFrame`
+    /// at midpoint `t = 0.5` ready to encode immediately before `frame`.
+    pub fn step(
+        &mut self,
+        frame: &crate::RawFrame,
+        quality: crate::enhance::FrameGenQuality,
+    ) -> Option<crate::RawFrame> {
+        let surface = frame.d3d11.as_ref()?;
+        let (texture, device) = surface.capture_texture().ok()?;
+        let dev_raw = device.as_raw();
+        if self.state.is_null() || self.device_raw != dev_raw {
+            self.reset();
+            let opened = unsafe { eclipse_host_fg_open(dev_raw) };
+            if opened.is_null() {
+                return None;
+            }
+            self.state = opened;
+            self.device_raw = dev_raw;
+        }
+        let prev_pts = self.last_pts;
+        self.last_pts = Some(frame.pts);
+        #[cfg(all(feature = "mf-encode", feature = "h264"))]
+        let guard = surface.capture_read().ok().flatten();
+        let raw_out = unsafe {
+            eclipse_host_fg_step(self.state, texture.as_raw(), quality.to_c_id(), 0.5)
+        };
+        #[cfg(all(feature = "mf-encode", feature = "h264"))]
+        if let Some(guard) = guard {
+            let _ = guard.finish();
+        }
+        if raw_out.is_null() {
+            return None;
+        }
+        let prev = prev_pts?;
+        let delta = frame.pts.0.saturating_sub(prev.0);
+        if delta < 1_000 || delta > 200_000 {
+            // Release the unused COM reference when PTS gap is invalid or scene-stalled.
+            let _drop = unsafe { ID3D11Texture2D::from_raw(raw_out) };
+            return None;
+        }
+        let out_tex = unsafe { ID3D11Texture2D::from_raw(raw_out) };
+        let wrapped = Frame::captured(out_tex, device.clone()).ok()?;
+        Some(crate::RawFrame {
+            width: frame.width,
+            height: frame.height,
+            format: frame.format,
+            stride: frame.stride,
+            data: bytes::Bytes::new(),
+            pts: crate::Timestamp(prev.0 + delta / 2),
+            gpu: true,
+            dma_buf: None,
+            d3d11: Some(std::sync::Arc::new(wrapped)),
+        })
+    }
+}
+
+impl Default for HostGpuFrameGen {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for HostGpuFrameGen {
+    fn drop(&mut self) {
+        self.reset();
+    }
+}

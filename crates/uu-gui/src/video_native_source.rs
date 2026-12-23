@@ -134,6 +134,8 @@ impl Output {
             source_white,
             cursor,
             observation:observation.clone(),
+            enhance: uu_core::video_enhance::CppEnhanceParams::default(),
+            enhance_status: Arc::new(std::sync::Mutex::new(uu_core::video_enhance::CppEnhanceStatus::default())),
             layout: self.layout,
         }
     }

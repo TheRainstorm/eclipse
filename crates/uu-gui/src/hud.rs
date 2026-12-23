@@ -67,7 +67,38 @@ impl super::App {
                 target_fps:if configured>0{configured}else{self.target_fps},
                 source_hz,
                 source_millihz,
-                codec:{let codec=s.codec.lock().unwrap().rsplit('/').next().unwrap_or("").to_uppercase();if codec.is_empty(){String::new()}else{format!("{codec} {}",self.stream_color(ctx).label())}},
+                codec:{
+                    let codec=s.codec.lock().unwrap().rsplit('/').next().unwrap_or("").to_uppercase();
+                    if codec.is_empty() {
+                        String::new()
+                    } else {
+                        let mut label = format!("{codec} {}",self.stream_color(ctx).label());
+                        if self.preferences.video_enhance.any_enabled() {
+                            let mut tags: Vec<&'static str> = Vec::new();
+                            if let Some(st) = self.textures.get(&self.selected_track).map(|t| t.enhance_status()) {
+                                if let Some(sr) = st.sr_label() { tags.push(sr); }
+                                if let Some(hdr) = st.auto_hdr_label() { tags.push(hdr); }
+                                if let Some(fg) = st.fg_label() { tags.push(fg); }
+                            }
+                            if let Some(ans) = *s.native_enhance_response.lock().unwrap() {
+                                if ans.host_auto_hdr_active && !tags.contains(&"RTX Video HDR") && !tags.contains(&"Auto HDR (ITM)") {
+                                    tags.push(if ans.host_vendor_id == uu_core::video_enhance::VENDOR_NVIDIA { "RTX Video HDR" } else { "Host AutoHDR" });
+                                }
+                                if ans.host_sr_active && tags.is_empty() {
+                                    tags.push("Host SR");
+                                }
+                                if ans.host_frame_gen_active && !tags.contains(&"2× Optical Flow") {
+                                    tags.push("Host 2×FG");
+                                }
+                            }
+                            if !tags.is_empty() {
+                                label.push_str(" · ");
+                                label.push_str(&tags.join(" + "));
+                            }
+                        }
+                        label
+                    }
+                },
                 mode:s.native_quality_current.lock().unwrap().and_then(|v|v.rate_control).map_or_else(String::new,|r|r.label().into()),
                 backend:decoder.backend,
                 decoder_device:decoder.hardware_device,

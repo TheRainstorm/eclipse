@@ -76,9 +76,13 @@ impl Input {
             let video_context:ID3D11VideoContext=context.cast()?;
             let mut desc=D3D11_TEXTURE2D_DESC::default();texture.GetDesc(&mut desc);
             let source=[desc.Width,desc.Height];
-            let color=if settings.hdr || frame.format==crate::PixelFormat::ScRgb16 {
-                Some(crate::d3d11_color::Converter::new(&device,[settings.width,settings.height],false,settings.hdr,false,settings.source_hdr.map_or(203.,|m|m.sdr_white_nits))
-                    .map_err(|e|{tracing::warn!(%e,"HDR GPU conversion unavailable");windows::core::Error::empty()})?)
+            let color=if settings.hdr || frame.format==crate::PixelFormat::ScRgb16 || settings.tuning.enhance.any_gpu_enhance() {
+                let converter=crate::d3d11_color::Converter::new(&device,[settings.width,settings.height],false,settings.hdr,false,settings.source_hdr.map_or(203.,|m|m.sdr_white_nits))
+                    .map_err(|e|{tracing::warn!(%e,"HDR/enhance GPU conversion unavailable");windows::core::Error::empty()})?;
+                if settings.tuning.enhance.any_gpu_enhance() {
+                    converter.set_enhance(settings.tuning.enhance.to_c_params());
+                }
+                Some(converter)
             }else {
                 // Validate NV12 plane render views once; older video devices
                 // retain the established video-processor conversion path.
@@ -121,7 +125,9 @@ impl Input {
     pub fn device_identity(&self)->Result<super::DeviceIdentity,String>{super::input_device::device_identity(&self.device)}
     fn sample_locked(&self,frame:&RawFrame)->Result<IMFSample,String> {
         if let Some(converter)=&self.color {
-            if !frame.is_consistent() || (frame.width,frame.height)!=(self.settings.width,self.settings.height) {return Err("GPU source geometry changed".into());}
+            let geom_ok = (frame.width,frame.height)==(self.settings.width,self.settings.height)
+                || (self.settings.tuning.enhance.sr_method != 0 && frame.width <= self.settings.width && frame.height <= self.settings.height);
+            if !frame.is_consistent() || !geom_ok {return Err("GPU source geometry changed".into());}
             let surface=frame.d3d11.as_ref().ok_or("missing GPU source")?;
             let (texture,_)=surface.capture_texture()?;
             let output=converter.convert(texture,0,false)?;
@@ -131,9 +137,11 @@ impl Input {
     }
     fn validate_source(&self,frame:&RawFrame,texture:&ID3D11Texture2D,device:&ID3D11Device)->windows::core::Result<()> {
         let mut desc=D3D11_TEXTURE2D_DESC::default();unsafe{texture.GetDesc(&mut desc);}
+        let geom_ok = (frame.width,frame.height)==(self.settings.width,self.settings.height)
+            || (self.settings.tuning.enhance.sr_method != 0 && frame.width <= self.settings.width && frame.height <= self.settings.height);
         if device.as_raw()!=self.device.as_raw() || [desc.Width,desc.Height]!=self.source
             || desc.Format!=self.source_format || frame.format!=self.pixel_format
-            || !frame.is_consistent() || (frame.width,frame.height)!=(self.settings.width,self.settings.height) {
+            || !frame.is_consistent() || !geom_ok {
             return Err(windows::core::Error::empty());
         }
         Ok(())

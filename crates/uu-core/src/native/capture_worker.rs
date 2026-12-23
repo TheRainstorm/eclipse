@@ -74,7 +74,25 @@ impl Worker {
         encoder: Box<dyn uu_media::VideoEncoder>,
         live_timing: Arc<crate::native_timing::HostTiming>,
     ) -> Self {
-        Self::start_mode(capture, settings, refresh, encoder, live_timing, None)
+        Self::start_mode(capture, settings, refresh, encoder, live_timing, None, None)
+    }
+    pub(super) fn start_with_frame_gen(
+        capture: Box<dyn uu_capture::Capture>,
+        settings: uu_media::encoder::Settings,
+        refresh: Arc<AtomicBool>,
+        encoder: Box<dyn uu_media::VideoEncoder>,
+        live_timing: Arc<crate::native_timing::HostTiming>,
+        host_frame_gen: Option<uu_media::enhance::FrameGenQuality>,
+    ) -> Self {
+        Self::start_mode(
+            capture,
+            settings,
+            refresh,
+            encoder,
+            live_timing,
+            None,
+            host_frame_gen,
+        )
     }
     fn start_mode(
         capture: Box<dyn uu_capture::Capture>,
@@ -83,6 +101,7 @@ impl Worker {
         encoder: Box<dyn uu_media::VideoEncoder>,
         live_timing: Arc<crate::native_timing::HostTiming>,
         mode: Option<bool>,
+        host_frame_gen: Option<uu_media::enhance::FrameGenQuality>,
     ) -> Self {
         let trace = live_timing.trace.clone();
         let video_e2e = live_timing.video_e2e.clone();
@@ -118,6 +137,7 @@ impl Worker {
                 mode,
                 capture_control,
                 worker_progress,
+                host_frame_gen,
             );
             if let Err(error) = result {
                 let _ = tx.blocking_send(Err(error));
@@ -189,6 +209,7 @@ fn encode_source(
     mode: Option<bool>,
     capture_control: crate::native_quality::Runtime,
     progress: Arc<crate::native_diagnostics::ProducerProgress>,
+    host_frame_gen: Option<uu_media::enhance::FrameGenQuality>,
 ) -> Result<()> {
     use crate::native_diagnostics::ProducerPhase;
     let overlap = match mode {
@@ -207,6 +228,9 @@ fn encode_source(
         let mut backend = encoder.backend_name().to_owned();
         let mut interval = Duration::from_secs_f64(1.0 / settings.fps as f64);
         let mut next = Instant::now();
+        let cpu_fg = host_frame_gen.map(uu_media::enhance::CpuFrameInterpolator::new);
+        let mut prev_cpu_frame: Option<uu_media::RawFrame> = None;
+        let mut gpu_fg = host_frame_gen.map(|_| uu_media::d3d11_frame::HostGpuFrameGen::new());
         encoder.request_keyframe();
         while !stopped.load(Ordering::Acquire) {
             progress.set(ProducerPhase::Pacing);
@@ -305,6 +329,10 @@ fn encode_source(
                 Err(uu_capture::CaptureError::Suspended(_)) => {
                     // Desktop transitions must not terminate an authenticated
                     // transport or transmit a cached image of the old desktop.
+                    prev_cpu_frame = None;
+                    if let Some(fg) = &mut gpu_fg {
+                        fg.reset();
+                    }
                     refresh.store(true, Ordering::Release);
                     next = Instant::now() + Duration::from_millis(25);
                     continue;
@@ -312,6 +340,10 @@ fn encode_source(
                 Err(error) => return Err(error.into()),
             };
             if observed.retired {
+                prev_cpu_frame = None;
+                if let Some(fg) = &mut gpu_fg {
+                    fg.reset();
+                }
                 live_timing
                     .trace
                     .configure(settings, encoder.backend_name());
@@ -343,7 +375,33 @@ fn encode_source(
             );
             live_timing.video_e2e.captured(frame.pts.0, source_info);
             progress.set(ProducerPhase::Encoding);
-            let encoded_frames = encoder.encode(frame)?;
+            let mut encoded_frames = Vec::new();
+            if let Some(fg_quality) = host_frame_gen {
+                let synth = if frame.gpu && frame.d3d11.is_some() {
+                    gpu_fg
+                        .as_mut()
+                        .and_then(|fg| fg.step(frame, fg_quality))
+                } else if !frame.gpu {
+                    let out = prev_cpu_frame.as_ref().and_then(|prev| {
+                        let delta = frame.pts.0.saturating_sub(prev.pts.0);
+                        if (1_000..=200_000).contains(&delta) {
+                            cpu_fg.as_ref()?.interpolate(prev, frame, 0.5)
+                        } else {
+                            None
+                        }
+                    });
+                    prev_cpu_frame = Some(frame.clone());
+                    out
+                } else {
+                    None
+                };
+                if let Some(mid_frame) = synth {
+                    if let Ok(mid_encoded) = encoder.encode(&mid_frame) {
+                        encoded_frames.extend(mid_encoded);
+                    }
+                }
+            }
+            encoded_frames.extend(encoder.encode(frame)?);
             if !observed.current() {
                 capture.retired_output();
                 refresh.store(true, Ordering::Release);

@@ -82,6 +82,24 @@ impl App {
                 let native_cursor=self.uses_engine_controls()&&self.controller.as_ref().is_some_and(|h|h.stats.native_cursor.supported());
                 let cursor=if self.uses_engine_controls()&&self.preferences.cursor_mode.remote(){self.controller.as_ref().and_then(|h|h.stats.native_cursor.snapshot())}else{None};
                 texture.set_native_cursor(cursor);
+                let enhance_answer = self
+                    .controller
+                    .as_ref()
+                    .and_then(|h| *h.stats.native_enhance_response.lock().unwrap());
+                let stream_is_hdr = self
+                    .controller
+                    .as_ref()
+                    .is_some_and(|h| h.stats.native_hdr_response.lock().unwrap().is_some());
+                let client_hdr_output =
+                    eframe::glow_presentation::available_color_for(ctx, ctx.viewport_id())
+                        .is_some_and(|c| c.hdr);
+                let client_plan = uu_core::video_enhance::resolve_client_plan(
+                    &self.preferences.video_enhance,
+                    enhance_answer.as_ref(),
+                    client_hdr_output,
+                    stream_is_hdr,
+                );
+                texture.set_enhance_plan(ctx, client_plan);
                 texture.paint(ui,draw);
                 if self.unpresented.remove(&track) { texture.record_new_image();*self.frame_count.entry(track).or_insert(0) += 1; }
                 let pointer=ctx.input(|i|i.pointer.hover_pos());

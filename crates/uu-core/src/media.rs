@@ -57,6 +57,8 @@ pub struct MediaStats {
     pub native_hdr_capable:std::sync::atomic::AtomicBool,
     pub native_hdr_codecs:std::sync::OnceLock<Vec<uu_proto::media::VideoCodec>>,
     pub native_hdr_response:std::sync::Mutex<Option<crate::native_color::Response>>,
+    pub native_enhance_request:std::sync::OnceLock<crate::video_enhance::Offer>,
+    pub native_enhance_response:std::sync::Mutex<Option<crate::video_enhance::Answer>>,
     pub native_progress:crate::native_controller::Progress,
     pub decoder_preference:std::sync::OnceLock<DecoderKind>,
     pub host_admin:crate::host_admin::Client,

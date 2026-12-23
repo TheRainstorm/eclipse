@@ -138,13 +138,30 @@ impl App {
             }
         }
         #[cfg(windows)]
-        if self.preferences.hdr && kind!=uu_core::media::DecoderKind::Software && !matches!(self.preferences.codec,super::settings::CodecPreference::H264|super::settings::CodecPreference::Pyrowave) {
-            if let Some(gl)=self.video_gl.clone() {
-                match super::video_hdr::enable_for_stream(&self.context,gl,self.preferences.vsync) {
-                    Ok(capable)=>stats.native_hdr_capable.store(capable,std::sync::atomic::Ordering::Release),
-                    Err(error)=>stats.diagnostics.record(serde_json::json!({"event":"hdr_presentation_unavailable","reason":error})),
+        if (self.preferences.hdr && !matches!(
+                self.preferences.codec,
+                super::settings::CodecPreference::H264 | super::settings::CodecPreference::Pyrowave
+            ) || self.preferences.video_enhance.auto_hdr.placement.is_enabled())
+            && kind != uu_core::media::DecoderKind::Software
+        {
+            if let Some(gl) = self.video_gl.clone() {
+                match super::video_hdr::enable_for_stream(&self.context, gl, self.preferences.vsync) {
+                    Ok(capable) => stats
+                        .native_hdr_capable
+                        .store(capable, std::sync::atomic::Ordering::Release),
+                    Err(error) => stats
+                        .diagnostics
+                        .record(serde_json::json!({"event":"hdr_presentation_unavailable","reason":error})),
                 }
             }
+        }
+        if self.preferences.video_enhance.any_enabled() {
+            let _ = stats.native_enhance_request.set(uu_core::video_enhance::Offer {
+                config: self.preferences.video_enhance,
+                client_hdr_output: stats
+                    .native_hdr_capable
+                    .load(std::sync::atomic::Ordering::Acquire),
+            });
         }
         if kind==uu_core::media::DecoderKind::Software {let _=stats.native_codec_capabilities.set(vec![uu_core::native::VideoCodec::H264]);}
         stats.audio.volume.store(self.preferences.volume,std::sync::atomic::Ordering::Release);

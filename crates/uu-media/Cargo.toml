@@ -36,6 +36,7 @@ thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
+uu-i18n = { path = "../uu-i18n" }
 uu-proto = { path = "../uu-proto" }
 opus = "0.3.1"
 audiopus_sys = { version = "0.2.2", features = ["static"] }

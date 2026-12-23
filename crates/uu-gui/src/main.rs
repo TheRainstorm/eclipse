@@ -1674,10 +1674,15 @@ impl App {
                 }}}
             }
             let hdr=self.uses_engine_controls() && self.controller.as_ref().is_some_and(|h|h.stats.native_hdr_response.lock().unwrap().is_some());
-            if hdr && eframe::glow_presentation::available_color_for(ctx,ctx.viewport_id()).is_none() {
-                if let Some(gl)=self.video_gl.clone(){let _=video_hdr::enable(ctx,gl,self.preferences.vsync);}
+            let client_auto_hdr = self.uses_engine_controls()
+                && self.preferences.video_enhance.auto_hdr.placement.is_enabled()
+                && eframe::glow_presentation::available_color_for(ctx, ctx.viewport_id()).is_some_and(|c| c.hdr);
+            if (hdr || self.preferences.video_enhance.auto_hdr.placement.is_enabled())
+                && eframe::glow_presentation::available_color_for(ctx, ctx.viewport_id()).is_none()
+            {
+                if let Some(gl)=self.video_gl.clone(){let _=video_hdr::enable_for_stream(ctx,gl,self.preferences.vsync);}
             }
-            eframe::glow_presentation::set_active(ctx,ctx.viewport_id(),hdr||(gpu_video&&eframe::glow_presentation::native_video_available(ctx,ctx.viewport_id())),self.preferences.vsync);
+            eframe::glow_presentation::set_active(ctx,ctx.viewport_id(),hdr||client_auto_hdr||(gpu_video&&eframe::glow_presentation::native_video_available(ctx,ctx.viewport_id())),self.preferences.vsync);
         }
         #[cfg(all(target_os="linux", feature="vaapi"))]
         if self.uses_engine_controls() {

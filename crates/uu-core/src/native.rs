@@ -571,6 +571,7 @@ async fn send_video(
     choices.retain(|codec|crate::native_media::offers_codec(&offer.sdp,*codec));
     ensure!(!choices.is_empty(),"{}", uu_i18n::format!("两端没有共同可用的视频编码，请检查主机编码设置和客户端解码支持"));
     let hdr_codecs=crate::native_color::capture_codecs(&offer.sdp,&choices)?;
+    let enhance_offer=if share.is_none() { crate::video_enhance::Offer::read(&offer.sdp)? } else { None };
     let audio_mode=if config.audio.is_some(){crate::native_media::offered_audio(&offer.sdp)?}else{None};
     let clipboard_images=crate::native_clipboard::images_offered(&offer.sdp);
     let typed_gamepads=crate::native_gamepad::typed_offered(&offer.sdp);
@@ -675,16 +676,28 @@ async fn send_video(
             crate::capture_overlap::prepare_device(capture.as_mut(),crate::capture_overlap::requested_from_env()?,separate)?;
             let (width,height)=capture.resolution();validate_video(width,height,fps)?;
             let source_metadata=capture.hdr_metadata();
-            let settings=|codec,hdr| {
+            let host_vendor_id=uu_media::d3d11_frame::primary_gpu_vendor_id();
+            let source_hdr=source_metadata.is_some();
+            let host_plan=enhance_offer.as_ref().map(|offer| {
+                crate::video_enhance::resolve_host_plan(offer,host_vendor_id,source_hdr,!hdr_codecs.is_empty())
+            }).unwrap_or_default();
+            let mut encoder_tuning=config.encoder_tuning;
+            encoder_tuning.enhance=host_plan.enhance;
+            let settings=|codec,hdr:bool| {
                 // A fallback must use its own codec's target, not the first
                 // candidate's lower bitrate. This also covers HDR/SDR retries.
                 let bitrate_kbps=if automatic {crate::bitrate::recommended_kbps(width,height,fps,codec)}else{kbps};
                 let rate_control=match rate_control {uu_media::encoder::RateControl::Cbr=>rate_control,_=>uu_media::encoder::RateControl::Vbr{peak_kbps:bitrate_kbps.saturating_mul(2)}};
-                uu_media::encoder::Settings {hdr,source_hdr:source_metadata,tuning:config.encoder_tuning,codec,rate_control,width,height,fps,bitrate_kbps,preference}
+                let mut tuning=encoder_tuning;
+                if !hdr { tuning.enhance.auto_hdr_method=0; }
+                let effective_source_hdr=source_metadata.or_else(|| {
+                    (hdr && tuning.enhance.auto_hdr_method!=0).then(|| crate::video_enhance::synthesized_auto_hdr_metadata(tuning.enhance.auto_hdr_peak_nits))
+                });
+                uu_media::encoder::Settings {hdr,source_hdr:effective_source_hdr,tuning,codec,rate_control,width,height,fps,bitrate_kbps,preference}
             };
             let capture_us=elapsed_us(started);let started=Instant::now();
-            let source_hdr=capture.hdr_metadata().is_some();
-            let attempts=choices.iter().copied().filter(|c|source_hdr&&hdr_codecs.contains(c)).map(|c|(c,true))
+            let want_hdr=source_hdr || host_plan.request_hdr_encode;
+            let attempts=choices.iter().copied().filter(|c|want_hdr&&hdr_codecs.contains(c)).map(|c|(c,true))
                 .chain(choices.iter().copied().map(|c|(c,false))).collect::<Vec<_>>();
             let (encoder,encoder_settings)=encoder_startup::select(capture.as_mut(),&attempts,settings,fallback&&requested_codec!=Some(VideoCodec::Pyrowave),&cancel_open)
                 .map_err(|error| {
@@ -704,10 +717,10 @@ async fn send_video(
             // initialization against the same host allowlist.
             let available=vec![codec];
             let startup=crate::native_quality::Startup{capture_us,encoder_us,other_encoders_us:0,..Default::default()};
-            Ok((capture,encoder,codec,available,encoder_settings,startup))
+            Ok((capture,encoder,codec,available,encoder_settings,startup,host_vendor_id,host_plan))
         });
     let interrupted=async {tokio::select!{_=cancelled(&mut stop)=>{},_=stream.disconnected()=>{}}};
-    let Some((capture,encoder,codec,available,encoder_settings,mut startup))=
+    let Some((capture,encoder,codec,available,encoder_settings,mut startup,host_vendor_id,host_plan))=
         owned_preparation(preparation,capture_cancel.0.clone(),interrupted).await?
         else{return Ok(HostReport::default());};
     config.codec=codec;
@@ -774,7 +787,20 @@ async fn send_video(
     startup.ice_us=elapsed_us(ice_started);startup.total_us=elapsed_us(preparation_started);
     startup.add(&mut description)?;
     if encoder_settings.hdr {
-        crate::native_color::Response{codec,metadata:capture.hdr_metadata().context("HDR capture metadata disappeared")?}.add(&mut description)?;
+        let metadata=capture.hdr_metadata().or(encoder_settings.source_hdr).context("HDR capture metadata disappeared")?;
+        crate::native_color::Response{codec,metadata}.add(&mut description)?;
+    }
+    if enhance_offer.is_some() {
+        let active_auto_hdr=encoder_settings.hdr && encoder_settings.tuning.enhance.auto_hdr_method!=0;
+        let active_sr=encoder_settings.tuning.enhance.sr_method!=0;
+        crate::video_enhance::Answer {
+            host_vendor_id,
+            host_sr_active: active_sr,
+            host_auto_hdr_active: active_auto_hdr,
+            host_frame_gen_active: host_plan.host_frame_gen.is_some(),
+            host_sr_method: if active_sr { encoder_settings.tuning.enhance.sr_method } else { 0 },
+            host_auto_hdr_method: if active_auto_hdr { encoder_settings.tuning.enhance.auto_hdr_method } else { 0 },
+        }.add(&mut description)?;
     }
     if clipboard_images {crate::native_clipboard::advertise(&mut description);}
     if typed_gamepads {crate::native_gamepad::advertise(&mut description);}
@@ -817,7 +843,7 @@ async fn send_video(
     if let Some(context) = &config.session {
         if let Some(id) = &context.session_id { context.access.sessions.connected(id); }
     }
-    let mut producer = CaptureWorker::start(capture, encoder_settings, refresh, encoder,controls.timing());
+    let mut producer = CaptureWorker::start_with_frame_gen(capture, encoder_settings, refresh, encoder, controls.timing(), host_plan.host_frame_gen);
     peer.diagnostics.capture_counter(&producer.captured,&producer.progress);
     let recording = config.session.as_ref()
         .and_then(|session| session.access.sessions.performance(session.session_id.as_deref()?));
@@ -1079,6 +1105,9 @@ async fn receive_session(
     if !peer.hdr_codecs.is_empty() {
         crate::native_color::Request{codecs:peer.hdr_codecs.clone()}.add(&mut description)?;
     }
+    if let Some(enhance)=stats.native_enhance_request.get() {
+        enhance.add(&mut description)?;
+    }
     let mut initial = crate::native_displays::InitialRequest::read(&description)?;
     crate::native_displays::ExpectedMode::read(&description, &mut initial)?;
     let virtual_setup=initial.is_some_and(|r|r.virtual_spec().is_some());
@@ -1143,7 +1172,9 @@ async fn receive_session(
         ensure!(response.codec==answer.codec && crate::native_media::offers_hdr_codec(&answer.sdp,answer.codec) && peer.hdr_codecs.contains(&answer.codec),"{}", uu_i18n::format!("主机返回未协商的 HDR10 格式"));
     }
     *stats.native_hdr_response.lock().unwrap()=hdr;
-    stats.diagnostics.record(serde_json::json!({"event":"native_color_negotiated","hdr":hdr}));
+    let enhance_answer=crate::video_enhance::Answer::read(&answer.sdp)?;
+    *stats.native_enhance_response.lock().unwrap()=enhance_answer;
+    stats.diagnostics.record(serde_json::json!({"event":"native_color_negotiated","hdr":hdr,"enhance":enhance_answer}));
     let clipboard_images=crate::native_clipboard::images_offered(&answer.sdp);
     let typed_gamepads=crate::native_gamepad::typed_offered(&answer.sdp);
     let cursor_available=crate::native_cursor::offered(&answer.sdp)?;
