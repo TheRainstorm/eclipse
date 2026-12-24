@@ -398,6 +398,14 @@ struct NativePresentation:Presentation {
     ComPtr<ID3D11PixelShader> nv12_to_rgb_ps;
     unsigned nv12_rgb_w=0,nv12_rgb_h=0;
     uint64_t last_fg_source=0,last_fg_ready=0;
+    // Per-source-frame cache for SR + AutoHDR so cursor moves and UI hovers cost 0 ms!
+    uint64_t sr_cache_source=0,sr_cache_ready=0;
+    unsigned sr_cache_dst_w=0,sr_cache_dst_h=0;
+    bool sr_cache_out_hdr=false,sr_cache_src_hdr=false,sr_cache_res_hdr=false,sr_cache_valid=false;
+    float sr_cache_white=0.f;
+    EclipseEnhanceParams sr_cache_params{};
+    EclipseEnhanceStatus sr_cache_status{};
+    ID3D11Texture2D* sr_cache_tex=nullptr;
     unsigned image_width=0,image_height=0;
     struct alignas(16) Params {float rect[4]{},output[4]{},flags[4]{},cursor[4]{},levels[4]{},coeff[4]{},planes[4]{},ui_bounds[4]{};} params;
     explicit NativePresentation(HWND hwnd):Presentation(hwnd,true) {
@@ -548,6 +556,7 @@ float4 ps_nv12_rgb(float4 pos:SV_Position):SV_Target{
             params.planes[1]=chroma_view?1.f/desc.Height:0;
             image_width=desc.Width;image_height=desc.Height;
             enhanced_srv.Reset();enhanced_tex.Reset();
+            sr_cache_valid=false;sr_cache_tex=nullptr;
             image=next_image;image_view=next_view;ready=next_ready;consumed=next_consumed;source_id=id;
         }
         params.planes[2]=bounds?1.f:0.f;
@@ -571,7 +580,7 @@ float4 ps_nv12_rgb(float4 pos:SV_Position):SV_Target{
         Presentation::deactivate();
         last_present_result=E_FAIL;
         chroma_view.Reset();image_view.Reset();image.Reset();ready.Reset();consumed.Reset();source_id=0;
-        enhanced_srv.Reset();enhanced_tex.Reset();nv12_rgb_srv.Reset();nv12_rgb_rtv.Reset();nv12_rgb_tex.Reset();nv12_rgb_w=nv12_rgb_h=0;last_fg_source=0;last_fg_ready=0;image_width=0;image_height=0;
+        enhanced_srv.Reset();enhanced_tex.Reset();nv12_rgb_srv.Reset();nv12_rgb_rtv.Reset();nv12_rgb_tex.Reset();nv12_rgb_w=nv12_rgb_h=0;last_fg_source=0;last_fg_ready=0;sr_cache_valid=false;sr_cache_tex=nullptr;sr_cache_source=0;sr_cache_ready=0;image_width=0;image_height=0;
         offered=false;submitted_return=0;params.flags[3]=0;
         for(auto& v:cursor_views)v.Reset();for(auto& c:cursors)c.Reset();cursor_width=cursor_height=0;
     }
@@ -604,66 +613,107 @@ float4 ps_nv12_rgb(float4 pos:SV_Position):SV_Target{
         if(offered&&enhancer&&image&&image_view&&image_width>=2&&image_height>=2) {
             const bool want_any=(enhance_params.sr_method!=0)||(enhance_params.auto_hdr_method!=0&&!effective_source_hdr&&output_hdr)||(enhance_params.fg_quality!=0);
             if(want_any) {
-                ID3D11Texture2D* src_tex=image.Get();
-                ID3D11ShaderResourceView* src_srv=image_view.Get();
-                bool src_ready=true;
-                // Convert 1:1 direct-present NV12 to RGBA8 when enhancements are active so
-                // FrameGen, AutoHDR, and CAS work seamlessly on every stream!
-                if(chroma_view) {
-                    src_ready=false;
-                    if(nv12_to_rgb_ps) {
-                        if(!nv12_rgb_tex||nv12_rgb_w!=image_width||nv12_rgb_h!=image_height) {
-                            nv12_rgb_srv.Reset();nv12_rgb_rtv.Reset();nv12_rgb_tex.Reset();
-                            D3D11_TEXTURE2D_DESC td{};td.Width=image_width;td.Height=image_height;td.MipLevels=td.ArraySize=1;
-                            td.Format=DXGI_FORMAT_R8G8B8A8_UNORM;td.SampleDesc.Count=1;td.Usage=D3D11_USAGE_DEFAULT;
-                            td.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;
-                            if(SUCCEEDED(device->CreateTexture2D(&td,nullptr,&nv12_rgb_tex)) &&
-                               SUCCEEDED(device->CreateRenderTargetView(nv12_rgb_tex.Get(),nullptr,&nv12_rgb_rtv)) &&
-                               SUCCEEDED(device->CreateShaderResourceView(nv12_rgb_tex.Get(),nullptr,&nv12_rgb_srv))) {
-                                nv12_rgb_w=image_width;nv12_rgb_h=image_height;
-                            } else {
-                                nv12_rgb_srv.Reset();nv12_rgb_rtv.Reset();nv12_rgb_tex.Reset();nv12_rgb_w=nv12_rgb_h=0;
+                unsigned dst_w=(unsigned)std::max(2.f,std::min(float(width),std::round(params.rect[2])));
+                unsigned dst_h=(unsigned)std::max(2.f,std::min(float(height),std::round(params.rect[3])));
+                const bool cache_hit=sr_cache_valid &&
+                    sr_cache_tex!=nullptr &&
+                    sr_cache_source==source_id &&
+                    sr_cache_ready==ready_value &&
+                    sr_cache_dst_w==dst_w &&
+                    sr_cache_dst_h==dst_h &&
+                    sr_cache_out_hdr==output_hdr &&
+                    sr_cache_src_hdr==effective_source_hdr &&
+                    std::fabs(sr_cache_white-output_white)<0.5f &&
+                    sr_cache_params.sr_method==enhance_params.sr_method &&
+                    sr_cache_params.sr_vsr_quality==enhance_params.sr_vsr_quality &&
+                    std::fabs(sr_cache_params.sr_sharpness-enhance_params.sr_sharpness)<0.005f &&
+                    sr_cache_params.auto_hdr_method==enhance_params.auto_hdr_method &&
+                    std::fabs(sr_cache_params.auto_hdr_peak_nits-enhance_params.auto_hdr_peak_nits)<0.5f &&
+                    std::fabs(sr_cache_params.auto_hdr_saturation-enhance_params.auto_hdr_saturation)<0.005f &&
+                    !eclipse_enhancer_has_pending_update(enhancer);
+
+                ID3D11Texture2D* stage_tex=nullptr;
+                bool src_ready=false;
+                if(cache_hit) {
+                    stage_tex=sr_cache_tex;
+                    effective_source_hdr=sr_cache_res_hdr;
+                    enhance_status=sr_cache_status;
+                    src_ready=true;
+                } else {
+                    ID3D11Texture2D* src_tex=image.Get();
+                    ID3D11ShaderResourceView* src_srv=image_view.Get();
+                    src_ready=true;
+                    // Convert 1:1 direct-present NV12 to RGBA8 when enhancements are active so
+                    // FrameGen, AutoHDR, and SR/CAS work seamlessly on every stream.
+                    if(chroma_view) {
+                        src_ready=false;
+                        if(nv12_to_rgb_ps) {
+                            if(!nv12_rgb_tex||nv12_rgb_w!=image_width||nv12_rgb_h!=image_height) {
+                                nv12_rgb_srv.Reset();nv12_rgb_rtv.Reset();nv12_rgb_tex.Reset();
+                                D3D11_TEXTURE2D_DESC td{};td.Width=image_width;td.Height=image_height;td.MipLevels=td.ArraySize=1;
+                                td.Format=DXGI_FORMAT_R8G8B8A8_UNORM;td.SampleDesc.Count=1;td.Usage=D3D11_USAGE_DEFAULT;
+                                td.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;
+                                if(SUCCEEDED(device->CreateTexture2D(&td,nullptr,&nv12_rgb_tex)) &&
+                                   SUCCEEDED(device->CreateRenderTargetView(nv12_rgb_tex.Get(),nullptr,&nv12_rgb_rtv)) &&
+                                   SUCCEEDED(device->CreateShaderResourceView(nv12_rgb_tex.Get(),nullptr,&nv12_rgb_srv))) {
+                                    nv12_rgb_w=image_width;nv12_rgb_h=image_height;
+                                } else {
+                                    nv12_rgb_srv.Reset();nv12_rgb_rtv.Reset();nv12_rgb_tex.Reset();nv12_rgb_w=nv12_rgb_h=0;
+                                }
+                            }
+                            if(nv12_rgb_rtv&&nv12_rgb_srv) {
+                                Params cp=params;cp.output[0]=float(image_width);cp.output[1]=float(image_height);
+                                context->UpdateSubresource(parameters.Get(),0,nullptr,&cp,0,0);
+                                context->OMSetRenderTargets(1,nv12_rgb_rtv.GetAddressOf(),nullptr);
+                                context->OMSetBlendState(nullptr,nullptr,0xffffffff);
+                                context->OMSetDepthStencilState(nullptr,0);
+                                context->RSSetState(rasterizer.Get());
+                                D3D11_VIEWPORT vp_n{0,0,float(image_width),float(image_height),0,1};
+                                context->RSSetViewports(1,&vp_n);
+                                context->IASetInputLayout(nullptr);
+                                context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                                context->VSSetShader(vertex.Get(),nullptr,0);
+                                context->PSSetShader(nv12_to_rgb_ps.Get(),nullptr,0);
+                                context->PSSetConstantBuffers(0,1,parameters.GetAddressOf());
+                                ID3D11ShaderResourceView* nv_views[5]={image_view.Get(),nullptr,nullptr,nullptr,chroma_view.Get()};
+                                context->PSSetShaderResources(0,5,nv_views);
+                                ID3D11SamplerState* nv_samps[2]={linear.Get(),nearest.Get()};
+                                context->PSSetSamplers(0,2,nv_samps);
+                                context->Draw(3,0);
+                                ID3D11ShaderResourceView* nv_none[5]={};
+                                context->PSSetShaderResources(0,5,nv_none);
+                                context->OMSetRenderTargets(0,nullptr,nullptr);
+                                src_tex=nv12_rgb_tex.Get();
+                                src_srv=nv12_rgb_srv.Get();
+                                src_ready=true;
                             }
                         }
-                        if(nv12_rgb_rtv&&nv12_rgb_srv) {
-                            Params cp=params;cp.output[0]=float(image_width);cp.output[1]=float(image_height);
-                            context->UpdateSubresource(parameters.Get(),0,nullptr,&cp,0,0);
-                            context->OMSetRenderTargets(1,nv12_rgb_rtv.GetAddressOf(),nullptr);
-                            context->OMSetBlendState(nullptr,nullptr,0xffffffff);
-                            context->OMSetDepthStencilState(nullptr,0);
-                            context->RSSetState(rasterizer.Get());
-                            D3D11_VIEWPORT vp_n{0,0,float(image_width),float(image_height),0,1};
-                            context->RSSetViewports(1,&vp_n);
-                            context->IASetInputLayout(nullptr);
-                            context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                            context->VSSetShader(vertex.Get(),nullptr,0);
-                            context->PSSetShader(nv12_to_rgb_ps.Get(),nullptr,0);
-                            context->PSSetConstantBuffers(0,1,parameters.GetAddressOf());
-                            ID3D11ShaderResourceView* nv_views[5]={image_view.Get(),nullptr,nullptr,nullptr,chroma_view.Get()};
-                            context->PSSetShaderResources(0,5,nv_views);
-                            ID3D11SamplerState* nv_samps[2]={linear.Get(),nearest.Get()};
-                            context->PSSetSamplers(0,2,nv_samps);
-                            context->Draw(3,0);
-                            ID3D11ShaderResourceView* nv_none[5]={};
-                            context->PSSetShaderResources(0,5,nv_none);
-                            context->OMSetRenderTargets(0,nullptr,nullptr);
-                            src_tex=nv12_rgb_tex.Get();
-                            src_srv=nv12_rgb_srv.Get();
-                            src_ready=true;
+                    }
+                    if(src_ready) {
+                        const bool orig_src_hdr=effective_source_hdr;
+                        stage_tex=src_tex;
+                        bool stage_hdr=effective_source_hdr;
+                        if(ID3D11Texture2D* processed=eclipse_enhancer_process(
+                            enhancer,src_tex,src_srv,image_width,image_height,dst_w,dst_h,
+                            effective_source_hdr,output_hdr,output_white,enhance_params,&stage_hdr,&enhance_status)) {
+                            stage_tex=processed;
+                            effective_source_hdr=stage_hdr;
                         }
+                        sr_cache_source=source_id;
+                        sr_cache_ready=ready_value;
+                        sr_cache_dst_w=dst_w;
+                        sr_cache_dst_h=dst_h;
+                        sr_cache_out_hdr=output_hdr;
+                        sr_cache_src_hdr=orig_src_hdr;
+                        sr_cache_res_hdr=effective_source_hdr;
+                        sr_cache_white=output_white;
+                        sr_cache_params=enhance_params;
+                        sr_cache_status=enhance_status;
+                        sr_cache_tex=stage_tex;
+                        sr_cache_valid=(stage_tex!=nullptr);
                     }
                 }
-                if(src_ready) {
-                    unsigned dst_w=(unsigned)std::max(2.f,std::min(float(width),std::round(params.rect[2])));
-                    unsigned dst_h=(unsigned)std::max(2.f,std::min(float(height),std::round(params.rect[3])));
-                    ID3D11Texture2D* stage_tex=src_tex;
-                    bool stage_hdr=effective_source_hdr;
-                    if(ID3D11Texture2D* processed=eclipse_enhancer_process(
-                        enhancer,src_tex,src_srv,image_width,image_height,dst_w,dst_h,
-                        effective_source_hdr,output_hdr,output_white,enhance_params,&stage_hdr,&enhance_status)) {
-                        stage_tex=processed;
-                        effective_source_hdr=stage_hdr;
-                    }
+                if(src_ready&&stage_tex) {
                     if(enhance_params.fg_quality!=0) {
                         D3D11_TEXTURE2D_DESC sd{};stage_tex->GetDesc(&sd);
                         if(source_id!=last_fg_source||ready_value!=last_fg_ready) {
@@ -691,6 +741,9 @@ float4 ps_nv12_rgb(float4 pos:SV_Position):SV_Target{
                         }
                     }
                 }
+            } else {
+                sr_cache_valid=false;
+                sr_cache_tex=nullptr;
             }
         }
         params.output[0]=float(width);params.output[1]=float(height);params.output[2]=output_white/80;params.flags[0]=effective_source_hdr?1:0;params.flags[1]=output_hdr?1:0;params.flags[2]=offered?1:0;

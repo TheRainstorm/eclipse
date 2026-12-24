@@ -458,11 +458,11 @@ pub fn resolve_sr_model_path(root: &Path, preferred_file: &str) -> Option<PathBu
         }
     }
     const PRIORITY: &[&str] = &[
-        "realplksr_x2.onnx",
+        "ArtCNN_C4F16_DN.onnx",
+        "ArtCNN_C4F32_DN.onnx",
         "ArtCNN_R8F64.onnx",
         "animevideov3_nchw_512x512_fp32.onnx",
-        "ArtCNN_C4F32_DN.onnx",
-        "ArtCNN_C4F16_DN.onnx",
+        "realplksr_x2.onnx",
     ];
     for name in PRIORITY {
         let p = dir.join(name);

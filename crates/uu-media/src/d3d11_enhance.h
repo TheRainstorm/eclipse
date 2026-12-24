@@ -80,6 +80,10 @@ ID3D11Texture2D* eclipse_enhancer_interpolate(
 // Queries PCI vendor ID of `device` (0x10DE / 0x1002 / 0x8086 / 0).
 uint32_t eclipse_enhancer_vendor_id(ID3D11Device* device);
 
+// Returns true when an async AI worker frame, non-blocking readback, or hot-reloaded
+// AI asset config is ready to be harvested so cached presentation frames should refresh.
+bool eclipse_enhancer_has_pending_update(EclipseEnhancer* enhancer);
+
 extern "C" {
 // Queries PCI vendor ID of primary DXGI adapter (0x10DE / 0x1002 / 0x8086 / 0).
 uint32_t eclipse_primary_gpu_vendor_id();

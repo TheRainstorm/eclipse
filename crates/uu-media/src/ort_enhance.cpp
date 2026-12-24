@@ -159,8 +159,14 @@ struct OrtLib {
 SimpleMutex g_ort_mutex;
 OrtLib g_ort_lib;
 
-bool check_status(const OrtApi* api, OrtStatus* st) {
+bool check_status(const OrtApi* api, OrtStatus* st, const char* context = nullptr) {
     if (!st) return true;
+    if (context && api->GetErrorMessage) {
+        const char* msg = api->GetErrorMessage(st);
+        if (msg && *msg) {
+            std::fprintf(stderr, "eclipse-ort %s: %s\n", context, msg);
+        }
+    }
     api->ReleaseStatus(st);
     return false;
 }
@@ -259,10 +265,19 @@ OrtSession* create_session_with_best_ep(
     if (!ep_attached && lib.append_dml) {
         (void)check_status(api, api->SetSessionExecutionMode(opts, ORT_SEQUENTIAL));
         (void)check_status(api, api->DisableMemPattern(opts));
-        if (check_status(api, lib.append_dml(opts, 0))) {
+        if (check_status(api, lib.append_dml(opts, 0), "append DirectML")) {
             ep_attached = true;
             out_ep_name = "DirectML";
         }
+    }
+
+    // Real-time video SR / VFI is never usable on CPU fallback (takes 5-60s/frame).
+    // Require a hardware GPU execution provider so we stay on pure-GPU HLSL shaders
+    // instead of stalling inference on CPU.
+    if (!ep_attached) {
+        std::fprintf(stderr, "eclipse-ort: no GPU execution provider available for %s, skipping CPU fallback\n", model_path);
+        api->ReleaseSessionOptions(opts);
+        return nullptr;
     }
 
     OrtSession* session = nullptr;
@@ -273,9 +288,10 @@ OrtSession* create_session_with_best_ep(
     OrtStatus* st = api->CreateSession(lib.env, model_path, opts, &session);
 #endif
     api->ReleaseSessionOptions(opts);
-    if (!check_status(api, st)) {
+    if (!check_status(api, st, "CreateSession")) {
         return nullptr;
     }
+    std::fprintf(stderr, "eclipse-ort: loaded %s via %s\n", model_path, out_ep_name.c_str());
     return session;
 }
 
