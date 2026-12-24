@@ -224,7 +224,7 @@ fn video(ui: &mut egui::Ui, s: &mut Settings, state: &State<'_>) {
             });
         note(
             ui,
-            uu_i18n::text("自动模式优先在控制端执行（不增加网络带宽）：NVIDIA 优先 RTX VSR、Intel 核显优先 Intel VSR，AMD 及全平台自动使用 FSR 1.0 / CAS。选择被控端时在远端重连后生效。"),
+            uu_i18n::text("自动模式优先在控制端执行（不增加网络带宽）：支持 ArtCNN 51 KB 免引擎实时神经超分、ONNX AI 模型（DirectML/TensorRT）、NVIDIA RTX VSR、Intel VSR 及 AMD FSR 1.0。选择被控端时在远端重连后生效。"),
         );
 
         ui.separator();
@@ -336,8 +336,13 @@ fn video(ui: &mut egui::Ui, s: &mut Settings, state: &State<'_>) {
             });
         note(
             ui,
-            uu_i18n::text("自动模式优先在控制端使用 GPU 双向光流补帧（如 60→120 FPS，不增加网络带宽）。补帧会引入约半帧的平滑延迟，竞技 FPS 游戏建议关闭；被控端补帧需重新连接后生效。"),
+            uu_i18n::text("自动模式优先在控制端使用 3 层金字塔光流或已下载的 RIFE AI 模型实时补帧（如 30→60 / 60→120 FPS，不增加网络带宽），并采用严格单调帧序防止闪烁。竞技 FPS 游戏建议关闭；被控端补帧需重新连接后生效。"),
         );
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(6.0);
+        crate::ai_models_ui::render_manager_section(ui, enhance);
     });
 }
 fn encoding(ui:&mut egui::Ui,s:&mut Settings,state:&State<'_>) {

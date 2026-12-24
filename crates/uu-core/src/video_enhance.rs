@@ -18,7 +18,7 @@ pub const VENDOR_AMD: u32 = 0x1002;
 pub const VENDOR_INTEL: u32 = 0x8086;
 
 /// Client-offered enhancement preferences and local HDR display capability.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Offer {
     pub config: VideoEnhanceConfig,
@@ -65,7 +65,7 @@ pub struct Answer {
 impl Answer {
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            self.host_sr_method <= 5 && self.host_auto_hdr_method <= 3,
+            self.host_sr_method <= 7 && self.host_auto_hdr_method <= 3,
             "{}",
             uu_i18n::format!("被控端画面增强回报状态无效")
         );
@@ -97,7 +97,7 @@ pub struct HostPlan {
 }
 
 /// Concrete enhancement actions resolved for the Client render pipeline.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ClientPlan {
     pub params: CppEnhanceParams,
     pub sr_active: bool,
@@ -105,6 +105,8 @@ pub struct ClientPlan {
     pub frame_gen_active: bool,
     pub frame_gen_mode: FrameGenMode,
     pub frame_gen_max_fps: u32,
+    pub sr_model_file: String,
+    pub vfi_model_file: String,
 }
 
 /// Decides which enhancements run on the Host given the Client offer, Host GPU
@@ -117,7 +119,7 @@ pub fn resolve_host_plan(
     hdr_transport_available: bool,
 ) -> HostPlan {
     let mut plan = HostPlan::default();
-    let cfg = offer.config;
+    let cfg = &offer.config;
 
     // 1) Super Resolution: Auto prefers Client (upscales directly to client
     // monitor without increasing stream bitrate); explicit Host runs on Host.
@@ -176,6 +178,8 @@ pub fn resolve_client_plan(
         frame_gen_active: false,
         frame_gen_mode: config.frame_gen.mode,
         frame_gen_max_fps: config.frame_gen.max_output_fps.clamp(60, 240),
+        sr_model_file: config.super_resolution.sr_model_file.clone(),
+        vfi_model_file: config.frame_gen.vfi_model_file.clone(),
     };
     let host_sr = answer.is_some_and(|a| a.host_sr_active);
     let host_hdr = answer.is_some_and(|a| a.host_auto_hdr_active);
@@ -261,7 +265,7 @@ mod tests {
         cfg.frame_gen.placement = EnhancePlacement::Client;
 
         let offer = Offer {
-            config: cfg,
+            config: cfg.clone(),
             client_hdr_output: true,
         };
         offer.add(&mut sdp).unwrap();
@@ -287,7 +291,7 @@ mod tests {
         cfg.auto_hdr.placement = EnhancePlacement::Auto;
         cfg.frame_gen.placement = EnhancePlacement::Auto;
         let offer = Offer {
-            config: cfg,
+            config: cfg.clone(),
             client_hdr_output: true,
         };
 
@@ -331,13 +335,13 @@ mod tests {
         assert!(!client_native_hdr.auto_hdr_active);
 
         // Explicit Host placement activates SR + AutoHDR + FrameGen on Host and skips Client.
-        let mut host_only = cfg;
+        let mut host_only = cfg.clone();
         host_only.super_resolution.placement = EnhancePlacement::Host;
         host_only.auto_hdr.placement = EnhancePlacement::Host;
         host_only.frame_gen.placement = EnhancePlacement::Host;
         let host_explicit = resolve_host_plan(
             &Offer {
-                config: host_only,
+                config: host_only.clone(),
                 client_hdr_output: true,
             },
             0,

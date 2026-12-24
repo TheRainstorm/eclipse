@@ -157,7 +157,7 @@ impl App {
         }
         if self.preferences.video_enhance.any_enabled() {
             let _ = stats.native_enhance_request.set(uu_core::video_enhance::Offer {
-                config: self.preferences.video_enhance,
+                config: self.preferences.video_enhance.clone(),
                 client_hdr_output: stats
                     .native_hdr_capable
                     .load(std::sync::atomic::Ordering::Acquire),

@@ -35,9 +35,13 @@ impl EnhancePlacement {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SuperResolutionMethod {
-    /// NVIDIA VSR (RTX) -> Intel VSR (Arc/Core Ultra) -> AMD FSR 1.0 (all GPUs).
+    /// Auto: NVIDIA VSR (RTX) -> ONNX AI SR -> ArtCNN (D3D11 CNN) -> Intel VSR -> FSR 1.0.
     #[default]
     Auto,
+    /// Native D3D11 HLSL ArtCNN-C4F16 neural shader (51 KB model, zero ONNX Runtime DLL).
+    NeuralArtCnn,
+    /// ONNX Runtime AI super-resolution (DirectML / TensorRT / OpenVINO, any `.onnx` in `ai/models/sr/`).
+    OnnxModel,
     /// NVIDIA RTX Video Super Resolution via D3D11 VideoProcessor extension.
     NvidiaVsr,
     /// Intel Video Super Resolution via D3D11 VPE extension.
@@ -49,8 +53,10 @@ pub enum SuperResolutionMethod {
 }
 
 impl SuperResolutionMethod {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::Auto,
+        Self::NeuralArtCnn,
+        Self::OnnxModel,
         Self::NvidiaVsr,
         Self::IntelVsr,
         Self::Fsr1,
@@ -58,7 +64,9 @@ impl SuperResolutionMethod {
     ];
     pub fn label(self) -> &'static str {
         match self {
-            Self::Auto => uu_i18n::text("自动（VSR 优先，回退 FSR 1.0）"),
+            Self::Auto => uu_i18n::text("自动（优先 AI 神经超分 / VSR，回退 FSR 1.0）"),
+            Self::NeuralArtCnn => uu_i18n::text("ArtCNN 神经着色器（51 KB 免引擎直跑）"),
+            Self::OnnxModel => uu_i18n::text("ONNX AI 超分模型（DirectML / TensorRT）"),
             Self::NvidiaVsr => "NVIDIA RTX VSR",
             Self::IntelVsr => "Intel VSR",
             Self::Fsr1 => uu_i18n::text("AMD FSR 1.0（全显卡通用）"),
@@ -72,6 +80,8 @@ impl SuperResolutionMethod {
             Self::IntelVsr => 3,
             Self::Fsr1 => 4,
             Self::Cas => 5,
+            Self::NeuralArtCnn => 6,
+            Self::OnnxModel => 7,
         }
     }
 }
@@ -154,7 +164,16 @@ impl FrameGenQuality {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+fn valid_optional_model_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.is_empty()
+        || (trimmed.len() <= 255
+            && !trimmed.contains('/')
+            && !trimmed.contains('\\')
+            && !trimmed.contains(".."))
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SuperResolutionConfig {
     pub placement: EnhancePlacement,
@@ -163,6 +182,8 @@ pub struct SuperResolutionConfig {
     pub sharpness: f32,
     /// NVIDIA VSR quality tier 1..=4 (1 = Low .. 4 = Ultra).
     pub vsr_quality: u8,
+    /// Optional `.onnx` model filename inside `<app_dir>/ai/models/sr/` (empty = auto-select best installed).
+    pub sr_model_file: String,
 }
 
 impl Default for SuperResolutionConfig {
@@ -172,15 +193,17 @@ impl Default for SuperResolutionConfig {
             method: SuperResolutionMethod::Auto,
             sharpness: 0.5,
             vsr_quality: 2,
+            sr_model_file: String::new(),
         }
     }
 }
 
 impl SuperResolutionConfig {
-    pub fn valid(self) -> bool {
+    pub fn valid(&self) -> bool {
         self.sharpness.is_finite()
             && (0.0..=1.0).contains(&self.sharpness)
             && (1..=4).contains(&self.vsr_quality)
+            && valid_optional_model_name(&self.sr_model_file)
     }
 }
 
@@ -214,7 +237,7 @@ impl AutoHdrConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FrameGenConfig {
     pub placement: EnhancePlacement,
@@ -222,6 +245,8 @@ pub struct FrameGenConfig {
     pub quality: FrameGenQuality,
     /// Maximum output framerate cap (60..=240).
     pub max_output_fps: u32,
+    /// Optional `.onnx` VFI model filename inside `<app_dir>/ai/models/vfi/` (empty = auto-select RIFE if installed).
+    pub vfi_model_file: String,
 }
 
 impl Default for FrameGenConfig {
@@ -231,18 +256,20 @@ impl Default for FrameGenConfig {
             mode: FrameGenMode::Fixed2x,
             quality: FrameGenQuality::Balanced,
             max_output_fps: 120,
+            vfi_model_file: String::new(),
         }
     }
 }
 
 impl FrameGenConfig {
-    pub fn valid(self) -> bool {
+    pub fn valid(&self) -> bool {
         (60..=240).contains(&self.max_output_fps)
+            && valid_optional_model_name(&self.vfi_model_file)
     }
 }
 
 /// Complete client/host enhancement settings saved inside `ClientSettings`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VideoEnhanceConfig {
     pub super_resolution: SuperResolutionConfig,
@@ -251,10 +278,10 @@ pub struct VideoEnhanceConfig {
 }
 
 impl VideoEnhanceConfig {
-    pub fn valid(self) -> bool {
+    pub fn valid(&self) -> bool {
         self.super_resolution.valid() && self.auto_hdr.valid() && self.frame_gen.valid()
     }
-    pub fn any_enabled(self) -> bool {
+    pub fn any_enabled(&self) -> bool {
         self.super_resolution.placement.is_enabled()
             || self.auto_hdr.placement.is_enabled()
             || self.frame_gen.placement.is_enabled()
@@ -339,6 +366,8 @@ impl CppEnhanceStatus {
             2 => Some("Intel VSR"),
             3 => Some("FSR 1.0"),
             4 => Some("CAS"),
+            5 => Some("ArtCNN (GPU CNN)"),
+            6 => Some("ONNX AI SR"),
             _ => None,
         }
     }
@@ -351,7 +380,8 @@ impl CppEnhanceStatus {
     }
     pub fn fg_label(self) -> Option<&'static str> {
         match self.active_fg {
-            1 => Some("2× Optical Flow"),
+            1 => Some("2× Pyramid Flow"),
+            2 => Some("2× RIFE AI"),
             _ => None,
         }
     }
@@ -768,6 +798,281 @@ fn block_sad(
     sad * 4
 }
 
+/// Total packed `f32` count for `ArtCNN_C4F16_DN` (3,085 `float4` vectors = 12,340 floats).
+pub const ARTCNN_C4F16_PACKED_FLOATS: usize = 12_340;
+
+/// Extracts and SIMD-packs the 7 Conv kernels & biases directly from an
+/// `ArtCNN_C4F16_DN.onnx` protobuf file for native D3D11 HLSL execution
+/// (zero ONNX Runtime dependency).
+///
+/// Packed `float4` layout (total 3,085 `float4`s = 12,340 floats):
+/// - `0..36`:     Conv_0 weights `[ky][kx][o_group]` (9 * 4 float4s)
+/// - `36..40`:    Conv_0 bias `[4 float4s]`
+/// - For `L` in `1..=5` (`base = 40 + (L-1)*580`):
+///   - `base..base+576`:   Conv_L weights `[o][ky*3 + kx][in_group]` (16 * 9 * 4 float4s)
+///   - `base+576..base+580`: Conv_L bias `[4 float4s]`
+/// - `2940..3084`: Conv_6 weights `[o][ky*3 + kx][in_group]` (4 * 9 * 4 float4s)
+/// - `3084..3085`: Conv_6 bias `[1 float4]`
+pub fn parse_artcnn_c4f16_weights(onnx_bytes: &[u8]) -> Result<Vec<f32>, String> {
+    fn read_varint(buf: &[u8], i: &mut usize) -> Result<u64, String> {
+        let mut val = 0u64;
+        let mut shift = 0u32;
+        while *i < buf.len() {
+            let b = buf[*i];
+            *i += 1;
+            val |= u64::from(b & 0x7f) << shift;
+            if (b & 0x80) == 0 {
+                return Ok(val);
+            }
+            shift += 7;
+            if shift >= 64 {
+                return Err("varint overflow in ONNX protobuf".into());
+            }
+        }
+        Err("unexpected EOF in ONNX varint".into())
+    }
+
+    fn parse_fields(buf: &[u8]) -> Result<Vec<(u32, u8, &[u8], u64)>, String> {
+        let mut i = 0usize;
+        let mut out: Vec<(u32, u8, &[u8], u64)> = Vec::new();
+        while i < buf.len() {
+            let tag = read_varint(buf, &mut i)?;
+            let field_num = (tag >> 3) as u32;
+            let wire_type = (tag & 7) as u8;
+            match wire_type {
+                0 => {
+                    let v = read_varint(buf, &mut i)?;
+                    out.push((field_num, wire_type, &[], v));
+                }
+                1 => {
+                    if i + 8 > buf.len() {
+                        return Err("truncated fixed64 in ONNX".into());
+                    }
+                    let slice = &buf[i..i + 8];
+                    i += 8;
+                    out.push((field_num, wire_type, slice, 0));
+                }
+                2 => {
+                    let len = read_varint(buf, &mut i)? as usize;
+                    if i + len > buf.len() {
+                        return Err("truncated length-delimited field in ONNX".into());
+                    }
+                    let slice = &buf[i..i + len];
+                    i += len;
+                    out.push((field_num, wire_type, slice, 0));
+                }
+                5 => {
+                    if i + 4 > buf.len() {
+                        return Err("truncated fixed32 in ONNX".into());
+                    }
+                    let slice = &buf[i..i + 4];
+                    i += 4;
+                    out.push((field_num, wire_type, slice, 0));
+                }
+                _ => return Err(format!("unsupported ONNX wire type {wire_type}")),
+            }
+        }
+        Ok(out)
+    }
+
+    let model_fields = parse_fields(onnx_bytes)?;
+    let graph_bytes = model_fields
+        .iter()
+        .find(|(f, wt, _, _)| *f == 7 && *wt == 2)
+        .map(|(_, _, b, _)| *b)
+        .ok_or_else(|| "ONNX ModelProto missing graph".to_string())?;
+    let graph_fields = parse_fields(graph_bytes)?;
+
+    // Parse initializers (field 5 in GraphProto).
+    let mut tensors = std::collections::HashMap::<String, (Vec<i64>, Vec<f32>)>::new();
+    for (f, wt, bytes, _) in &graph_fields {
+        if *f != 5 || *wt != 2 {
+            continue;
+        }
+        let tf = parse_fields(bytes)?;
+        let mut name = String::new();
+        let mut dims = Vec::new();
+        let mut dtype = 0u64;
+        let mut floats = Vec::new();
+        let mut raw_bytes: Option<&[u8]> = None;
+        for (k, kwt, kb, kv) in tf {
+            match (k, kwt) {
+                (1, 0) => dims.push(kv as i64),
+                (1, 2) => {
+                    // Packed repeated int64 dims
+                    let mut p = 0;
+                    while p < kb.len() {
+                        dims.push(read_varint(kb, &mut p)? as i64);
+                    }
+                }
+                (2, 0) => dtype = kv,
+                (4, 5) => floats.push(f32::from_le_bytes([kb[0], kb[1], kb[2], kb[3]])),
+                (4, 2) => {
+                    for chunk in kb.chunks_exact(4) {
+                        floats.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                    }
+                }
+                (8, 2) => name = String::from_utf8_lossy(kb).into_owned(),
+                (9, 2) => raw_bytes = Some(kb),
+                _ => {}
+            }
+        }
+        if let Some(raw) = raw_bytes {
+            if dtype == 1 {
+                // FLOAT32
+                floats.clear();
+                floats.reserve(raw.len() / 4);
+                for chunk in raw.chunks_exact(4) {
+                    floats.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                }
+            }
+        }
+        if !name.is_empty() && !floats.is_empty() {
+            tensors.insert(name, (dims, floats));
+        }
+    }
+
+    // Collect Conv nodes in graph topological order (field 1 in GraphProto).
+    let mut conv_nodes: Vec<(String, String)> = Vec::new();
+    for (f, wt, bytes, _) in &graph_fields {
+        if *f != 1 || *wt != 2 {
+            continue;
+        }
+        let nf = parse_fields(bytes)?;
+        let mut op = String::new();
+        let mut inputs = Vec::new();
+        for (k, kwt, kb, _) in nf {
+            if k == 4 && kwt == 2 {
+                op = String::from_utf8_lossy(kb).into_owned();
+            } else if k == 1 && kwt == 2 {
+                inputs.push(String::from_utf8_lossy(kb).into_owned());
+            }
+        }
+        if op == "Conv" {
+            if inputs.len() < 3 {
+                return Err("ArtCNN Conv node missing weight/bias inputs".into());
+            }
+            conv_nodes.push((inputs[1].clone(), inputs[2].clone()));
+        }
+    }
+
+    if conv_nodes.len() != 7 {
+        return Err(format!(
+            "expected 7 Conv layers for ArtCNN_C4F16_DN, found {}",
+            conv_nodes.len()
+        ));
+    }
+
+    let expected_shapes: [(&[i64], &[i64]); 7] = [
+        (&[16, 1, 3, 3], &[16]),
+        (&[16, 16, 3, 3], &[16]),
+        (&[16, 16, 3, 3], &[16]),
+        (&[16, 16, 3, 3], &[16]),
+        (&[16, 16, 3, 3], &[16]),
+        (&[16, 16, 3, 3], &[16]),
+        (&[4, 16, 3, 3], &[4]),
+    ];
+
+    let mut packed = Vec::with_capacity(ARTCNN_C4F16_PACKED_FLOATS);
+
+    // Layer 0: [16, 1, 3, 3] -> pack as [ky][kx][o] (9 * 16 = 144 floats = 36 float4s) + bias (16)
+    {
+        let (w_name, b_name) = &conv_nodes[0];
+        let (wd, w) = tensors.get(w_name).ok_or_else(|| format!("missing weight {w_name}"))?;
+        let (bd, b) = tensors.get(b_name).ok_or_else(|| format!("missing bias {b_name}"))?;
+        if wd.as_slice() != expected_shapes[0].0 || bd.as_slice() != expected_shapes[0].1 || w.len() != 144 || b.len() != 16 {
+            return Err(format!("Conv_0 shape mismatch: got {:?} / {:?}", wd, bd));
+        }
+        for ky in 0..3 {
+            for kx in 0..3 {
+                for o in 0..16 {
+                    packed.push(w[o * 9 + ky * 3 + kx]);
+                }
+            }
+        }
+        packed.extend_from_slice(b);
+    }
+
+    // Layers 1..=5: [16, 16, 3, 3] -> pack as [o][ky*3 + kx][i] + bias (16)
+    for layer in 1..=5 {
+        let (w_name, b_name) = &conv_nodes[layer];
+        let (wd, w) = tensors.get(w_name).ok_or_else(|| format!("missing weight {w_name}"))?;
+        let (bd, b) = tensors.get(b_name).ok_or_else(|| format!("missing bias {b_name}"))?;
+        if wd.as_slice() != expected_shapes[layer].0 || bd.as_slice() != expected_shapes[layer].1 || w.len() != 2304 || b.len() != 16 {
+            return Err(format!("Conv_{layer} shape mismatch: got {:?} / {:?}", wd, bd));
+        }
+        for o in 0..16 {
+            for k in 0..9 {
+                for i in 0..16 {
+                    packed.push(w[(o * 16 + i) * 9 + k]);
+                }
+            }
+        }
+        packed.extend_from_slice(b);
+    }
+
+    // Layer 6: [4, 16, 3, 3] -> pack as [o][ky*3 + kx][i] + bias (4)
+    {
+        let (w_name, b_name) = &conv_nodes[6];
+        let (wd, w) = tensors.get(w_name).ok_or_else(|| format!("missing weight {w_name}"))?;
+        let (bd, b) = tensors.get(b_name).ok_or_else(|| format!("missing bias {b_name}"))?;
+        if wd.as_slice() != expected_shapes[6].0 || bd.as_slice() != expected_shapes[6].1 || w.len() != 576 || b.len() != 4 {
+            return Err(format!("Conv_6 shape mismatch: got {:?} / {:?}", wd, bd));
+        }
+        for o in 0..4 {
+            for k in 0..9 {
+                for i in 0..16 {
+                    packed.push(w[(o * 16 + i) * 9 + k]);
+                }
+            }
+        }
+        packed.extend_from_slice(b);
+    }
+
+    if packed.len() != ARTCNN_C4F16_PACKED_FLOATS {
+        return Err(format!("unexpected packed weight length {}", packed.len()));
+    }
+    Ok(packed)
+}
+
+/// Cross-platform helper that pushes resolved `<app_dir>/ai/` paths and packed
+/// ArtCNN_C4F16_DN weights into the native GPU enhancement engine (hot-reloaded
+/// on Windows D3D11; no-op on non-Windows).
+pub fn sync_native_ai_assets(
+    runtime_path: Option<&str>,
+    sr_model_path: Option<&str>,
+    vfi_model_path: Option<&str>,
+    cache_dir: Option<&str>,
+    artcnn_weights: Option<&[f32]>,
+) {
+    #[cfg(all(windows, any(feature = "mf-encode", feature = "d3d11va")))]
+    {
+        crate::d3d11_frame::configure_native_ai_paths(
+            runtime_path,
+            sr_model_path,
+            vfi_model_path,
+            cache_dir,
+        );
+        crate::d3d11_frame::set_native_artcnn_weights(artcnn_weights);
+    }
+    #[cfg(not(all(windows, any(feature = "mf-encode", feature = "d3d11va"))))]
+    {
+        let _ = (runtime_path, sr_model_path, vfi_model_path, cache_dir, artcnn_weights);
+    }
+}
+
+/// Returns primary GPU PCI vendor ID (`0x10DE` NVIDIA, `0x1002` AMD, `0x8086` Intel, or `0`).
+pub fn primary_gpu_vendor_id() -> u32 {
+    #[cfg(all(windows, any(feature = "mf-encode", feature = "d3d11va")))]
+    {
+        return crate::d3d11_frame::primary_gpu_vendor_id();
+    }
+    #[cfg(not(all(windows, any(feature = "mf-encode", feature = "d3d11va"))))]
+    {
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -822,5 +1127,86 @@ mod tests {
         let white = crate::RawFrame::new_i420(w as u32, h as u32, vec![235; w * h * 3 / 2], crate::Timestamp(16_666));
         let cut = interp.interpolate(&black, &white, 0.5).unwrap();
         assert_eq!(cut.data[20 * w + 20], 235);
+    }
+
+    #[test]
+    fn parse_artcnn_c4f16_weights_unpacks_synthetic_onnx_protobuf() {
+        fn push_varint(buf: &mut Vec<u8>, mut v: u64) {
+            loop {
+                let mut b = (v & 0x7f) as u8;
+                v >>= 7;
+                if v != 0 {
+                    b |= 0x80;
+                }
+                buf.push(b);
+                if v == 0 {
+                    break;
+                }
+            }
+        }
+        fn push_bytes(buf: &mut Vec<u8>, field: u32, data: &[u8]) {
+            push_varint(buf, u64::from(field << 3 | 2));
+            push_varint(buf, data.len() as u64);
+            buf.extend_from_slice(data);
+        }
+        fn encode_tensor(name: &str, dims: &[i64], values: &[f32]) -> Vec<u8> {
+            let mut t = Vec::new();
+            for &d in dims {
+                push_varint(&mut t, 1 << 3);
+                push_varint(&mut t, d as u64);
+            }
+            push_varint(&mut t, 2 << 3);
+            push_varint(&mut t, 1); // FLOAT
+            push_bytes(&mut t, 8, name.as_bytes());
+            let mut raw = Vec::with_capacity(values.len() * 4);
+            for &v in values {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+            push_bytes(&mut t, 9, &raw);
+            t
+        }
+        fn encode_conv(in0: &str, w: &str, b: &str, out0: &str) -> Vec<u8> {
+            let mut n = Vec::new();
+            push_bytes(&mut n, 1, in0.as_bytes());
+            push_bytes(&mut n, 1, w.as_bytes());
+            push_bytes(&mut n, 1, b.as_bytes());
+            push_bytes(&mut n, 2, out0.as_bytes());
+            push_bytes(&mut n, 4, b"Conv");
+            n
+        }
+
+        let mut graph = Vec::new();
+        let shapes: [(&[i64], &[i64]); 7] = [
+            (&[16, 1, 3, 3], &[16]),
+            (&[16, 16, 3, 3], &[16]),
+            (&[16, 16, 3, 3], &[16]),
+            (&[16, 16, 3, 3], &[16]),
+            (&[16, 16, 3, 3], &[16]),
+            (&[16, 16, 3, 3], &[16]),
+            (&[4, 16, 3, 3], &[4]),
+        ];
+        for (idx, (wd, bd)) in shapes.iter().enumerate() {
+            let wn = format!("w_{idx}");
+            let bn = format!("b_{idx}");
+            let node = encode_conv("x", &wn, &bn, "y");
+            push_bytes(&mut graph, 1, &node);
+            let w_len: usize = wd.iter().map(|&d| d as usize).product();
+            let b_len: usize = bd.iter().map(|&d| d as usize).product();
+            let w_vals: Vec<f32> = (0..w_len).map(|i| (idx as f32) + (i as f32) * 0.001).collect();
+            let b_vals: Vec<f32> = (0..b_len).map(|i| (idx as f32) * 10.0 + i as f32).collect();
+            push_bytes(&mut graph, 5, &encode_tensor(&wn, wd, &w_vals));
+            push_bytes(&mut graph, 5, &encode_tensor(&bn, bd, &b_vals));
+        }
+        let mut model = Vec::new();
+        push_bytes(&mut model, 7, &graph);
+
+        let packed = parse_artcnn_c4f16_weights(&model).unwrap();
+        assert_eq!(packed.len(), ARTCNN_C4F16_PACKED_FLOATS);
+        // Conv_0 bias starts at offset 144 (36 float4s).
+        assert!((packed[144] - 0.0).abs() < 1e-6);
+        assert!((packed[145] - 1.0).abs() < 1e-6);
+        // Conv_6 bias is the last 4 floats.
+        assert!((packed[ARTCNN_C4F16_PACKED_FLOATS - 4] - 60.0).abs() < 1e-6);
+        assert!((packed[ARTCNN_C4F16_PACKED_FLOATS - 1] - 63.0).abs() < 1e-6);
     }
 }

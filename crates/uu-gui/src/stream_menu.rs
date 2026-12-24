@@ -963,6 +963,8 @@ impl super::App {
                 ui.add_space(8.0);
                 for method in [
                     SuperResolutionMethod::Auto,
+                    SuperResolutionMethod::NeuralArtCnn,
+                    SuperResolutionMethod::OnnxModel,
                     SuperResolutionMethod::Fsr1,
                     SuperResolutionMethod::Cas,
                 ] {
@@ -972,6 +974,8 @@ impl super::App {
                         method,
                         match method {
                             SuperResolutionMethod::Auto => uu_i18n::text("自动"),
+                            SuperResolutionMethod::NeuralArtCnn => "ArtCNN",
+                            SuperResolutionMethod::OnnxModel => "ONNX AI",
                             SuperResolutionMethod::Fsr1 => "FSR 1.0",
                             SuperResolutionMethod::Cas => "CAS",
                             _ => method.label(),

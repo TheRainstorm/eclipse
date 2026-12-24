@@ -32,6 +32,7 @@ mod tray;
 mod launcher_restart;
 mod tray_displays;
 mod settings_page;
+mod ai_models_ui;
 mod video_settings;
 mod plugin_ui;
 mod theme;

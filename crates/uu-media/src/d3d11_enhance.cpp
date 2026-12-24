@@ -1,7 +1,12 @@
-// Windows D3D11 GPU enhancement engine: NVIDIA RTX VSR / TrueHDR, Intel VPE VSR,
-// AMD FSR 1.0 (EASU+RCAS), CAS sharpening, Perceptual ITM AutoHDR, and GPU
-// bidirectional optical-flow frame interpolation. MIT OR Apache-2.0.
+// Windows D3D11 GPU enhancement engine:
+// - Native D3D11 HLSL ArtCNN-C4F16 Neural Shader SR (zero external DLL)
+// - Dynamic ONNX Runtime SR & RIFE VFI (DirectML / TensorRT / CUDA / CPU)
+// - NVIDIA RTX VSR / TrueHDR, Intel VPE VSR, AMD FSR 1.0 (EASU+RCAS), CAS
+// - Perceptual ITM AutoHDR
+// - 3-Level Coarse-to-Fine Pyramid GPU Optical-Flow with monotonic frame selector
+// MIT OR Apache-2.0.
 #include "d3d11_enhance.h"
+#include "ort_enhance.h"
 #include <d3d10.h>
 #include <d3d11_1.h>
 #include <d3dcompiler.h>
@@ -14,14 +19,39 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 using Microsoft::WRL::ComPtr;
 
 namespace {
 
+struct SrwMutex {
+    SRWLOCK lock = SRWLOCK_INIT;
+};
+struct SrwLock {
+    SrwMutex& m;
+    explicit SrwLock(SrwMutex& mu) : m(mu) { AcquireSRWLockExclusive(&m.lock); }
+    ~SrwLock() { ReleaseSRWLockExclusive(&m.lock); }
+};
+
 constexpr uint32_t kVendorNvidia = 0x10DE;
 constexpr uint32_t kVendorAmd = 0x1002;
 constexpr uint32_t kVendorIntel = 0x8086;
+constexpr size_t kArtCnnPackedFloats = 12340;
+constexpr size_t kArtCnnFloat4Count = kArtCnnPackedFloats / 4; // 3085
+
+// Process-wide hot-reloadable AI asset configuration under `<app_dir>/ai/`.
+struct GlobalAiConfig {
+    SrwMutex mu;
+    uint64_t generation = 0;
+    std::string runtime_path;
+    std::string sr_model_path;
+    std::string vfi_model_path;
+    std::string cache_dir;
+    std::vector<float> artcnn_weights;
+};
+
+GlobalAiConfig g_ai_cfg;
 
 // Driver-private D3D11 VideoProcessor extension GUIDs (same ABI as Chromium / VLC).
 constexpr GUID kNvidiaPPEInterfaceGUID = {
@@ -60,12 +90,11 @@ struct IntelVpeExt {
 struct alignas(16) ShaderParams {
     float src_size[4]; // src_w, src_h, 1/src_w, 1/src_h
     float dst_size[4]; // dst_w, dst_h, 1/dst_w, 1/dst_h
-    float options[4];  // sharpness, sdr_white_nits, peak_nits, saturation
-    float fg[4];       // alpha, search_radius, is_hdr_input, flags
+    float options[4];  // sharpness / layer_base, sdr_white_nits, peak_nits, saturation
+    float fg[4];       // alpha, search_radius, is_hdr_input, has_coarse_mv
 };
 
-// All passes are compiled as Feature Level 11_0 vs_5_0 / ps_5_0 full-screen
-// triangle passes so they run reliably across RTX 4090, RX 7900 XTX, and Intel Arc.
+// Core enhancement + 3-level pyramid optical-flow shaders (Feature Level 11_0).
 const char kEnhanceHlsl[] = R"(
 Texture2D<float4> tex0 : register(t0);
 Texture2D<float4> tex1 : register(t1);
@@ -77,7 +106,7 @@ cbuffer EnhanceCB : register(b0) {
     float4 src_size; // x=w, y=h, z=1/w, w=1/h
     float4 dst_size; // x=w, y=h, z=1/w, w=1/h
     float4 options;  // x=sharpness, y=sdr_white_nits, z=peak_nits, w=saturation
-    float4 fg;       // x=alpha, y=search_radius, z=is_hdr_input, w=flags
+    float4 fg;       // x=alpha, y=search_radius, z=is_hdr_input, w=has_coarse_mv
 };
 
 float4 vs_full(uint id : SV_VertexID) : SV_Position {
@@ -96,7 +125,6 @@ float3 srgb_to_linear(float3 c) {
 
 // -----------------------------------------------------------------------------
 // Pass 1: AMD FSR 1.0 style Edge-Adaptive Spatial Upsampling (EASU)
-// 12-tap directional elliptical Lanczos2 filter with local gradient analysis.
 // -----------------------------------------------------------------------------
 void easu_dir(inout float2 dir, inout float len, float2 pp,
               float b, float c, float e, float f, float g, float h, float i, float j, float k, float l, float n, float o) {
@@ -136,11 +164,6 @@ float4 ps_fsr1_easu(float4 pos : SV_Position) : SV_Target {
     float2 base = (fp + 0.5) * src_size.zw;
     float2 inv = src_size.zw;
 
-    // 12-tap cross pattern:
-    //     b c
-    //   e f g h
-    //   i j k l
-    //     n o
     float3 cb = tex0.SampleLevel(point_samp, base + float2( 0, -1) * inv, 0).rgb;
     float3 cc = tex0.SampleLevel(point_samp, base + float2( 1, -1) * inv, 0).rgb;
     float3 ce = tex0.SampleLevel(point_samp, base + float2(-1,  0) * inv, 0).rgb;
@@ -197,6 +220,9 @@ float4 ps_rcas_cas(float4 pos : SV_Position) : SV_Target {
     float2 uv = pos.xy * dst_size.zw;
     float2 inv = src_size.zw;
     float3 e = tex0.SampleLevel(linear_samp, uv, 0).rgb;
+    if (options.x <= 0.01) {
+        return float4(e, 1.0);
+    }
     float3 b = tex0.SampleLevel(linear_samp, uv + float2( 0, -1) * inv, 0).rgb;
     float3 d = tex0.SampleLevel(linear_samp, uv + float2(-1,  0) * inv, 0).rgb;
     float3 f = tex0.SampleLevel(linear_samp, uv + float2( 1,  0) * inv, 0).rgb;
@@ -209,7 +235,6 @@ float4 ps_rcas_cas(float4 pos : SV_Position) : SV_Target {
     float3 w = amp * peak;
     float3 rcp = 1.0 / (1.0 + 4.0 * w);
     float3 sharp = saturate(((b + d + f + h) * w + e) * rcp);
-    // Preserve HDR headroom when input is linear scRGB (> 1.0).
     if (fg.z > 0.5) {
         sharp = max(((b + d + f + h) * w + e) * rcp, 0.0);
     }
@@ -218,7 +243,6 @@ float4 ps_rcas_cas(float4 pos : SV_Position) : SV_Target {
 
 // -----------------------------------------------------------------------------
 // Pass 3: Perceptual SDR -> scRGB HDR Inverse Tone Mapping
-// Output is linear BT.709 scRGB where 1.0 = 80 nits (matches Eclipse HDR chain).
 // -----------------------------------------------------------------------------
 float4 ps_auto_hdr_itm(float4 pos : SV_Position) : SV_Target {
     float2 uv = pos.xy * dst_size.zw;
@@ -244,89 +268,101 @@ float4 ps_auto_hdr_itm(float4 pos : SV_Position) : SV_Target {
 }
 
 // -----------------------------------------------------------------------------
-// Frame Generation Passes (GPU Bidirectional Optical-Flow Interpolation)
+// 3-Level Coarse-to-Fine Gaussian Pyramid Optical-Flow Frame Generation
 // -----------------------------------------------------------------------------
-// FG Pass A: Downsample RGB to quarter-res luma for fast block motion search.
 float4 ps_fg_luma(float4 pos : SV_Position) : SV_Target {
     float2 uv = pos.xy * dst_size.zw;
-    float3 c = tex0.SampleLevel(linear_samp, uv, 0).rgb;
+    float2 o = src_size.zw * 0.75;
+    float3 c = 0.25 * (
+        tex0.SampleLevel(linear_samp, uv + float2(-o.x, -o.y), 0).rgb +
+        tex0.SampleLevel(linear_samp, uv + float2( o.x, -o.y), 0).rgb +
+        tex0.SampleLevel(linear_samp, uv + float2(-o.x,  o.y), 0).rgb +
+        tex0.SampleLevel(linear_samp, uv + float2( o.x,  o.y), 0).rgb);
     float y = luma709(c);
     if (fg.z > 0.5) {
-        // Compress scRGB HDR luminance into [0,1] perceptual space for SAD stability.
         y = y / (1.0 + max(y, 0.0));
     }
     return float4(y, y, y, 1.0);
 }
 
-// FG Pass B: Block-matching motion estimation (prev=t0, curr=t1) -> RG16F (dx, dy) in UV space, B=error
+// Gaussian 2x downsample for luma pyramid levels (L0 -> L1 -> L2).
+float4 ps_fg_down2(float4 pos : SV_Position) : SV_Target {
+    float2 uv = pos.xy * dst_size.zw;
+    float2 o = src_size.zw * 0.5;
+    float y = 0.25 * (
+        tex0.SampleLevel(linear_samp, uv + float2(-o.x, -o.y), 0).r +
+        tex0.SampleLevel(linear_samp, uv + float2( o.x, -o.y), 0).r +
+        tex0.SampleLevel(linear_samp, uv + float2(-o.x,  o.y), 0).r +
+        tex0.SampleLevel(linear_samp, uv + float2( o.x,  o.y), 0).r);
+    return float4(y, y, y, 1.0);
+}
+
+// Pyramid motion estimation pass: prev_luma=t0, curr_luma=t1, optional coarse_mv=t2
+// Output: RG=motion vector in normalized UV space, B=mean abs error, A=1.0
 float4 ps_fg_estimate(float4 pos : SV_Position) : SV_Target {
     float2 uv = pos.xy * dst_size.zw;
     float2 px = dst_size.zw;
-    int radius = (int)clamp(fg.y, 2.0, 8.0);
-    int step_sz = (radius > 4) ? 2 : 1;
+    int radius = (int)clamp(fg.y, 2.0, 5.0);
+    bool has_coarse = (fg.w > 0.5);
 
-    float best_err = 1e9;
-    float2 best_mv = 0.0;
-
-    // 3x3 patch SAD around current quarter-res pixel.
+    // Zero-motion static UI protection: if the 3x3 patch is virtually unchanged, lock MV = 0.
     float zero_err = 0.0;
     [unroll] for (int py = -1; py <= 1; py++) {
         [unroll] for (int px_i = -1; px_i <= 1; px_i++) {
             float2 o = float2(px_i, py) * px;
-            zero_err += abs(tex0.SampleLevel(linear_samp, uv + o, 0).r - tex1.SampleLevel(linear_samp, uv + o, 0).r);
+            zero_err += abs(tex0.SampleLevel(linear_samp, uv + o, 0).r
+                          - tex1.SampleLevel(linear_samp, uv + o, 0).r);
         }
     }
-    best_err = zero_err;
+    if (zero_err < 0.015 * 9.0) {
+        return float4(0.0, 0.0, zero_err / 9.0, 1.0);
+    }
 
-    if (zero_err > 0.04) {
-        for (int dy = -radius; dy <= radius; dy += step_sz) {
-            for (int dx = -radius; dx <= radius; dx += step_sz) {
-                if (dx == 0 && dy == 0) continue;
-                float2 mv = float2(dx, dy) * px;
-                float err = 0.0;
-                [unroll] for (int py = -1; py <= 1; py++) {
-                    [unroll] for (int px_i = -1; px_i <= 1; px_i++) {
-                        float2 o = float2(px_i, py) * px;
-                        err += abs(tex0.SampleLevel(linear_samp, uv + o - 0.5 * mv, 0).r
-                                 - tex1.SampleLevel(linear_samp, uv + o + 0.5 * mv, 0).r);
-                    }
-                }
-                // Small distance penalty suppresses spurious vectors on flat areas.
-                err += (abs(dx) + abs(dy)) * 0.004;
-                if (err < best_err) {
-                    best_err = err;
-                    best_mv = mv;
-                }
+    float2 base_mv = has_coarse ? tex2.SampleLevel(linear_samp, uv, 0).xy : float2(0.0, 0.0);
+    float best_err = zero_err;
+    float2 best_mv = float2(0.0, 0.0);
+
+    // Evaluate coarse prior first if available.
+    if (has_coarse) {
+        float c_err = 0.0;
+        [unroll] for (int py = -1; py <= 1; py++) {
+            [unroll] for (int px_i = -1; px_i <= 1; px_i++) {
+                float2 o = float2(px_i, py) * px;
+                c_err += abs(tex0.SampleLevel(linear_samp, uv + o - 0.5 * base_mv, 0).r
+                           - tex1.SampleLevel(linear_samp, uv + o + 0.5 * base_mv, 0).r);
             }
         }
-        // Fine +/-1 refinement around coarse best.
-        if (step_sz > 1) {
-            float2 center = best_mv;
-            for (int dy = -1; dy <= 1; dy++) {
-                for (int dx = -1; dx <= 1; dx++) {
-                    if (dx == 0 && dy == 0) continue;
-                    float2 mv = center + float2(dx, dy) * px;
-                    float err = 0.0;
-                    [unroll] for (int py = -1; py <= 1; py++) {
-                        [unroll] for (int px_i = -1; px_i <= 1; px_i++) {
-                            float2 o = float2(px_i, py) * px;
-                            err += abs(tex0.SampleLevel(linear_samp, uv + o - 0.5 * mv, 0).r
-                                     - tex1.SampleLevel(linear_samp, uv + o + 0.5 * mv, 0).r);
-                        }
-                    }
-                    err += (abs(mv.x / px.x) + abs(mv.y / px.y)) * 0.004;
-                    if (err < best_err) {
-                        best_err = err;
-                        best_mv = mv;
-                    }
+        if (c_err < best_err) {
+            best_err = c_err;
+            best_mv = base_mv;
+        }
+    }
+
+    // Refine around base_mv within [-radius, +radius] at current pyramid scale.
+    for (int dy = -radius; dy <= radius; dy++) {
+        for (int dx = -radius; dx <= radius; dx++) {
+            if (dx == 0 && dy == 0) continue;
+            float2 mv = base_mv + float2(dx, dy) * px;
+            float err = 0.0;
+            [unroll] for (int py = -1; py <= 1; py++) {
+                [unroll] for (int px_i = -1; px_i <= 1; px_i++) {
+                    float2 o = float2(px_i, py) * px;
+                    err += abs(tex0.SampleLevel(linear_samp, uv + o - 0.5 * mv, 0).r
+                             - tex1.SampleLevel(linear_samp, uv + o + 0.5 * mv, 0).r);
                 }
+            }
+            // Small regularization suppresses noisy vectors on flat regions.
+            err += (abs(dx) + abs(dy)) * 0.003;
+            if (err < best_err) {
+                best_err = err;
+                best_mv = mv;
             }
         }
     }
     return float4(best_mv.x, best_mv.y, best_err / 9.0, 1.0);
 }
 
-// FG Pass C: 3x3 outlier-resistant motion vector smoothing (edge-preserving).
+// 3x3 outlier-resistant edge-preserving motion vector smoother.
 float4 ps_fg_smooth(float4 pos : SV_Position) : SV_Target {
     float2 uv = pos.xy * dst_size.zw;
     float2 px = dst_size.zw;
@@ -338,7 +374,7 @@ float4 ps_fg_smooth(float4 pos : SV_Position) : SV_Target {
         [unroll] for (int dx = -1; dx <= 1; dx++) {
             if (dx == 0 && dy == 0) continue;
             float4 n = tex0.SampleLevel(point_samp, uv + float2(dx, dy) * px, 0);
-            float w = 1.0 / (1.0 + n.z * 16.0);
+            float w = 1.0 / (1.0 + n.z * 18.0);
             acc += n.xy * w;
             err_acc += n.z * w;
             wsum += w;
@@ -347,18 +383,25 @@ float4 ps_fg_smooth(float4 pos : SV_Position) : SV_Target {
     return float4(acc / wsum, err_acc / wsum, 1.0);
 }
 
-// FG Pass D: Bidirectional occlusion-aware motion-compensated synthesis at phase alpha.
-// prev=t0, curr=t1, smooth_mv=t2
+// Bidirectional occlusion-aware motion-compensated synthesis with static UI lock.
 float4 ps_fg_warp(float4 pos : SV_Position) : SV_Target {
     float2 uv = pos.xy * dst_size.zw;
     float alpha = saturate(fg.x);
+
+    float4 orig0 = tex0.SampleLevel(linear_samp, uv, 0);
+    float4 orig1 = tex1.SampleLevel(linear_samp, uv, 0);
+    // Static UI / text pixel lock: identical between frames -> zero warp blur.
+    if (dot(abs(orig0.rgb - orig1.rgb), float3(1.0, 1.0, 1.0)) < 0.03) {
+        return orig1;
+    }
+
     float4 mv_info = tex2.SampleLevel(linear_samp, uv, 0);
     float2 mv = mv_info.xy;
     float conf = mv_info.z;
 
-    // Scene cut or severe occlusion fallback: cross-fade/hold curr cleanly.
-    if (conf > 0.22) {
-        return tex1.SampleLevel(linear_samp, uv, 0);
+    // Clean scene cut fallback (avoids muddy cross-fade or ghosting).
+    if (conf > 0.20) {
+        return (alpha < 0.5) ? orig0 : orig1;
     }
 
     float2 uv0 = saturate(uv - alpha * mv);
@@ -366,12 +409,198 @@ float4 ps_fg_warp(float4 pos : SV_Position) : SV_Target {
     float4 c0 = tex0.SampleLevel(linear_samp, uv0, 0);
     float4 c1 = tex1.SampleLevel(linear_samp, uv1, 0);
 
-    // Consistency check between warped samples reduces edge ghosting.
     float diff = length(c0.rgb - c1.rgb);
-    float reliability = saturate(1.0 - diff * 1.5);
+    float reliability = saturate(1.0 - diff * 1.8);
     float4 warped = lerp(c0, c1, alpha);
-    float4 fallback = lerp(tex0.SampleLevel(linear_samp, uv, 0), tex1.SampleLevel(linear_samp, uv, 0), alpha);
+    float4 fallback = lerp(orig0, orig1, alpha);
     return lerp(fallback, warped, reliability);
+}
+)";
+
+// -----------------------------------------------------------------------------
+// Native D3D11 HLSL ArtCNN_C4F16_DN Neural Super-Resolution (7-layer residual CNN)
+// Executes the exact trained 51 KB ArtCNN_C4F16_DN weights 100% on GPU shaders
+// with ZERO ONNX Runtime dependency and ZERO CPU/PCIe round-trip!
+// -----------------------------------------------------------------------------
+const char kArtCnnHlsl[] = R"(
+Texture2D<float4> feat0 : register(t0);
+Texture2D<float4> feat1 : register(t1);
+Texture2D<float4> feat2 : register(t2);
+Texture2D<float4> feat3 : register(t3);
+Texture2D<float4> skip0 : register(t4);
+Texture2D<float4> skip1 : register(t5);
+Texture2D<float4> skip2 : register(t6);
+Texture2D<float4> skip3 : register(t7);
+StructuredBuffer<float4> W : register(t8);
+SamplerState linear_samp : register(s0);
+
+cbuffer ArtCB : register(b0) {
+    float4 src_size; // x=w, y=h, z=1/w, w=1/h
+    float4 dst_size; // x=w, y=h, z=1/w, w=1/h
+    float4 options;  // x=layer_base_float4
+    float4 fg;
+};
+
+struct Mrt4 {
+    float4 c0 : SV_Target0;
+    float4 c1 : SV_Target1;
+    float4 c2 : SV_Target2;
+    float4 c3 : SV_Target3;
+};
+
+int2 clamp_xy(int2 p, int2 max_xy) {
+    return clamp(p, int2(0, 0), max_xy);
+}
+
+// Conv_0: RGB -> Y (BT.709) -> [16, 1, 3, 3] + bias (NO ReLU, feeds skip connection)
+Mrt4 ps_artcnn_l0(float4 pos : SV_Position) : SV_Target {
+    int2 xy = int2(pos.xy);
+    int2 max_xy = int2((int)src_size.x - 1, (int)src_size.y - 1);
+    float4 a0 = W[36];
+    float4 a1 = W[37];
+    float4 a2 = W[38];
+    float4 a3 = W[39];
+    uint k = 0;
+    [unroll] for (int dy = -1; dy <= 1; dy++) {
+        [unroll] for (int dx = -1; dx <= 1; dx++) {
+            float3 rgb = feat0.Load(int3(clamp_xy(xy + int2(dx, dy), max_xy), 0)).rgb;
+            float y = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+            uint base = k * 4;
+            a0 += y * W[base + 0];
+            a1 += y * W[base + 1];
+            a2 += y * W[base + 2];
+            a3 += y * W[base + 3];
+            k++;
+        }
+    }
+    Mrt4 o;
+    o.c0 = a0; o.c1 = a1; o.c2 = a2; o.c3 = a3;
+    return o;
+}
+
+// Conv_1..4: 16ch -> 16ch [16, 16, 3, 3] + bias + ReLU
+Mrt4 ps_artcnn_mid(float4 pos : SV_Position) : SV_Target {
+    int2 xy = int2(pos.xy);
+    int2 max_xy = int2((int)src_size.x - 1, (int)src_size.y - 1);
+    uint base = (uint)options.x;
+
+    float4 t0[9], t1[9], t2[9], t3[9];
+    uint idx = 0;
+    [unroll] for (int dy = -1; dy <= 1; dy++) {
+        [unroll] for (int dx = -1; dx <= 1; dx++) {
+            int3 p = int3(clamp_xy(xy + int2(dx, dy), max_xy), 0);
+            t0[idx] = feat0.Load(p);
+            t1[idx] = feat1.Load(p);
+            t2[idx] = feat2.Load(p);
+            t3[idx] = feat3.Load(p);
+            idx++;
+        }
+    }
+
+    float vals[16];
+    [unroll] for (uint o = 0; o < 16; o++) {
+        float acc = 0.0;
+        uint ob = base + o * 36;
+        [unroll] for (uint k = 0; k < 9; k++) {
+            uint kb = ob + k * 4;
+            acc += dot(t0[k], W[kb + 0])
+                 + dot(t1[k], W[kb + 1])
+                 + dot(t2[k], W[kb + 2])
+                 + dot(t3[k], W[kb + 3]);
+        }
+        vals[o] = acc;
+    }
+
+    float4 b0 = W[base + 576];
+    float4 b1 = W[base + 577];
+    float4 b2 = W[base + 578];
+    float4 b3 = W[base + 579];
+    Mrt4 res;
+    res.c0 = max(float4(vals[0],  vals[1],  vals[2],  vals[3])  + b0, 0.0);
+    res.c1 = max(float4(vals[4],  vals[5],  vals[6],  vals[7])  + b1, 0.0);
+    res.c2 = max(float4(vals[8],  vals[9],  vals[10], vals[11]) + b2, 0.0);
+    res.c3 = max(float4(vals[12], vals[13], vals[14], vals[15]) + b3, 0.0);
+    return res;
+}
+
+// Conv_5 + Skip Add: 16ch -> 16ch + skip0..3 (NO ReLU)
+Mrt4 ps_artcnn_l5_add(float4 pos : SV_Position) : SV_Target {
+    int2 xy = int2(pos.xy);
+    int2 max_xy = int2((int)src_size.x - 1, (int)src_size.y - 1);
+    uint base = 2360;
+
+    float4 t0[9], t1[9], t2[9], t3[9];
+    uint idx = 0;
+    [unroll] for (int dy = -1; dy <= 1; dy++) {
+        [unroll] for (int dx = -1; dx <= 1; dx++) {
+            int3 p = int3(clamp_xy(xy + int2(dx, dy), max_xy), 0);
+            t0[idx] = feat0.Load(p);
+            t1[idx] = feat1.Load(p);
+            t2[idx] = feat2.Load(p);
+            t3[idx] = feat3.Load(p);
+            idx++;
+        }
+    }
+
+    float vals[16];
+    [unroll] for (uint o = 0; o < 16; o++) {
+        float acc = 0.0;
+        uint ob = base + o * 36;
+        [unroll] for (uint k = 0; k < 9; k++) {
+            uint kb = ob + k * 4;
+            acc += dot(t0[k], W[kb + 0])
+                 + dot(t1[k], W[kb + 1])
+                 + dot(t2[k], W[kb + 2])
+                 + dot(t3[k], W[kb + 3]);
+        }
+        vals[o] = acc;
+    }
+
+    int3 cp = int3(clamp_xy(xy, max_xy), 0);
+    Mrt4 res;
+    res.c0 = float4(vals[0],  vals[1],  vals[2],  vals[3])  + W[base + 576] + skip0.Load(cp);
+    res.c1 = float4(vals[4],  vals[5],  vals[6],  vals[7])  + W[base + 577] + skip1.Load(cp);
+    res.c2 = float4(vals[8],  vals[9],  vals[10], vals[11]) + W[base + 578] + skip2.Load(cp);
+    res.c3 = float4(vals[12], vals[13], vals[14], vals[15]) + W[base + 579] + skip3.Load(cp);
+    return res;
+}
+
+// Conv_6 + DepthToSpace(2x) + Clip(0,1) + BT.709 Chroma Recombination
+// feat0..3 = layer 5 output, skip0 = original RGB source texture
+float4 ps_artcnn_out_2x(float4 pos : SV_Position) : SV_Target {
+    int2 oxy = int2(pos.xy);
+    int2 sxy = oxy >> 1;
+    int2 max_xy = int2((int)src_size.x - 1, (int)src_size.y - 1);
+    uint sub = ((uint)(oxy.y & 1) << 1) | (uint)(oxy.x & 1);
+    uint ob = 2940 + sub * 36;
+
+    float4 b6 = W[3084];
+    float acc = (sub == 0) ? b6.x : ((sub == 1) ? b6.y : ((sub == 2) ? b6.z : b6.w));
+    uint k = 0;
+    [unroll] for (int dy = -1; dy <= 1; dy++) {
+        [unroll] for (int dx = -1; dx <= 1; dx++) {
+            int3 p = int3(clamp_xy(sxy + int2(dx, dy), max_xy), 0);
+            uint kb = ob + k * 4;
+            acc += dot(feat0.Load(p), W[kb + 0])
+                 + dot(feat1.Load(p), W[kb + 1])
+                 + dot(feat2.Load(p), W[kb + 2])
+                 + dot(feat3.Load(p), W[kb + 3]);
+            k++;
+        }
+    }
+    float y_sr = saturate(acc);
+
+    // Recombine sharp neural Luma with smooth BT.709 chroma from source RGB.
+    float2 uv = pos.xy * dst_size.zw;
+    float3 rgb = skip0.SampleLevel(linear_samp, uv, 0).rgb;
+    float y_orig = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+    float cb = (rgb.b - y_orig) * (1.0 / 1.8556);
+    float cr = (rgb.r - y_orig) * (1.0 / 1.5748);
+    float3 out_rgb = float3(
+        y_sr + 1.5748 * cr,
+        y_sr - 0.187324 * cb - 0.468124 * cr,
+        y_sr + 1.8556 * cb);
+    return float4(saturate(out_rgb), 1.0);
 }
 )";
 
@@ -402,6 +631,29 @@ struct RenderTex {
     }
 };
 
+struct StagingTex {
+    ComPtr<ID3D11Texture2D> tex;
+    unsigned w = 0, h = 0;
+    DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
+
+    bool ensure(ID3D11Device* dev, unsigned width, unsigned height, DXGI_FORMAT format) {
+        if (tex && w == width && h == height && fmt == format) return true;
+        tex.Reset();
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = width;
+        td.Height = height;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = format;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_STAGING;
+        td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (FAILED(dev->CreateTexture2D(&td, nullptr, &tex))) return false;
+        w = width; h = height; fmt = format;
+        return true;
+    }
+};
+
 } // namespace
 
 struct EclipseEnhancer {
@@ -409,16 +661,32 @@ struct EclipseEnhancer {
     ComPtr<ID3D11DeviceContext> context;
     uint32_t vendor_id = 0;
 
-    // HLSL pipeline
+    // Core HLSL pipeline
     bool shaders_ready = false;
+    bool artcnn_shaders_ready = false;
     ComPtr<ID3D11VertexShader> vs_full;
     ComPtr<ID3D11PixelShader> ps_easu;
     ComPtr<ID3D11PixelShader> ps_rcas;
     ComPtr<ID3D11PixelShader> ps_itm;
     ComPtr<ID3D11PixelShader> ps_fg_luma;
+    ComPtr<ID3D11PixelShader> ps_fg_down2;
     ComPtr<ID3D11PixelShader> ps_fg_est;
     ComPtr<ID3D11PixelShader> ps_fg_smooth;
     ComPtr<ID3D11PixelShader> ps_fg_warp;
+
+    // ArtCNN HLSL neural shader pipeline (zero ORT DLL)
+    ComPtr<ID3D11PixelShader> ps_art_l0;
+    ComPtr<ID3D11PixelShader> ps_art_mid;
+    ComPtr<ID3D11PixelShader> ps_art_l5;
+    ComPtr<ID3D11PixelShader> ps_art_out;
+    ComPtr<ID3D11Buffer> art_weight_buf;
+    ComPtr<ID3D11ShaderResourceView> art_weight_srv;
+    bool artcnn_weights_ready = false;
+    RenderTex art_skip[4];
+    RenderTex art_a[4];
+    RenderTex art_b[4];
+    RenderTex art_out_2x;
+
     ComPtr<ID3D11Buffer> cbuffer;
     ComPtr<ID3D11SamplerState> linear_samp;
     ComPtr<ID3D11SamplerState> point_samp;
@@ -429,6 +697,22 @@ struct EclipseEnhancer {
     RenderTex easu_tex;
     RenderTex sr_out_tex;
     RenderTex hdr_out_tex;
+
+    // Dynamic ONNX Runtime AI state (hot-reloaded from g_ai_cfg)
+    uint64_t synced_ai_gen = 0;
+    std::string cur_runtime_path;
+    std::string cur_sr_model_path;
+    std::string cur_vfi_model_path;
+    std::string cur_cache_dir;
+    EclipseOrtSr* ort_sr = nullptr;
+    EclipseOrtVfi* ort_vfi = nullptr;
+    StagingTex ort_read_sr;
+    RenderTex ort_sr_tex;
+    StagingTex ort_read_fg0;
+    StagingTex ort_read_fg1;
+    std::vector<uint8_t> ort_tmp_bgra0;
+    std::vector<uint8_t> ort_tmp_bgra1;
+    std::vector<uint8_t> ort_out_bgra;
 
     // Vendor D3D11 VideoProcessor (NVIDIA VSR / TrueHDR, Intel VPE VSR)
     ComPtr<ID3D11VideoDevice> video_dev;
@@ -444,14 +728,27 @@ struct EclipseEnhancer {
     bool nv_truehdr_failed = false;
     bool intel_vsr_failed = false;
 
-    // Optical-flow Frame Generation ring (prev + curr)
+    // 3-Level Pyramid Optical-Flow Frame Generation ring (prev + curr)
     RenderTex fg_history[2];
     unsigned fg_curr_idx = 0;
     unsigned fg_count = 0;
-    RenderTex fg_luma[2];
+    uint64_t fg_push_epoch = 0;
+    RenderTex fg_luma_l0[2]; // w/4 x h/4
+    RenderTex fg_luma_l1[2]; // w/8 x h/8
+    RenderTex fg_luma_l2[2]; // w/16 x h/16
+    RenderTex fg_mv_l2;
+    RenderTex fg_mv_l2_s;
+    RenderTex fg_mv_l1;
+    RenderTex fg_mv_l1_s;
     RenderTex fg_mv_raw;
     RenderTex fg_mv_smooth;
     RenderTex fg_output;
+    // Cached interpolated output to avoid redundant GPU/RIFE work on static/cursor redraws
+    uint64_t fg_interp_epoch = 0;
+    float fg_interp_alpha = -1.f;
+    uint32_t fg_interp_quality = 0;
+    uint32_t fg_interp_backend = 0;
+    bool fg_interp_valid = false;
 
     EclipseEnhancer(ID3D11Device* dev, ID3D11DeviceContext* ctx)
         : device(dev), context(ctx), vendor_id(eclipse_enhancer_vendor_id(dev)) {
@@ -459,11 +756,17 @@ struct EclipseEnhancer {
         dev->QueryInterface(IID_PPV_ARGS(&video_dev));
         ctx->QueryInterface(IID_PPV_ARGS(&video_ctx));
         ctx->QueryInterface(IID_PPV_ARGS(&video_ctx1));
+        sync_ai_assets();
     }
 
-    bool compile_ps(const char* entry, ComPtr<ID3D11PixelShader>& out) {
+    ~EclipseEnhancer() {
+        eclipse_ort_sr_destroy(ort_sr);
+        eclipse_ort_vfi_destroy(ort_vfi);
+    }
+
+    bool compile_ps_src(const char* src, size_t src_len, const char* entry, ComPtr<ID3D11PixelShader>& out) {
         ComPtr<ID3DBlob> blob, err;
-        HRESULT hr = D3DCompile(kEnhanceHlsl, sizeof(kEnhanceHlsl) - 1, nullptr, nullptr, nullptr,
+        HRESULT hr = D3DCompile(src, src_len, nullptr, nullptr, nullptr,
                                 entry, "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &err);
         if (FAILED(hr)) {
             if (err) {
@@ -484,15 +787,24 @@ struct EclipseEnhancer {
         if (FAILED(device->CreateVertexShader(vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), nullptr, &vs_full))) {
             return;
         }
-        if (!compile_ps("ps_fsr1_easu", ps_easu) ||
-            !compile_ps("ps_rcas_cas", ps_rcas) ||
-            !compile_ps("ps_auto_hdr_itm", ps_itm) ||
-            !compile_ps("ps_fg_luma", ps_fg_luma) ||
-            !compile_ps("ps_fg_estimate", ps_fg_est) ||
-            !compile_ps("ps_fg_smooth", ps_fg_smooth) ||
-            !compile_ps("ps_fg_warp", ps_fg_warp)) {
+        if (!compile_ps_src(kEnhanceHlsl, sizeof(kEnhanceHlsl) - 1, "ps_fsr1_easu", ps_easu) ||
+            !compile_ps_src(kEnhanceHlsl, sizeof(kEnhanceHlsl) - 1, "ps_rcas_cas", ps_rcas) ||
+            !compile_ps_src(kEnhanceHlsl, sizeof(kEnhanceHlsl) - 1, "ps_auto_hdr_itm", ps_itm) ||
+            !compile_ps_src(kEnhanceHlsl, sizeof(kEnhanceHlsl) - 1, "ps_fg_luma", ps_fg_luma) ||
+            !compile_ps_src(kEnhanceHlsl, sizeof(kEnhanceHlsl) - 1, "ps_fg_down2", ps_fg_down2) ||
+            !compile_ps_src(kEnhanceHlsl, sizeof(kEnhanceHlsl) - 1, "ps_fg_estimate", ps_fg_est) ||
+            !compile_ps_src(kEnhanceHlsl, sizeof(kEnhanceHlsl) - 1, "ps_fg_smooth", ps_fg_smooth) ||
+            !compile_ps_src(kEnhanceHlsl, sizeof(kEnhanceHlsl) - 1, "ps_fg_warp", ps_fg_warp)) {
             return;
         }
+
+        // Compile ArtCNN native neural shaders (non-fatal if D3DCompile fails on legacy hardware).
+        artcnn_shaders_ready =
+            compile_ps_src(kArtCnnHlsl, sizeof(kArtCnnHlsl) - 1, "ps_artcnn_l0", ps_art_l0) &&
+            compile_ps_src(kArtCnnHlsl, sizeof(kArtCnnHlsl) - 1, "ps_artcnn_mid", ps_art_mid) &&
+            compile_ps_src(kArtCnnHlsl, sizeof(kArtCnnHlsl) - 1, "ps_artcnn_l5_add", ps_art_l5) &&
+            compile_ps_src(kArtCnnHlsl, sizeof(kArtCnnHlsl) - 1, "ps_artcnn_out_2x", ps_art_out);
+
         D3D11_BUFFER_DESC bd{};
         bd.ByteWidth = sizeof(ShaderParams);
         bd.Usage = D3D11_USAGE_DEFAULT;
@@ -519,6 +831,74 @@ struct EclipseEnhancer {
         if (FAILED(device->CreateDepthStencilState(&dd, &depth))) return;
 
         shaders_ready = true;
+    }
+
+    void sync_ai_assets() {
+        std::string rt, sr_p, vfi_p, cache;
+        std::vector<float> art_w;
+        uint64_t gen = 0;
+        {
+            SrwLock lock(g_ai_cfg.mu);
+            if (synced_ai_gen == g_ai_cfg.generation) return;
+            gen = g_ai_cfg.generation;
+            rt = g_ai_cfg.runtime_path;
+            sr_p = g_ai_cfg.sr_model_path;
+            vfi_p = g_ai_cfg.vfi_model_path;
+            cache = g_ai_cfg.cache_dir;
+            art_w = g_ai_cfg.artcnn_weights;
+        }
+        synced_ai_gen = gen;
+
+        // 1) Upload ArtCNN_C4F16_DN weights into GPU StructuredBuffer<float4>.
+        if (art_w.size() == kArtCnnPackedFloats) {
+            art_weight_srv.Reset();
+            art_weight_buf.Reset();
+            D3D11_BUFFER_DESC bd{};
+            bd.ByteWidth = static_cast<UINT>(art_w.size() * sizeof(float));
+            bd.Usage = D3D11_USAGE_IMMUTABLE;
+            bd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+            bd.StructureByteStride = 16; // float4
+            D3D11_SUBRESOURCE_DATA init{};
+            init.pSysMem = art_w.data();
+            if (SUCCEEDED(device->CreateBuffer(&bd, &init, &art_weight_buf))) {
+                D3D11_SHADER_RESOURCE_VIEW_DESC vd{};
+                vd.Format = DXGI_FORMAT_UNKNOWN;
+                vd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+                vd.Buffer.FirstElement = 0;
+                vd.Buffer.NumElements = static_cast<UINT>(kArtCnnFloat4Count);
+                artcnn_weights_ready = SUCCEEDED(device->CreateShaderResourceView(
+                    art_weight_buf.Get(), &vd, &art_weight_srv));
+            } else {
+                artcnn_weights_ready = false;
+            }
+        } else {
+            art_weight_srv.Reset();
+            art_weight_buf.Reset();
+            artcnn_weights_ready = false;
+        }
+
+        // 2) Reload ONNX Runtime SR session if runtime/model paths changed.
+        if (rt != cur_runtime_path || sr_p != cur_sr_model_path || cache != cur_cache_dir) {
+            eclipse_ort_sr_destroy(ort_sr);
+            ort_sr = nullptr;
+            if (!rt.empty() && !sr_p.empty()) {
+                ort_sr = eclipse_ort_sr_create(rt.c_str(), sr_p.c_str(), cache.c_str(), vendor_id);
+            }
+        }
+        // 3) Reload ONNX Runtime VFI session (RIFE) if runtime/model paths changed.
+        if (rt != cur_runtime_path || vfi_p != cur_vfi_model_path || cache != cur_cache_dir) {
+            eclipse_ort_vfi_destroy(ort_vfi);
+            ort_vfi = nullptr;
+            fg_interp_valid = false;
+            if (!rt.empty() && !vfi_p.empty()) {
+                ort_vfi = eclipse_ort_vfi_create(rt.c_str(), vfi_p.c_str(), cache.c_str(), vendor_id);
+            }
+        }
+        cur_runtime_path = std::move(rt);
+        cur_sr_model_path = std::move(sr_p);
+        cur_vfi_model_path = std::move(vfi_p);
+        cur_cache_dir = std::move(cache);
     }
 
     void run_pass(ID3D11PixelShader* ps,
@@ -552,6 +932,221 @@ struct EclipseEnhancer {
         ID3D11ShaderResourceView* none[3] = {};
         context->PSSetShaderResources(0, 3, none);
         context->OMSetRenderTargets(0, nullptr, nullptr);
+    }
+
+    void run_artcnn_mrt(ID3D11PixelShader* ps,
+                        ID3D11RenderTargetView* const* rtvs,
+                        unsigned rtv_count,
+                        unsigned out_w, unsigned out_h,
+                        ID3D11ShaderResourceView* const* srvs,
+                        unsigned srv_count,
+                        const ShaderParams& params) {
+        context->UpdateSubresource(cbuffer.Get(), 0, nullptr, &params, 0, 0);
+        context->IASetInputLayout(nullptr);
+        context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        context->VSSetShader(vs_full.Get(), nullptr, 0);
+        context->PSSetShader(ps, nullptr, 0);
+        context->GSSetShader(nullptr, nullptr, 0);
+        context->HSSetShader(nullptr, nullptr, 0);
+        context->DSSetShader(nullptr, nullptr, 0);
+        ID3D11Buffer* cb = cbuffer.Get();
+        context->PSSetConstantBuffers(0, 1, &cb);
+        ID3D11SamplerState* samps[1] = { linear_samp.Get() };
+        context->PSSetSamplers(0, 1, samps);
+        context->PSSetShaderResources(0, srv_count, srvs);
+        ID3D11ShaderResourceView* w_srv = art_weight_srv.Get();
+        context->PSSetShaderResources(8, 1, &w_srv);
+        context->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+        context->OMSetDepthStencilState(depth.Get(), 0);
+        context->RSSetState(rasterizer.Get());
+        D3D11_VIEWPORT vp_rect{ 0.f, 0.f, float(out_w), float(out_h), 0.f, 1.f };
+        context->RSSetViewports(1, &vp_rect);
+        context->OMSetRenderTargets(rtv_count, rtvs, nullptr);
+        context->Draw(3, 0);
+        ID3D11ShaderResourceView* none[9] = {};
+        context->PSSetShaderResources(0, 9, none);
+        context->OMSetRenderTargets(0, nullptr, nullptr);
+    }
+
+    // Runs 7-layer ArtCNN_C4F16_DN 2x neural super-resolution completely on D3D11 GPU!
+    bool try_artcnn_hlsl(ID3D11ShaderResourceView* src_srv,
+                         unsigned src_w, unsigned src_h,
+                         unsigned dst_w, unsigned dst_h,
+                         float sharpness,
+                         ID3D11Texture2D** out_tex,
+                         ID3D11ShaderResourceView** out_srv,
+                         unsigned* out_w, unsigned* out_h) {
+        if (!shaders_ready || !artcnn_shaders_ready || !artcnn_weights_ready || !art_weight_srv) {
+            return false;
+        }
+        // Guard against extreme 4K->8K feature map allocations.
+        if (src_w > 2560 || src_h > 1440) return false;
+        const unsigned up_w = src_w * 2;
+        const unsigned up_h = src_h * 2;
+        for (int i = 0; i < 4; i++) {
+            if (!art_skip[i].ensure(device.Get(), src_w, src_h, DXGI_FORMAT_R16G16B16A16_FLOAT) ||
+                !art_a[i].ensure(device.Get(), src_w, src_h, DXGI_FORMAT_R16G16B16A16_FLOAT) ||
+                !art_b[i].ensure(device.Get(), src_w, src_h, DXGI_FORMAT_R16G16B16A16_FLOAT)) {
+                return false;
+            }
+        }
+        if (!art_out_2x.ensure(device.Get(), up_w, up_h, DXGI_FORMAT_R8G8B8A8_UNORM)) {
+            return false;
+        }
+
+        ShaderParams sp{};
+        sp.src_size[0] = float(src_w); sp.src_size[1] = float(src_h);
+        sp.src_size[2] = 1.f / float(src_w); sp.src_size[3] = 1.f / float(src_h);
+        sp.dst_size[0] = float(src_w); sp.dst_size[1] = float(src_h);
+        sp.dst_size[2] = 1.f / float(src_w); sp.dst_size[3] = 1.f / float(src_h);
+
+        auto rtvs4 = [](RenderTex (&arr)[4], ID3D11RenderTargetView* out[4]) {
+            for (int i = 0; i < 4; i++) out[i] = arr[i].rtv.Get();
+        };
+        auto srvs4 = [](RenderTex (&arr)[4], ID3D11ShaderResourceView* out[4]) {
+            for (int i = 0; i < 4; i++) out[i] = arr[i].srv.Get();
+        };
+
+        ID3D11RenderTargetView* r4[4];
+        ID3D11ShaderResourceView* s8[8] = {};
+
+        // Layer 0: RGB -> Y -> art_skip[0..3]
+        rtvs4(art_skip, r4);
+        s8[0] = src_srv;
+        run_artcnn_mrt(ps_art_l0.Get(), r4, 4, src_w, src_h, s8, 1, sp);
+
+        // Layer 1: art_skip -> art_a (base 40)
+        sp.options[0] = 40.f;
+        srvs4(art_skip, s8);
+        rtvs4(art_a, r4);
+        run_artcnn_mrt(ps_art_mid.Get(), r4, 4, src_w, src_h, s8, 4, sp);
+
+        // Layer 2: art_a -> art_b (base 620)
+        sp.options[0] = 620.f;
+        srvs4(art_a, s8);
+        rtvs4(art_b, r4);
+        run_artcnn_mrt(ps_art_mid.Get(), r4, 4, src_w, src_h, s8, 4, sp);
+
+        // Layer 3: art_b -> art_a (base 1200)
+        sp.options[0] = 1200.f;
+        srvs4(art_b, s8);
+        rtvs4(art_a, r4);
+        run_artcnn_mrt(ps_art_mid.Get(), r4, 4, src_w, src_h, s8, 4, sp);
+
+        // Layer 4: art_a -> art_b (base 1780)
+        sp.options[0] = 1780.f;
+        srvs4(art_a, s8);
+        rtvs4(art_b, r4);
+        run_artcnn_mrt(ps_art_mid.Get(), r4, 4, src_w, src_h, s8, 4, sp);
+
+        // Layer 5 + skip add: art_b + art_skip -> art_a
+        srvs4(art_b, s8);
+        for (int i = 0; i < 4; i++) s8[4 + i] = art_skip[i].srv.Get();
+        rtvs4(art_a, r4);
+        run_artcnn_mrt(ps_art_l5.Get(), r4, 4, src_w, src_h, s8, 8, sp);
+
+        // Layer 6 + DepthToSpace(2x) + chroma recombination -> art_out_2x (up_w x up_h)
+        sp.dst_size[0] = float(up_w); sp.dst_size[1] = float(up_h);
+        sp.dst_size[2] = 1.f / float(up_w); sp.dst_size[3] = 1.f / float(up_h);
+        srvs4(art_a, s8);
+        s8[4] = src_srv;
+        ID3D11RenderTargetView* out_rtv[1] = { art_out_2x.rtv.Get() };
+        run_artcnn_mrt(ps_art_out.Get(), out_rtv, 1, up_w, up_h, s8, 5, sp);
+
+        // Resample / optional subtle RCAS to exact display rectangle `(dst_w, dst_h)` (supersamples 1440p->1080p!).
+        if (up_w != dst_w || up_h != dst_h || sharpness > 0.05f) {
+            if (sr_out_tex.ensure(device.Get(), dst_w, dst_h, DXGI_FORMAT_R8G8B8A8_UNORM)) {
+                ShaderParams rp{};
+                rp.src_size[0] = float(up_w); rp.src_size[1] = float(up_h);
+                rp.src_size[2] = 1.f / float(up_w); rp.src_size[3] = 1.f / float(up_h);
+                rp.dst_size[0] = float(dst_w); rp.dst_size[1] = float(dst_h);
+                rp.dst_size[2] = 1.f / float(dst_w); rp.dst_size[3] = 1.f / float(dst_h);
+                // Keep RCAS gentle on neural output to avoid over-sharpening artifacts.
+                rp.options[0] = sharpness * 0.45f;
+                run_pass(ps_rcas.Get(), sr_out_tex.rtv.Get(), dst_w, dst_h, art_out_2x.srv.Get(), nullptr, nullptr, rp);
+                *out_tex = sr_out_tex.tex.Get();
+                *out_srv = sr_out_tex.srv.Get();
+                *out_w = dst_w;
+                *out_h = dst_h;
+                return true;
+            }
+        }
+        *out_tex = art_out_2x.tex.Get();
+        *out_srv = art_out_2x.srv.Get();
+        *out_w = up_w;
+        *out_h = up_h;
+        return true;
+    }
+
+    bool read_texture_to_bgra(ID3D11Texture2D* tex, StagingTex& staging, std::vector<uint8_t>& out_bgra, unsigned& w, unsigned& h) {
+        D3D11_TEXTURE2D_DESC td{};
+        tex->GetDesc(&td);
+        if (td.Format != DXGI_FORMAT_B8G8R8A8_UNORM && td.Format != DXGI_FORMAT_R8G8B8A8_UNORM) {
+            return false;
+        }
+        if (!staging.ensure(device.Get(), td.Width, td.Height, td.Format)) return false;
+        context->CopyResource(staging.tex.Get(), tex);
+        D3D11_MAPPED_SUBRESOURCE map{};
+        if (FAILED(context->Map(staging.tex.Get(), 0, D3D11_MAP_READ, 0, &map))) return false;
+        w = td.Width;
+        h = td.Height;
+        out_bgra.resize(static_cast<size_t>(w) * h * 4);
+        const bool swap_rb = (td.Format == DXGI_FORMAT_R8G8B8A8_UNORM);
+        for (unsigned y = 0; y < h; y++) {
+            const uint8_t* src = static_cast<const uint8_t*>(map.pData) + static_cast<size_t>(y) * map.RowPitch;
+            uint8_t* dst = out_bgra.data() + static_cast<size_t>(y) * w * 4;
+            if (!swap_rb) {
+                std::memcpy(dst, src, static_cast<size_t>(w) * 4);
+            } else {
+                for (unsigned x = 0; x < w; x++) {
+                    dst[x * 4 + 0] = src[x * 4 + 2];
+                    dst[x * 4 + 1] = src[x * 4 + 1];
+                    dst[x * 4 + 2] = src[x * 4 + 0];
+                    dst[x * 4 + 3] = 255;
+                }
+            }
+        }
+        context->Unmap(staging.tex.Get(), 0);
+        return true;
+    }
+
+    bool try_onnx_sr(ID3D11Texture2D* source,
+                     unsigned src_w, unsigned src_h,
+                     unsigned dst_w, unsigned dst_h,
+                     float sharpness,
+                     ID3D11Texture2D** out_tex,
+                     ID3D11ShaderResourceView** out_srv,
+                     unsigned* out_w, unsigned* out_h) {
+        if (!ort_sr || src_w > 2560 || src_h > 1440) return false;
+        unsigned rw = 0, rh = 0;
+        if (!read_texture_to_bgra(source, ort_read_sr, ort_tmp_bgra0, rw, rh)) return false;
+        uint32_t ow = 0, oh = 0;
+        if (!eclipse_ort_sr_run_bgra(ort_sr, ort_tmp_bgra0.data(), rw * 4, rw, rh, ort_out_bgra, &ow, &oh)) {
+            return false;
+        }
+        if (!ort_sr_tex.ensure(device.Get(), ow, oh, DXGI_FORMAT_B8G8R8A8_UNORM)) return false;
+        context->UpdateSubresource(ort_sr_tex.tex.Get(), 0, nullptr, ort_out_bgra.data(), ow * 4, 0);
+
+        if ((ow != dst_w || oh != dst_h || sharpness > 0.05f) && shaders_ready &&
+            sr_out_tex.ensure(device.Get(), dst_w, dst_h, DXGI_FORMAT_R8G8B8A8_UNORM)) {
+            ShaderParams rp{};
+            rp.src_size[0] = float(ow); rp.src_size[1] = float(oh);
+            rp.src_size[2] = 1.f / float(ow); rp.src_size[3] = 1.f / float(oh);
+            rp.dst_size[0] = float(dst_w); rp.dst_size[1] = float(dst_h);
+            rp.dst_size[2] = 1.f / float(dst_w); rp.dst_size[3] = 1.f / float(dst_h);
+            rp.options[0] = sharpness * 0.4f;
+            run_pass(ps_rcas.Get(), sr_out_tex.rtv.Get(), dst_w, dst_h, ort_sr_tex.srv.Get(), nullptr, nullptr, rp);
+            *out_tex = sr_out_tex.tex.Get();
+            *out_srv = sr_out_tex.srv.Get();
+            *out_w = dst_w;
+            *out_h = dst_h;
+            return true;
+        }
+        *out_tex = ort_sr_tex.tex.Get();
+        *out_srv = ort_sr_tex.srv.Get();
+        *out_w = ow;
+        *out_h = oh;
+        return true;
     }
 
     bool ensure_vp(unsigned src_w, unsigned src_h, unsigned dst_w, unsigned dst_h, DXGI_FORMAT out_fmt) {
@@ -741,6 +1336,7 @@ ID3D11Texture2D* eclipse_enhancer_process(
     if (!enhancer || !source || !source_srv || src_w < 2 || src_h < 2 || dst_w < 2 || dst_h < 2) {
         return nullptr;
     }
+    enhancer->sync_ai_assets();
 
     const bool want_sr = params.sr_method != 0;
     const bool want_auto_hdr = params.auto_hdr_method != 0 && !source_is_hdr && output_hdr_capable;
@@ -749,16 +1345,6 @@ ID3D11Texture2D* eclipse_enhancer_process(
     }
 
     const bool is_upscaling = (dst_w > src_w || dst_h > src_h);
-    const bool want_nv_vsr = want_sr && is_upscaling && !source_is_hdr &&
-        enhancer->vendor_id == kVendorNvidia &&
-        (params.sr_method == 1 || params.sr_method == 2);
-    const bool want_intel_vsr = want_sr && is_upscaling && !source_is_hdr &&
-        enhancer->vendor_id == kVendorIntel &&
-        (params.sr_method == 1 || params.sr_method == 3);
-    const bool want_nv_truehdr = want_auto_hdr &&
-        enhancer->vendor_id == kVendorNvidia &&
-        (params.auto_hdr_method == 1 || params.auto_hdr_method == 2);
-
     ID3D11Texture2D* current_tex = source;
     ComPtr<ID3D11ShaderResourceView> owned_srv;
     ID3D11ShaderResourceView* current_srv = source_srv;
@@ -768,11 +1354,56 @@ ID3D11Texture2D* eclipse_enhancer_process(
     uint32_t active_sr = 0;
     uint32_t active_hdr = 0;
 
-    // Step 1: Hardware VideoProcessor extensions (NVIDIA VSR / TrueHDR, Intel VSR).
+    // Step 1A: Explicit ONNX AI SR (7) or Auto (1) when ONNX SR is loaded on non-NVIDIA
+    // (on NVIDIA, Auto prefers hardware RTX VSR first for <0.5ms latency, unless user picked OnnxModel).
+    const bool prefer_onnx_sr = want_sr && is_upscaling && !source_is_hdr && enhancer->ort_sr &&
+        (params.sr_method == 7 || (params.sr_method == 1 && enhancer->vendor_id != kVendorNvidia));
+    if (prefer_onnx_sr) {
+        ID3D11Texture2D* t = nullptr;
+        ID3D11ShaderResourceView* s = nullptr;
+        unsigned ow = 0, oh = 0;
+        if (enhancer->try_onnx_sr(current_tex, cur_w, cur_h, dst_w, dst_h, params.sr_sharpness, &t, &s, &ow, &oh)) {
+            current_tex = t;
+            current_srv = s;
+            cur_w = ow;
+            cur_h = oh;
+            active_sr = 6;
+        }
+    }
+
+    // Step 1B: Native D3D11 HLSL ArtCNN-C4F16 Neural Shader (zero ORT DLL, runs on Intel UHD/Arc/AMD/NV!)
+    const bool prefer_artcnn = want_sr && active_sr == 0 && is_upscaling && !source_is_hdr &&
+        enhancer->artcnn_weights_ready &&
+        (params.sr_method == 6 || params.sr_method == 7 ||
+         (params.sr_method == 1 && enhancer->vendor_id != kVendorNvidia));
+    if (prefer_artcnn) {
+        ID3D11Texture2D* t = nullptr;
+        ID3D11ShaderResourceView* s = nullptr;
+        unsigned ow = 0, oh = 0;
+        if (enhancer->try_artcnn_hlsl(current_srv, cur_w, cur_h, dst_w, dst_h, params.sr_sharpness, &t, &s, &ow, &oh)) {
+            current_tex = t;
+            current_srv = s;
+            cur_w = ow;
+            cur_h = oh;
+            active_sr = 5;
+        }
+    }
+
+    // Step 1C: Hardware VideoProcessor extensions (NVIDIA RTX VSR / TrueHDR, Intel VSR).
+    const bool want_nv_vsr = want_sr && active_sr == 0 && is_upscaling && !source_is_hdr &&
+        enhancer->vendor_id == kVendorNvidia &&
+        (params.sr_method == 1 || params.sr_method == 2);
+    const bool want_intel_vsr = want_sr && active_sr == 0 && is_upscaling && !source_is_hdr &&
+        enhancer->vendor_id == kVendorIntel &&
+        (params.sr_method == 1 || params.sr_method == 3);
+    const bool want_nv_truehdr = want_auto_hdr && !cur_hdr &&
+        enhancer->vendor_id == kVendorNvidia &&
+        (params.auto_hdr_method == 1 || params.auto_hdr_method == 2);
+
     bool nv_vsr_ok = false, nv_hdr_ok = false, intel_vsr_ok = false;
-    if (enhancer->try_vendor_vp(source, src_w, src_h,
-                                (want_nv_vsr || want_intel_vsr) ? dst_w : src_w,
-                                (want_nv_vsr || want_intel_vsr) ? dst_h : src_h,
+    if (enhancer->try_vendor_vp(current_tex, cur_w, cur_h,
+                                (want_nv_vsr || want_intel_vsr) ? dst_w : cur_w,
+                                (want_nv_vsr || want_intel_vsr) ? dst_h : cur_h,
                                 want_nv_vsr, want_nv_truehdr, want_intel_vsr,
                                 &nv_vsr_ok, &nv_hdr_ok, &intel_vsr_ok)) {
         if (SUCCEEDED(enhancer->device->CreateShaderResourceView(enhancer->vp_out_tex.Get(), nullptr, &owned_srv))) {
@@ -789,7 +1420,21 @@ ID3D11Texture2D* eclipse_enhancer_process(
         }
     }
 
-    // Step 2: Cross-vendor HLSL Super Resolution (FSR 1.0 EASU+RCAS or CAS).
+    // Step 1D: Fallback on NVIDIA Auto -> ONNX SR -> ArtCNN HLSL if RTX VSR wasn't available.
+    if (want_sr && active_sr == 0 && is_upscaling && !cur_hdr && params.sr_method == 1) {
+        ID3D11Texture2D* t = nullptr;
+        ID3D11ShaderResourceView* s = nullptr;
+        unsigned ow = 0, oh = 0;
+        if (enhancer->ort_sr &&
+            enhancer->try_onnx_sr(current_tex, cur_w, cur_h, dst_w, dst_h, params.sr_sharpness, &t, &s, &ow, &oh)) {
+            current_tex = t; current_srv = s; cur_w = ow; cur_h = oh; active_sr = 6;
+        } else if (enhancer->artcnn_weights_ready &&
+                   enhancer->try_artcnn_hlsl(current_srv, cur_w, cur_h, dst_w, dst_h, params.sr_sharpness, &t, &s, &ow, &oh)) {
+            current_tex = t; current_srv = s; cur_w = ow; cur_h = oh; active_sr = 5;
+        }
+    }
+
+    // Step 2: Cross-vendor HLSL Super Resolution fallback (FSR 1.0 EASU+RCAS or CAS).
     if (want_sr && active_sr == 0 && enhancer->shaders_ready) {
         const DXGI_FORMAT fmt = cur_hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
         const bool use_fsr1 = (params.sr_method != 5) && is_upscaling;
@@ -817,7 +1462,6 @@ ID3D11Texture2D* eclipse_enhancer_process(
                 active_sr = 3;
             }
         } else {
-            // Single-pass CAS sharpening (native resolution or explicit CAS).
             if (enhancer->sr_out_tex.ensure(enhancer->device.Get(), dst_w, dst_h, fmt)) {
                 ShaderParams sp{};
                 sp.src_size[0] = float(cur_w); sp.src_size[1] = float(cur_h);
@@ -872,7 +1516,7 @@ void eclipse_enhancer_push_fg_frame(
     unsigned w,
     unsigned h,
     DXGI_FORMAT format) {
-    if (!enhancer || !frame || !enhancer->shaders_ready || w < 8 || h < 8) return;
+    if (!enhancer || !frame || !enhancer->shaders_ready || w < 16 || h < 16) return;
     if (enhancer->fg_count > 0 &&
         (enhancer->fg_history[enhancer->fg_curr_idx].w != w ||
          enhancer->fg_history[enhancer->fg_curr_idx].h != h ||
@@ -883,20 +1527,44 @@ void eclipse_enhancer_push_fg_frame(
     if (!enhancer->fg_history[next].ensure(enhancer->device.Get(), w, h, format)) return;
     enhancer->context->CopyResource(enhancer->fg_history[next].tex.Get(), frame);
 
-    const unsigned lw = std::max(8u, w / 4);
-    const unsigned lh = std::max(8u, h / 4);
-    if (enhancer->fg_luma[next].ensure(enhancer->device.Get(), lw, lh, DXGI_FORMAT_R16_FLOAT)) {
+    // Build 3-level Gaussian luma pyramid: L0 (w/4), L1 (w/8), L2 (w/16).
+    const unsigned l0_w = std::max(16u, w / 4);
+    const unsigned l0_h = std::max(16u, h / 4);
+    const unsigned l1_w = std::max(8u, l0_w / 2);
+    const unsigned l1_h = std::max(8u, l0_h / 2);
+    const unsigned l2_w = std::max(4u, l1_w / 2);
+    const unsigned l2_h = std::max(4u, l1_h / 2);
+
+    if (enhancer->fg_luma_l0[next].ensure(enhancer->device.Get(), l0_w, l0_h, DXGI_FORMAT_R16_FLOAT) &&
+        enhancer->fg_luma_l1[next].ensure(enhancer->device.Get(), l1_w, l1_h, DXGI_FORMAT_R16_FLOAT) &&
+        enhancer->fg_luma_l2[next].ensure(enhancer->device.Get(), l2_w, l2_h, DXGI_FORMAT_R16_FLOAT)) {
         ShaderParams sp{};
         sp.src_size[0] = float(w); sp.src_size[1] = float(h);
         sp.src_size[2] = 1.f / float(w); sp.src_size[3] = 1.f / float(h);
-        sp.dst_size[0] = float(lw); sp.dst_size[1] = float(lh);
-        sp.dst_size[2] = 1.f / float(lw); sp.dst_size[3] = 1.f / float(lh);
+        sp.dst_size[0] = float(l0_w); sp.dst_size[1] = float(l0_h);
+        sp.dst_size[2] = 1.f / float(l0_w); sp.dst_size[3] = 1.f / float(l0_h);
         sp.fg[2] = (format == DXGI_FORMAT_R16G16B16A16_FLOAT) ? 1.f : 0.f;
-        enhancer->run_pass(enhancer->ps_fg_luma.Get(), enhancer->fg_luma[next].rtv.Get(),
-                           lw, lh, enhancer->fg_history[next].srv.Get(), nullptr, nullptr, sp);
+        enhancer->run_pass(enhancer->ps_fg_luma.Get(), enhancer->fg_luma_l0[next].rtv.Get(),
+                           l0_w, l0_h, enhancer->fg_history[next].srv.Get(), nullptr, nullptr, sp);
+
+        sp.src_size[0] = float(l0_w); sp.src_size[1] = float(l0_h);
+        sp.src_size[2] = 1.f / float(l0_w); sp.src_size[3] = 1.f / float(l0_h);
+        sp.dst_size[0] = float(l1_w); sp.dst_size[1] = float(l1_h);
+        sp.dst_size[2] = 1.f / float(l1_w); sp.dst_size[3] = 1.f / float(l1_h);
+        enhancer->run_pass(enhancer->ps_fg_down2.Get(), enhancer->fg_luma_l1[next].rtv.Get(),
+                           l1_w, l1_h, enhancer->fg_luma_l0[next].srv.Get(), nullptr, nullptr, sp);
+
+        sp.src_size[0] = float(l1_w); sp.src_size[1] = float(l1_h);
+        sp.src_size[2] = 1.f / float(l1_w); sp.src_size[3] = 1.f / float(l1_h);
+        sp.dst_size[0] = float(l2_w); sp.dst_size[1] = float(l2_h);
+        sp.dst_size[2] = 1.f / float(l2_w); sp.dst_size[3] = 1.f / float(l2_h);
+        enhancer->run_pass(enhancer->ps_fg_down2.Get(), enhancer->fg_luma_l2[next].rtv.Get(),
+                           l2_w, l2_h, enhancer->fg_luma_l1[next].srv.Get(), nullptr, nullptr, sp);
     }
     enhancer->fg_curr_idx = next;
     if (enhancer->fg_count < 2) enhancer->fg_count++;
+    enhancer->fg_push_epoch++;
+    enhancer->fg_interp_valid = false;
 }
 
 ID3D11Texture2D* eclipse_enhancer_interpolate(
@@ -905,38 +1573,116 @@ ID3D11Texture2D* eclipse_enhancer_interpolate(
     float alpha,
     EclipseEnhanceStatus* out_status) {
     if (!enhancer || !enhancer->shaders_ready || enhancer->fg_count < 2) return nullptr;
+    enhancer->sync_ai_assets();
+
+    // Reuse cached interpolated texture when redrawing the same frame pair (e.g. cursor move).
+    if (enhancer->fg_interp_valid &&
+        enhancer->fg_interp_epoch == enhancer->fg_push_epoch &&
+        enhancer->fg_interp_quality == quality &&
+        std::fabs(enhancer->fg_interp_alpha - alpha) < 0.02f &&
+        enhancer->fg_output.tex) {
+        if (out_status) out_status->active_fg = enhancer->fg_interp_backend;
+        return enhancer->fg_output.tex.Get();
+    }
+
     const unsigned curr_i = enhancer->fg_curr_idx;
     const unsigned prev_i = 1 - curr_i;
     auto& prev_tex = enhancer->fg_history[prev_i];
     auto& curr_tex = enhancer->fg_history[curr_i];
-    auto& prev_luma = enhancer->fg_luma[prev_i];
-    auto& curr_luma = enhancer->fg_luma[curr_i];
-    if (!prev_tex.srv || !curr_tex.srv || !prev_luma.srv || !curr_luma.srv) return nullptr;
+    if (!prev_tex.srv || !curr_tex.srv) return nullptr;
 
     const unsigned w = curr_tex.w;
     const unsigned h = curr_tex.h;
-    const unsigned lw = curr_luma.w;
-    const unsigned lh = curr_luma.h;
-    if (!enhancer->fg_mv_raw.ensure(enhancer->device.Get(), lw, lh, DXGI_FORMAT_R16G16B16A16_FLOAT) ||
-        !enhancer->fg_mv_smooth.ensure(enhancer->device.Get(), lw, lh, DXGI_FORMAT_R16G16B16A16_FLOAT) ||
+
+    // 1) Try RIFE ONNX AI Frame Interpolation when installed and SDR 8-bit texture.
+    if (enhancer->ort_vfi &&
+        (curr_tex.fmt == DXGI_FORMAT_B8G8R8A8_UNORM || curr_tex.fmt == DXGI_FORMAT_R8G8B8A8_UNORM) &&
+        w <= 2560 && h <= 1440) {
+        unsigned w0 = 0, h0 = 0, w1 = 0, h1 = 0;
+        if (enhancer->read_texture_to_bgra(prev_tex.tex.Get(), enhancer->ort_read_fg0, enhancer->ort_tmp_bgra0, w0, h0) &&
+            enhancer->read_texture_to_bgra(curr_tex.tex.Get(), enhancer->ort_read_fg1, enhancer->ort_tmp_bgra1, w1, h1) &&
+            w0 == w && h0 == h && w1 == w && h1 == h &&
+            eclipse_ort_vfi_run_bgra(
+                enhancer->ort_vfi,
+                enhancer->ort_tmp_bgra0.data(), w * 4,
+                enhancer->ort_tmp_bgra1.data(), w * 4,
+                w, h, alpha, enhancer->ort_out_bgra) &&
+            enhancer->fg_output.ensure(enhancer->device.Get(), w, h, DXGI_FORMAT_B8G8R8A8_UNORM)) {
+            enhancer->context->UpdateSubresource(
+                enhancer->fg_output.tex.Get(), 0, nullptr, enhancer->ort_out_bgra.data(), w * 4, 0);
+            enhancer->fg_interp_epoch = enhancer->fg_push_epoch;
+            enhancer->fg_interp_alpha = alpha;
+            enhancer->fg_interp_quality = quality;
+            enhancer->fg_interp_backend = 2;
+            enhancer->fg_interp_valid = true;
+            if (out_status) out_status->active_fg = 2;
+            return enhancer->fg_output.tex.Get();
+        }
+    }
+
+    // 2) 3-Level Coarse-to-Fine Gaussian Pyramid GPU Optical Flow.
+    auto& prev_l0 = enhancer->fg_luma_l0[prev_i];
+    auto& curr_l0 = enhancer->fg_luma_l0[curr_i];
+    auto& prev_l1 = enhancer->fg_luma_l1[prev_i];
+    auto& curr_l1 = enhancer->fg_luma_l1[curr_i];
+    auto& prev_l2 = enhancer->fg_luma_l2[prev_i];
+    auto& curr_l2 = enhancer->fg_luma_l2[curr_i];
+    if (!prev_l0.srv || !curr_l0.srv || !prev_l1.srv || !curr_l1.srv || !prev_l2.srv || !curr_l2.srv) {
+        return nullptr;
+    }
+
+    const unsigned l0_w = curr_l0.w, l0_h = curr_l0.h;
+    const unsigned l1_w = curr_l1.w, l1_h = curr_l1.h;
+    const unsigned l2_w = curr_l2.w, l2_h = curr_l2.h;
+
+    if (!enhancer->fg_mv_l2.ensure(enhancer->device.Get(), l2_w, l2_h, DXGI_FORMAT_R16G16B16A16_FLOAT) ||
+        !enhancer->fg_mv_l2_s.ensure(enhancer->device.Get(), l2_w, l2_h, DXGI_FORMAT_R16G16B16A16_FLOAT) ||
+        !enhancer->fg_mv_l1.ensure(enhancer->device.Get(), l1_w, l1_h, DXGI_FORMAT_R16G16B16A16_FLOAT) ||
+        !enhancer->fg_mv_l1_s.ensure(enhancer->device.Get(), l1_w, l1_h, DXGI_FORMAT_R16G16B16A16_FLOAT) ||
+        !enhancer->fg_mv_raw.ensure(enhancer->device.Get(), l0_w, l0_h, DXGI_FORMAT_R16G16B16A16_FLOAT) ||
+        !enhancer->fg_mv_smooth.ensure(enhancer->device.Get(), l0_w, l0_h, DXGI_FORMAT_R16G16B16A16_FLOAT) ||
         !enhancer->fg_output.ensure(enhancer->device.Get(), w, h, curr_tex.fmt)) {
         return nullptr;
     }
 
-    const float radius = (quality <= 1) ? 3.f : (quality == 2 ? 5.f : 8.f);
+    const float r_coarse = (quality <= 1) ? 2.f : (quality == 2 ? 3.f : 4.f);
+    const float r_fine = (quality <= 1) ? 2.f : (quality == 2 ? 3.f : 4.f);
+
+    // Level 2 (w/16): coarse search up to +/-64 full-res px.
     ShaderParams sp{};
-    sp.src_size[0] = float(lw); sp.src_size[1] = float(lh);
-    sp.src_size[2] = 1.f / float(lw); sp.src_size[3] = 1.f / float(lh);
-    sp.dst_size[0] = float(lw); sp.dst_size[1] = float(lh);
-    sp.dst_size[2] = 1.f / float(lw); sp.dst_size[3] = 1.f / float(lh);
-    sp.fg[0] = alpha;
-    sp.fg[1] = radius;
+    sp.src_size[0] = float(l2_w); sp.src_size[1] = float(l2_h);
+    sp.src_size[2] = 1.f / float(l2_w); sp.src_size[3] = 1.f / float(l2_h);
+    sp.dst_size[0] = float(l2_w); sp.dst_size[1] = float(l2_h);
+    sp.dst_size[2] = 1.f / float(l2_w); sp.dst_size[3] = 1.f / float(l2_h);
+    sp.fg[0] = alpha; sp.fg[1] = r_coarse; sp.fg[3] = 0.f;
+    enhancer->run_pass(enhancer->ps_fg_est.Get(), enhancer->fg_mv_l2.rtv.Get(),
+                       l2_w, l2_h, prev_l2.srv.Get(), curr_l2.srv.Get(), nullptr, sp);
+    enhancer->run_pass(enhancer->ps_fg_smooth.Get(), enhancer->fg_mv_l2_s.rtv.Get(),
+                       l2_w, l2_h, enhancer->fg_mv_l2.srv.Get(), nullptr, nullptr, sp);
+
+    // Level 1 (w/8): refine from L2 coarse prior.
+    sp.src_size[0] = float(l1_w); sp.src_size[1] = float(l1_h);
+    sp.src_size[2] = 1.f / float(l1_w); sp.src_size[3] = 1.f / float(l1_h);
+    sp.dst_size[0] = float(l1_w); sp.dst_size[1] = float(l1_h);
+    sp.dst_size[2] = 1.f / float(l1_w); sp.dst_size[3] = 1.f / float(l1_h);
+    sp.fg[1] = 2.f; sp.fg[3] = 1.f;
+    enhancer->run_pass(enhancer->ps_fg_est.Get(), enhancer->fg_mv_l1.rtv.Get(),
+                       l1_w, l1_h, prev_l1.srv.Get(), curr_l1.srv.Get(), enhancer->fg_mv_l2_s.srv.Get(), sp);
+    enhancer->run_pass(enhancer->ps_fg_smooth.Get(), enhancer->fg_mv_l1_s.rtv.Get(),
+                       l1_w, l1_h, enhancer->fg_mv_l1.srv.Get(), nullptr, nullptr, sp);
+
+    // Level 0 (w/4): final fine refinement.
+    sp.src_size[0] = float(l0_w); sp.src_size[1] = float(l0_h);
+    sp.src_size[2] = 1.f / float(l0_w); sp.src_size[3] = 1.f / float(l0_h);
+    sp.dst_size[0] = float(l0_w); sp.dst_size[1] = float(l0_h);
+    sp.dst_size[2] = 1.f / float(l0_w); sp.dst_size[3] = 1.f / float(l0_h);
+    sp.fg[1] = r_fine; sp.fg[3] = 1.f;
     enhancer->run_pass(enhancer->ps_fg_est.Get(), enhancer->fg_mv_raw.rtv.Get(),
-                       lw, lh, prev_luma.srv.Get(), curr_luma.srv.Get(), nullptr, sp);
-
+                       l0_w, l0_h, prev_l0.srv.Get(), curr_l0.srv.Get(), enhancer->fg_mv_l1_s.srv.Get(), sp);
     enhancer->run_pass(enhancer->ps_fg_smooth.Get(), enhancer->fg_mv_smooth.rtv.Get(),
-                       lw, lh, enhancer->fg_mv_raw.srv.Get(), nullptr, nullptr, sp);
+                       l0_w, l0_h, enhancer->fg_mv_raw.srv.Get(), nullptr, nullptr, sp);
 
+    // Final occlusion-aware bidirectional warp at full resolution.
     sp.src_size[0] = float(w); sp.src_size[1] = float(h);
     sp.src_size[2] = 1.f / float(w); sp.src_size[3] = 1.f / float(h);
     sp.dst_size[0] = float(w); sp.dst_size[1] = float(h);
@@ -944,8 +1690,47 @@ ID3D11Texture2D* eclipse_enhancer_interpolate(
     enhancer->run_pass(enhancer->ps_fg_warp.Get(), enhancer->fg_output.rtv.Get(),
                        w, h, prev_tex.srv.Get(), curr_tex.srv.Get(), enhancer->fg_mv_smooth.srv.Get(), sp);
 
+    enhancer->fg_interp_epoch = enhancer->fg_push_epoch;
+    enhancer->fg_interp_alpha = alpha;
+    enhancer->fg_interp_quality = quality;
+    enhancer->fg_interp_backend = 1;
+    enhancer->fg_interp_valid = true;
     if (out_status) out_status->active_fg = 1;
     return enhancer->fg_output.tex.Get();
+}
+
+ID3D11Texture2D* eclipse_enhancer_fg_select(
+    EclipseEnhancer* enhancer,
+    uint32_t quality,
+    float blend,
+    EclipseEnhanceStatus* out_status) {
+    if (!enhancer || enhancer->fg_count == 0) return nullptr;
+    enhancer->sync_ai_assets();
+    const uint32_t backend = enhancer->ort_vfi ? 2u : 1u;
+    if (enhancer->fg_count < 2) {
+        if (out_status) out_status->active_fg = backend;
+        return enhancer->fg_history[enhancer->fg_curr_idx].tex.Get();
+    }
+    const unsigned curr_i = enhancer->fg_curr_idx;
+    const unsigned prev_i = 1 - curr_i;
+
+    // Strictly monotonic 1-source-frame-delay presentation queue:
+    //   ShowPrev (blend <= 0.05) -> F_{N-1}
+    //   ShowMid  (0.05..0.95)    -> interp(F_{N-1}, F_N, blend)
+    //   ShowCurr (blend >= 0.95) -> F_N (static desktop settle, zero lag on idle)
+    if (blend <= 0.05f) {
+        if (out_status) out_status->active_fg = backend;
+        return enhancer->fg_history[prev_i].tex.Get();
+    }
+    if (blend >= 0.95f) {
+        if (out_status) out_status->active_fg = backend;
+        return enhancer->fg_history[curr_i].tex.Get();
+    }
+    if (ID3D11Texture2D* interp = eclipse_enhancer_interpolate(enhancer, quality, blend, out_status)) {
+        return interp;
+    }
+    if (out_status) out_status->active_fg = backend;
+    return enhancer->fg_history[curr_i].tex.Get();
 }
 
 namespace {
@@ -968,6 +1753,46 @@ extern "C" uint32_t eclipse_primary_gpu_vendor_id() {
     DXGI_ADAPTER_DESC1 desc{};
     if (FAILED(adapter->GetDesc1(&desc))) return 0;
     return desc.VendorId;
+}
+
+extern "C" void eclipse_ai_configure(
+    const char* runtime_path,
+    const char* sr_model_path,
+    const char* vfi_model_path,
+    const char* cache_dir) {
+    SrwLock lock(g_ai_cfg.mu);
+    std::string rt = runtime_path ? runtime_path : "";
+    std::string sr = sr_model_path ? sr_model_path : "";
+    std::string vfi = vfi_model_path ? vfi_model_path : "";
+    std::string cache = cache_dir ? cache_dir : "";
+    if (rt == g_ai_cfg.runtime_path &&
+        sr == g_ai_cfg.sr_model_path &&
+        vfi == g_ai_cfg.vfi_model_path &&
+        cache == g_ai_cfg.cache_dir) {
+        return;
+    }
+    g_ai_cfg.runtime_path = std::move(rt);
+    g_ai_cfg.sr_model_path = std::move(sr);
+    g_ai_cfg.vfi_model_path = std::move(vfi);
+    g_ai_cfg.cache_dir = std::move(cache);
+    g_ai_cfg.generation++;
+}
+
+extern "C" void eclipse_ai_set_artcnn_weights(const float* weights, size_t float_count) {
+    SrwLock lock(g_ai_cfg.mu);
+    if (!weights || float_count != kArtCnnPackedFloats) {
+        if (!g_ai_cfg.artcnn_weights.empty()) {
+            g_ai_cfg.artcnn_weights.clear();
+            g_ai_cfg.generation++;
+        }
+        return;
+    }
+    if (g_ai_cfg.artcnn_weights.size() == float_count &&
+        std::memcmp(g_ai_cfg.artcnn_weights.data(), weights, float_count * sizeof(float)) == 0) {
+        return;
+    }
+    g_ai_cfg.artcnn_weights.assign(weights, weights + float_count);
+    g_ai_cfg.generation++;
 }
 
 extern "C" void* eclipse_host_fg_open(void* raw_device) {
@@ -1005,7 +1830,7 @@ extern "C" void* eclipse_host_fg_step(void* raw_fg, void* raw_texture, uint32_t 
 
     D3D11_TEXTURE2D_DESC td{};
     tex->GetDesc(&td);
-    if (td.Width < 8 || td.Height < 8 || td.ArraySize != 1 || td.MipLevels != 1) return nullptr;
+    if (td.Width < 16 || td.Height < 16 || td.ArraySize != 1 || td.MipLevels != 1) return nullptr;
     if (td.Format != DXGI_FORMAT_B8G8R8A8_UNORM && td.Format != DXGI_FORMAT_R16G16B16A16_FLOAT) {
         return nullptr;
     }

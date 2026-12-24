@@ -67,17 +67,91 @@ pub(super) fn late_latch_enabled() -> bool {
         && *ENABLED
             .get_or_init(|| std::env::var("ECLIPSE_EXPERIMENT_LATE_LATCH").as_deref() != Ok("0"))
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FgPhase {
+    /// Immediately after new source frame F_N arrives: show F_{N-1} (`fg_blend = 0.0`).
+    ShowPrev,
+    /// Midpoint between F_{N-1} and F_N: show interpolated F_{N-0.5} (`fg_blend = 0.5`).
+    ShowMid,
+    /// No new source arrived after 1.15x interval (static desktop): settle on F_N (`fg_blend = 1.0`).
+    ShowCurr,
+}
+
 struct FrameGenPacer {
     last_source_at: Option<std::time::Instant>,
     interval_ema: std::time::Duration,
-    interp_emitted: bool,
+    phase: FgPhase,
 }
 impl Default for FrameGenPacer {
     fn default() -> Self {
         Self {
             last_source_at: None,
             interval_ema: std::time::Duration::from_micros(16_667),
-            interp_emitted: false,
+            phase: FgPhase::ShowCurr,
+        }
+    }
+}
+impl FrameGenPacer {
+    fn on_source_frame(&mut self, now: std::time::Instant) {
+        if let Some(prev) = self.last_source_at {
+            let dt = now.saturating_duration_since(prev);
+            if dt >= std::time::Duration::from_millis(4) && dt <= std::time::Duration::from_millis(120) {
+                let ema_us = (self.interval_ema.as_micros() as f64 * 0.75
+                    + dt.as_micros() as f64 * 0.25) as u64;
+                self.interval_ema = std::time::Duration::from_micros(ema_us.clamp(4_000, 100_000));
+            }
+        }
+        self.last_source_at = Some(now);
+        // Strictly monotonic: new frame F_N enters history[curr], so we present F_{N-1} first,
+        // then F_{N-0.5} at half-interval, then settle to F_N if the stream pauses.
+        self.phase = FgPhase::ShowPrev;
+    }
+
+    /// Returns `(fg_blend, optional_repaint_delay)` for the current timestamp.
+    fn step(
+        &mut self,
+        now: std::time::Instant,
+        mode: uu_core::video_enhance::FrameGenMode,
+        max_fps: u32,
+    ) -> (f32, Option<std::time::Duration>) {
+        let min_interval = std::time::Duration::from_secs_f64(1.0 / max_fps.clamp(60, 240) as f64);
+        let adaptive_skip = mode == uu_core::video_enhance::FrameGenMode::Adaptive
+            && self.interval_ema <= min_interval.mul_f32(1.1);
+        if adaptive_skip {
+            self.phase = FgPhase::ShowCurr;
+            return (1.0, None);
+        }
+        let Some(last) = self.last_source_at else {
+            return (1.0, None);
+        };
+        let half = (self.interval_ema / 2).max(min_interval);
+        let settle = self.interval_ema.mul_f32(1.15).max(half + min_interval);
+        let elapsed = now.saturating_duration_since(last);
+
+        match self.phase {
+            FgPhase::ShowPrev => {
+                if elapsed >= settle {
+                    self.phase = FgPhase::ShowCurr;
+                    (1.0, None)
+                } else if elapsed >= half.mul_f32(0.80) {
+                    self.phase = FgPhase::ShowMid;
+                    let wait = settle.saturating_sub(elapsed).max(std::time::Duration::from_millis(1));
+                    (0.5, Some(wait))
+                } else {
+                    let wait = half.saturating_sub(elapsed).max(std::time::Duration::from_millis(1));
+                    (0.0, Some(wait))
+                }
+            }
+            FgPhase::ShowMid => {
+                if elapsed >= settle {
+                    self.phase = FgPhase::ShowCurr;
+                    (1.0, None)
+                } else {
+                    let wait = settle.saturating_sub(elapsed).max(std::time::Duration::from_millis(1));
+                    (0.5, Some(wait))
+                }
+            }
+            FgPhase::ShowCurr => (1.0, None),
         }
     }
 }
@@ -181,17 +255,7 @@ impl VideoTexture {
     fn set_with_observation(&mut self,ctx:&egui::Context,image:DisplayImage,observation:Option<FrameObservation>) {
         {
             let now = std::time::Instant::now();
-            let mut pacer = self.fg_pacer.lock().unwrap();
-            if let Some(prev) = pacer.last_source_at {
-                let dt = now.saturating_duration_since(prev);
-                if dt >= std::time::Duration::from_millis(4) && dt <= std::time::Duration::from_millis(100) {
-                    let ema_us = (pacer.interval_ema.as_micros() as f64 * 0.75
-                        + dt.as_micros() as f64 * 0.25) as u64;
-                    pacer.interval_ema = std::time::Duration::from_micros(ema_us.clamp(4_000, 100_000));
-                }
-            }
-            pacer.last_source_at = Some(now);
-            pacer.interp_emitted = false;
+            self.fg_pacer.lock().unwrap().on_source_frame(now);
         }
         if let DisplayImage::Decoded(_, frame, color) = &image {
             if let Some(gpu) = &self.gpu {
@@ -334,30 +398,14 @@ impl VideoTexture {
         let mut params = plan.params;
         if plan.frame_gen_active {
             let now = std::time::Instant::now();
-            let mut pacer = self.fg_pacer.lock().unwrap();
-            let min_interval = std::time::Duration::from_secs_f64(
-                1.0 / plan.frame_gen_max_fps.clamp(60, 240) as f64,
+            let (blend, repaint_after) = self.fg_pacer.lock().unwrap().step(
+                now,
+                plan.frame_gen_mode,
+                plan.frame_gen_max_fps,
             );
-            let adaptive_skip = plan.frame_gen_mode == uu_core::video_enhance::FrameGenMode::Adaptive
-                && pacer.interval_ema <= min_interval.mul_f32(1.1);
-            if !adaptive_skip {
-                if let Some(last) = pacer.last_source_at {
-                    let half = (pacer.interval_ema / 2).max(min_interval);
-                    let elapsed = now.saturating_duration_since(last);
-                    if !pacer.interp_emitted {
-                        if elapsed >= half.mul_f32(0.75)
-                            && elapsed <= std::time::Duration::from_millis(120)
-                        {
-                            pacer.interp_emitted = true;
-                            params.fg_blend = 0.5;
-                        } else if elapsed < half {
-                            let wait = half
-                                .saturating_sub(elapsed)
-                                .max(std::time::Duration::from_millis(1));
-                            ctx.request_repaint_after(wait);
-                        }
-                    }
-                }
+            params.fg_blend = blend;
+            if let Some(wait) = repaint_after {
+                ctx.request_repaint_after(wait);
             }
         }
         if let Some(gpu) = &self.gpu {
@@ -1347,5 +1395,43 @@ impl Drop for Planes {
             self.gl.delete_vertex_array(self.vao);
             self.gl.delete_program(self.program)
         }
+    }
+}
+
+#[cfg(test)]
+mod fg_pacer_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use uu_core::video_enhance::FrameGenMode;
+
+    #[test]
+    fn frame_gen_pacer_is_strictly_monotonic_and_settles_on_static_desktop() {
+        let mut pacer = FrameGenPacer::default();
+        let t0 = Instant::now();
+        // Establish 30fps (~33.3ms) source cadence.
+        pacer.on_source_frame(t0);
+        pacer.on_source_frame(t0 + Duration::from_millis(33));
+        pacer.on_source_frame(t0 + Duration::from_millis(66));
+        let f_arrived = t0 + Duration::from_millis(99);
+        pacer.on_source_frame(f_arrived);
+
+        // Immediately on new frame F_N arrival -> ShowPrev (blend = 0.0 -> shows F_{N-1}), NEVER jumps forward then back!
+        let (b0, repaint0) = pacer.step(f_arrived + Duration::from_millis(2), FrameGenMode::Fixed2x, 120);
+        assert_eq!(b0, 0.0);
+        assert!(repaint0.is_some());
+
+        // Halfway through interval (~16ms) -> ShowMid (blend = 0.5 -> shows interp(F_{N-1}, F_N))
+        let (b1, repaint1) = pacer.step(f_arrived + Duration::from_millis(16), FrameGenMode::Fixed2x, 120);
+        assert_eq!(b1, 0.5);
+        assert!(repaint1.is_some());
+
+        // Extra redraw while still in mid phase (e.g. mouse move at +20ms) stays at 0.5 (never reverts to 0.0!)
+        let (b1b, _) = pacer.step(f_arrived + Duration::from_millis(20), FrameGenMode::Fixed2x, 120);
+        assert_eq!(b1b, 0.5);
+
+        // If desktop stops updating (> 1.15 * interval) -> settles cleanly to ShowCurr (blend = 1.0 -> shows F_N) with no more timers!
+        let (b2, repaint2) = pacer.step(f_arrived + Duration::from_millis(50), FrameGenMode::Fixed2x, 120);
+        assert_eq!(b2, 1.0);
+        assert!(repaint2.is_none());
     }
 }

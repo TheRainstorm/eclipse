@@ -99,6 +99,12 @@ impl App {
                     client_hdr_output,
                     stream_is_hdr,
                 );
+                if client_plan.sr_active || client_plan.frame_gen_active {
+                    crate::ai_models_ui::ensure_synced(
+                        &client_plan.sr_model_file,
+                        &client_plan.vfi_model_file,
+                    );
+                }
                 texture.set_enhance_plan(ctx, client_plan);
                 texture.paint(ui,draw);
                 if self.unpresented.remove(&track) { texture.record_new_image();*self.frame_count.entry(track).or_insert(0) += 1; }

@@ -593,6 +593,13 @@ impl Drop for Foundation {
 
 unsafe extern "C" {
     fn eclipse_primary_gpu_vendor_id() -> u32;
+    fn eclipse_ai_configure(
+        runtime_path: *const std::ffi::c_char,
+        sr_model_path: *const std::ffi::c_char,
+        vfi_model_path: *const std::ffi::c_char,
+        cache_dir: *const std::ffi::c_char,
+    );
+    fn eclipse_ai_set_artcnn_weights(weights: *const f32, float_count: usize);
     fn eclipse_host_fg_open(device: *mut c_void) -> *mut c_void;
     fn eclipse_host_fg_close(fg: *mut c_void);
     fn eclipse_host_fg_step(fg: *mut c_void, texture: *mut c_void, quality: u32, alpha: f32) -> *mut c_void;
@@ -602,6 +609,37 @@ unsafe extern "C" {
 /// `0x1002` AMD, `0x8086` Intel, or `0` if unavailable).
 pub fn primary_gpu_vendor_id() -> u32 {
     unsafe { eclipse_primary_gpu_vendor_id() }
+}
+
+/// Configures process-wide AI runtime/model paths (hot-reloaded by Client & Host enhancers).
+pub fn configure_native_ai_paths(
+    runtime_path: Option<&str>,
+    sr_model_path: Option<&str>,
+    vfi_model_path: Option<&str>,
+    cache_dir: Option<&str>,
+) {
+    let to_c = |opt: Option<&str>| -> std::ffi::CString {
+        std::ffi::CString::new(opt.unwrap_or("")).unwrap_or_default()
+    };
+    let rt = to_c(runtime_path);
+    let sr = to_c(sr_model_path);
+    let vfi = to_c(vfi_model_path);
+    let cache = to_c(cache_dir);
+    unsafe {
+        eclipse_ai_configure(rt.as_ptr(), sr.as_ptr(), vfi.as_ptr(), cache.as_ptr());
+    }
+}
+
+/// Uploads packed ArtCNN_C4F16_DN weights (`12,340` floats) for native D3D11 HLSL SR.
+pub fn set_native_artcnn_weights(weights: Option<&[f32]>) {
+    unsafe {
+        match weights {
+            Some(w) if w.len() == crate::enhance::ARTCNN_C4F16_PACKED_FLOATS => {
+                eclipse_ai_set_artcnn_weights(w.as_ptr(), w.len());
+            }
+            _ => eclipse_ai_set_artcnn_weights(std::ptr::null(), 0),
+        }
+    }
 }
 
 /// Host-side GPU bidirectional optical-flow frame generator operating directly

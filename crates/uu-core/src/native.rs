@@ -663,6 +663,7 @@ async fn send_video(
     let capture_cancel = CancelCaptureOpen(Arc::new(AtomicBool::new(false)));
     let capture_options = uu_capture::OpenOptions { hdr:!hdr_codecs.is_empty(),allow_input: config.allow_input, fps, cancelled:capture_cancel.0.clone() };
     let cancel_open = capture_cancel.0.clone();
+    let enhance_offer_bg = enhance_offer.clone();
     let preparation=tokio::task::spawn_blocking(move || -> Result<_> {
             let started=Instant::now();
             #[cfg(windows)]
@@ -678,9 +679,16 @@ async fn send_video(
             let source_metadata=capture.hdr_metadata();
             let host_vendor_id=uu_media::d3d11_frame::primary_gpu_vendor_id();
             let source_hdr=source_metadata.is_some();
-            let host_plan=enhance_offer.as_ref().map(|offer| {
+            let host_plan=enhance_offer_bg.as_ref().map(|offer| {
                 crate::video_enhance::resolve_host_plan(offer,host_vendor_id,source_hdr,!hdr_codecs.is_empty())
             }).unwrap_or_default();
+            if host_plan.sr_active || host_plan.host_frame_gen.is_some() {
+                let (sr_file, vfi_file) = enhance_offer_bg
+                    .as_ref()
+                    .map(|o| (o.config.super_resolution.sr_model_file.as_str(), o.config.frame_gen.vfi_model_file.as_str()))
+                    .unwrap_or(("", ""));
+                crate::ai_models::sync_to_native_engine(&crate::ai_models::ai_root(), sr_file, vfi_file);
+            }
             let mut encoder_tuning=config.encoder_tuning;
             encoder_tuning.enhance=host_plan.enhance;
             let settings=|codec,hdr:bool| {
