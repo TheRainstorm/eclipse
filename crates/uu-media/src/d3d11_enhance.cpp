@@ -19,6 +19,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
@@ -39,6 +40,47 @@ constexpr uint32_t kVendorAmd = 0x1002;
 constexpr uint32_t kVendorIntel = 0x8086;
 constexpr size_t kArtCnnPackedFloats = 12340;
 constexpr size_t kArtCnnFloat4Count = kArtCnnPackedFloats / 4; // 3085
+
+// Process-wide shader bytecode cache so each HLSL entry is compiled at most once.
+struct ShaderBlobCache {
+    SrwMutex mu;
+    std::unordered_map<std::string, std::vector<uint8_t>> blobs;
+};
+
+ShaderBlobCache g_shader_cache;
+
+const std::vector<uint8_t>* get_or_compile_shader_blob(
+    const char* src,
+    size_t src_len,
+    const char* entry,
+    const char* target,
+    UINT flags) {
+    std::string key = std::string(entry) + ":" + target;
+    {
+        SrwLock lock(g_shader_cache.mu);
+        auto it = g_shader_cache.blobs.find(key);
+        if (it != g_shader_cache.blobs.end()) {
+            return it->second.empty() ? nullptr : &it->second;
+        }
+    }
+    ComPtr<ID3DBlob> blob, err;
+    HRESULT hr = D3DCompile(src, src_len, nullptr, nullptr, nullptr,
+                            entry, target, flags, 0, &blob, &err);
+    std::vector<uint8_t> bytes;
+    if (SUCCEEDED(hr) && blob && blob->GetBufferSize() > 0) {
+        const auto* p = static_cast<const uint8_t*>(blob->GetBufferPointer());
+        bytes.assign(p, p + blob->GetBufferSize());
+    } else if (err) {
+        std::fprintf(stderr, "eclipse-enhance shader %s failed: %.*s\n",
+                     entry, (int)err->GetBufferSize(), (const char*)err->GetBufferPointer());
+    }
+    SrwLock lock(g_shader_cache.mu);
+    auto& slot = g_shader_cache.blobs[key];
+    if (slot.empty() && !bytes.empty()) {
+        slot = std::move(bytes);
+    }
+    return slot.empty() ? nullptr : &slot;
+}
 
 // Process-wide hot-reloadable AI asset configuration under `<app_dir>/ai/`.
 struct GlobalAiConfig {
@@ -478,6 +520,28 @@ Mrt4 ps_artcnn_l0(float4 pos : SV_Position) : SV_Target {
     return o;
 }
 
+// Helper: evaluates 1 output channel across the 3x3 neighborhood of 16 feature channels.
+float artcnn_conv16_ch(uint ob, float4 t0[9], float4 t1[9], float4 t2[9], float4 t3[9]) {
+    float acc = 0.0;
+    [loop] for (uint k = 0; k < 9; k++) {
+        uint kb = ob + k * 4;
+        acc += dot(t0[k], W[kb + 0])
+             + dot(t1[k], W[kb + 1])
+             + dot(t2[k], W[kb + 2])
+             + dot(t3[k], W[kb + 3]);
+    }
+    return acc;
+}
+
+float4 artcnn_conv16_group4(uint base, uint g, float4 t0[9], float4 t1[9], float4 t2[9], float4 t3[9]) {
+    uint o0 = g * 4;
+    return float4(
+        artcnn_conv16_ch(base + (o0 + 0) * 36, t0, t1, t2, t3),
+        artcnn_conv16_ch(base + (o0 + 1) * 36, t0, t1, t2, t3),
+        artcnn_conv16_ch(base + (o0 + 2) * 36, t0, t1, t2, t3),
+        artcnn_conv16_ch(base + (o0 + 3) * 36, t0, t1, t2, t3));
+}
+
 // Conv_1..4: 16ch -> 16ch [16, 16, 3, 3] + bias + ReLU
 Mrt4 ps_artcnn_mid(float4 pos : SV_Position) : SV_Target {
     int2 xy = int2(pos.xy);
@@ -497,29 +561,11 @@ Mrt4 ps_artcnn_mid(float4 pos : SV_Position) : SV_Target {
         }
     }
 
-    float vals[16];
-    [unroll] for (uint o = 0; o < 16; o++) {
-        float acc = 0.0;
-        uint ob = base + o * 36;
-        [unroll] for (uint k = 0; k < 9; k++) {
-            uint kb = ob + k * 4;
-            acc += dot(t0[k], W[kb + 0])
-                 + dot(t1[k], W[kb + 1])
-                 + dot(t2[k], W[kb + 2])
-                 + dot(t3[k], W[kb + 3]);
-        }
-        vals[o] = acc;
-    }
-
-    float4 b0 = W[base + 576];
-    float4 b1 = W[base + 577];
-    float4 b2 = W[base + 578];
-    float4 b3 = W[base + 579];
     Mrt4 res;
-    res.c0 = max(float4(vals[0],  vals[1],  vals[2],  vals[3])  + b0, 0.0);
-    res.c1 = max(float4(vals[4],  vals[5],  vals[6],  vals[7])  + b1, 0.0);
-    res.c2 = max(float4(vals[8],  vals[9],  vals[10], vals[11]) + b2, 0.0);
-    res.c3 = max(float4(vals[12], vals[13], vals[14], vals[15]) + b3, 0.0);
+    res.c0 = max(artcnn_conv16_group4(base, 0, t0, t1, t2, t3) + W[base + 576], 0.0);
+    res.c1 = max(artcnn_conv16_group4(base, 1, t0, t1, t2, t3) + W[base + 577], 0.0);
+    res.c2 = max(artcnn_conv16_group4(base, 2, t0, t1, t2, t3) + W[base + 578], 0.0);
+    res.c3 = max(artcnn_conv16_group4(base, 3, t0, t1, t2, t3) + W[base + 579], 0.0);
     return res;
 }
 
@@ -542,26 +588,12 @@ Mrt4 ps_artcnn_l5_add(float4 pos : SV_Position) : SV_Target {
         }
     }
 
-    float vals[16];
-    [unroll] for (uint o = 0; o < 16; o++) {
-        float acc = 0.0;
-        uint ob = base + o * 36;
-        [unroll] for (uint k = 0; k < 9; k++) {
-            uint kb = ob + k * 4;
-            acc += dot(t0[k], W[kb + 0])
-                 + dot(t1[k], W[kb + 1])
-                 + dot(t2[k], W[kb + 2])
-                 + dot(t3[k], W[kb + 3]);
-        }
-        vals[o] = acc;
-    }
-
     int3 cp = int3(clamp_xy(xy, max_xy), 0);
     Mrt4 res;
-    res.c0 = float4(vals[0],  vals[1],  vals[2],  vals[3])  + W[base + 576] + skip0.Load(cp);
-    res.c1 = float4(vals[4],  vals[5],  vals[6],  vals[7])  + W[base + 577] + skip1.Load(cp);
-    res.c2 = float4(vals[8],  vals[9],  vals[10], vals[11]) + W[base + 578] + skip2.Load(cp);
-    res.c3 = float4(vals[12], vals[13], vals[14], vals[15]) + W[base + 579] + skip3.Load(cp);
+    res.c0 = artcnn_conv16_group4(base, 0, t0, t1, t2, t3) + W[base + 576] + skip0.Load(cp);
+    res.c1 = artcnn_conv16_group4(base, 1, t0, t1, t2, t3) + W[base + 577] + skip1.Load(cp);
+    res.c2 = artcnn_conv16_group4(base, 2, t0, t1, t2, t3) + W[base + 578] + skip2.Load(cp);
+    res.c3 = artcnn_conv16_group4(base, 3, t0, t1, t2, t3) + W[base + 579] + skip3.Load(cp);
     return res;
 }
 
@@ -661,8 +693,10 @@ struct EclipseEnhancer {
     ComPtr<ID3D11DeviceContext> context;
     uint32_t vendor_id = 0;
 
-    // Core HLSL pipeline
+    // Core HLSL pipeline (lazily compiled on first use, bytecode cached globally)
+    bool core_init_attempted = false;
     bool shaders_ready = false;
+    bool artcnn_init_attempted = false;
     bool artcnn_shaders_ready = false;
     ComPtr<ID3D11VertexShader> vs_full;
     ComPtr<ID3D11PixelShader> ps_easu;
@@ -752,11 +786,9 @@ struct EclipseEnhancer {
 
     EclipseEnhancer(ID3D11Device* dev, ID3D11DeviceContext* ctx)
         : device(dev), context(ctx), vendor_id(eclipse_enhancer_vendor_id(dev)) {
-        init_shaders();
         dev->QueryInterface(IID_PPV_ARGS(&video_dev));
         ctx->QueryInterface(IID_PPV_ARGS(&video_ctx));
         ctx->QueryInterface(IID_PPV_ARGS(&video_ctx1));
-        sync_ai_assets();
     }
 
     ~EclipseEnhancer() {
@@ -764,73 +796,74 @@ struct EclipseEnhancer {
         eclipse_ort_vfi_destroy(ort_vfi);
     }
 
-    bool compile_ps_src(const char* src, size_t src_len, const char* entry, ComPtr<ID3D11PixelShader>& out) {
-        ComPtr<ID3DBlob> blob, err;
-        HRESULT hr = D3DCompile(src, src_len, nullptr, nullptr, nullptr,
-                                entry, "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &err);
-        if (FAILED(hr)) {
-            if (err) {
-                std::fprintf(stderr, "eclipse-enhance shader %s failed: %.*s\n",
-                             entry, (int)err->GetBufferSize(), (const char*)err->GetBufferPointer());
-            }
-            return false;
-        }
-        return SUCCEEDED(device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &out));
+    bool compile_ps_src(const char* src, size_t src_len, const char* entry, UINT flags, ComPtr<ID3D11PixelShader>& out) {
+        const auto* bytes = get_or_compile_shader_blob(src, src_len, entry, "ps_5_0", flags);
+        if (!bytes) return false;
+        return SUCCEEDED(device->CreatePixelShader(bytes->data(), bytes->size(), nullptr, &out));
     }
 
-    void init_shaders() {
-        ComPtr<ID3DBlob> vs_blob, err;
-        if (FAILED(D3DCompile(kEnhanceHlsl, sizeof(kEnhanceHlsl) - 1, nullptr, nullptr, nullptr,
-                              "vs_full", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &vs_blob, &err))) {
-            return;
-        }
-        if (FAILED(device->CreateVertexShader(vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), nullptr, &vs_full))) {
-            return;
-        }
-        if (!compile_ps_src(kEnhanceHlsl, sizeof(kEnhanceHlsl) - 1, "ps_fsr1_easu", ps_easu) ||
-            !compile_ps_src(kEnhanceHlsl, sizeof(kEnhanceHlsl) - 1, "ps_rcas_cas", ps_rcas) ||
-            !compile_ps_src(kEnhanceHlsl, sizeof(kEnhanceHlsl) - 1, "ps_auto_hdr_itm", ps_itm) ||
-            !compile_ps_src(kEnhanceHlsl, sizeof(kEnhanceHlsl) - 1, "ps_fg_luma", ps_fg_luma) ||
-            !compile_ps_src(kEnhanceHlsl, sizeof(kEnhanceHlsl) - 1, "ps_fg_down2", ps_fg_down2) ||
-            !compile_ps_src(kEnhanceHlsl, sizeof(kEnhanceHlsl) - 1, "ps_fg_estimate", ps_fg_est) ||
-            !compile_ps_src(kEnhanceHlsl, sizeof(kEnhanceHlsl) - 1, "ps_fg_smooth", ps_fg_smooth) ||
-            !compile_ps_src(kEnhanceHlsl, sizeof(kEnhanceHlsl) - 1, "ps_fg_warp", ps_fg_warp)) {
-            return;
-        }
+    bool ensure_core_shaders() {
+        if (shaders_ready) return true;
+        if (core_init_attempted) return false;
+        core_init_attempted = true;
 
-        // Compile ArtCNN native neural shaders (non-fatal if D3DCompile fails on legacy hardware).
-        artcnn_shaders_ready =
-            compile_ps_src(kArtCnnHlsl, sizeof(kArtCnnHlsl) - 1, "ps_artcnn_l0", ps_art_l0) &&
-            compile_ps_src(kArtCnnHlsl, sizeof(kArtCnnHlsl) - 1, "ps_artcnn_mid", ps_art_mid) &&
-            compile_ps_src(kArtCnnHlsl, sizeof(kArtCnnHlsl) - 1, "ps_artcnn_l5_add", ps_art_l5) &&
-            compile_ps_src(kArtCnnHlsl, sizeof(kArtCnnHlsl) - 1, "ps_artcnn_out_2x", ps_art_out);
+        const auto* vs_bytes = get_or_compile_shader_blob(
+            kEnhanceHlsl, sizeof(kEnhanceHlsl) - 1, "vs_full", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL1);
+        if (!vs_bytes) return false;
+        if (FAILED(device->CreateVertexShader(vs_bytes->data(), vs_bytes->size(), nullptr, &vs_full))) {
+            return false;
+        }
+        if (!compile_ps_src(kEnhanceHlsl, sizeof(kEnhanceHlsl) - 1, "ps_fsr1_easu", D3DCOMPILE_OPTIMIZATION_LEVEL1, ps_easu) ||
+            !compile_ps_src(kEnhanceHlsl, sizeof(kEnhanceHlsl) - 1, "ps_rcas_cas", D3DCOMPILE_OPTIMIZATION_LEVEL1, ps_rcas) ||
+            !compile_ps_src(kEnhanceHlsl, sizeof(kEnhanceHlsl) - 1, "ps_auto_hdr_itm", D3DCOMPILE_OPTIMIZATION_LEVEL1, ps_itm) ||
+            !compile_ps_src(kEnhanceHlsl, sizeof(kEnhanceHlsl) - 1, "ps_fg_luma", D3DCOMPILE_OPTIMIZATION_LEVEL1, ps_fg_luma) ||
+            !compile_ps_src(kEnhanceHlsl, sizeof(kEnhanceHlsl) - 1, "ps_fg_down2", D3DCOMPILE_OPTIMIZATION_LEVEL1, ps_fg_down2) ||
+            !compile_ps_src(kEnhanceHlsl, sizeof(kEnhanceHlsl) - 1, "ps_fg_estimate", D3DCOMPILE_OPTIMIZATION_LEVEL1, ps_fg_est) ||
+            !compile_ps_src(kEnhanceHlsl, sizeof(kEnhanceHlsl) - 1, "ps_fg_smooth", D3DCOMPILE_OPTIMIZATION_LEVEL1, ps_fg_smooth) ||
+            !compile_ps_src(kEnhanceHlsl, sizeof(kEnhanceHlsl) - 1, "ps_fg_warp", D3DCOMPILE_OPTIMIZATION_LEVEL1, ps_fg_warp)) {
+            return false;
+        }
 
         D3D11_BUFFER_DESC bd{};
         bd.ByteWidth = sizeof(ShaderParams);
         bd.Usage = D3D11_USAGE_DEFAULT;
         bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-        if (FAILED(device->CreateBuffer(&bd, nullptr, &cbuffer))) return;
+        if (FAILED(device->CreateBuffer(&bd, nullptr, &cbuffer))) return false;
 
         D3D11_SAMPLER_DESC sd{};
         sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
         sd.MaxLOD = D3D11_FLOAT32_MAX;
         sd.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
-        if (FAILED(device->CreateSamplerState(&sd, &linear_samp))) return;
+        if (FAILED(device->CreateSamplerState(&sd, &linear_samp))) return false;
         sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
-        if (FAILED(device->CreateSamplerState(&sd, &point_samp))) return;
+        if (FAILED(device->CreateSamplerState(&sd, &point_samp))) return false;
 
         D3D11_RASTERIZER_DESC rd{};
         rd.FillMode = D3D11_FILL_SOLID;
         rd.CullMode = D3D11_CULL_NONE;
         rd.DepthClipEnable = TRUE;
-        if (FAILED(device->CreateRasterizerState(&rd, &rasterizer))) return;
+        if (FAILED(device->CreateRasterizerState(&rd, &rasterizer))) return false;
 
         D3D11_DEPTH_STENCIL_DESC dd{};
         dd.DepthEnable = FALSE;
         dd.StencilEnable = FALSE;
-        if (FAILED(device->CreateDepthStencilState(&dd, &depth))) return;
+        if (FAILED(device->CreateDepthStencilState(&dd, &depth))) return false;
 
         shaders_ready = true;
+        return true;
+    }
+
+    bool ensure_artcnn_shaders() {
+        if (artcnn_shaders_ready) return true;
+        if (artcnn_init_attempted) return false;
+        if (!ensure_core_shaders()) return false;
+        artcnn_init_attempted = true;
+        artcnn_shaders_ready =
+            compile_ps_src(kArtCnnHlsl, sizeof(kArtCnnHlsl) - 1, "ps_artcnn_l0", D3DCOMPILE_OPTIMIZATION_LEVEL1, ps_art_l0) &&
+            compile_ps_src(kArtCnnHlsl, sizeof(kArtCnnHlsl) - 1, "ps_artcnn_mid", D3DCOMPILE_OPTIMIZATION_LEVEL1, ps_art_mid) &&
+            compile_ps_src(kArtCnnHlsl, sizeof(kArtCnnHlsl) - 1, "ps_artcnn_l5_add", D3DCOMPILE_OPTIMIZATION_LEVEL1, ps_art_l5) &&
+            compile_ps_src(kArtCnnHlsl, sizeof(kArtCnnHlsl) - 1, "ps_artcnn_out_2x", D3DCOMPILE_OPTIMIZATION_LEVEL1, ps_art_out);
+        return artcnn_shaders_ready;
     }
 
     void sync_ai_assets() {
@@ -976,7 +1009,7 @@ struct EclipseEnhancer {
                          ID3D11Texture2D** out_tex,
                          ID3D11ShaderResourceView** out_srv,
                          unsigned* out_w, unsigned* out_h) {
-        if (!shaders_ready || !artcnn_shaders_ready || !artcnn_weights_ready || !art_weight_srv) {
+        if (!ensure_artcnn_shaders() || !artcnn_weights_ready || !art_weight_srv) {
             return false;
         }
         // Guard against extreme 4K->8K feature map allocations.
@@ -1127,7 +1160,7 @@ struct EclipseEnhancer {
         if (!ort_sr_tex.ensure(device.Get(), ow, oh, DXGI_FORMAT_B8G8R8A8_UNORM)) return false;
         context->UpdateSubresource(ort_sr_tex.tex.Get(), 0, nullptr, ort_out_bgra.data(), ow * 4, 0);
 
-        if ((ow != dst_w || oh != dst_h || sharpness > 0.05f) && shaders_ready &&
+        if ((ow != dst_w || oh != dst_h || sharpness > 0.05f) && ensure_core_shaders() &&
             sr_out_tex.ensure(device.Get(), dst_w, dst_h, DXGI_FORMAT_R8G8B8A8_UNORM)) {
             ShaderParams rp{};
             rp.src_size[0] = float(ow); rp.src_size[1] = float(oh);
@@ -1435,7 +1468,7 @@ ID3D11Texture2D* eclipse_enhancer_process(
     }
 
     // Step 2: Cross-vendor HLSL Super Resolution fallback (FSR 1.0 EASU+RCAS or CAS).
-    if (want_sr && active_sr == 0 && enhancer->shaders_ready) {
+    if (want_sr && active_sr == 0 && enhancer->ensure_core_shaders()) {
         const DXGI_FORMAT fmt = cur_hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
         const bool use_fsr1 = (params.sr_method != 5) && is_upscaling;
         if (use_fsr1) {
@@ -1482,7 +1515,7 @@ ID3D11Texture2D* eclipse_enhancer_process(
     }
 
     // Step 3: Cross-vendor Perceptual Inverse Tone Mapping (Auto HDR) if TrueHDR didn't run.
-    if (want_auto_hdr && !cur_hdr && enhancer->shaders_ready) {
+    if (want_auto_hdr && !cur_hdr && enhancer->ensure_core_shaders()) {
         if (enhancer->hdr_out_tex.ensure(enhancer->device.Get(), cur_w, cur_h, DXGI_FORMAT_R16G16B16A16_FLOAT)) {
             ShaderParams sp{};
             sp.src_size[0] = float(cur_w); sp.src_size[1] = float(cur_h);
@@ -1516,7 +1549,7 @@ void eclipse_enhancer_push_fg_frame(
     unsigned w,
     unsigned h,
     DXGI_FORMAT format) {
-    if (!enhancer || !frame || !enhancer->shaders_ready || w < 16 || h < 16) return;
+    if (!enhancer || !frame || !enhancer->ensure_core_shaders() || w < 16 || h < 16) return;
     if (enhancer->fg_count > 0 &&
         (enhancer->fg_history[enhancer->fg_curr_idx].w != w ||
          enhancer->fg_history[enhancer->fg_curr_idx].h != h ||
@@ -1572,7 +1605,7 @@ ID3D11Texture2D* eclipse_enhancer_interpolate(
     uint32_t quality,
     float alpha,
     EclipseEnhanceStatus* out_status) {
-    if (!enhancer || !enhancer->shaders_ready || enhancer->fg_count < 2) return nullptr;
+    if (!enhancer || !enhancer->ensure_core_shaders() || enhancer->fg_count < 2) return nullptr;
     enhancer->sync_ai_assets();
 
     // Reuse cached interpolated texture when redrawing the same frame pair (e.g. cursor move).
@@ -1807,7 +1840,7 @@ extern "C" void* eclipse_host_fg_open(void* raw_device) {
             state->threading->SetMultithreadProtected(TRUE);
         }
         state->enhancer = eclipse_enhancer_create(dev, state->context.Get());
-        if (!state->enhancer || !state->enhancer->shaders_ready) return nullptr;
+        if (!state->enhancer || !state->enhancer->ensure_core_shaders()) return nullptr;
         return state.release();
     } catch (...) {
         return nullptr;

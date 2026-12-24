@@ -276,7 +276,7 @@ struct Color {
         check(device->CreateDepthStencilState(&dd,&depth),"create HDR depth state");
         const char* profiling=std::getenv("UU_GPU_ENCODE_PROFILE");
         if(!decoder&&profiling&&std::strcmp(profiling,"1")==0)profile=std::make_unique<GpuProfile>(device.Get());
-        if(!decoder){enhancer=eclipse_enhancer_create(device.Get(),context.Get());enhance_status.vendor_id=eclipse_enhancer_vendor_id(device.Get());}
+        if(!decoder){enhance_status.vendor_id=eclipse_enhancer_vendor_id(device.Get());}
         if(decoder){output=texture(half?DXGI_FORMAT_R10G10B10A2_UNORM:hdr?DXGI_FORMAT_R16G16B16A16_FLOAT:(shared>=2?DXGI_FORMAT_R8G8B8A8_UNORM:DXGI_FORMAT_B8G8R8A8_UNORM),output_width,output_height,shared);check(device->CreateRenderTargetView(output.Get(),nullptr,&target),"create decoder RGB output view");if(!hdr)prepare_source(w,h);}
     }
     ComPtr<ID3D11Texture2D> texture(DXGI_FORMAT format,unsigned w,unsigned h,unsigned exportable) {
@@ -356,9 +356,10 @@ struct Color {
                 ~EndTiming(){if(profile)profile->end(context,slot);}
             } timing{profile.get(),context.Get(),profile?profile->begin(context.Get()):nullptr};
             ID3D11ShaderResourceView* view=input_view.Get();
-            if(enhancer && (enhance_params.sr_method!=0 || (enhance_params.auto_hdr_method!=0 && hdr && td.Format==DXGI_FORMAT_B8G8R8A8_UNORM))) {
+            if(enhance_params.sr_method!=0 || (enhance_params.auto_hdr_method!=0 && hdr && td.Format==DXGI_FORMAT_B8G8R8A8_UNORM)) {
+                if(!enhancer){enhancer=eclipse_enhancer_create(device.Get(),context.Get());}
                 bool enhanced_hdr=(td.Format==DXGI_FORMAT_R16G16B16A16_FLOAT);
-                if(ID3D11Texture2D* enhanced=eclipse_enhancer_process(
+                if(enhancer) if(ID3D11Texture2D* enhanced=eclipse_enhancer_process(
                     enhancer,input,input_view.Get(),td.Width,td.Height,width,height,
                     td.Format==DXGI_FORMAT_R16G16B16A16_FLOAT,hdr,white,enhance_params,&enhanced_hdr,&enhance_status)) {
                     if(enhanced_tex.Get()!=enhanced) {
