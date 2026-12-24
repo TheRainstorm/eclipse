@@ -433,6 +433,34 @@ impl HostUi {
             paused:access.sessions.input_state().keyboard_mouse_paused,
         }
     }
+    pub(super) fn chat_snapshot(
+        &self,
+    ) -> (Vec<uu_core::chat::ChatMessage>, u64, Vec<uu_core::chat::ChatTarget>, Option<String>) {
+        let Some(access) = &self.access else {
+            return (Vec::new(), 0, Vec::new(), None);
+        };
+        (
+            access.sessions.chat.snapshot(),
+            access.sessions.chat.latest_client_id(),
+            access.sessions.chat_targets(),
+            None,
+        )
+    }
+    pub(super) fn send_chat(&self, session: Option<String>, text: String) -> Result<(), String> {
+        let Some(access) = &self.access else {
+            return Err(uu_i18n::text("本机共享未启动，无法发送消息").to_owned());
+        };
+        access
+            .sessions
+            .send_chat_from_host(session.as_deref(), &text)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    pub(super) fn clear_chat(&self) {
+        if let Some(access) = &self.access {
+            access.sessions.chat.clear();
+        }
+    }
     pub(super) fn session_center(&mut self, ui: &mut egui::Ui) {
         let Some(access) = self.access.clone() else {
             ui.weak(uu_i18n::text("开启本机共享后，可在这里管理连接。"));

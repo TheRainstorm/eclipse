@@ -40,6 +40,28 @@ impl App {
         self.handle_stream_file_drop(ctx);
         let transfers = self.paint_transfer_hud(ctx);
         if let Some(card) = transfers { controls.push(card); }
+        if self.active_session && !self.controller.closing() && !self.mouse_captured {
+            if let Some(handle) = self.controller.as_ref() {
+                let peer_alias = self
+                    .stream_target
+                    .as_ref()
+                    .map(|t| t.alias.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(uu_i18n::text("远端设备"))
+                    .to_owned();
+                let control_open = handle
+                    .stats
+                    .control_open
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    != 0;
+                if let Some(chat_rect) =
+                    self.stream_chat
+                        .show(ctx, &handle.stats.chat, &peer_alias, control_open)
+                {
+                    controls.push(chat_rect);
+                }
+            }
+        }
         let center_visible = self.stream_center.expanded();
         if self.active_session && !self.controller.closing() && !self.mouse_captured
             && !self.stream_menu.open && !self.displays.menu_open

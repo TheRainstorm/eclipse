@@ -69,6 +69,8 @@ enum Packet {
     DisplayHdrSupported,
     DisplayHdrRequest { command: hdr::Command },
     DisplayHdrResponse { reply: hdr::Reply },
+    ChatSupported,
+    ChatMessage { id: u64, text: String, timestamp_ms: u64 },
     Ping { sequence: u64 },
     Pong { sequence: u64 },
     RequestInput { enabled: bool },
@@ -760,6 +762,23 @@ impl HostControl {
         let channel = self.control_channel.lock().unwrap().upgrade()?;
         Some(channel.buffered_amount().await)
     }
+    pub(crate) fn send_chat_message(&self, msg: &crate::chat::ChatMessage) -> Result<()> {
+        let channel = self
+            .control_channel
+            .lock()
+            .unwrap()
+            .upgrade()
+            .context(uu_i18n::text("控制通道尚未就绪"))?;
+        let packet = Packet::ChatMessage {
+            id: msg.id,
+            text: msg.text.clone(),
+            timestamp_ms: msg.timestamp_ms,
+        };
+        tokio::spawn(async move {
+            let _ = send(&channel, packet).await;
+        });
+        Ok(())
+    }
     fn collaboration(&self) -> Option<Collaboration> {
         let worker = self.worker.as_ref()?;
         (self.viewer_collaboration() && self.input_permissions().mouse
@@ -1308,6 +1327,7 @@ impl HostControl {
                             if opened.hdr_capture_monitor().is_some() {
                                 let _ = send(&channel, Packet::DisplayHdrSupported).await;
                             }
+                            let _ = send(&channel, Packet::ChatSupported).await;
                         }
                     })
                 }));
@@ -1329,6 +1349,34 @@ impl HostControl {
                             #[cfg(windows)]
                             Some(Packet::DisplayHdrRequest { command }) => {
                                 tokio::spawn(host.clone().display_hdr(channel.clone(), command));
+                            },
+                            Some(Packet::ChatMessage { id: _, text, timestamp_ms }) => {
+                                if let Ok(clean) = crate::chat::sanitize_message(&text) {
+                                    let ctx = host.session.lock().unwrap().clone();
+                                    if let Some(ctx) = ctx {
+                                        let session_id = ctx.session_id.clone().unwrap_or_default();
+                                        let peer_name = ctx
+                                            .access
+                                            .peer_permissions(&ctx.peer)
+                                            .ok()
+                                            .flatten()
+                                            .map(|(dev, _)| dev.name)
+                                            .filter(|n| !n.is_empty())
+                                            .unwrap_or_else(|| {
+                                                if ctx.peer.is_empty() {
+                                                    uu_i18n::text("远端协助").to_owned()
+                                                } else {
+                                                    ctx.peer.clone()
+                                                }
+                                            });
+                                        ctx.access.sessions.chat.push_client_message(
+                                            session_id,
+                                            peer_name,
+                                            clean,
+                                            timestamp_ms,
+                                        );
+                                    }
+                                }
                             },
                             Some(ending @ (Packet::SessionEnding | Packet::SessionEndingWithLock { .. })) => {
                                 let exit_lock = match ending {
@@ -1389,6 +1437,7 @@ impl HostControl {
                                 if let Some(status)=host.desktop_status(){let _=send(&channel,Packet::DesktopStatus{status}).await;}
                                 if let Some(capabilities)=host.system_action_capabilities(){let _=send(&channel,Packet::SystemActionsSupported{capabilities}).await;}
                                 let _ = send(&channel, Packet::ServerManaged{managed:host.server_managed()}).await;
+                                let _ = send(&channel, Packet::ChatSupported).await;
                                 let _ = send(&channel,Packet::Telemetry{version:1,stages:host.timing.snapshot()}).await;
                                 if host.timing.video_e2e.enabled() {let _=send(&channel,Packet::InputTimingSupport{version:1}).await;}
                                 let displays=host.displays.lock().unwrap().clone();
@@ -1544,6 +1593,7 @@ pub(crate) struct ViewerControl {
     hdr: mpsc::Receiver<hdr::Command>,
     privacy: mpsc::Receiver<crate::remote_privacy::Command>,
     admin:mpsc::Receiver<crate::host_admin::Command>,
+    chat: mpsc::Receiver<crate::chat::OutgoingMessage>,
     gamepads:Option<crate::native_gamepad::Viewer>,
     media_epoch:u64,
     channel: Arc<RTCDataChannel>,
@@ -1565,6 +1615,7 @@ impl ViewerControl {
         let desktop=stats.desktop_lock.attach(&channel);
         let hdr = stats.remote_hdr.attach();
         let privacy=stats.remote_privacy.attach();
+        let chat = stats.chat.attach();
         stats.native_displays.receive_exact_modes(None,None);
         *stats.drag_surface.lock().unwrap() = None;
         *stats.native_quality_applied.lock().unwrap()=None;
@@ -1605,6 +1656,7 @@ impl ViewerControl {
             closed.desktop_lock.retire();
             closed.remote_hdr.retire();
             closed.remote_privacy.retire();
+            closed.chat.retire();
             closed.capabilities.enable(Capability::Input, false);
             closed
                 .native_input_available
@@ -1629,6 +1681,10 @@ impl ViewerControl {
                 Some(Packet::PrivacyState{reply}) => incoming.remote_privacy.receive(reply),
                 Some(Packet::DisplayHdrSupported) => incoming.remote_hdr.advertise(),
                 Some(Packet::DisplayHdrResponse { reply }) => incoming.remote_hdr.receive(reply),
+                Some(Packet::ChatSupported) => incoming.chat.advertise_supported(),
+                Some(Packet::ChatMessage { id, text, timestamp_ms }) => {
+                    incoming.chat.receive_from_host(id, text, timestamp_ms);
+                }
                 Some(Packet::SessionEndingAck)=>incoming.desktop_lock.ended(),
                 Some(Packet::QualityApplied{applied})=>{
                     let mut previous=incoming.native_quality_applied.lock().unwrap();
@@ -1714,6 +1770,7 @@ impl ViewerControl {
             hdr,
             privacy,
             admin,
+            chat,
             gamepads:None,
             media_epoch,
             channel,
@@ -1834,6 +1891,13 @@ impl ViewerControl {
                         self.stats.remote_hdr.receive(hdr::Reply { id: command.id, result: Err(error.to_string()) });
                     }
                 },
+                Some(msg)=self.chat.recv()=>{
+                    let _ = send(&self.channel, Packet::ChatMessage {
+                        id: msg.id,
+                        text: msg.text,
+                        timestamp_ms: msg.timestamp_ms,
+                    }).await;
+                },
                 action=async{match self.input.as_mut(){Some(input)=>input.next().await,None=>std::future::pending().await}}=>{
                     match action {
                         NextInput::Quality(request,settings)=>send(&self.channel,Packet::Quality{request,settings}).await?,
@@ -1883,6 +1947,7 @@ impl Drop for ViewerControl {
         self.stats.native_displays.receive_exact_modes(None,None);
         *self.stats.drag_surface.lock().unwrap() = None;
         self.stats.remote_hdr.retire();
+        self.stats.chat.retire();
         *self.stats.collaboration.lock().unwrap() = Collaboration::Off;
         self.stats.remote_privacy.retire();
         self.stats.capabilities.enable(Capability::Input, false);

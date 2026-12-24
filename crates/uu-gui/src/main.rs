@@ -59,6 +59,7 @@ mod stream_workspace;
 mod workspace_generation;
 mod stream_tabs_ui;
 mod stream_menu;
+mod chat_ui;
 mod transfer_ui;
 mod ui;
 mod brand;
@@ -354,6 +355,8 @@ struct App {
     launcher_restart: launcher_restart::Restart,
     host_sessions: host_sessions::Floating,
     stream_center: host_sessions::Stream,
+    stream_chat: chat_ui::StreamChatUi,
+    host_chat: chat_ui::HostChatUi,
     virtual_display:virtual_display_ui::State,
     tray_retry:Option<std::time::Instant>,
     tray_background:virtual_display_ui::BackgroundHost,
@@ -657,6 +660,8 @@ impl App {
             launcher_restart: Default::default(),
             host_sessions: Default::default(),
             stream_center: host_sessions::Stream::with_visible(preferences.show_session_center),
+            stream_chat: Default::default(),
+            host_chat: Default::default(),
             virtual_display:Default::default(),
             tray_retry:None,
             tray_background:Default::default(),
@@ -974,7 +979,9 @@ impl App {
         self.update_keyboard_capture(ctx);
     }
     fn hud_keyboard_owned(&self) -> bool {
-        (self.hud && self.hud_cache.keyboard_owned()) || self.transfer_hud.keyboard_owned()
+        (self.hud && self.hud_cache.keyboard_owned())
+            || self.transfer_hud.keyboard_owned()
+            || self.stream_chat.keyboard_owned()
     }
     fn input_conditions(&self,ctx:&egui::Context)->input_capture::Conditions {
         input_capture::Conditions {
@@ -1352,6 +1359,7 @@ impl App {
         if save_preview { self.save_last_remote_frame(); }
         self.release_pointer_capture(&self.context.clone());
         self.stream_menu.open = false;
+        self.stream_chat.close();
         self.displays.menu_open=false;
         self.context.memory_mut(|m| m.close_popup());
         self.release_all_keys();
@@ -1460,6 +1468,7 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.update_frame(ctx,frame.info().cpu_usage);
         self.host_session_window(ctx);
+        self.host_chat_window(ctx);
     }
 }
 impl App {

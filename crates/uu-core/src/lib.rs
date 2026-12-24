@@ -111,6 +111,7 @@ pub mod native_quality;
 pub mod native_color;
 pub mod video_enhance;
 pub mod ai_models;
+pub mod chat;
 pub mod local_workspace;
 
 pub mod pipeline_trace;

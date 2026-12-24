@@ -49,6 +49,8 @@ pub(super) enum Job {
     Start,
     Stop,
     HistoryRefresh,
+    ChatSend { session: Option<String>, text: String },
+    ChatClear,
     Rpc(Request),
     SaveWithBootstrap { config: uu_core::Config, save: uu_core::host_admin::Request },
 }
@@ -56,7 +58,7 @@ impl Job {
     /// Background refresh has no completion event; locking the whole service
     /// form for it leaves stale busy state after a successful deployment.
     pub(super) fn foreground(&self) -> bool {
-        !matches!(self, Self::Refresh | Self::HistoryRefresh)
+        !matches!(self, Self::Refresh | Self::HistoryRefresh | Self::ChatSend { .. } | Self::ChatClear)
     }
 }
 pub(super) enum Event {
@@ -81,6 +83,7 @@ pub(super) enum Event {
         result: Result<Response, String>,
     },
     SessionControls(Result<Response, String>),
+    Chat(Result<Response, String>),
 }
 
 pub(super) struct Worker {
@@ -111,10 +114,41 @@ impl Worker {
             let mut history_revision = None;
             let mut endpoint_poll = EndpointPoll::new(Instant::now());
             let mut legacy_center = None;
+            let mut chat_after_id: u64 = 0;
+            let mut chat_unsupported_owner: Option<(u32, Option<String>)> = None;
+            let mut has_active_sessions = false;
             while !stopped.load(Ordering::Acquire) {
-                match jobs.recv_timeout(Duration::from_millis(750)) {
+                let wait = if has_active_sessions {
+                    Duration::from_millis(350)
+                } else {
+                    Duration::from_millis(750)
+                };
+                match jobs.recv_timeout(wait) {
                     Ok(Job::Refresh) => {}
                     Ok(Job::HistoryRefresh) => { history_at = Instant::now(); history_revision = None; }
+                    Ok(Job::ChatSend { session, text }) => {
+                        let result = runtime
+                            .block_on(request_owner(Request::Admin {
+                                request: uu_core::host_admin::Request::ChatSend { session, text },
+                            }))
+                            .map_err(|e| format!("{e:#}"));
+                        if let Ok(Response::Admin {
+                            response: uu_core::host_admin::Response::ChatSent { ref message },
+                        }) = result
+                        {
+                            chat_after_id = chat_after_id.max(message.id);
+                        }
+                        let _ = send.send(Event::Chat(result));
+                    }
+                    Ok(Job::ChatClear) => {
+                        let result = runtime
+                            .block_on(request_owner(Request::Admin {
+                                request: uu_core::host_admin::Request::ChatClear,
+                            }))
+                            .map_err(|e| format!("{e:#}"));
+                        chat_after_id = 0;
+                        let _ = send.send(Event::Chat(result));
+                    }
                     Ok(job @ (Job::Start | Job::Stop)) => {
                         let result = control_owner(matches!(job, Job::Start))
                             .map(|_| Response::Applied)
@@ -212,14 +246,43 @@ impl Worker {
                         // only a successful legacy read for that running owner.
                         inspect(Admin::SessionCenterWithPointers).or_else(|_| {
                             let center = inspect(Admin::SessionCenter)?;
-                            legacy_center = owner;
+                            legacy_center = owner.clone();
                             Ok::<_, anyhow::Error>(center)
                         })
                     }.map_err(|e| format!("{e:#}"));
+                    has_active_sessions = matches!(
+                        &result,
+                        Ok(Response::Admin {
+                            response: uu_core::host_admin::Response::SessionCenter { center }
+                        }) if !center.sessions.is_empty()
+                    );
                     if send.send(Event::SessionControls(result)).is_err() {
                         break;
                     }
+                    if owner.is_none() || owner != chat_unsupported_owner {
+                        let chat_res = inspect(Admin::ChatPoll { after_id: chat_after_id })
+                            .map_err(|e| format!("{e:#}"));
+                        match &chat_res {
+                            Ok(Response::Admin {
+                                response: uu_core::host_admin::Response::ChatMessages { latest_id, .. },
+                            }) => {
+                                chat_after_id = chat_after_id.max(*latest_id);
+                                if send.send(Event::Chat(chat_res)).is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(Response::Error { message })
+                                if message.contains("unknown variant") =>
+                            {
+                                chat_unsupported_owner = owner;
+                            }
+                            _ => {}
+                        }
+                    }
 
+                } else {
+                    has_active_sessions = false;
+                    chat_after_id = 0;
                 }
                 if state == SERVICE_RUNNING && Instant::now() >= trust_at {
                     let result = runtime

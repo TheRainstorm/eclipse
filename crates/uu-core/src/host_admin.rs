@@ -53,10 +53,13 @@ pub enum Request {
     SessionQuality {session:String,update:crate::native_quality::Update},
     SessionDisplay {session:String,id:i32},
     SessionPushFiles {session:String,paths:Vec<std::path::PathBuf>},
+    ChatPoll {after_id:u64},
+    ChatSend {session:Option<String>,text:String},
+    ChatClear,
     Disconnect {session:String},
 }
 impl Request {
-    pub fn is_mutation(&self)->bool { !matches!(self,Self::Inspect|Self::SessionControls|Self::SessionCenter|Self::SessionCenterWithPointers) }
+    pub fn is_mutation(&self)->bool { !matches!(self,Self::Inspect|Self::SessionControls|Self::SessionCenter|Self::SessionCenterWithPointers|Self::ChatPoll{..}) }
 }
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -111,6 +114,13 @@ pub enum Response {
     SessionCenter {center:SessionCenter},
     StreamCenter {view: center::View},
     FilesQueued {selected:usize},
+    ChatMessages {
+        messages: Vec<crate::chat::ChatMessage>,
+        latest_id: u64,
+        latest_client_id: u64,
+        targets: Vec<crate::chat::ChatTarget>,
+    },
+    ChatSent {message: crate::chat::ChatMessage},
     Saved {restart:bool},
     Applied,
     Error {message:String},
@@ -328,6 +338,19 @@ impl Service {
             Request::SessionPushFiles{session,paths}=>{
                 let selected=access.sessions.push_host_files(&session,paths)?;
                 Ok(Response::FilesQueued{selected})
+            },
+            Request::ChatPoll{after_id}=>{
+                let (messages, latest_id, latest_client_id) = access.sessions.chat.poll_since(after_id);
+                let targets = access.sessions.chat_targets();
+                Ok(Response::ChatMessages{messages, latest_id, latest_client_id, targets})
+            },
+            Request::ChatSend{session,text}=>{
+                let message = access.sessions.send_chat_from_host(session.as_deref(), &text)?;
+                Ok(Response::ChatSent{message})
+            },
+            Request::ChatClear=>{
+                access.sessions.chat.clear();
+                Ok(Response::Applied)
             },
             Request::Disconnect{session}=>{
                 ensure!(access.sessions.sessions().iter().any(|(id,_)|id==&session),"{}", uu_i18n::format!("会话已经结束"));

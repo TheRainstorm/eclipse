@@ -42,6 +42,7 @@ pub enum Icon {
     Copy,
     Eye { hidden: bool },
     Edit,
+    Chat,
 }
 pub fn icon(p: &egui::Painter, rect: Rect, kind: Icon, color: C) {
     let r = Rect::from_center_size(rect.center(), Vec2::splat(18.0));
@@ -57,6 +58,16 @@ pub fn icon(p: &egui::Painter, rect: Rect, kind: Icon, color: C) {
                 pt(16.1, 4.5), pt(15.8, 5.5), pt(6.3, 15.),
             ], stroke));
             line((10.5, 4.2), (13.8, 7.5));
+        }
+        Icon::Chat => {
+            p.add(egui::Shape::closed_line(vec![
+                pt(2.5, 3.0), pt(15.5, 3.0), pt(16.5, 4.0), pt(16.5, 12.0),
+                pt(15.5, 13.0), pt(7.5, 13.0), pt(4.0, 16.0), pt(4.0, 13.0),
+                pt(2.5, 13.0), pt(1.5, 12.0), pt(1.5, 4.0),
+            ], stroke));
+            for x in [6.0, 9.0, 12.0] {
+                p.circle_filled(pt(x, 8.0), 1.0, color);
+            }
         }
         Icon::Copy => {
             p.rect_stroke(Rect::from_min_max(pt(2., 5.5), pt(12.5, 16.)), 2., stroke);

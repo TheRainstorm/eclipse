@@ -53,6 +53,54 @@ impl Entry {
     pub fn take_session_center(&mut self) -> bool {
         self.manager.as_mut().is_some_and(|manager|std::mem::take(&mut manager.session_center_requested))
     }
+    pub fn take_chat_requested(&mut self) -> bool {
+        self.manager.as_mut().is_some_and(|manager|std::mem::take(&mut manager.chat_requested))
+    }
+    pub fn host_chat_snapshot(
+        &self,
+        host: &super::sharing_ui::HostUi,
+    ) -> (Vec<uu_core::chat::ChatMessage>, u64, Vec<uu_core::chat::ChatTarget>, Option<String>) {
+        if host.running() {
+            return host.chat_snapshot();
+        }
+        let Some(manager) = self.manager.as_ref().filter(|m| m.state == SERVICE_RUNNING && m.owns_profile()) else {
+            return (Vec::new(), 0, Vec::new(), None);
+        };
+        (
+            manager.chat_messages.clone(),
+            manager.chat_latest_client_id,
+            manager.chat_targets.clone(),
+            manager.chat_error.clone(),
+        )
+    }
+    pub fn send_host_chat(
+        &mut self,
+        host: &super::sharing_ui::HostUi,
+        session: Option<String>,
+        text: String,
+    ) -> Result<(), String> {
+        if host.running() {
+            return host.send_chat(session, text);
+        }
+        let Some(manager) = self.manager.as_mut().filter(|m| m.state == SERVICE_RUNNING && m.owns_profile()) else {
+            return Err(uu_i18n::text("后台服务未运行，无法发送消息").to_owned());
+        };
+        let clean = uu_core::chat::sanitize_message(&text).map_err(|e| e.to_string())?;
+        manager.chat_error = None;
+        manager.submit(Job::ChatSend { session, text: clean });
+        Ok(())
+    }
+    pub fn clear_host_chat(&mut self, host: &super::sharing_ui::HostUi) {
+        if host.running() {
+            host.clear_chat();
+            return;
+        }
+        if let Some(manager) = self.manager.as_mut().filter(|m| m.state == SERVICE_RUNNING && m.owns_profile()) {
+            manager.chat_messages.clear();
+            manager.chat_error = None;
+            manager.submit(Job::ChatClear);
+        }
+    }
     pub fn session_summary(&self, host: &super::sharing_ui::HostUi) -> crate::host_sessions::Summary {
         if host.running() { return host.session_summary(); }
         self.manager.as_ref().filter(|m|m.state==SERVICE_RUNNING&&m.owns_profile())
@@ -589,6 +637,11 @@ struct Manager {
     session_controls: Vec<host_admin::SessionControl>,
     session_center: Option<host_admin::SessionCenter>,
     session_center_requested: bool,
+    chat_requested: bool,
+    chat_messages: Vec<uu_core::chat::ChatMessage>,
+    chat_latest_client_id: u64,
+    chat_targets: Vec<uu_core::chat::ChatTarget>,
+    chat_error: Option<String>,
     file_picker: crate::host_sessions::FilePushPicker,
     session_controls_error: String,
     connection_history: super::connection_history_ui::State,
@@ -653,6 +706,11 @@ impl Manager {
             session_controls: Vec::new(),
             session_center: None,
             session_center_requested: false,
+            chat_requested: false,
+            chat_messages: Vec::new(),
+            chat_latest_client_id: 0,
+            chat_targets: Vec::new(),
+            chat_error: None,
             file_picker: Default::default(),
             session_controls_error: String::new(),
             connection_history: Default::default(),
@@ -764,6 +822,53 @@ impl Manager {
                         self.session_center = None;
                         self.session_controls_error = uu_i18n::text("请更新并重启后台服务以读取逐会话控制。").into();
                     }
+                },
+                Event::Chat(result) => match result {
+                    Ok(Response::Admin {
+                        response:
+                            host_admin::Response::ChatMessages {
+                                messages,
+                                latest_id: _,
+                                latest_client_id,
+                                targets,
+                            },
+                    }) => {
+                        for msg in messages {
+                            if !self.chat_messages.iter().any(|m| m.id == msg.id) {
+                                self.chat_messages.push(msg);
+                                if self.chat_messages.len() > uu_core::chat::MAX_HISTORY {
+                                    self.chat_messages.remove(0);
+                                }
+                            }
+                        }
+                        self.chat_latest_client_id = self.chat_latest_client_id.max(latest_client_id);
+                        self.chat_targets = targets;
+                    }
+                    Ok(Response::Admin {
+                        response: host_admin::Response::ChatSent { message },
+                    }) => {
+                        if !self.chat_messages.iter().any(|m| m.id == message.id) {
+                            self.chat_messages.push(message);
+                            if self.chat_messages.len() > uu_core::chat::MAX_HISTORY {
+                                self.chat_messages.remove(0);
+                            }
+                        }
+                        self.chat_error = None;
+                    }
+                    Ok(Response::Admin {
+                        response: host_admin::Response::Applied,
+                    }) => {
+                        self.chat_messages.clear();
+                        self.chat_error = None;
+                    }
+                    Ok(Response::Admin {
+                        response: host_admin::Response::Error { message },
+                    })
+                    | Ok(Response::Error { message })
+                    | Err(message) => {
+                        self.chat_error = Some(message);
+                    }
+                    _ => {}
                 },
                 Event::State {
                     state,
@@ -1352,6 +1457,7 @@ impl Manager {
     fn connections(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             if ui.add(crate::theme::secondary_button(uu_i18n::text("悬浮会话中心"))).clicked() {self.session_center_requested=true;}
+            if ui.add(crate::theme::secondary_button(uu_i18n::text("实时消息"))).clicked() {self.chat_requested=true;}
             if self.connection_history.button(ui){self.submit(Job::HistoryRefresh);}
         });
         ui.add_space(8.);

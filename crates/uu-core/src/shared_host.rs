@@ -70,6 +70,7 @@ pub struct SessionGate {
     pub history: crate::connection_history::History,
     pub(crate) desktop: crate::host_lock::State,
     pub(crate) privacy: crate::remote_privacy::Host,
+    pub chat: crate::chat::HostStore,
 }
 impl SessionGate {
     pub fn with_history(path: std::path::PathBuf) -> Self {
@@ -304,6 +305,75 @@ impl SessionGate {
         let selected=paths.len();
         control.push_host_files(paths)?;
         Ok(selected)
+    }
+    pub fn chat_targets(&self) -> Vec<crate::chat::ChatTarget> {
+        let active = self.active.lock().unwrap();
+        let mut seen_peers = std::collections::HashSet::new();
+        let mut targets = Vec::new();
+        let mut rows: Vec<_> = active.iter().collect();
+        rows.sort_by(|a, b| a.0.cmp(b.0));
+        for (id, session) in rows {
+            if *session.stop.borrow() || session.control.is_none() {
+                continue;
+            }
+            let dedup_key = if session.peer.is_empty() { id.as_str() } else { session.peer.as_str() };
+            if seen_peers.insert(dedup_key.to_owned()) {
+                targets.push(crate::chat::ChatTarget {
+                    session_id: id.clone(),
+                    peer_name: session.record.name.clone(),
+                });
+            }
+        }
+        targets
+    }
+    pub fn send_chat_from_host(&self, target_session: Option<&str>, raw_text: &str) -> Result<crate::chat::ChatMessage> {
+        let text = crate::chat::sanitize_message(raw_text)?;
+        let (session_id, peer_name, controls): (String, String, Vec<Arc<crate::native_control::HostControl>>) = {
+            let active = self.active.lock().unwrap();
+            if let Some(id) = target_session.filter(|s| !s.is_empty()) {
+                let target = active
+                    .get(id)
+                    .filter(|s| !*s.stop.borrow() && s.control.is_some())
+                    .context(uu_i18n::text("目标会话已断开，无法发送消息"))?;
+                let peer = target.peer.clone();
+                let name = target.record.name.clone();
+                let ctrls = active
+                    .iter()
+                    .filter(|(sid, s)| {
+                        !*s.stop.borrow()
+                            && (*sid == id || (!peer.is_empty() && s.peer == peer))
+                    })
+                    .filter_map(|(_, s)| s.control.clone())
+                    .collect();
+                (id.to_owned(), name, ctrls)
+            } else {
+                let mut rows: Vec<_> = active
+                    .iter()
+                    .filter(|(_, s)| !*s.stop.borrow() && s.control.is_some())
+                    .collect();
+                rows.sort_by(|a, b| a.0.cmp(b.0));
+                let first = rows
+                    .first()
+                    .context(uu_i18n::text("当前没有已连接的控制端会话"))?;
+                let id = first.0.clone();
+                let name = first.1.record.name.clone();
+                let ctrls = rows
+                    .into_iter()
+                    .filter_map(|(_, s)| s.control.clone())
+                    .collect();
+                (id, name, ctrls)
+            }
+        };
+        ensure!(!controls.is_empty(), "{}", uu_i18n::text("当前没有可用的消息通道"));
+        let msg = self.chat.push_host_message(session_id, peer_name, text);
+        let mut delivered = 0usize;
+        for ctrl in controls {
+            if ctrl.send_chat_message(&msg).is_ok() {
+                delivered += 1;
+            }
+        }
+        ensure!(delivered > 0, "{}", uu_i18n::text("消息通道暂未就绪，请稍后重试"));
+        Ok(msg)
     }
     pub(crate) fn configure_lock_policy(&self, policy: crate::host_lock::Policy) { self.desktop.configure(policy); }
     pub(crate) fn privacy_permission(&self, id: &str, peer: &str, may_manage: bool) -> Option<bool> {

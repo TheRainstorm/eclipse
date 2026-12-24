@@ -208,6 +208,7 @@ pub(super) struct Workspace {
     shared_presets: anyhow::Result<SharedClientPresets>,
     pub host: super::sharing_ui::HostUi,
     pub(super) host_sessions_requested: bool,
+    pub(super) host_chat_requested: bool,
     connection_history: super::connection_history_ui::State,
     statistics:super::stream_statistics::View,
     reports: reports::Recent,
@@ -1798,6 +1799,7 @@ impl Workspace {
             shared_presets,
             host: Default::default(),
             host_sessions_requested: false,
+            host_chat_requested: false,
             connection_history: Default::default(),
             reports: Default::default(),
             statistics:Default::default(),
@@ -2551,6 +2553,7 @@ impl Workspace {
     fn service_workspace(&mut self, ui:&mut egui::Ui, _info:&Info, _actions:&mut Vec<Action>, _connection:&mut dyn FnMut(&mut egui::Ui,Option<&str>)) {
         self.background_service.show(ui,&mut self.host,self.store.is_some());
         if self.background_service.take_session_center() {self.host_sessions_requested=true;}
+        if self.background_service.take_chat_requested() {self.host_chat_requested=true;}
     }
     #[cfg(not(windows))]
     fn service_workspace(&mut self, ui:&mut egui::Ui, info:&Info, actions:&mut Vec<Action>, connection:&mut dyn FnMut(&mut egui::Ui,Option<&str>)) {
@@ -2678,6 +2681,7 @@ impl Workspace {
                 ui.strong(uu_i18n::text("会话"));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
                     self.connection_history.button(ui);
+                    if ui.add(crate::theme::secondary_button(uu_i18n::text("实时消息"))).clicked() {self.host_chat_requested=true;}
                     if ui.add(crate::theme::secondary_button(uu_i18n::text("悬浮会话中心"))).clicked() {self.host_sessions_requested=true;}
                 });
             });

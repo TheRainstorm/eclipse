@@ -204,4 +204,48 @@ impl crate::App {
             self.workspace.host.session_center(ui);
         });
     }
+
+    pub(super) fn host_chat_window(&mut self, ctx: &egui::Context) {
+        if std::mem::take(&mut self.workspace.host_chat_requested) {
+            self.host_chat.open();
+        }
+        if self.stream_target.is_some() || self.workspace_tabs.is_some() {
+            return;
+        }
+        #[cfg(windows)]
+        let (messages, latest_client_id, targets, error) = self
+            .workspace
+            .background_service
+            .host_chat_snapshot(&self.workspace.host);
+        #[cfg(not(windows))]
+        let (messages, latest_client_id, targets, error) = self.workspace.host.chat_snapshot();
+
+        let action = self
+            .host_chat
+            .show(ctx, messages, latest_client_id, targets, error);
+        if let Some(action) = action {
+            match action {
+                crate::chat_ui::HostChatAction::Send { session, text } => {
+                    #[cfg(windows)]
+                    let result = self.workspace.background_service.send_host_chat(
+                        &self.workspace.host,
+                        session,
+                        text,
+                    );
+                    #[cfg(not(windows))]
+                    let result = self.workspace.host.send_chat(session, text);
+                    self.host_chat.set_error(result.err());
+                }
+                crate::chat_ui::HostChatAction::Clear => {
+                    #[cfg(windows)]
+                    self.workspace
+                        .background_service
+                        .clear_host_chat(&self.workspace.host);
+                    #[cfg(not(windows))]
+                    self.workspace.host.clear_chat();
+                    self.host_chat.set_error(None);
+                }
+            }
+        }
+    }
 }
