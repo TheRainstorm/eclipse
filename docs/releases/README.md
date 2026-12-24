@@ -3,6 +3,7 @@
 正式安装包统一在 [GitHub Releases](https://github.com/TheRainstorm/eclipse/releases) 发布，客户端内置支持自动回退国内镜像与本地离线包一键更新。
 
 - **当前最新稳定版**：[Eclipse v0.25.12](v0.25.12.md)
+- **最新预发布候选版**：[Eclipse v0.25.13-rc1](v0.25.13-rc1.md)
 - **完整历史变更**：见仓库根目录 [CHANGELOG.md](../../CHANGELOG.md) 与 [GitHub Releases](https://github.com/TheRainstorm/eclipse/releases)。
 
 ## 发布流程摘要
