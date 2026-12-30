@@ -134,14 +134,46 @@ def clean_revision():
     return release_source.revision(ROOT, SOURCE_PATHS)
 
 
+def check_mingw_tls_compatibility(rustc_version=None, ld_version=None):
+    # Rust 1.101+ switched *-windows-gnu targets to native COFF TLS, which
+    # requires Binutils >= 2.44 for DLL TLS directories/relocations. Linking
+    # uu_plugin_sdk.dll with older GNU ld (e.g. Ubuntu 24.04's 2.41) yields an
+    # immediate 0xC0000005 on first TLS access in Windows.
+    if rustc_version is None:
+        rustc_version = subprocess.check_output(['rustc', '--version'], cwd=ROOT, text=True)
+    rustc_match = re.search(r'\brustc\s+(\d+)\.(\d+)\.(\d+)', rustc_version)
+    if not rustc_match:
+        return
+    rustc_tuple = tuple(int(part) for part in rustc_match.groups())
+    if rustc_tuple < (1, 101, 0):
+        return
+    if ld_version is None:
+        ld_tool = compiler_tool('ld')
+        if not shutil.which(ld_tool):
+            return
+        ld_version = subprocess.check_output([ld_tool, '--version'], cwd=ROOT, text=True)
+    ld_match = re.search(r'\bGNU ld\b[^\n]*?(\d+)\.(\d+)', ld_version)
+    if not ld_match:
+        return
+    ld_tuple = tuple(int(part) for part in ld_match.groups())
+    if ld_tuple < (2, 44):
+        raise RuntimeError(
+            f'当前 Rust {rustc_tuple[0]}.{rustc_tuple[1]}.{rustc_tuple[2]} 在 {TARGET} 上启用了原生 COFF TLS，'
+            f'但系统 MinGW 链接器为 GNU ld {ld_tuple[0]}.{ld_tuple[1]}（需 >= 2.44），会导致生成的 '
+            f'uu_plugin_sdk.dll 在 Windows 启动即崩溃 (0xC0000005)；请使用仓库固定的 rust-toolchain.toml '
+            f'工具链或升级 MinGW binutils'
+        )
+
+
 def check_tools():
     for name in ('cargo', 'rustup', 'git', 'nasm', 'cmake', *(compiler_tool(tool)
-                 for tool in ('gcc', 'g++', 'objdump', 'windres', 'strip'))):
+                 for tool in ('gcc', 'g++', 'ld', 'objdump', 'windres', 'strip'))):
         if not shutil.which(name):
             raise RuntimeError(f'缺少 {name}；依赖安装方法见 docs/development/windows-build.md')
-    targets = subprocess.check_output(['rustup', 'target', 'list', '--installed'], text=True)
+    targets = subprocess.check_output(['rustup', 'target', 'list', '--installed'], cwd=ROOT, text=True)
     if TARGET not in targets.splitlines():
         raise RuntimeError(f'请先执行 rustup target add {TARGET}')
+    check_mingw_tls_compatibility()
 
 
 def runtime_dll(compiler, name):

@@ -395,6 +395,22 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'Cargo.toml'):
                 package.clean_revision()
 
+    def test_mingw_tls_compatibility_blocks_rust_1_101_with_old_binutils(self):
+        # Rust 1.95 works with GNU ld 2.41; Rust 1.101+ requires GNU ld >= 2.44.
+        package.check_mingw_tls_compatibility(
+            'rustc 1.95.0 (59807616e 2026-04-14)',
+            'GNU ld (GNU Binutils) 2.41.90.20240122',
+        )
+        package.check_mingw_tls_compatibility(
+            'rustc 1.101.0 (4fe83d837 2026-12-22)',
+            'GNU ld (GNU Binutils) 2.44',
+        )
+        with self.assertRaisesRegex(RuntimeError, '0xC0000005'):
+            package.check_mingw_tls_compatibility(
+                'rustc 1.101.0 (4fe83d837 2026-12-22)',
+                'GNU ld (GNU Binutils) 2.41.90.20240122',
+            )
+
 
 if __name__ == '__main__':
     unittest.main()

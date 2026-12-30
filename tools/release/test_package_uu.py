@@ -44,6 +44,7 @@ class UuPackageTests(unittest.TestCase):
         (engine/'member/Cargo.toml').write_text('[package]\nname="owned-cache-fixture"\nversion="0.1.0"\nedition="2021"\n')
         (engine/'member/src/lib.rs').write_text('pub fn owned() {}\n')
         (engine/'.cargo').mkdir(); (engine/'.cargo/config.toml').write_text('[build]\ntarget-dir="configured-target"\n')
+        (engine/'rust-toolchain.toml').write_text('[toolchain]\nchannel = "1.95.0"\n')
         subprocess.run(['cargo','generate-lockfile','--offline'],cwd=engine,check=True,capture_output=True)
         source = self.root/'source'; (source/'tools').mkdir(parents=True)
         (source/'tools/sdk_workspace.py').write_text(
@@ -62,6 +63,7 @@ class UuPackageTests(unittest.TestCase):
             self.assertEqual(Path(environment['CARGO_TARGET_DIR']),override or engine/'configured-target')
             self.assertEqual(environment['CARGO_ENCODED_RUSTFLAGS'],'-C\x1fprefer-dynamic')
             self.assertTrue((workspace/'member/src/lib.rs').is_file())
+            self.assertEqual((workspace/'rust-toolchain.toml').read_text(), '[toolchain]\nchannel = "1.95.0"\n')
 
     def build_fixture(self, sdk='f'*64):
         application = self.root/'application'; application.mkdir()

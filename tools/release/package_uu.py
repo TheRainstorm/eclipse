@@ -68,6 +68,9 @@ def prepare_workspace(engine, source, target):
             destination = workspace/path.relative_to(engine)
             if not destination.exists():
                 shutil.copytree(path, destination, ignore=shutil.ignore_patterns('target', '__pycache__'))
+    toolchain = engine / 'rust-toolchain.toml'
+    if toolchain.is_file():
+        shutil.copy2(toolchain, workspace / 'rust-toolchain.toml')
     # The pinned plugin lock predates some current SDK dependencies. Start
     # from the product lock, keep plugin-only pins, and refuse resolver drift.
     consumer_lock.align(engine, workspace)

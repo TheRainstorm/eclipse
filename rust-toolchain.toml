@@ -1,0 +1,5 @@
+[toolchain]
+# 与 .github/workflows/build-release.yml 的 RUST_TOOLCHAIN 保持一致。
+# Rust 1.101+ 在 x86_64-pc-windows-gnu 上默认启用原生 COFF TLS，要求 MinGW binutils >= 2.44；
+# Ubuntu 24.04 自带 binutils 2.41 与之混用会导致 uu_plugin_sdk.dll 在 Windows 启动即发生 0xC0000005。
+channel = "1.95.0"
