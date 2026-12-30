@@ -92,6 +92,7 @@ pub enum Action {
     ToggleLocal,
     CloseGroup(u64),
     SetExitLock(u64, Option<bool>),
+    UpdateNetworkBudget(u64, u32),
     MergeGroup(u64),
     AddDisplay { session: u64, creation_spec: Option<uu_core::virtual_display::Spec> },
     OpenSource { session:u64, source:u64, new_window:bool },
@@ -1138,6 +1139,15 @@ impl State {
                         }
                     }
                 }
+            }
+            Action::UpdateNetworkBudget(id, mbps) => {
+                let ids = self.group_ids(id);
+                for session in self.windows.iter_mut().flat_map(|window| &mut window.sessions) {
+                    if ids.contains(&session.id) {
+                        session.app.preferences.network_budget_mbps = mbps;
+                    }
+                }
+                self.rebalance_budgets(true);
             }
             Action::Detach(id)=>self.detach(id,ctx),
             Action::Merge(id)=>self.merge(id,ctx),

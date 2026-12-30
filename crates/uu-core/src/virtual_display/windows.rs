@@ -176,6 +176,28 @@ impl Windows {
 
 impl Backend for Windows {
     fn on_demand(&self) -> bool { true }
+    fn supports_replace(&self) -> bool { true }
+    fn allocate_replacing(
+        &self,
+        id: LeaseId,
+        name: &str,
+        spec: Spec,
+        target_source: &str,
+        existing: &[(TargetKey, Spec)],
+    ) -> Result<ReplacedAllocation> {
+        if !scoped_worker(demand::prepared)?? {
+            self.prepare_on_demand(None)?;
+        }
+        let (scope, saved) = self.demand_scope()?;
+        scoped_worker(|| {
+            demand::create_replacing_physical(&scope, id, &saved, name, spec, target_source, existing)
+        })?
+    }
+    fn deactivate_restoring(&self, key: &TargetKey) -> Result<Option<String>> {
+        let (scope, _) = self.demand_scope()?;
+        let key = key.clone();
+        worker(move || demand::remove_restoring(&scope, &key))?
+    }
     fn configure_store(&self, directory:&std::path::Path, saved:&[TargetKey], retained:&[LeaseId]) -> Result<()> {
         let scope=crate::service_profile::directory_key(directory).map_err(|e|Error::Platform(e.to_string()))?;
         *self.scope.lock().map_err(|_|Error::Platform("display owner is poisoned".into()))? = Some((scope.clone(),saved.iter().cloned().collect()));

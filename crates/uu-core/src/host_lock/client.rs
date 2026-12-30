@@ -32,6 +32,7 @@ struct PendingAction {
 struct State {
     channel: Option<Weak<webrtc::data_channel::RTCDataChannel>>,
     status: Option<Status>,
+    currently_locked: Option<bool>,
     exit_lock_supported: bool,
     exit_lock: Option<bool>,
     reconnecting: bool,
@@ -55,6 +56,14 @@ pub struct Client(Mutex<State>);
 impl Client {
     pub fn status(&self) -> Option<Status> {
         self.0.lock().unwrap().status.clone()
+    }
+    /// Returns the live remote lock state when advertised by the host, falling
+    /// back to `status.originally_locked` for older hosts.
+    pub fn is_locked_now(&self) -> Option<bool> {
+        let state = self.0.lock().unwrap();
+        state
+            .currently_locked
+            .or_else(|| state.status.as_ref().and_then(|s| s.originally_locked))
     }
     pub fn exit_lock_supported(&self) -> bool {
         self.0.lock().unwrap().exit_lock_supported
@@ -178,6 +187,7 @@ impl Client {
         let mut state = self.0.lock().unwrap();
         state.channel = Some(Arc::downgrade(channel));
         state.status = None;
+        state.currently_locked = None;
         state.exit_lock_supported = false;
         state.sender = Some(sender);
         state.pending = None;
@@ -190,6 +200,9 @@ impl Client {
     }
     pub(crate) fn status_received(&self, status: Status) {
         self.0.lock().unwrap().status = Some(status);
+    }
+    pub(crate) fn current_lock_received(&self, locked: bool) {
+        self.0.lock().unwrap().currently_locked = Some(locked);
     }
     pub(crate) fn exit_lock_advertised(&self) {
         self.0.lock().unwrap().exit_lock_supported = true;
@@ -228,6 +241,7 @@ impl Client {
         let mut state = self.0.lock().unwrap();
         state.channel = None;
         state.status = None;
+        state.currently_locked = None;
         state.exit_lock_supported = false;
         state.system_actions = None;
         state.sender = None;

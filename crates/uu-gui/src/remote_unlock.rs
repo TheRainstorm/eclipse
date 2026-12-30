@@ -42,20 +42,127 @@ enum Outcome {
     Error(String),
 }
 
+enum SaveOutcome {
+    Saved { prefs: UnlockPrefs, unlock_after: bool },
+    Forgotten,
+    Error(String),
+}
+
+pub(crate) struct Editor {
+    pub open: bool,
+    pub password: Zeroizing<String>,
+    pub show_password: bool,
+    pub prefs: UnlockPrefs,
+    pub synced_device: Option<String>,
+}
+
+impl Default for Editor {
+    fn default() -> Self {
+        Self {
+            open: false,
+            password: Zeroizing::new(String::new()),
+            show_password: false,
+            prefs: UnlockPrefs::default(),
+            synced_device: None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     auto_attempted: bool,
     job: Option<mpsc::Receiver<Outcome>>,
+    save_job: Option<mpsc::Receiver<SaveOutcome>>,
+    pub(crate) editor: Editor,
 }
 
 impl State {
     pub(crate) fn reset(&mut self) {
         self.auto_attempted = false;
         self.job = None;
+        self.save_job = None;
+        self.editor = Editor::default();
     }
 
     pub(crate) fn busy(&self) -> bool {
-        self.job.is_some()
+        self.job.is_some() || self.save_job.is_some()
+    }
+
+    pub(crate) fn sync_editor(&mut self, config: Option<&Config>, device_id: Option<&str>) {
+        if self.editor.synced_device.as_deref() == device_id {
+            return;
+        }
+        self.editor.synced_device = device_id.map(str::to_owned);
+        self.editor.password = Zeroizing::new(String::new());
+        self.editor.show_password = false;
+        self.editor.open = false;
+        self.editor.prefs = config
+            .zip(device_id)
+            .and_then(|(cfg, id)| device_login_secret::prefs(cfg, id))
+            .unwrap_or_default();
+    }
+
+    pub(crate) fn save_inline(
+        &mut self,
+        ctx: &egui::Context,
+        config: Config,
+        device_id: String,
+        device_name: String,
+        password: Option<Zeroizing<String>>,
+        prefs: UnlockPrefs,
+        unlock_after: bool,
+    ) -> Result<String, String> {
+        if self.busy() {
+            return Err(uu_i18n::text("正在处理 Windows 登录密码，请稍候…").into());
+        }
+        if let Some(secret) = password.as_deref() {
+            device_login_secret::validate_password(secret).map_err(|e| e.to_string())?;
+        }
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let outcome = match device_login_secret::save(
+                &config,
+                &device_id,
+                &device_name,
+                password.as_deref().map(String::as_str),
+                prefs,
+            ) {
+                Ok(()) => SaveOutcome::Saved { prefs, unlock_after },
+                Err(error) => SaveOutcome::Error(uu_i18n::format!(
+                    "无法保存 Windows 登录密码：{error:#}"
+                )),
+            };
+            let _ = tx.send(outcome);
+            ctx.request_repaint();
+        });
+        self.save_job = Some(rx);
+        Ok(uu_i18n::text("正在保存 Windows 登录密码…").into())
+    }
+
+    pub(crate) fn forget_inline(
+        &mut self,
+        ctx: &egui::Context,
+        config: Config,
+        device_id: String,
+    ) -> Result<String, String> {
+        if self.busy() {
+            return Err(uu_i18n::text("正在处理 Windows 登录密码，请稍候…").into());
+        }
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let outcome = match device_login_secret::forget(&config, &device_id) {
+                Ok(()) => SaveOutcome::Forgotten,
+                Err(error) => SaveOutcome::Error(uu_i18n::format!(
+                    "无法清除 Windows 登录密码：{error:#}"
+                )),
+            };
+            let _ = tx.send(outcome);
+            ctx.request_repaint();
+        });
+        self.save_job = Some(rx);
+        Ok(uu_i18n::text("正在清除已保存的 Windows 登录密码…").into())
     }
 
     pub(crate) fn poll(
@@ -63,10 +170,54 @@ impl State {
         ctx: &egui::Context,
         config: Option<&Config>,
         device_id: Option<&str>,
-        is_primary_view: bool,
+        can_auto_unlock: bool,
         handle: &ControllerHandle,
         frames_received: u64,
     ) -> Option<Feedback> {
+        if let Some(rx) = self.save_job.as_ref() {
+            match rx.try_recv() {
+                Ok(outcome) => {
+                    self.save_job = None;
+                    match outcome {
+                        SaveOutcome::Saved { prefs, unlock_after } => {
+                            self.editor.password = Zeroizing::new(String::new());
+                            self.editor.show_password = false;
+                            self.editor.prefs = prefs;
+                            self.editor.open = false;
+                            if unlock_after {
+                                return match self.trigger_manual(ctx, config, device_id, handle) {
+                                    Ok(msg) => Some(Feedback::Progress(msg)),
+                                    Err(err) => Some(Feedback::Error(err)),
+                                };
+                            }
+                            return Some(Feedback::Success(
+                                uu_i18n::text("已保存 Windows 登录密码到系统凭据库").into(),
+                            ));
+                        }
+                        SaveOutcome::Forgotten => {
+                            self.editor.password = Zeroizing::new(String::new());
+                            self.editor.show_password = false;
+                            self.editor.prefs = UnlockPrefs::default();
+                            self.editor.open = false;
+                            return Some(Feedback::Success(
+                                uu_i18n::text("已从本机系统凭据库清除该设备的 Windows 登录密码").into(),
+                            ));
+                        }
+                        SaveOutcome::Error(error) => return Some(Feedback::Error(error)),
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                    return None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.save_job = None;
+                    return Some(Feedback::Error(
+                        uu_i18n::text("保存 Windows 登录密码任务异常中断").into(),
+                    ));
+                }
+            }
+        }
         if let Some(rx) = self.job.as_ref() {
             match rx.try_recv() {
                 Ok(outcome) => {
@@ -98,7 +249,7 @@ impl State {
             }
         }
 
-        if self.auto_attempted || !is_primary_view || frames_received == 0 {
+        if self.auto_attempted || !can_auto_unlock || frames_received == 0 {
             return None;
         }
         let (Some(config), Some(device_id), Some(input)) =
@@ -108,14 +259,12 @@ impl State {
         };
         let stats = &handle.stats;
         if !stats.capabilities.allows(Capability::Input)
+            || !stats.native_input_available.load(Ordering::Acquire)
             || !stats.native_text_supported.load(Ordering::Acquire)
         {
             return None;
         }
-        let locked = stats
-            .desktop_lock
-            .status()
-            .is_some_and(|status| status.originally_locked == Some(true));
+        let locked = stats.desktop_lock.is_locked_now() == Some(true);
         if !locked {
             return None;
         }
@@ -190,9 +339,9 @@ impl State {
             let outcome = match device_login_secret::load(&config, &device_id) {
                 Ok(Some((password, prefs))) => {
                     let initial_delay = if auto {
-                        Duration::from_millis(300)
+                        Duration::from_millis(500)
                     } else {
-                        Duration::from_millis(50)
+                        Duration::from_millis(80)
                     };
                     if type_unlock_sequence(&input, &stats, password, prefs, initial_delay, true) {
                         Outcome::Typed { auto }
@@ -263,7 +412,7 @@ fn type_unlock_sequence(
     }
 
     // Wait for LogonUI curtain animation to slide up and focus the password box.
-    maybe_sleep(Duration::from_millis(800), sleep);
+    maybe_sleep(Duration::from_millis(1000), sleep);
     if !can_send(input, stats) {
         return false;
     }

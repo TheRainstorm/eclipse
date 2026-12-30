@@ -40,6 +40,7 @@ pub use protocol_input::InputSession;
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum Packet {
     DesktopStatus { status: crate::host_lock::Status },
+    DesktopCurrentLock { locked: bool },
     DesktopExitLockSupported,
     LockDesktop { request: u64 },
     DesktopLocked { request: u64, error: Option<String> },
@@ -802,6 +803,10 @@ impl HostControl {
         let context = self.session.lock().unwrap().clone()?;
         context.access.sessions.desktop_status(Some(context.session_id.as_deref()?))
     }
+    fn desktop_currently_locked(&self) -> Option<bool> {
+        let context = self.session.lock().unwrap().clone()?;
+        context.access.sessions.desktop_currently_locked()
+    }
     async fn remote_privacy(self: Arc<Self>, channel: Arc<RTCDataChannel>, command: crate::remote_privacy::Command) {
         struct Busy<'a>(&'a AtomicBool);
         impl Drop for Busy<'_>{ fn drop(&mut self) { self.0.store(false,Ordering::Release); } }
@@ -919,7 +924,11 @@ impl HostControl {
             Some(context)=>tokio::task::spawn_blocking(move||context.access.sessions.lock_desktop(context.session_id.as_deref())).await.map_err(anyhow::Error::from).and_then(|r|r),
             None=>Err(anyhow::anyhow!("当前主机不支持锁屏")),
         };
+        let locked_ok = result.is_ok();
         let _=send(&channel,Packet::DesktopLocked{request,error:result.err().map(|e|e.to_string().chars().take(512).collect())}).await;
+        if locked_ok {
+            let _=send(&channel,Packet::DesktopCurrentLock{locked:true}).await;
+        }
     }
     fn admin_status(&self)->Packet {
         Packet::AdminStatus{available:self.session.lock().unwrap().as_ref().is_some_and(|s|s.access.sessions.administration.lock().unwrap().is_some())}
@@ -1236,7 +1245,7 @@ impl HostControl {
                 if crate::native_virtual_display::accepts(&channel) && !host.virtual_displays_registered.swap(true,Ordering::AcqRel) {
                     let virtuals=host.virtual_displays.lock().unwrap().clone();
                     let displays=host.displays.lock().unwrap().clone();
-                    if let (Some(virtuals),Some(displays))=(virtuals,displays) {crate::native_virtual_display::host_channel(channel,virtuals,displays);return;}
+                    if let (Some(virtuals),Some(displays))=(virtuals,displays) {crate::native_virtual_display::host_channel(channel,virtuals,displays,host.clone());return;}
                 }
                 if crate::native_cursor::accepts(&channel) && !host.cursor_registered.swap(true,Ordering::AcqRel) {
                     let source=host.cursor.lock().unwrap().clone();
@@ -1435,6 +1444,7 @@ impl HostControl {
                                     let _ = send(&channel, Packet::SessionCenterSupported).await;
                                 }
                                 if let Some(status)=host.desktop_status(){let _=send(&channel,Packet::DesktopStatus{status}).await;}
+                                if let Some(locked)=host.desktop_currently_locked(){let _=send(&channel,Packet::DesktopCurrentLock{locked}).await;}
                                 if let Some(capabilities)=host.system_action_capabilities(){let _=send(&channel,Packet::SystemActionsSupported{capabilities}).await;}
                                 let _ = send(&channel, Packet::ServerManaged{managed:host.server_managed()}).await;
                                 let _ = send(&channel, Packet::ChatSupported).await;
@@ -1507,6 +1517,7 @@ impl HostControl {
                                     let _ = send(&channel, Packet::SessionCenterSupported).await;
                                 }
                                 if let Some(status)=host.desktop_status(){let _=send(&channel,Packet::DesktopStatus{status}).await;}
+                                if let Some(locked)=host.desktop_currently_locked(){let _=send(&channel,Packet::DesktopCurrentLock{locked}).await;}
                                 if let Some(capabilities)=host.system_action_capabilities(){let _=send(&channel,Packet::SystemActionsSupported{capabilities}).await;}
                             }
                             Some(Packet::Input { event }) => {
@@ -1674,6 +1685,7 @@ impl ViewerControl {
                 || incoming.native_media_retired.load(Ordering::Acquire) {return Box::pin(async {});}
             match parse(&message.data) {
                 Some(Packet::DesktopStatus{status})=>incoming.desktop_lock.status_received(status),
+                Some(Packet::DesktopCurrentLock{locked})=>incoming.desktop_lock.current_lock_received(locked),
                 Some(Packet::DesktopExitLockSupported)=>incoming.desktop_lock.exit_lock_advertised(),
                 Some(Packet::DesktopLocked{request,error})=>incoming.desktop_lock.locked(request,error),
                 Some(Packet::SystemActionsSupported{capabilities})=>incoming.desktop_lock.system_actions_received(capabilities),

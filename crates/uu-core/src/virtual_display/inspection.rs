@@ -118,6 +118,7 @@ impl Manager {
             supports_configuration: true,
             supports_catalog: true,
             on_demand: self.backend.on_demand(),
+            supports_replace: self.backend.supports_replace(),
             explanation,
             install_url: INSTALL_URL.into(),
             preparation: if self.backend.preparation_observation()?.is_some() {

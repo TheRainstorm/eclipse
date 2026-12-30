@@ -38,7 +38,6 @@ pub mod preparation;
 mod policy;
 mod inspection;
 pub use inspection::Inspection;
-#[cfg(any(windows,test))]
 mod placement;
 #[cfg(any(windows,test))]
 mod edid;
@@ -258,6 +257,8 @@ pub struct Status {
     pub supports_catalog:bool,
     #[serde(default)]
     pub on_demand: bool,
+    #[serde(default)]
+    pub supports_replace: bool,
     pub explanation: String,
     pub install_url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -293,6 +294,9 @@ pub struct Display {
     /// A failed removal retains ownership; callers can retry the same ID.
     pub cleanup_pending: bool,
     pub last_error: Option<String>,
+    /// Friendly name or source of the physical display temporarily replaced by this virtual display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_display: Option<String>,
 }
 
 impl Display {
@@ -426,8 +430,32 @@ struct ActivationFailure {
 /// Dropping this guard releases only this process's claim on the exact target.
 trait Claim: Send + Sync {}
 
+struct ReplacedAllocation {
+    target: Target,
+    claim: Box<dyn Claim>,
+    replaced_label: String,
+    replaced_source: String,
+}
+
 trait Backend: Send + Sync {
     fn on_demand(&self) -> bool { false }
+    fn supports_replace(&self) -> bool { false }
+    fn allocate_replacing(
+        &self,
+        _id: LeaseId,
+        _name: &str,
+        _spec: Spec,
+        _target_source: &str,
+        _existing: &[(TargetKey, Spec)],
+    ) -> Result<ReplacedAllocation> {
+        Err(Error::Unsupported)
+    }
+    /// Deactivates a target, and if it temporarily replaced a physical monitor,
+    /// restores that physical monitor and returns its active capture source name.
+    fn deactivate_restoring(&self, key: &TargetKey) -> Result<Option<String>> {
+        self.deactivate(key)?;
+        Ok(None)
+    }
     fn configure_store(&self, _directory:&std::path::Path, _saved:&[TargetKey], _retained:&[LeaseId]) -> Result<()> { Ok(()) }
     fn prepare_on_demand(&self, _package:Option<&[(String,Vec<u8>)]>) -> Result<()> { Err(Error::Unsupported) }
     fn check_driver_reinstall(&self, _captures: &[(String, Option<String>)]) -> Result<()> { Err(Error::Unsupported) }
@@ -541,6 +569,7 @@ struct Entry {
     display: Display,
     explicit_temporary: bool,
     origin: EntryOrigin,
+    replaced_source: Option<String>,
 }
 
 /// One process-wide owner for manual and authenticated-session display leases.
@@ -872,6 +901,108 @@ impl Manager {
     ) -> Result<Display> {
         self.create_target(owner,spec,initial_session,None,None)
     }
+    /// Creates a transient virtual display matching `spec` that temporarily
+    /// replaces the active physical display identified by `target_source` at
+    /// its corresponding multi-monitor layout position.
+    pub fn replace_for_session(
+        &self,
+        owner: Uuid,
+        spec: Spec,
+        target_source: &str,
+        on_committed: impl FnOnce(&str),
+    ) -> Result<Display> {
+        spec.validate()?;
+        if target_source.is_empty()
+            || target_source.len() > 384
+            || target_source.chars().any(char::is_control)
+        {
+            return Err(Error::Platform(uu_i18n::text("无法识别要替换的当前显示器").into()));
+        }
+        if !self.backend.supports_replace() {
+            return Err(Error::Unsupported);
+        }
+        self.ensure_catalog()?;
+        let mut entries = self.lock()?;
+        self.require_open_session(owner)?;
+        if entries.values().any(|entry| entry.display.source == target_source) {
+            return Err(Error::Platform(uu_i18n::text("当前画面已是虚拟显示器，无需再次替换").into()));
+        }
+        if entries
+            .values()
+            .any(|entry| entry.replaced_source.as_deref() == Some(target_source))
+        {
+            return Err(Error::Platform(uu_i18n::text("该物理显示器已被替换").into()));
+        }
+        let limit = self.limit.load(Ordering::Acquire);
+        if self.allocated_count(&entries)? >= usize::from(limit) {
+            return Err(Error::LimitReached { limit });
+        }
+        let id = LeaseId(Uuid::new_v4());
+        let display_name = self.next_display_name(&entries)?;
+        self.backend.recover()?;
+        let _edit = self.begin_layout_change()?;
+        let existing: Vec<_> = entries
+            .values()
+            .filter(|e| !e.display.cleanup_pending)
+            .map(|e| (e.target.clone(), e.display.spec))
+            .collect();
+        let allocated = self.backend.allocate_replacing(
+            id,
+            &display_name,
+            spec,
+            target_source,
+            &existing,
+        )?;
+        let display = Display {
+            id,
+            owner: Owner::Session(owner),
+            spec,
+            actual: allocated.target.actual,
+            name: display_name,
+            source: allocated.target.source.clone(),
+            active: allocated.target.active,
+            detached: !allocated.target.active,
+            persistent: false,
+            enabled: true,
+            restore_layout: false,
+            cleanup_pending: false,
+            last_error: None,
+            replaced_display: Some(allocated.replaced_label),
+        };
+        entries.insert(
+            id,
+            Entry {
+                _claim: allocated.claim,
+                target: allocated.target.key,
+                display: display.clone(),
+                explicit_temporary: true,
+                origin: EntryOrigin::Transient,
+                replaced_source: Some(allocated.replaced_source),
+            },
+        );
+        self.track_source_locked(&entries, owner, &display.source)?;
+        on_committed(&display.source);
+        Ok(display)
+    }
+    /// Removes a replacement virtual display and restores the physical display
+    /// it temporarily replaced, returning the restored physical capture source.
+    pub fn restore_replaced(
+        &self,
+        id: LeaseId,
+        owner: Option<Owner>,
+        on_committed: impl FnOnce(Option<&str>),
+    ) -> Result<Option<String>> {
+        let mut entries = self.lock()?;
+        if !entries
+            .get(&id)
+            .is_some_and(|entry| entry.replaced_source.is_some())
+        {
+            return Err(Error::UnknownSlot);
+        }
+        let restored = self.remove_locked_returning(&mut entries, id, owner, true)?;
+        on_committed(restored.as_deref());
+        Ok(restored)
+    }
     fn create_restored(&self, id: LeaseId) -> Result<Option<Display>> {
         self.ensure_catalog()?;
         let mut entries = self.lock()?;
@@ -1007,6 +1138,7 @@ impl Manager {
             enabled:true,restore_layout:saved.is_none_or(|s|s.restore_layout),
             cleanup_pending: false,
             last_error: None,
+            replaced_display: None,
         };
         let activation=if self.backend.allocation_configures_mode() {Ok(target.clone())}else if self.backend.on_demand()&&saved.is_some()&&target.active&&target.actual==Some(spec) {Ok(target.clone())}else if self.backend.on_demand()&&saved.is_some()&&target.active {self.backend.reconfigure(&target.key,spec)}else if self.backend.on_demand() {self.backend.activate(&target.key,spec)}else if saved.is_some()&&target.active {Ok(target.clone())}else{self.backend.activate(&target.key,spec)};
         match activation {
@@ -1024,7 +1156,7 @@ impl Manager {
                             display.cleanup_pending=true;
                             let message=format!("{error}; rollback: {cleanup}");
                             display.last_error=Some(message.clone());
-                            entries.insert(id,Entry{_claim:claim,target:target.key,display,explicit_temporary:false,origin:EntryOrigin::Configured});
+                            entries.insert(id,Entry{_claim:claim,target:target.key,display,explicit_temporary:false,origin:EntryOrigin::Configured,replaced_source:None});
                             return Err(Error::CleanupPending{id,message});
                         }
                         return Err(error);
@@ -1038,6 +1170,7 @@ impl Manager {
                         display: display.clone(),
                         explicit_temporary:transient||retention==Some(SessionDisplayLifetime::Temporary)||saved.is_some_and(|s|!s.persistent),
                         origin: if transient {EntryOrigin::Transient} else {EntryOrigin::Configured},
+                        replaced_source: None,
                     },
                 );
                 Ok(display)
@@ -1061,6 +1194,7 @@ impl Manager {
                                 display,
                                 explicit_temporary:false,
                                 origin: if transient {EntryOrigin::Transient} else {EntryOrigin::Configured},
+                                replaced_source: None,
                             },
                         );
                         Err(Error::CleanupPending { id, message })
@@ -1120,6 +1254,16 @@ impl Manager {
         owner: Option<Owner>,
         delete: bool,
     ) -> Result<()> {
+        self.remove_locked_returning(entries, id, owner, delete).map(|_| ())
+    }
+
+    fn remove_locked_returning(
+        &self,
+        entries: &mut BTreeMap<LeaseId, Entry>,
+        id: LeaseId,
+        owner: Option<Owner>,
+        delete: bool,
+    ) -> Result<Option<String>> {
         if owner.is_none() && !entries.contains_key(&id) {
             if let Some(saved) = self.saved_records()?.into_iter().find(|saved| saved.id == id.0 && saved.enabled) {
                 // A disable arriving before startup recovery still unplugs
@@ -1129,7 +1273,7 @@ impl Manager {
         }
         let Some(entry) = entries.get_mut(&id) else {
             if owner.is_none() && self.saved_records()?.iter().any(|saved|saved.id==id.0) {if delete {self.forget_saved(id)?;}else{self.mark_disabled(id,None)?;}}
-            return Ok(());
+            return Ok(None);
         };
         if owner.is_some_and(|owner| owner != entry.display.owner) {
             return Err(Error::WrongOwner);
@@ -1142,10 +1286,11 @@ impl Manager {
             else if self.manual_closing.load(Ordering::Acquire)&&entry.display.persistent {}
             else {self.mark_disabled(id,position)?;}
         }
-        match self.backend.deactivate(&entry.target) {
-            Ok(()) => {
+        match self.backend.deactivate_restoring(&entry.target) {
+            Ok(restored) => {
+                let fallback = entry.replaced_source.clone();
                 entries.remove(&id);
-                Ok(())
+                Ok(restored.or(fallback))
             }
             Err(error) => {
                 let message = error.to_string();
@@ -1197,6 +1342,7 @@ impl Manager {
             restore_layout: false,
             cleanup_pending: false,
             last_error: None,
+            replaced_display: None,
         };
         // Only the existing Windows device journal retains this lease for
         // crash recovery. It never becomes a saved monitor definition.
@@ -1206,6 +1352,7 @@ impl Manager {
             display,
             explicit_temporary: true,
             origin: EntryOrigin::Headless,
+            replaced_source: None,
         });
         tracing::info!(%source, "temporary display created for headless desktop");
         Ok(Some(source))

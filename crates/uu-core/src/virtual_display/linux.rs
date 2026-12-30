@@ -87,13 +87,14 @@ struct ActiveSession {
     _owner: Option<OwnedSway>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 struct SwOutput {
     name: String,
     x: i32,
     y: i32,
     width: u32,
     height: u32,
+    scale: f64,
     /// Present in the compositor layout with a usable size.
     active: bool,
     /// Only HEADLESS-N outputs are managed by Eclipse.
@@ -130,10 +131,20 @@ struct KnownDisplay {
     position: Option<Position>,
 }
 
+#[derive(Clone, Debug)]
+struct ReplacedPhysical {
+    output_name: String,
+    mode: String,
+    scale: f64,
+    position: Position,
+    shifted_neighbors: Vec<(String, Position)>,
+}
+
 #[derive(Default)]
 struct State {
     session: Option<ActiveSession>,
     known: BTreeMap<Uuid, KnownDisplay>,
+    replaced: BTreeMap<String, ReplacedPhysical>,
     store: Option<PathBuf>,
 }
 
@@ -779,6 +790,7 @@ fn parse_output(value: &Value) -> Option<SwOutput> {
         y,
         width,
         height,
+        scale,
         active,
         headless,
         actual,
@@ -1199,9 +1211,217 @@ impl Linux {
     }
 }
 
+fn restore_replaced_output(ipc: &Path, replaced: &ReplacedPhysical) -> std::result::Result<(), String> {
+    let command = format!(
+        "output {} enable mode {} scale {} position {} {}",
+        replaced.output_name, replaced.mode, replaced.scale, replaced.position.x, replaced.position.y
+    );
+    if sway_command(ipc, &command).is_err() {
+        sway_command(
+            ipc,
+            &format!(
+                "output {} enable position {} {}",
+                replaced.output_name, replaced.position.x, replaced.position.y
+            ),
+        )?;
+    }
+    let deadline = Instant::now() + OUTPUT_SETTLE_TIMEOUT;
+    while Instant::now() < deadline {
+        if sway_outputs(ipc)
+            .ok()
+            .and_then(|current| current.into_iter().find(|o| o.name == replaced.output_name))
+            .is_some_and(|o| o.active)
+        {
+            break;
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
+    for (neighbor, pos) in &replaced.shifted_neighbors {
+        let _ = sway_command(ipc, &format!("output {neighbor} position {} {}", pos.x, pos.y));
+    }
+    Ok(())
+}
+
 impl Backend for Linux {
     fn on_demand(&self) -> bool {
         true
+    }
+
+    fn supports_replace(&self) -> bool {
+        true
+    }
+
+    fn allocate_replacing(
+        &self,
+        id: LeaseId,
+        display_name: &str,
+        spec: Spec,
+        target_source: &str,
+        existing: &[(TargetKey, Spec)],
+    ) -> Result<ReplacedAllocation> {
+        spec.validate()?;
+        if spec.hdr {
+            return Err(platform(uu_i18n::text(
+                "Linux 虚拟显示器当前仅支持 SDR，请关闭 HDR。",
+            )));
+        }
+        let mut state = self.lock()?;
+        if let Err(error) = ensure_session_locked(&mut state) {
+            return match error {
+                EnsureError::Unavailable(unavailable) => Err(platform(unavailable.reason)),
+                EnsureError::Failed(error) => {
+                    Err(platform(format!("无法启动 Linux 无头 Sway 桌面：{error}")))
+                }
+            };
+        }
+        let ipc = state.session.as_ref().unwrap().ipc.clone();
+        let mut outputs = sway_outputs(&ipc).map_err(platform)?;
+        let phys = outputs
+            .iter()
+            .find(|o| o.name == target_source && o.active)
+            .cloned()
+            .ok_or_else(|| platform(uu_i18n::text("未找到要替换的活动物理显示器")))?;
+        if phys.headless {
+            return Err(platform(uu_i18n::text("当前画面已是虚拟显示器，无需再次替换")));
+        }
+
+        let other_outputs: Vec<SwOutput> = outputs
+            .iter()
+            .filter(|o| o.active && o.name != phys.name)
+            .cloned()
+            .collect();
+        let other_rects: Vec<(Position, u32, u32)> = other_outputs
+            .iter()
+            .map(|o| (Position { x: o.x, y: o.y }, o.width, o.height))
+            .collect();
+        let plan = super::placement::plan_replacement(
+            (Position { x: phys.x, y: phys.y }, phys.width, phys.height),
+            spec,
+            &other_rects,
+        )?;
+        let shifted_neighbors: Vec<(String, Position)> = plan
+            .neighbor_shifts
+            .iter()
+            .map(|(idx, _)| {
+                let o = &other_outputs[*idx];
+                (o.name.clone(), Position { x: o.x, y: o.y })
+            })
+            .collect();
+
+        let existing_names: std::collections::BTreeSet<_> = existing
+            .iter()
+            .map(|(key, _)| key.monitor_path.as_str())
+            .collect();
+        let mut selected: Option<(SwOutput, Box<dyn Claim>)> = None;
+        for output in outputs.iter().filter(|output| output.headless && !output.active) {
+            if existing_names.contains(output.name.as_str()) {
+                continue;
+            }
+            match claim_at(&state, &output.key()) {
+                Ok(claim) => {
+                    selected = Some((output.clone(), claim));
+                    break;
+                }
+                Err(Error::Claimed) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        let mut created = false;
+        if selected.is_none() {
+            let before: std::collections::BTreeSet<_> =
+                outputs.iter().map(|output| output.name.clone()).collect();
+            sway_command(&ipc, "create_output")
+                .map_err(|error| platform(format!("Sway 无法创建虚拟输出：{error}")))?;
+            created = true;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut created_output = None;
+            while Instant::now() < deadline {
+                outputs = sway_outputs(&ipc).map_err(platform)?;
+                if let Some(output) = outputs
+                    .iter()
+                    .find(|output| output.headless && !before.contains(&output.name))
+                {
+                    created_output = Some(output.clone());
+                    break;
+                }
+                std::thread::sleep(POLL_INTERVAL);
+            }
+            let output = created_output.ok_or_else(|| {
+                platform("Sway 未在创建虚拟输出后报告新的 HEADLESS 显示器")
+            })?;
+            let claim = claim_at(&state, &output.key())?;
+            selected = Some((output, claim));
+        }
+
+        let (mut output, claim) = selected.expect("replacement output selected");
+        match configure_output(&ipc, &output.name, spec, plan.virtual_pos) {
+            Ok(configured) => output = configured,
+            Err(failure) => {
+                if created {
+                    let _ = hide_output(&ipc, &output.name, &outputs);
+                }
+                return Err(platform(failure.message));
+            }
+        }
+        for (idx, new_pos) in &plan.neighbor_shifts {
+            let neighbor = &other_outputs[*idx].name;
+            let _ = sway_command(&ipc, &format!("output {neighbor} position {} {}", new_pos.x, new_pos.y));
+        }
+        if let Err(error) = sway_command(&ipc, &format!("output {} disable", phys.name)) {
+            for (neighbor, orig_pos) in &shifted_neighbors {
+                let _ = sway_command(&ipc, &format!("output {neighbor} position {} {}", orig_pos.x, orig_pos.y));
+            }
+            let _ = hide_output(&ipc, &output.name, &outputs);
+            return Err(platform(format!("Sway 无法暂时关闭物理显示器 {}：{error}", phys.name)));
+        }
+        let phys_mode = phys
+            .actual
+            .map(sway_mode)
+            .unwrap_or_else(|| format!("{}x{}@60Hz", phys.width, phys.height));
+        state.replaced.insert(
+            output.name.clone(),
+            ReplacedPhysical {
+                output_name: phys.name.clone(),
+                mode: phys_mode,
+                scale: phys.scale,
+                position: Position { x: phys.x, y: phys.y },
+                shifted_neighbors,
+            },
+        );
+        state.known.insert(
+            id.0,
+            KnownDisplay {
+                output: output.name.clone(),
+                name: display_name.to_owned(),
+                spec,
+                position: Some(plan.virtual_pos),
+            },
+        );
+        Ok(ReplacedAllocation {
+            target: target_for(&output),
+            claim,
+            replaced_label: phys.name.clone(),
+            replaced_source: phys.name,
+        })
+    }
+
+    fn deactivate_restoring(&self, key: &TargetKey) -> Result<Option<String>> {
+        let restored = {
+            let mut state = self.lock()?;
+            let replaced = state.replaced.remove(&key.monitor_path);
+            if let (Some(replaced), Some(session)) = (replaced, state.session.as_ref()) {
+                let ipc = session.ipc.clone();
+                if let Err(error) = restore_replaced_output(&ipc, &replaced) {
+                    state.replaced.insert(key.monitor_path.clone(), replaced);
+                    return Err(platform(format!("无法恢复物理显示器：{error}")));
+                }
+                Some(replaced.output_name)
+            } else {
+                None
+            }
+        };
+        self.deactivate(key)?;
+        Ok(restored)
     }
 
     fn configure_store(
@@ -1565,18 +1785,23 @@ impl Backend for Linux {
     }
 
     fn shutdown(&self) {
-        let session = match self.state.lock() {
+        let (session, replaced) = match self.state.lock() {
             Ok(mut state) => {
                 state.known.clear();
-                state.session.take()
+                let replaced = std::mem::take(&mut state.replaced);
+                (state.session.take(), replaced)
             }
             Err(poisoned) => {
                 let mut state = poisoned.into_inner();
                 state.known.clear();
-                state.session.take()
+                let replaced = std::mem::take(&mut state.replaced);
+                (state.session.take(), replaced)
             }
         };
         if let Some(session) = session {
+            for item in replaced.values() {
+                let _ = restore_replaced_output(&session.ipc, item);
+            }
             if session.override_active {
                 uu_capture::set_wayland_socket(None);
             }
@@ -1711,6 +1936,7 @@ mod tests {
                 y: 0,
                 width: 1920,
                 height: 1080,
+                scale: 1.0,
                 active: true,
                 headless: true,
                 actual: Some(Spec::default()),
@@ -1721,6 +1947,7 @@ mod tests {
                 y: 0,
                 width: 1280,
                 height: 720,
+                scale: 1.0,
                 active: true,
                 headless: true,
                 actual: Some(Spec {

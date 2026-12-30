@@ -42,6 +42,12 @@ pub enum Request {
     SetPersistent { id:LeaseId, persistent:bool },
     Configure { id:LeaseId, name:String, spec:Spec },
     Remove { id: LeaseId },
+    ReplaceCurrent {
+        spec: Spec,
+        #[serde(default)]
+        target_source: Option<String>,
+    },
+    RestoreReplaced { id: LeaseId },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -206,6 +212,13 @@ pub fn execute_local_owner(request: LocalRequest) -> Result<Response> {
         },
         Request::Remove { id } => {
             manager.remove(id)?;
+            Response::Removed { id }
+        }
+        Request::ReplaceCurrent { .. } => {
+            return Err(crate::virtual_display::Error::Unsupported.into());
+        }
+        Request::RestoreReplaced { id } => {
+            manager.restore_replaced(id, None, |_| {})?;
             Response::Removed { id }
         }
     })
@@ -521,8 +534,9 @@ impl Host {
         &self,
         request: Request,
         displays: &crate::native_displays::Host,
-    ) -> Result<Response> {
+    ) -> Result<(Response, bool)> {
         self.authorize()?;
+        let mut renew_display = false;
         let response = match request {
             Request::Inspect => snapshot(&self.manager, SlotVisibility::Active)?,
             Request::Add=>Response::Created{display:self.manager.add_display()?},
@@ -557,6 +571,53 @@ impl Host {
                 }
                 Response::Created { display }
             }
+            Request::ReplaceCurrent { spec, target_source } => {
+                let source = displays
+                    .resolve_source(target_source.as_deref())
+                    .context(uu_i18n::text("无法识别要替换的当前显示器"))?;
+                let display = self.manager.replace_for_session(
+                    self.owner,
+                    spec,
+                    &source,
+                    |new_source| displays.stage_source(new_source),
+                )?;
+                if let Err(error) = self.authorize() {
+                    let _ = self.manager.restore_replaced(
+                        display.id,
+                        Some(Owner::Session(self.owner)),
+                        |restored| {
+                            if let Some(restored) = restored {
+                                displays.stage_source(restored);
+                            }
+                        },
+                    );
+                    return Err(error);
+                }
+                renew_display = true;
+                Response::Created { display }
+            }
+            Request::RestoreReplaced { id } => {
+                let owned = self.manager.list()?.into_iter().find(|display| {
+                    display.id == id
+                        && display.replaced_display.is_some()
+                        && (display.owner == Owner::Session(self.owner) || display.owner == Owner::Manual)
+                });
+                let owned = owned.context(uu_i18n::text("未找到可恢复的替换虚拟屏"))?;
+                let was_viewing = displays.references_source(&owned.source);
+                let restored = self.manager.restore_replaced(id, None, |source| {
+                    if was_viewing {
+                        if let Some(source) = source {
+                            displays.stage_source(source);
+                        }
+                    }
+                })?;
+                if was_viewing && restored.is_some() {
+                    renew_display = true;
+                } else {
+                    let _ = displays.refresh();
+                }
+                Response::Removed { id }
+            }
             Request::SetPersistent{id,persistent}=>{
                 let owned=self.manager.list()?.into_iter().any(|d|d.id==id&&(d.owner==Owner::Session(self.owner)||d.owner==Owner::Manual));
                 ensure!(owned,"{}",uu_i18n::text("此虚拟屏属于其它连接或由源机手动创建"));
@@ -574,20 +635,35 @@ impl Host {
                 let owned = self.manager.list()?.into_iter().find(|display| {
                     display.id == id && (display.owner == Owner::Session(self.owner)||display.owner==Owner::Manual)
                 });
-                ensure!(
-                    !owned
-                        .as_ref()
-                        .is_some_and(|display| displays.references_source(&display.source)),
-                    "{}",
-                    uu_i18n::text("请先切换到另一显示器，再移除当前或正在切换的虚拟屏")
-                );
-                ensure!(owned.is_some(),"{}",uu_i18n::text("此虚拟屏属于其它连接或由源机手动创建"));
-                self.manager.remove(id)?;
-                displays.refresh()?;
-                Response::Removed { id }
+                let owned = owned.context(uu_i18n::text("此虚拟屏属于其它连接或由源机手动创建"))?;
+                if owned.replaced_display.is_some() {
+                    let was_viewing = displays.references_source(&owned.source);
+                    let restored = self.manager.restore_replaced(id, None, |source| {
+                        if was_viewing {
+                            if let Some(source) = source {
+                                displays.stage_source(source);
+                            }
+                        }
+                    })?;
+                    if was_viewing && restored.is_some() {
+                        renew_display = true;
+                    } else {
+                        let _ = displays.refresh();
+                    }
+                    Response::Removed { id }
+                } else {
+                    ensure!(
+                        !displays.references_source(&owned.source),
+                        "{}",
+                        uu_i18n::text("请先切换到另一显示器，再移除当前或正在切换的虚拟屏")
+                    );
+                    self.manager.remove(id)?;
+                    displays.refresh()?;
+                    Response::Removed { id }
+                }
             }
         };
-        Ok(response)
+        Ok((response, renew_display))
     }
 }
 
@@ -666,12 +742,14 @@ pub(crate) fn host_channel(
     channel: Arc<RTCDataChannel>,
     host: Arc<Host>,
     displays: Arc<crate::native_displays::Host>,
+    controls: Arc<crate::native_control::HostControl>,
 ) {
     let weak = Arc::downgrade(&channel);
     channel.on_message(Box::new(move |message| {
         let host = host.clone();
         let weak = weak.clone();
         let displays = displays.clone();
+        let controls = controls.clone();
         let packet = parse(&message.data);
         Box::pin(async move {
             let Some(Packet::Request { id, command }) = packet else {
@@ -703,20 +781,33 @@ pub(crate) fn host_channel(
             // shutdown waits for it before closing its display leases.
             *slot = Some(tokio::spawn(async move {
                 let worker = owner.clone();
-                let result =
-                    tokio::task::spawn_blocking(move || worker.execute(command, &displays))
-                        .await
-                        .map_err(anyhow::Error::from)
-                        .and_then(|r| r);
+                let worker_displays = displays.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    worker.execute(command, &worker_displays)
+                })
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r);
                 if !owner.stopped.load(Ordering::Acquire) {
-                    let response = result.unwrap_or_else(|error| Response::Error {
-                        message: error_message(&error)
-                            .chars()
-                            .filter(|c| !c.is_control())
-                            .take(512)
-                            .collect(),
-                    });
+                    let (response, renew_display) = match result {
+                        Ok((response, renew)) => (response, renew),
+                        Err(error) => (
+                            Response::Error {
+                                message: error_message(&error)
+                                    .chars()
+                                    .filter(|c| !c.is_control())
+                                    .take(512)
+                                    .collect(),
+                            },
+                            false,
+                        ),
+                    };
                     let _ = send(&channel, Packet::Response { id, response }).await;
+                    if renew_display && !owner.stopped.load(Ordering::Acquire) {
+                        if let Err(error) = controls.request_mode_renewal(&displays).await {
+                            tracing::debug!(%error, "display mode renewal skipped after replacement");
+                        }
+                    }
                 }
                 owner.busy.store(false, Ordering::Release);
             }));
@@ -856,7 +947,7 @@ mod tests {
     fn initial_lease_is_connection_scoped_idempotent_and_never_repeats_an_accepted_mutation() {
         use std::sync::atomic::AtomicUsize;
         let calls=AtomicUsize::new(0);let spec=Spec::default();let owner=uuid::Uuid::new_v4();
-        let display=Display{id:LeaseId(uuid::Uuid::new_v4()),owner:Owner::Session(owner),spec,actual:Some(spec),name:"generated".into(),source:"display-b".into(),active:true,detached:false,persistent:false,enabled:true,restore_layout:true,cleanup_pending:false,last_error:None};
+        let display=Display{id:LeaseId(uuid::Uuid::new_v4()),owner:Owner::Session(owner),spec,actual:Some(spec),name:"generated".into(),source:"display-b".into(),active:true,detached:false,persistent:false,enabled:true,restore_layout:true,cleanup_pending:false,last_error:None,replaced_display:None};
         let lease=InitialLease::default();
         assert_eq!(lease.prepare(spec,||{calls.fetch_add(1,Ordering::SeqCst);Ok(display.clone())}).unwrap(),display);
         assert_eq!(lease.prepare(spec,||panic!("same connection must reuse its lease")).unwrap(),display);
@@ -875,6 +966,28 @@ mod tests {
             br#"{"type":"request","id":1,"command":{"action":"prepare_slot","id":"untrusted"}}"#
         )
         .is_none());
+        assert!(matches!(
+            parse(
+                br#"{"type":"request","id":2,"command":{"action":"replace_current","spec":{"width":2880,"height":1800,"refresh_millihz":120000,"hdr":false},"target_source":"\\\\.\\DISPLAY2"}}"#
+            ),
+            Some(Packet::Request {
+                id: 2,
+                command: Request::ReplaceCurrent { spec, target_source: Some(src) }
+            }) if spec.width == 2880 && spec.height == 1800 && src == r"\\.\DISPLAY2"
+        ));
+        let restore_id = LeaseId(uuid::Uuid::new_v4());
+        let restore_wire = serde_json::to_vec(&Packet::Request {
+            id: 3,
+            command: Request::RestoreReplaced { id: restore_id },
+        })
+        .unwrap();
+        assert!(matches!(
+            parse(&restore_wire),
+            Some(Packet::Request {
+                id: 3,
+                command: Request::RestoreReplaced { id }
+            }) if id == restore_id
+        ));
         assert!(parse(br#"{"type":"request","id":1,"command":{"action":"create","spec":{"width":1920,"height":1080,"refresh_millihz":60000,"hdr":false}},"unknown":true}"#).is_none());
         assert!(parse(br#"{"type":"request","id":0,"command":{"action":"inspect"}}"#).is_none());
         assert!(parse(&vec![b' '; MAX_JSON + 1]).is_none());

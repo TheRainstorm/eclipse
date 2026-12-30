@@ -1392,6 +1392,22 @@ impl App {
             .is_some_and(|target| target.connection.display().is_none() && target.connection.virtual_display().is_none())
     }
 
+    fn can_auto_unlock_view(&self) -> bool {
+        if self.is_primary_stream_view() {
+            return true;
+        }
+        match &self.workspace_tabs {
+            None => self.stream_target.is_some(),
+            Some(tabs) => {
+                self.active_session
+                    && tabs
+                        .groups
+                        .iter()
+                        .any(|group| group.id == tabs.active && group.members.len() <= 1)
+            }
+        }
+    }
+
     fn connect(&mut self) {
         self.connect_deferred=false;
         self.recorded_connection=false;

@@ -23,7 +23,7 @@ pub(super) struct SavedDisplay {
 }
 impl SavedDisplay {
     pub(super) fn unobserved(&self)->Display {
-        Display{id:LeaseId(self.id),owner:Owner::Manual,spec:self.spec,actual:None,name:self.name.clone(),source:String::new(),active:false,detached:false,persistent:self.persistent,enabled:self.enabled,restore_layout:self.restore_layout,cleanup_pending:false,last_error:self.enabled.then(||uu_i18n::text("已请求启用，但尚未检测到 Windows 显示设备，可以刷新或重试启用。").into())}
+        Display{id:LeaseId(self.id),owner:Owner::Manual,spec:self.spec,actual:None,name:self.name.clone(),source:String::new(),active:false,detached:false,persistent:self.persistent,enabled:self.enabled,restore_layout:self.restore_layout,cleanup_pending:false,last_error:self.enabled.then(||uu_i18n::text("已请求启用，但尚未检测到 Windows 显示设备，可以刷新或重试启用。").into()),replaced_display:None}
     }
 }
 #[derive(Serialize, Deserialize)]
@@ -160,6 +160,7 @@ impl Manager {
             display: display.clone(),
             explicit_temporary: !saved.persistent,
             origin: EntryOrigin::Configured,
+            replaced_source: None,
         });
         Ok(Some(display))
     }

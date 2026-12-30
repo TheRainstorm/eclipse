@@ -145,6 +145,12 @@ impl State {
             error: state.error.clone(),
         })
     }
+    /// Queries the live OS lock state without mutating the session's original
+    /// lock-restore snapshot. Used by clients for automatic password entry.
+    pub fn currently_locked(&self) -> Option<bool> {
+        let backend = self.0.lock().unwrap().backend.clone()?;
+        backend.desktop().ok().map(|desktop| desktop.locked)
+    }
     pub fn lock_now(&self) -> Result<()> {
         let mut state = self.0.lock().unwrap();
         let result = (|| {

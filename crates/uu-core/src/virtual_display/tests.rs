@@ -33,6 +33,9 @@ struct Fake {
     capacity_downloads: AtomicUsize,
     capacity_changes: AtomicUsize,
     driver_reinstalls: AtomicUsize,
+    supports_replace: AtomicBool,
+    replaced_map: Mutex<BTreeMap<TargetKey, String>>,
+    restored_physicals: Mutex<Vec<String>>,
 }
 
 struct FakeClaim {
@@ -47,6 +50,45 @@ impl Drop for FakeClaim {
 }
 impl Backend for Arc<Fake> {
     fn on_demand(&self)->bool {self.on_demand.load(Ordering::Relaxed)}
+    fn supports_replace(&self) -> bool { self.supports_replace.load(Ordering::Relaxed) }
+    fn allocate_replacing(
+        &self,
+        id: LeaseId,
+        name: &str,
+        spec: Spec,
+        target_source: &str,
+        _existing: &[(TargetKey, Spec)],
+    ) -> Result<ReplacedAllocation> {
+        if !self.supports_replace() {
+            return Err(Error::Unsupported);
+        }
+        let index = self.provision_calls.fetch_add(1, Ordering::SeqCst) as u32 + 100;
+        let mut target = capacity_target(index);
+        target.name = name.to_owned();
+        target.active = true;
+        target.actual = Some(spec);
+        self.targets.lock().unwrap().push(target.clone());
+        self.identities.lock().unwrap().insert(id, target.key.clone());
+        self.replaced_map
+            .lock()
+            .unwrap()
+            .insert(target.key.clone(), target_source.to_owned());
+        let claim = self.claim(&target.key)?;
+        Ok(ReplacedAllocation {
+            target,
+            claim,
+            replaced_label: format!("Physical {target_source}"),
+            replaced_source: target_source.to_owned(),
+        })
+    }
+    fn deactivate_restoring(&self, key: &TargetKey) -> Result<Option<String>> {
+        self.deactivate(key)?;
+        let restored = self.replaced_map.lock().unwrap().remove(key);
+        if let Some(src) = &restored {
+            self.restored_physicals.lock().unwrap().push(src.clone());
+        }
+        Ok(restored)
+    }
     fn check_missing_target(&self, id: LeaseId, key: &TargetKey) -> Result<()> {
         if self.identities.lock().unwrap().get(&id) != Some(key) {
             return Err(Error::UnknownSlot);
@@ -1996,4 +2038,63 @@ fn inspection_keeps_disabled_definitions_and_counts_pending_enabled_records() {
     assert!(inspection.displays[1].last_error.is_some());
     assert!(manager.entries.lock().unwrap().is_empty(), "inspection must not restore saved devices");
     std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn replacement_display_restores_physical_screen_on_explicit_restore_and_session_disconnect() {
+    let (manager, backend) = fixture();
+    backend.on_demand.store(true, Ordering::Relaxed);
+    backend.supports_replace.store(true, Ordering::Relaxed);
+    let session = Uuid::new_v4();
+    let _guard = manager.session_guard(session);
+
+    let laptop_spec = Spec {
+        width: 2880,
+        height: 1800,
+        refresh_millihz: 120_000,
+        hdr: false,
+    };
+    let mut staged = String::new();
+    let replaced = manager
+        .replace_for_session(session, laptop_spec, r"\\.\DISPLAY2", |src| {
+            staged = src.to_owned();
+        })
+        .unwrap();
+    assert_eq!(staged, replaced.source);
+    assert_eq!(replaced.replaced_display.as_deref(), Some(r"Physical \\.\DISPLAY2"));
+    assert!(!replaced.persistent);
+    assert!(manager.inspect().unwrap().status.supports_replace);
+    // Rejects replacing the virtual display itself or the already-replaced physical monitor.
+    assert!(manager
+        .replace_for_session(session, laptop_spec, &replaced.source, |_| {})
+        .is_err());
+    assert!(manager
+        .replace_for_session(session, laptop_spec, r"\\.\DISPLAY2", |_| {})
+        .is_err());
+
+    // Explicit restore restores physical monitor and returns its source name.
+    let mut restored_cb = None;
+    let restored = manager
+        .restore_replaced(replaced.id, Some(Owner::Session(session)), |src| {
+            restored_cb = src.map(str::to_owned);
+        })
+        .unwrap();
+    assert_eq!(restored.as_deref(), Some(r"\\.\DISPLAY2"));
+    assert_eq!(restored_cb.as_deref(), Some(r"\\.\DISPLAY2"));
+    assert_eq!(
+        backend.restored_physicals.lock().unwrap().as_slice(),
+        &[r"\\.\DISPLAY2".to_owned()]
+    );
+
+    // Replacing again and disconnecting the session must auto-restore the physical monitor!
+    let second = manager
+        .replace_for_session(session, laptop_spec, r"\\.\DISPLAY2", |_| {})
+        .unwrap();
+    assert!(second.replaced_display.is_some());
+    manager.release_session(session).unwrap();
+    assert_eq!(
+        backend.restored_physicals.lock().unwrap().as_slice(),
+        &[r"\\.\DISPLAY2".to_owned(), r"\\.\DISPLAY2".to_owned()]
+    );
+    assert!(manager.list().unwrap().is_empty());
 }

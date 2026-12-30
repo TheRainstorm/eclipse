@@ -232,6 +232,8 @@ pub struct State {
     uncertain_owners: BTreeSet<LocalOwner>,
     pending: Option<(u64, Instant)>,
     pending_timed_out: bool,
+    pending_replace_kind: Option<bool>,
+    last_synced_snapshot: Option<Instant>,
     pub source: Option<(String, Instant)>,
     source_timed_out: bool,
     notice: String,
@@ -258,11 +260,11 @@ impl State {
         let displays=[("Athena Luna",true,Spec::default()),("Apollo Sirius",false,Spec{width:2560,height:1440,refresh_millihz:120_000,hdr:true})]
             .into_iter().enumerate().map(|(index,(name,persistent,spec))|Display {
                 id:uu_core::virtual_display::LeaseId(uuid::Uuid::from_u128(index as u128+1)),owner:Owner::Manual,
-                spec,actual:(index!=0).then_some(spec),name:name.into(),source:format!("generated-source-{index}"),active:index!=0,detached:false,persistent,enabled:index!=0,restore_layout:true,cleanup_pending:false,last_error:None,
+                spec,actual:(index!=0).then_some(spec),name:name.into(),source:format!("generated-source-{index}"),active:index!=0,detached:false,persistent,enabled:index!=0,restore_layout:true,cleanup_pending:false,last_error:None,replaced_display:None,
             }).collect();
         let mut state=Self{local_owner:Some(LocalOwner::Background),..Default::default()};
         state.receive(Response::Snapshot {
-            status:Status{supported:true,driver_present:true,available_slots:14,leased:1,allocated:1,keep_after_stream:false,limit:16,supports_lifetimes:true,supports_configuration:true,supports_catalog:true,on_demand:false,explanation:String::new(),install_url:String::new(),preparation:None},
+            status:Status{supported:true,driver_present:true,available_slots:14,leased:1,allocated:1,keep_after_stream:false,limit:16,supports_lifetimes:true,supports_configuration:true,supports_catalog:true,on_demand:false,supports_replace:false,explanation:String::new(),install_url:String::new(),preparation:None},
             displays,slots:Vec::new(),
         },Some(LocalOwner::Background));
         state
@@ -339,6 +341,8 @@ impl State {
         self.pending = None;
         self.deferred_request = None;
         self.pending_timed_out = false;
+        self.pending_replace_kind = None;
+        self.last_synced_snapshot = None;
         self.source = None;
         self.source_timed_out = false;
         self.status = None;
@@ -592,6 +596,71 @@ impl State {
             Err(error) => self.message(Kind::Error, error.to_string()),
         }
     }
+    pub(super) fn supports_replace(&self) -> bool {
+        self.status.as_ref().is_some_and(|s| s.supports_replace)
+    }
+    pub(super) fn active_displays(&self) -> &[Display] {
+        &self.displays
+    }
+    pub(super) fn is_busy(&self) -> bool {
+        self.busy()
+    }
+    pub(super) fn pending_replace_kind(&self) -> Option<bool> {
+        self.pending_replace_kind
+    }
+    pub(super) fn replace_current(
+        &mut self,
+        client: &Client,
+        spec: Spec,
+        target_source: Option<String>,
+    ) -> Result<String, String> {
+        self.submit_replace(
+            client,
+            Request::ReplaceCurrent { spec, target_source },
+            uu_i18n::text("正在用本地比例虚拟屏替换当前显示器…"),
+            true,
+        )
+    }
+    pub(super) fn restore_replaced(
+        &mut self,
+        client: &Client,
+        id: uu_core::virtual_display::LeaseId,
+    ) -> Result<String, String> {
+        self.submit_replace(
+            client,
+            Request::RestoreReplaced { id },
+            uu_i18n::text("正在恢复原物理显示器…"),
+            false,
+        )
+    }
+    fn submit_replace(
+        &mut self,
+        client: &Client,
+        request: Request,
+        progress: &str,
+        replacing: bool,
+    ) -> Result<String, String> {
+        if self.busy() && !self.inspect_inflight {
+            return Err(uu_i18n::text("另一项虚拟显示器操作尚未完成，请稍候").into());
+        }
+        match client.request(request) {
+            Ok(id) => {
+                self.pending = Some((id, Instant::now()));
+                self.inspect_inflight = false;
+                self.pending_timed_out = false;
+                self.pending_replace_kind = Some(replacing);
+                self.remote_refresh_attempted = false;
+                self.details.clear();
+                self.message(Kind::Progress, progress.into());
+                Ok(progress.into())
+            }
+            Err(error) => {
+                let msg = error.to_string();
+                self.message(Kind::Error, msg.clone());
+                Err(msg)
+            }
+        }
+    }
     pub fn open_remote(&mut self, client: &Client) {
         self.open = true;
         self.remote(client, Request::Inspect);
@@ -688,35 +757,68 @@ impl State {
                 if self.startup.is_some() {
                     self.startup = Some(Startup::Finished);
                 }
-                if matches!(display.owner, Owner::Session(_)) {
+                let is_replacement = display.replaced_display.is_some();
+                self.pending_replace_kind = None;
+                if matches!(display.owner, Owner::Session(_)) && !is_replacement {
                     self.source = Some((display.source.clone(), Instant::now()));
                     self.source_timed_out = false;
                 }
                 let enabled=display.enabled;
                 self.displays.retain(|d| d.id != display.id);
                 self.displays.push(display);
-                self.message(Kind::Success, uu_i18n::text(if enabled {"虚拟副屏已创建"} else if cfg!(windows) {"显示器配置已添加，点击启用连接到 Windows"} else {"显示器配置已添加，点击启用创建虚拟输出"}).into());
+                self.message(
+                    Kind::Success,
+                    uu_i18n::text(if is_replacement {
+                        "已用本地比例虚拟屏替换当前显示器，正在切换画面…"
+                    } else if enabled {
+                        "虚拟副屏已创建"
+                    } else if cfg!(windows) {
+                        "显示器配置已添加，点击启用连接到 Windows"
+                    } else {
+                        "显示器配置已添加，点击启用创建虚拟输出"
+                    })
+                    .into(),
+                );
                 // Capacity changed. Ask explicitly before the next creation.
-                self.status = None;
+                if !is_replacement {
+                    self.status = None;
+                }
                 self.preparation = None;
                 self.next_preparation_check = None;
                 self.details.clear();
                 self.next_inventory_check=Some(Instant::now());
             }
             Response::Removed { id } => {
+                let was_replacement = self
+                    .displays
+                    .iter()
+                    .find(|d| d.id == id)
+                    .is_some_and(|d| d.replaced_display.is_some());
+                self.pending_replace_kind = None;
                 self.displays.retain(|d| d.id != id);
                 self.editors.remove(&id);
-                self.status = None;
+                if !was_replacement {
+                    self.status = None;
+                }
                 self.preparation = None;
                 self.next_preparation_check = None;
                 self.details.clear();
-                self.message(Kind::Success, uu_i18n::text("虚拟副屏已移除").into());
+                self.message(
+                    Kind::Success,
+                    uu_i18n::text(if was_replacement {
+                        "已恢复原物理显示器"
+                    } else {
+                        "虚拟副屏已移除"
+                    })
+                    .into(),
+                );
                 self.next_inventory_check=Some(Instant::now());
             }
             Response::Error { message } => {
                 self.enable_after_install = None;
                 self.driver_check_pending=false;
                 self.submitted_editor=None;
+                self.pending_replace_kind = None;
                 if self.startup.is_some() {
                     self.startup = Some(Startup::Finished);
                 }
@@ -822,6 +924,40 @@ impl State {
                 )
                 .into(),
             );
+        }
+        if let Some(client) = client {
+            if let Some(updated) = client.catalog_updated() {
+                if self.last_synced_snapshot.is_none_or(|prev| updated > prev) {
+                    self.last_synced_snapshot = Some(updated);
+                    if let Some((status, displays)) = client.snapshot() {
+                        if !self.open {
+                            self.status = Some(status);
+                            self.displays = displays;
+                        }
+                    }
+                    if let Some((_, started)) = self.pending {
+                        if self.pending_replace_kind.is_some() && updated > started {
+                            let replacing = self.pending_replace_kind.take().unwrap_or(true);
+                            self.pending = None;
+                            self.pending_timed_out = false;
+                            self.inspect_inflight = false;
+                            if let Some((status, displays)) = client.snapshot() {
+                                self.status = Some(status);
+                                self.displays = displays;
+                            }
+                            self.message(
+                                Kind::Success,
+                                uu_i18n::text(if replacing {
+                                    "已用本地比例虚拟屏替换当前显示器"
+                                } else {
+                                    "已恢复原物理显示器"
+                                })
+                                .into(),
+                            );
+                        }
+                    }
+                }
+            }
         }
         if let Some((id, started)) = self.pending {
             if let Some(response) = client.and_then(|client| client.take_response(id)) {
@@ -1045,22 +1181,42 @@ impl State {
                                 save_edit=Some(draft.clone());
                             }
                             if dirty && ui.add_enabled(!busy,crate::theme::secondary_button(uu_i18n::text("还原修改"))).clicked() {cancel=true;}
-                            if ui.add_enabled(can_edit&&!mutations_blocked&&supports_catalog&&!dirty&&!display.device_present()&&!display.cleanup_pending,crate::theme::primary_button(uu_i18n::text("启用"))).on_hover_text(uu_i18n::text(if cfg!(windows) {"将设备添加到 Windows；编辑后的属性请先保存。"} else {"创建或恢复此虚拟输出；编辑后的属性请先保存。"})).clicked() {command=Some(Request::SetEnabled{id:display.id,enabled:true});}
-                            if ui.add_enabled(can_edit&&!mutations_blocked&&supports_catalog&&display.enabled&&!fixed_current,crate::theme::secondary_button(uu_i18n::text("禁用"))).on_hover_text(uu_i18n::text(if cfg!(windows) {"从 Windows 移除设备，保留此配置和上次位置。"} else {"从桌面隐藏此输出，保留配置和上次位置。"})).clicked() {command=Some(Request::SetEnabled{id:display.id,enabled:false});}
-                            if ui.add_enabled(can_edit&&!mutations_blocked&&!fixed_current,theme::danger_button(if display.cleanup_pending {uu_i18n::text("重试删除")}else{uu_i18n::text("删除")}))
-                                .on_disabled_hover_text(uu_i18n::text("关闭此串流标签即可断开并移除它的临时虚拟屏")).clicked() {
-                                command=Some(Request::Remove{id:display.id});
+                            if let Some(phys) = &display.replaced_display {
+                                theme::pill(
+                                    ui,
+                                    &uu_i18n::format!("替换物理屏：{phys}"),
+                                    theme::Tone::Info,
+                                );
+                                if ui
+                                    .add_enabled(
+                                        can_edit && !mutations_blocked,
+                                        theme::primary_button(uu_i18n::text("恢复原物理屏")),
+                                    )
+                                    .on_hover_text(uu_i18n::text("关闭此临时替换虚拟屏，并恢复原来的物理显示器与桌面布局。"))
+                                    .clicked()
+                                {
+                                    command = Some(Request::RestoreReplaced { id: display.id });
+                                }
+                            } else {
+                                if ui.add_enabled(can_edit&&!mutations_blocked&&supports_catalog&&!dirty&&!display.device_present()&&!display.cleanup_pending,crate::theme::primary_button(uu_i18n::text("启用"))).on_hover_text(uu_i18n::text(if cfg!(windows) {"将设备添加到 Windows；编辑后的属性请先保存。"} else {"创建或恢复此虚拟输出；编辑后的属性请先保存。"})).clicked() {command=Some(Request::SetEnabled{id:display.id,enabled:true});}
+                                if ui.add_enabled(can_edit&&!mutations_blocked&&supports_catalog&&display.enabled&&!fixed_current,crate::theme::secondary_button(uu_i18n::text("禁用"))).on_hover_text(uu_i18n::text(if cfg!(windows) {"从 Windows 移除设备，保留此配置和上次位置。"} else {"从桌面隐藏此输出，保留配置和上次位置。"})).clicked() {command=Some(Request::SetEnabled{id:display.id,enabled:false});}
+                                if ui.add_enabled(can_edit&&!mutations_blocked&&!fixed_current,theme::danger_button(if display.cleanup_pending {uu_i18n::text("重试删除")}else{uu_i18n::text("删除")}))
+                                    .on_disabled_hover_text(uu_i18n::text("关闭此串流标签即可断开并移除它的临时虚拟屏")).clicked() {
+                                    command=Some(Request::Remove{id:display.id});
+                                }
                             }
                         });
                         ui.separator();
                         ui.horizontal_wrapped(|ui| {
-                            let mut temporary=!display.persistent;
-                            if ui.add_enabled_ui(can_edit&&!mutations_blocked&&(client_is_none||supports_lifetimes),|ui|crate::theme::compact_switch(ui,&mut temporary,uu_i18n::text("断开串流后自动禁用"))).inner.changed() {
-                                command=Some(Request::SetPersistent{id:display.id,persistent:!temporary});
-                            }
-                            let mut restore=display.restore_layout;
-                            if ui.add_enabled_ui(can_edit&&!mutations_blocked&&supports_catalog,|ui|crate::theme::compact_switch(ui,&mut restore,uu_i18n::text("恢复上次布局"))).inner.on_hover_text(uu_i18n::text(if cfg!(windows) {"创建设备时优先恢复此屏上次位置，否则向主屏右侧扩展。不改变已有设备在 Windows 中的连接状态。"} else {"恢复虚拟输出时优先使用上次位置，否则向现有输出右侧扩展。"})).changed() {
-                                command=Some(Request::SetRestoreLayout{id:display.id,restore});
+                            if display.replaced_display.is_none() {
+                                let mut temporary=!display.persistent;
+                                if ui.add_enabled_ui(can_edit&&!mutations_blocked&&(client_is_none||supports_lifetimes),|ui|crate::theme::compact_switch(ui,&mut temporary,uu_i18n::text("断开串流后自动禁用"))).inner.changed() {
+                                    command=Some(Request::SetPersistent{id:display.id,persistent:!temporary});
+                                }
+                                let mut restore=display.restore_layout;
+                                if ui.add_enabled_ui(can_edit&&!mutations_blocked&&supports_catalog,|ui|crate::theme::compact_switch(ui,&mut restore,uu_i18n::text("恢复上次布局"))).inner.on_hover_text(uu_i18n::text(if cfg!(windows) {"创建设备时优先恢复此屏上次位置，否则向主屏右侧扩展。不改变已有设备在 Windows 中的连接状态。"} else {"恢复虚拟输出时优先使用上次位置，否则向现有输出右侧扩展。"})).changed() {
+                                    command=Some(Request::SetRestoreLayout{id:display.id,restore});
+                                }
                             }
                             let tone = if display.cleanup_pending || display.detached || (display.enabled && !display.active) {
                                 theme::Tone::Warning
@@ -1574,6 +1730,7 @@ mod tests {
             persistent:false,enabled:true,restore_layout:true,
             cleanup_pending: false,
             last_error: None,
+            replaced_display: None,
         }
     }
     fn snapshot(displays: Vec<Display>) -> Response {
@@ -1584,7 +1741,7 @@ mod tests {
                 available_slots: 1,
                 leased: displays.len(),
                 allocated: displays.len(),
-                keep_after_stream:false,limit:uu_core::virtual_display::DEFAULT_DISPLAY_LIMIT,supports_lifetimes:true,supports_configuration:true,supports_catalog:true,on_demand:false,
+                keep_after_stream:false,limit:uu_core::virtual_display::DEFAULT_DISPLAY_LIMIT,supports_lifetimes:true,supports_configuration:true,supports_catalog:true,on_demand:false,supports_replace:false,
                 explanation: String::new(),
                 install_url: String::new(),
                 preparation: None,

@@ -51,14 +51,24 @@ impl crate::App {
         let status = stats.desktop_lock.status();
         let actions = stats.desktop_lock.system_actions();
         let device_id = self.active_device_id().map(str::to_owned);
-        let has_saved_login = self
+        let device_name = self
+            .stream_target
+            .as_ref()
+            .map(|t| t.alias.clone())
+            .unwrap_or_default();
+        self.remote_unlock
+            .sync_editor(self.config.as_ref(), device_id.as_deref());
+        let saved_prefs = self
             .config
             .as_ref()
             .zip(device_id.as_deref())
-            .and_then(|(config, id)| crate::device_login_secret::prefs(config, id))
-            .is_some();
+            .and_then(|(config, id)| crate::device_login_secret::prefs(config, id));
+        let has_saved_login = saved_prefs.is_some();
+        let can_manage_login = self.uses_engine_controls()
+            && self.config.is_some()
+            && device_id.is_some();
         let c = crate::stream_menu::cc_colors_from_ui(ui);
-        if status.is_none() && actions.is_none() && !has_saved_login {
+        if status.is_none() && actions.is_none() && !can_manage_login {
             ui.label(
                 egui::RichText::new(uu_i18n::text("当前连接未提供锁屏与电源控制"))
                     .size(11.5)
@@ -67,13 +77,14 @@ impl crate::App {
             return;
         }
         let mut need_divider = false;
-        if has_saved_login {
+        if can_manage_login {
             let can_input = handle.native_input.is_some()
                 && stats.capabilities.allows(uu_core::capabilities::Capability::Input)
                 && stats
                     .native_text_supported
                     .load(std::sync::atomic::Ordering::Acquire);
-            let enabled = can_input && !self.remote_unlock.busy();
+            let busy = self.remote_unlock.busy();
+            let locked_now = stats.desktop_lock.is_locked_now() == Some(true);
             let hint = if !stats
                 .native_text_supported
                 .load(std::sync::atomic::Ordering::Acquire)
@@ -82,50 +93,299 @@ impl crate::App {
             } else if !stats.capabilities.allows(uu_core::capabilities::Capability::Input) {
                 "当前会话没有远端键盘控制权限。"
             } else {
-                "唤醒远端锁屏并自动输入保存在本机系统凭据库中的 Windows 登录密码。"
+                "唤醒远端锁屏并自动输入保存在本机系统凭据库中的 Windows 登录密码（需远端以 Eclipse 后台服务运行）。"
             };
-            let btn = ui
-                .add_enabled(
-                    enabled,
-                    egui::Button::new(
-                        egui::RichText::new(uu_i18n::text("输入 Windows 登录密码"))
-                            .size(12.0)
-                            .color(if enabled { c.accent } else { c.muted }),
-                    )
-                    .fill(if enabled { c.accent_soft } else { c.well_bg })
-                    .stroke(if enabled {
-                        egui::Stroke::new(1.0, c.accent_border)
+            if has_saved_login {
+                let enabled = can_input && !busy;
+                let mut trigger_unlock = false;
+                ui.horizontal(|ui| {
+                    let manage_w = 52.0;
+                    let gap = 6.0;
+                    let main_w = (ui.available_width() - manage_w - gap).max(120.0);
+                    let btn_label = if locked_now {
+                        uu_i18n::text("输入 Windows 登录密码（已锁屏）")
                     } else {
-                        egui::Stroke::NONE
-                    })
-                    .rounding(8.0)
-                    .min_size(egui::vec2(ui.available_width(), 30.0)),
-                )
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(uu_i18n::text(hint));
-            if btn.clicked() {
-                self.release_all_keys();
-                self.release_pointer_capture(ui.ctx());
-                if let Some(handle) = self.controller.as_ref() {
-                    match self.remote_unlock.trigger_manual(
-                        ui.ctx(),
-                        self.config.as_ref(),
-                        device_id.as_deref(),
-                        handle,
-                    ) {
-                        Ok(message) => self.native_ui.feedback.report(
-                            crate::ui_feedback::Scope::Stream,
-                            crate::ui_feedback::Kind::Progress,
-                            message,
-                        ),
-                        Err(error) => self
-                            .native_ui
-                            .feedback
-                            .error(crate::ui_feedback::Scope::Stream, error),
+                        uu_i18n::text("输入 Windows 登录密码")
+                    };
+                    let btn = ui
+                        .add_enabled(
+                            enabled,
+                            egui::Button::new(
+                                egui::RichText::new(btn_label)
+                                    .size(12.0)
+                                    .color(if enabled { c.accent } else { c.muted }),
+                            )
+                            .fill(if enabled { c.accent_soft } else { c.well_bg })
+                            .stroke(if enabled {
+                                egui::Stroke::new(1.0, c.accent_border)
+                            } else {
+                                egui::Stroke::NONE
+                            })
+                            .rounding(8.0)
+                            .min_size(egui::vec2(main_w, 30.0)),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(uu_i18n::text(hint));
+                    if btn.clicked() {
+                        trigger_unlock = true;
+                    }
+                    let manage_active = self.remote_unlock.editor.open;
+                    let manage_btn = ui
+                        .add_enabled(
+                            !busy,
+                            egui::Button::new(
+                                egui::RichText::new(uu_i18n::text("管理"))
+                                    .size(11.5)
+                                    .color(if manage_active { c.accent } else { c.text }),
+                            )
+                            .fill(if manage_active { c.accent_soft } else { c.well_bg })
+                            .stroke(if manage_active {
+                                egui::Stroke::new(1.0, c.accent_border)
+                            } else {
+                                egui::Stroke::NONE
+                            })
+                            .rounding(8.0)
+                            .min_size(egui::vec2(manage_w, 30.0)),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(uu_i18n::text("修改自动输入设置、更换或忘记已保存的密码"));
+                    if manage_btn.clicked() {
+                        self.remote_unlock.editor.open = !self.remote_unlock.editor.open;
+                        if let Some(prefs) = saved_prefs {
+                            self.remote_unlock.editor.prefs = prefs;
+                        }
+                    }
+                });
+                if trigger_unlock {
+                    self.release_all_keys();
+                    self.release_pointer_capture(ui.ctx());
+                    if let Some(handle) = self.controller.as_ref() {
+                        match self.remote_unlock.trigger_manual(
+                            ui.ctx(),
+                            self.config.as_ref(),
+                            device_id.as_deref(),
+                            handle,
+                        ) {
+                            Ok(message) => self.native_ui.feedback.report(
+                                crate::ui_feedback::Scope::Stream,
+                                crate::ui_feedback::Kind::Progress,
+                                message,
+                            ),
+                            Err(error) => self
+                                .native_ui
+                                .feedback
+                                .error(crate::ui_feedback::Scope::Stream, error),
+                        }
+                    }
+                    self.stream_menu.open = false;
+                    ui.close_menu();
+                }
+            } else {
+                let open = self.remote_unlock.editor.open;
+                let btn_label = if locked_now {
+                    uu_i18n::text("记住 Windows 登录密码并自动输入…")
+                } else {
+                    uu_i18n::text("记住 Windows 登录密码…")
+                };
+                let btn = ui
+                    .add_enabled(
+                        !busy,
+                        egui::Button::new(
+                            egui::RichText::new(btn_label)
+                                .size(12.0)
+                                .color(if open || locked_now { c.accent } else { c.text }),
+                        )
+                        .fill(if open || locked_now { c.accent_soft } else { c.well_bg })
+                        .stroke(if open || locked_now {
+                            egui::Stroke::new(1.0, c.accent_border)
+                        } else {
+                            egui::Stroke::NONE
+                        })
+                        .rounding(8.0)
+                        .min_size(egui::vec2(ui.available_width(), 30.0)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(uu_i18n::text(
+                        "仅保存在本机系统凭据库中，下次连接锁屏时自动唤醒并输入密码。",
+                    ));
+                if btn.clicked() {
+                    self.remote_unlock.editor.open = !self.remote_unlock.editor.open;
+                }
+            }
+            if self.remote_unlock.editor.open {
+                ui.add_space(6.0);
+                let mut submit_save: Option<bool> = None;
+                let mut submit_forget = false;
+                crate::stream_menu::cc_inset(ui, &c, |ui| {
+                    let hint_text = if has_saved_login {
+                        uu_i18n::text("输入新密码替换（留空则仅保存选项）")
+                    } else {
+                        uu_i18n::text("输入 Windows 登录密码或 PIN")
+                    };
+                    ui.horizontal(|ui| {
+                        let toggle_w = 40.0;
+                        let input_w = (ui.available_width() - toggle_w - 6.0).max(110.0);
+                        ui.scope(|ui| {
+                            let v = ui.visuals_mut();
+                            v.extreme_bg_color = c.card_bg;
+                            v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, c.card_border);
+                            v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, c.accent_border);
+                            v.widgets.active.bg_stroke = egui::Stroke::new(1.0, c.accent);
+                            ui.add_enabled(
+                                !busy,
+                                egui::TextEdit::singleline(&mut *self.remote_unlock.editor.password)
+                                    .hint_text(hint_text)
+                                    .password(!self.remote_unlock.editor.show_password)
+                                    .desired_width(input_w),
+                            );
+                        });
+                        let show_label = if self.remote_unlock.editor.show_password {
+                            uu_i18n::text("隐藏")
+                        } else {
+                            uu_i18n::text("显示")
+                        };
+                        if crate::stream_menu::cc_pill_button(ui, &c, show_label, false, !busy, false)
+                            .clicked()
+                        {
+                            self.remote_unlock.editor.show_password =
+                                !self.remote_unlock.editor.show_password;
+                        }
+                    });
+                    ui.add_space(4.0);
+                    if crate::stream_menu::cc_toggle_row(
+                        ui,
+                        &c,
+                        "cc-win-auto-unlock",
+                        uu_i18n::text("连接锁屏时自动输入"),
+                        "",
+                        self.remote_unlock.editor.prefs.auto_unlock,
+                        !busy,
+                    )
+                    .clicked()
+                    {
+                        self.remote_unlock.editor.prefs.auto_unlock =
+                            !self.remote_unlock.editor.prefs.auto_unlock;
+                    }
+                    if crate::stream_menu::cc_toggle_row(
+                        ui,
+                        &c,
+                        "cc-win-press-enter",
+                        uu_i18n::text("输入后自动按回车"),
+                        "",
+                        self.remote_unlock.editor.prefs.press_enter,
+                        !busy,
+                    )
+                    .on_hover_text(uu_i18n::text(
+                        "账户密码建议开启；Windows Hello PIN 通常输完自动登录，可关闭。",
+                    ))
+                    .clicked()
+                    {
+                        self.remote_unlock.editor.prefs.press_enter =
+                            !self.remote_unlock.editor.prefs.press_enter;
+                    }
+                    ui.add_space(4.0);
+                    let has_input = !self.remote_unlock.editor.password.is_empty();
+                    let can_save = !busy && (has_input || has_saved_login);
+                    ui.horizontal(|ui| {
+                        if has_saved_login
+                            && crate::stream_menu::cc_pill_button(
+                                ui,
+                                &c,
+                                uu_i18n::text("忘记密码"),
+                                false,
+                                !busy,
+                                true,
+                            )
+                            .clicked()
+                        {
+                            submit_forget = true;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if has_input && can_input {
+                                if crate::stream_menu::cc_pill_button(
+                                    ui,
+                                    &c,
+                                    uu_i18n::text("保存并输入"),
+                                    true,
+                                    can_save,
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    submit_save = Some(true);
+                                }
+                            }
+                            let save_lbl = if !has_input && has_saved_login {
+                                uu_i18n::text("保存选项")
+                            } else {
+                                uu_i18n::text("保存")
+                            };
+                            if crate::stream_menu::cc_pill_button(
+                                ui,
+                                &c,
+                                save_lbl,
+                                !(has_input && can_input),
+                                can_save,
+                                false,
+                            )
+                            .clicked()
+                            {
+                                submit_save = Some(false);
+                            }
+                        });
+                    });
+                });
+                if let Some(unlock_after) = submit_save {
+                    if let (Some(config), Some(id)) = (self.config.clone(), device_id.clone()) {
+                        let password = if self.remote_unlock.editor.password.is_empty() {
+                            None
+                        } else {
+                            Some(self.remote_unlock.editor.password.clone())
+                        };
+                        let prefs = self.remote_unlock.editor.prefs;
+                        match self.remote_unlock.save_inline(
+                            ui.ctx(),
+                            config,
+                            id,
+                            device_name,
+                            password,
+                            prefs,
+                            unlock_after,
+                        ) {
+                            Ok(message) => {
+                                self.native_ui.feedback.report(
+                                    crate::ui_feedback::Scope::Stream,
+                                    crate::ui_feedback::Kind::Progress,
+                                    message,
+                                );
+                                if unlock_after {
+                                    self.release_all_keys();
+                                    self.release_pointer_capture(ui.ctx());
+                                    self.stream_menu.open = false;
+                                    ui.close_menu();
+                                }
+                            }
+                            Err(error) => self
+                                .native_ui
+                                .feedback
+                                .error(crate::ui_feedback::Scope::Stream, error),
+                        }
+                    }
+                } else if submit_forget {
+                    if let (Some(config), Some(id)) = (self.config.clone(), device_id.clone()) {
+                        match self.remote_unlock.forget_inline(ui.ctx(), config, id) {
+                            Ok(message) => self.native_ui.feedback.report(
+                                crate::ui_feedback::Scope::Stream,
+                                crate::ui_feedback::Kind::Progress,
+                                message,
+                            ),
+                            Err(error) => self
+                                .native_ui
+                                .feedback
+                                .error(crate::ui_feedback::Scope::Stream, error),
+                        }
                     }
                 }
-                self.stream_menu.open = false;
-                ui.close_menu();
             }
             need_divider = true;
         }
@@ -295,7 +555,7 @@ impl crate::App {
     pub(super) fn poll_remote_lock(&mut self, ctx: &egui::Context) {
         self.poll_screenshot_feedback(ctx);
         let device_id = self.active_device_id().map(str::to_owned);
-        let is_primary = self.is_primary_stream_view();
+        let can_auto_unlock = self.can_auto_unlock_view();
         let Some(handle) = self.controller.as_ref() else {
             self.pending_power_confirm = None;
             self.remote_unlock.reset();
@@ -307,7 +567,7 @@ impl crate::App {
             ctx,
             self.config.as_ref(),
             device_id.as_deref(),
-            is_primary,
+            can_auto_unlock,
             handle,
             frames_received,
         ) {

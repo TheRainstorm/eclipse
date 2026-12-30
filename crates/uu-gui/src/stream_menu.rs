@@ -737,6 +737,18 @@ impl super::App {
         ui.memory_mut(|m| m.close_popup());
     }
 
+    fn apply_network_budget(&mut self, ui: &mut egui::Ui) {
+        self.confirm_quality(ui);
+        if let Some(tabs) = &self.workspace_tabs {
+            tabs.actions.borrow_mut().push(
+                crate::stream_workspace::Action::UpdateNetworkBudget(
+                    tabs.active,
+                    self.preferences.network_budget_mbps,
+                ),
+            );
+        }
+    }
+
     fn more_menu(&mut self, ui: &mut egui::Ui) {
         use uu_core::hotkeys::Action;
         let ctx=ui.ctx().clone();
@@ -2029,6 +2041,199 @@ impl super::App {
                             self.select_remote_screen(id);
                         }
                     }
+
+                    // One-click physical-display replacement with local-ratio virtual display
+                    if self.uses_engine_controls() {
+                        if let Some(stats) = self.controller.as_ref().map(|h| h.stats.clone()) {
+                            let vd_ready = stats
+                                .virtual_displays
+                                .available
+                                .load(std::sync::atomic::Ordering::Acquire);
+                            let vd_busy = self.virtual_display.is_busy();
+                            let supports_replace = self.virtual_display.supports_replace();
+                            let current_screen = screens
+                                .screens
+                                .iter()
+                                .find(|s| Some(s.id) == self.displays.selected)
+                                .or_else(|| screens.selected());
+                            let current_source =
+                                current_screen.map(|s| s.display_name.clone());
+                            let active_replacements: Vec<(
+                                uu_core::virtual_display::LeaseId,
+                                String,
+                                Option<uu_core::virtual_display::Spec>,
+                            )> = self
+                                .virtual_display
+                                .active_displays()
+                                .iter()
+                                .filter_map(|d| {
+                                    d.replaced_display
+                                        .as_ref()
+                                        .map(|phys| (d.id, phys.clone(), d.actual.or(Some(d.spec))))
+                                })
+                                .collect();
+                            let current_is_virtual = current_source.as_ref().is_some_and(|src| {
+                                self.virtual_display
+                                    .active_displays()
+                                    .iter()
+                                    .any(|d| d.source == *src)
+                            });
+
+                            let mut restore_id = None;
+                            let mut trigger_replace = false;
+                            if !active_replacements.is_empty() {
+                                cc_hairline(ui, c);
+                                for (id, phys, spec) in &active_replacements {
+                                    cc_inset(ui, c, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.vertical(|ui| {
+                                                ui.label(
+                                                    RichText::new(uu_i18n::text("虚拟屏替换中"))
+                                                        .size(11.5)
+                                                        .color(c.accent),
+                                                );
+                                                let sub = if let Some(s) = spec {
+                                                    uu_i18n::format!(
+                                                        "原物理屏：{phys} · {}×{}",
+                                                        s.width,
+                                                        s.height
+                                                    )
+                                                } else {
+                                                    uu_i18n::format!("原物理屏：{phys}")
+                                                };
+                                                ui.label(
+                                                    RichText::new(sub).size(10.5).color(c.muted),
+                                                );
+                                            });
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if cc_pill_button(
+                                                        ui,
+                                                        c,
+                                                        uu_i18n::text("恢复原物理屏"),
+                                                        true,
+                                                        vd_ready && !vd_busy,
+                                                        false,
+                                                    )
+                                                    .on_hover_text(uu_i18n::text(
+                                                        "移除此临时替换虚拟屏，并恢复原来的物理显示器及位置。",
+                                                    ))
+                                                    .clicked()
+                                                    {
+                                                        restore_id = Some(*id);
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    });
+                                }
+                            } else if supports_replace && !current_is_virtual && current_source.is_some() {
+                                let hint = crate::window::virtual_display_local_mode_hint(
+                                    ui.ctx(),
+                                    ui.ctx().viewport_id(),
+                                );
+                                let fallback = self.local_display();
+                                let local_size = hint.size.or(fallback.size);
+                                let local_refresh = hint
+                                    .refresh_millihz
+                                    .or(fallback.refresh_millihz)
+                                    .unwrap_or(60_000);
+                                let mode_hint = local_size
+                                    .map(|[w, h]| {
+                                        format!("{w}×{h} · {}Hz", (local_refresh + 500) / 1000)
+                                    })
+                                    .unwrap_or_default();
+                                cc_hairline(ui, c);
+                                let can_replace =
+                                    vd_ready && !vd_busy && local_size.is_some();
+                                let label = if self.virtual_display.pending_replace_kind() == Some(true) {
+                                    uu_i18n::text("正在替换当前物理显示器…")
+                                } else {
+                                    uu_i18n::text("一键虚拟屏替换当前屏")
+                                };
+                                if cc_action_row(
+                                    ui,
+                                    c,
+                                    "cc-replace-physical-display",
+                                    None,
+                                    label,
+                                    &mode_hint,
+                                    false,
+                                    None,
+                                    can_replace,
+                                )
+                                .on_hover_text(uu_i18n::text(
+                                    "创建与本机屏幕分辨率一致的临时虚拟屏，在原位置替换当前物理显示器；可随时恢复，断开串流后也会自动恢复。",
+                                ))
+                                .clicked()
+                                {
+                                    trigger_replace = true;
+                                }
+                            }
+
+                            if let Some(id) = restore_id {
+                                stats.native_displays.clear_exact_mode();
+                                match self
+                                    .virtual_display
+                                    .restore_replaced(&stats.virtual_displays, id)
+                                {
+                                    Ok(msg) => {
+                                        self.native_ui.feedback.report(
+                                            crate::ui_feedback::Scope::Stream,
+                                            crate::ui_feedback::Kind::Progress,
+                                            msg,
+                                        );
+                                        self.stream_menu.open = false;
+                                        ui.ctx().memory_mut(|m| m.close_popup());
+                                    }
+                                    Err(err) => self.native_ui.feedback.error(
+                                        crate::ui_feedback::Scope::Stream,
+                                        err,
+                                    ),
+                                }
+                            } else if trigger_replace {
+                                let fresh = crate::window::virtual_display_local_mode(
+                                    ui.ctx(),
+                                    ui.ctx().viewport_id(),
+                                );
+                                let fallback = self.local_display();
+                                if let Some([width, height]) = fresh.size.or(fallback.size) {
+                                    let refresh_millihz = fresh
+                                        .refresh_millihz
+                                        .or(fallback.refresh_millihz)
+                                        .unwrap_or(60_000)
+                                        .clamp(24_000, 360_000);
+                                    let spec = uu_core::virtual_display::Spec {
+                                        width,
+                                        height,
+                                        refresh_millihz,
+                                        hdr: false,
+                                    };
+                                    stats.native_displays.clear_exact_mode();
+                                    match self.virtual_display.replace_current(
+                                        &stats.virtual_displays,
+                                        spec,
+                                        current_source,
+                                    ) {
+                                        Ok(msg) => {
+                                            self.native_ui.feedback.report(
+                                                crate::ui_feedback::Scope::Stream,
+                                                crate::ui_feedback::Kind::Progress,
+                                                msg,
+                                            );
+                                            self.stream_menu.open = false;
+                                            ui.ctx().memory_mut(|m| m.close_popup());
+                                        }
+                                        Err(err) => self.native_ui.feedback.error(
+                                            crate::ui_feedback::Scope::Stream,
+                                            err,
+                                        ),
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             });
             ui.add_space(6.5);
@@ -2099,20 +2304,24 @@ impl super::App {
                         let mut apply_custom = false;
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(uu_i18n::text("自定义")).size(11.5).color(c.muted));
-                            crate::theme::number_input(
+                            cc_compact_number_input(
                                 ui,
+                                c,
                                 egui::DragValue::new(&mut draft[0])
                                     .range(2..=8192)
                                     .speed(2.0)
                                     .max_decimals(0),
+                                62.0,
                             );
                             ui.label(RichText::new("×").color(c.muted));
-                            crate::theme::number_input(
+                            cc_compact_number_input(
                                 ui,
+                                c,
                                 egui::DragValue::new(&mut draft[1])
                                     .range(2..=8192)
                                     .speed(2.0)
                                     .max_decimals(0),
+                                62.0,
                             );
                             let valid = draft.iter().all(|n| (2..=8192).contains(n) && n % 2 == 0);
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2218,11 +2427,13 @@ impl super::App {
                         cc_hairline(ui, c);
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(uu_i18n::text("自定义")).size(11.5).color(c.muted));
-                            crate::theme::number_input(
+                            cc_compact_number_input(
                                 ui,
+                                c,
                                 egui::DragValue::new(&mut self.fps_draft)
                                     .range(5..=max_fps.clamp(5, 240))
                                     .suffix(" FPS"),
+                                76.0,
                             );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if cc_pill_button(ui, c, uu_i18n::text("应用"), true, true, false).clicked() {
@@ -2319,6 +2530,8 @@ impl super::App {
                 let selected_idx = super::settings::displayed_bitrate_preset(self.bitrate_idx, native);
                 let br_status = if selected_idx == 4 {
                     format!("{} Mbps", self.custom_mbps)
+                } else if selected_idx == 6 {
+                    format!("{} Mbps", self.preferences.network_budget_mbps)
                 } else {
                     uu_i18n::text(super::BITRATE_PRESETS[selected_idx]).to_owned()
                 };
@@ -2340,23 +2553,64 @@ impl super::App {
                     .collect();
                 if let Some(index) = cc_segmented(ui, c, "cc-bitrate", &br_items, Some(selected_idx)) {
                     self.bitrate_idx = index;
-                    if index != 4 {
+                    if index == 6 {
+                        self.apply_network_budget(ui);
+                    } else if index != 4 {
                         self.confirm_quality(ui);
                     }
+                }
+                if selected_idx == 6 {
+                    ui.add_space(6.0);
+                    cc_inset(ui, c, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(uu_i18n::text("预算带宽"))
+                                    .size(11.5)
+                                    .color(c.muted),
+                            )
+                            .on_hover_text(uu_i18n::text(
+                                "向同一台电脑打开多块屏幕时，按此总带宽自动分配各画面码率。",
+                            ));
+                            let resp = cc_compact_number_input(
+                                ui,
+                                c,
+                                egui::DragValue::new(&mut self.preferences.network_budget_mbps)
+                                    .range(1..=1000)
+                                    .suffix(" Mbps"),
+                                86.0,
+                            );
+                            let enter_apply = resp.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if cc_pill_button(ui, c, uu_i18n::text("应用"), true, true, false).clicked()
+                                    || enter_apply
+                                {
+                                    self.bitrate_idx = 6;
+                                    self.apply_network_budget(ui);
+                                }
+                            });
+                        });
+                    });
                 }
                 if selected_idx == 4 {
                     ui.add_space(6.0);
                     cc_inset(ui, c, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(uu_i18n::text("自定义码率")).size(11.5).color(c.muted));
-                            crate::theme::number_input(
+                            let resp = cc_compact_number_input(
                                 ui,
+                                c,
                                 egui::DragValue::new(&mut self.custom_mbps)
                                     .range(1..=1000)
                                     .suffix(" Mbps"),
+                                86.0,
                             );
+                            let enter_apply = resp.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if cc_pill_button(ui, c, uu_i18n::text("应用"), true, true, false).clicked() {
+                                if cc_pill_button(ui, c, uu_i18n::text("应用"), true, true, false).clicked()
+                                    || enter_apply
+                                {
                                     self.bitrate_idx = 4;
                                     self.confirm_quality(ui);
                                 }
@@ -2678,7 +2932,7 @@ impl super::App {
                         ui,
                         c,
                         "cc-tool-session",
-                        Some(Icon::Grid),
+                        None,
                         uu_i18n::text("远端会话中心"),
                         &self.preferences.hotkeys.label(Action::SessionCenter),
                         false,
@@ -2695,7 +2949,7 @@ impl super::App {
                         ui,
                         c,
                         "cc-tool-pf",
-                        Some(Icon::Link),
+                        None,
                         uu_i18n::text("端口转发…"),
                         &pf_hint,
                         active_count > 0,
@@ -2719,7 +2973,7 @@ impl super::App {
                         ui,
                         c,
                         "cc-tool-save-png",
-                        Some(Icon::Picture),
+                        None,
                         uu_i18n::text("截图保存到本地…"),
                         "PNG",
                         false,
@@ -3075,7 +3329,7 @@ fn cc_card(ui: &mut egui::Ui, c: &CcColors, body: impl FnOnce(&mut egui::Ui)) {
         });
 }
 
-fn cc_inset(ui: &mut egui::Ui, c: &CcColors, body: impl FnOnce(&mut egui::Ui)) {
+pub(super) fn cc_inset(ui: &mut egui::Ui, c: &CcColors, body: impl FnOnce(&mut egui::Ui)) {
     let bg = if c.dark {
         mix_color(c.well_bg, c.card_bg, 0.25)
     } else {
@@ -3089,6 +3343,36 @@ fn cc_inset(ui: &mut egui::Ui, c: &CcColors, body: impl FnOnce(&mut egui::Ui)) {
             ui.set_width(ui.available_width());
             body(ui);
         });
+}
+
+fn cc_compact_number_input(
+    ui: &mut egui::Ui,
+    c: &CcColors,
+    value: egui::DragValue<'_>,
+    width: f32,
+) -> egui::Response {
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = egui::vec2(6.0, 2.0);
+        ui.spacing_mut().interact_size = egui::vec2(width, 24.0);
+        ui.spacing_mut().text_edit_width = width;
+        let v = ui.visuals_mut();
+        v.extreme_bg_color = c.card_bg;
+        for state in [
+            &mut v.widgets.inactive,
+            &mut v.widgets.hovered,
+            &mut v.widgets.active,
+            &mut v.widgets.open,
+        ] {
+            state.rounding = egui::Rounding::same(6.0);
+            state.bg_fill = c.card_bg;
+            state.weak_bg_fill = c.card_bg;
+            state.bg_stroke = Stroke::new(1.0, c.card_border);
+        }
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0, c.accent_border);
+        v.widgets.active.bg_stroke = Stroke::new(1.0, c.accent);
+        ui.add_sized(egui::vec2(width, 24.0), value)
+    })
+    .inner
 }
 
 pub(super) fn cc_hairline(ui: &mut egui::Ui, c: &CcColors) {

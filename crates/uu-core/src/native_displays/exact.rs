@@ -473,6 +473,7 @@ mod tests {
             restore_layout: true,
             cleanup_pending: false,
             last_error: None,
+            replaced_display: None,
         };
         let mut answer = sdp();
         advertise_initial(&mut answer).unwrap();

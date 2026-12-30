@@ -388,6 +388,9 @@ impl SessionGate {
             .is_some_and(|control|control.keyboard_allowed());
         self.desktop.status(active.len(), allowed)
     }
+    pub(crate) fn desktop_currently_locked(&self) -> Option<bool> {
+        self.desktop.currently_locked()
+    }
     pub(crate) fn lock_desktop(&self, id: Option<&str>) -> Result<()> {
         let active = self.active.lock().unwrap();
         if let Some(id) = id {

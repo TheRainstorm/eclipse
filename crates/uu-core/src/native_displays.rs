@@ -129,11 +129,11 @@ mod initial_display {
         // v1 initial-target contract. Old viewers must also be able to open a
         // reused temporary definition whose layout restoration is disabled.
         let mut value=serde_json::to_value(value).map_err(serde::ser::Error::custom)?;
-        if let serde_json::Value::Object(fields)=&mut value {fields.remove("enabled");fields.remove("restore_layout");fields.remove("detached");}
+        if let serde_json::Value::Object(fields)=&mut value {fields.remove("enabled");fields.remove("restore_layout");fields.remove("detached");fields.remove("replaced_display");}
         value.serialize(serializer)
     }
     pub fn deserialize<'de,D:serde::Deserializer<'de>>(deserializer:D)->std::result::Result<Option<crate::virtual_display::Display>,D::Error> {
-        Ok(Option::<Strict>::deserialize(deserializer)?.map(|v|crate::virtual_display::Display{id:v.id,owner:v.owner,spec:v.spec,actual:v.actual.map(|s|s.0),name:v.name,source:v.source,active:v.active,detached:false,persistent:v.persistent,enabled:true,restore_layout:true,cleanup_pending:v.cleanup_pending,last_error:v.last_error}))
+        Ok(Option::<Strict>::deserialize(deserializer)?.map(|v|crate::virtual_display::Display{id:v.id,owner:v.owner,spec:v.spec,actual:v.actual.map(|s|s.0),name:v.name,source:v.source,active:v.active,detached:false,persistent:v.persistent,enabled:true,restore_layout:true,cleanup_pending:v.cleanup_pending,last_error:v.last_error,replaced_display:None}))
     }
 }
 impl InitialReply {
@@ -188,6 +188,7 @@ struct Selection {
     exact_modes: Option<(std::time::Instant,Vec<ExactMode>,Option<ExactMode>)>,
     names: Vec<String>,
     selected: Option<String>,
+    pending_source: Option<String>,
     renewal_source: Option<String>,
     catalog: RemoteScreens,
 }
@@ -224,7 +225,55 @@ impl Host {
             for screen in &mut state.catalog.screens {screen.kind=crate::screen_control::PORTAL_CHOICE_KIND;}
             return Ok(CaptureSource::Primary);
         }
-        self.prepare_monitors(crate::native::monitors()?, preferred)
+        let pending = self.state.lock().unwrap().pending_source.take();
+        let monitors = if let Some(target) = pending {
+            let started = std::time::Instant::now();
+            loop {
+                if let Ok(monitors) = crate::native::monitors() {
+                    if monitors.iter().any(|m| m.name == target) {
+                        break monitors;
+                    }
+                }
+                if started.elapsed() >= std::time::Duration::from_secs(3) {
+                    break crate::native::monitors()?;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        } else {
+            crate::native::monitors()?
+        };
+        self.prepare_monitors(monitors, preferred)
+    }
+    pub(crate) fn current_source(&self) -> Option<String> {
+        let state = self.state.lock().unwrap();
+        state
+            .names
+            .get(state.catalog.current_id as usize)
+            .cloned()
+            .or_else(|| state.selected.clone())
+    }
+    pub(crate) fn resolve_source(&self, requested: Option<&str>) -> Option<String> {
+        let Some(requested) = requested.filter(|s| !s.is_empty()) else {
+            return self.current_source();
+        };
+        let state = self.state.lock().unwrap();
+        for screen in &state.catalog.screens {
+            if let Some(name) = state.names.get(screen.id as usize) {
+                if name.eq_ignore_ascii_case(requested) || screen.display_name.eq_ignore_ascii_case(requested) {
+                    return Some(name.clone());
+                }
+            }
+        }
+        None
+    }
+    /// Stages the next capture source atomically after a display swap/restore
+    /// so the subsequent media epoch opens the replacement or restored monitor
+    /// even if DXGI emits DisplayModeChanged concurrently.
+    pub(crate) fn stage_source(&self, source: &str) {
+        let mut state = self.state.lock().unwrap();
+        state.selected = Some(source.to_owned());
+        state.pending_source = Some(source.to_owned());
+        state.renewal_source = None;
     }
     /// Resolve the first source before opening a capture. Source names are the
     /// stable cross-connection identity; numeric IDs are only a legacy fallback.
@@ -567,6 +616,11 @@ impl Client {
             state.initial.preferred_source = Some(source.to_owned());
         }
     }
+    pub fn clear_exact_mode(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.initial.exact = None;
+        state.initial.confirmed = None;
+    }
     pub fn initial_supported(&self)->bool {self.state.lock().unwrap().initial.supported}
     pub fn take_initial_result(&self)->Option<std::result::Result<InitialReply,String>> {self.state.lock().unwrap().initial.result.take()}
     pub(crate) fn write_initial_offer(&self, sdp:&mut RTCSessionDescription)->Result<()> {
@@ -716,7 +770,7 @@ mod tests {
     fn virtual_reply()->InitialReply {
         use crate::virtual_display::*;
         let request=InitialRequest::Virtual{spec:Spec::default()};
-        InitialReply{request,id:1,source:"display-b".into(),virtual_display:Some(Display{id:LeaseId(uuid::Uuid::new_v4()),owner:Owner::Session(uuid::Uuid::new_v4()),spec:Spec::default(),actual:Some(Spec::default()),name:"test virtual".into(),source:"display-b".into(),active:true,detached:false,persistent:false,enabled:true,restore_layout:true,cleanup_pending:false,last_error:None})}
+        InitialReply{request,id:1,source:"display-b".into(),virtual_display:Some(Display{id:LeaseId(uuid::Uuid::new_v4()),owner:Owner::Session(uuid::Uuid::new_v4()),spec:Spec::default(),actual:Some(Spec::default()),name:"test virtual".into(),source:"display-b".into(),active:true,detached:false,persistent:false,enabled:true,restore_layout:true,cleanup_pending:false,last_error:None,replaced_display:None})}
     }
     #[test]
     fn persistent_initial_intent_roundtrips_and_rejects_a_temporary_reply() {

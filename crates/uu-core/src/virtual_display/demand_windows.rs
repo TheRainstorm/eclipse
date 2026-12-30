@@ -15,6 +15,29 @@ struct State {
     directory: Option<PathBuf>,
     records: Vec<Record>,
 }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShiftedNeighbor {
+    key: TargetKey,
+    original_position: Position,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplacedPhysical {
+    key: TargetKey,
+    source_name: String,
+    friendly_name: String,
+    spec: Spec,
+    position: Position,
+    #[serde(default)]
+    refresh_num: u32,
+    #[serde(default)]
+    refresh_den: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    shifted_neighbors: Vec<ShiftedNeighbor>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Record {
@@ -26,6 +49,8 @@ struct Record {
     ready: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     restore_configuration: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replaced_physical: Option<ReplacedPhysical>,
 }
 impl Record {
     // Marking a published target pending for rollback must never relax proof.
@@ -185,6 +210,17 @@ pub(super) fn retire_idle_pool() -> Result<()> {
     driver::retire_uninstalled_configuration(&directory)
 }
 fn recover_record(state: &State, record: &Record) -> Result<bool> {
+    recover_record_inner(state, record, true)
+}
+
+fn recover_record_inner(state: &State, record: &Record, restore_physical: bool) -> Result<bool> {
+    if restore_physical {
+        if let Some(replaced) = &record.replaced_physical {
+            if let Err(error) = restore_physical_display(replaced, record.target.as_ref()) {
+                tracing::warn!(%error, "failed to restore replaced physical display during recovery");
+            }
+        }
+    }
     let token = record.token.to_string();
     let removed = match record.instance()? {
         Some(instance) => driver::remove_demand_device(&instance, &token, record.installed())?,
@@ -376,7 +412,7 @@ pub(super) fn create_configured(scope:&str,id:LeaseId,saved:&BTreeSet<TargetKey>
         Ok(active) => Ok((active, claim)),
         Err(error)=>{
             mark_pending(scope,id,&target.key)?;
-            match remove_with_context(scope,&target.key,Some((&before,&desired[..desired.len()-1]))) {Ok(())=>Err(error),Err(cleanup)=>Err(fail(format!("{error}; cleanup: {cleanup}")))}
+            match remove_with_context(scope,&target.key,Some((&before,&desired[..desired.len()-1]))) {Ok(_)=>Err(error),Err(cleanup)=>Err(fail(format!("{error}; cleanup: {cleanup}")))}
         }
     }
 }
@@ -428,6 +464,7 @@ pub(super) fn create_named(scope:&str,id:LeaseId,saved:&BTreeSet<TargetKey>,name
         target: None,
         ready: false,
         restore_configuration,
+        replaced_physical: None,
     });
     save(&state)?;
     let result = (|| -> Result<(Target, Box<dyn Claim>)> {
@@ -544,8 +581,498 @@ pub(super) fn rename(scope: &str, key: &TargetKey, name: &str) -> Result<()> {
     let record = target_record(&state, scope, key)?.ok_or(Error::UnknownSlot)?;
     driver::rename_demand_monitor(key, &record.token.to_string(), name)
 }
-pub(super) fn remove(scope: &str, key: &TargetKey) -> Result<()> { remove_with_context(scope,key,None) }
-fn remove_with_context(scope: &str, key: &TargetKey,context:Option<(&DisplaySnapshot,&[(TargetKey,Spec,Option<Position>)])>) -> Result<()> {
+fn find_path_index(paths: &[DISPLAYCONFIG_PATH_INFO], expected: &TargetKey) -> Option<usize> {
+    paths
+        .iter()
+        .position(|p| target_key(p).is_ok_and(|(k, _)| k == *expected))
+        .or_else(|| {
+            paths.iter().position(|p| {
+                target_key(p).is_ok_and(|(k, _)| k.monitor_path == expected.monitor_path)
+            })
+        })
+}
+
+fn set_path_source_position(topology: &mut Topology, path_index: usize, pos: Position) -> Result<()> {
+    let path = topology.paths[path_index];
+    let idx = source_mode_index(&path) as usize;
+    let mode = topology
+        .modes
+        .get_mut(idx)
+        .filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+        .ok_or(Error::UnknownSlot)?;
+    mode.Anonymous.sourceMode.position = POINTL { x: pos.x, y: pos.y };
+    Ok(())
+}
+
+fn append_path_at_position(
+    mut proposal: Topology,
+    all: &Topology,
+    key: &TargetKey,
+    spec: Spec,
+    position: Position,
+    refresh_override: Option<DISPLAYCONFIG_RATIONAL>,
+) -> Result<Topology> {
+    let identity = |path: &DISPLAYCONFIG_PATH_INFO| (adapter(path.sourceInfo.adapterId), path.sourceInfo.id);
+    let used: BTreeSet<_> = proposal.paths.iter().map(identity).collect();
+    let mut path = all
+        .paths
+        .iter()
+        .find(|p| {
+            p.targetInfo.targetAvailable != 0
+                && !used.contains(&identity(p))
+                && target_key(p).is_ok_and(|(candidate, _)| candidate == *key)
+        })
+        .or_else(|| {
+            all.paths.iter().find(|p| {
+                p.targetInfo.targetAvailable != 0
+                    && !used.contains(&identity(p))
+                    && target_key(p)
+                        .is_ok_and(|(candidate, _)| candidate.monitor_path == key.monitor_path)
+            })
+        })
+        .copied()
+        .ok_or(Error::NoAvailableSlot)?;
+    let mut source: DISPLAYCONFIG_MODE_INFO = unsafe { zeroed() };
+    source.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
+    source.adapterId = path.sourceInfo.adapterId;
+    source.id = path.sourceInfo.id;
+    source.Anonymous.sourceMode = DISPLAYCONFIG_SOURCE_MODE {
+        width: spec.width,
+        height: spec.height,
+        pixelFormat: DISPLAYCONFIG_PIXELFORMAT_32BPP,
+        position: POINTL {
+            x: position.x,
+            y: position.y,
+        },
+    };
+    let index = proposal.modes.iter().position(|m| {
+        m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
+            && adapter(m.adapterId) == identity(&path).0
+            && m.id == path.sourceInfo.id
+    });
+    let index = match index {
+        Some(i) => {
+            proposal.modes[i] = source;
+            i
+        }
+        None => {
+            let i = proposal.modes.len();
+            proposal.modes.push(source);
+            i
+        }
+    };
+    set_source_mode_index(&mut path, index)?;
+    path.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+    path.targetInfo.refreshRate = refresh_override.unwrap_or(DISPLAYCONFIG_RATIONAL {
+        Numerator: spec.refresh_millihz,
+        Denominator: 1000,
+    });
+    path.targetInfo.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE;
+    path.flags |= DISPLAYCONFIG_PATH_ACTIVE;
+    proposal.paths.push(path);
+    Ok(proposal)
+}
+
+fn restore_physical_display(
+    replaced: &ReplacedPhysical,
+    retiring_virtual: Option<&TargetKey>,
+) -> Result<Option<String>> {
+    let fresh = scene()?;
+    let already_active = find_path_index(&fresh.active.paths, &replaced.key);
+    let mut base = fresh.active.clone();
+    let mut removed_virtual = false;
+    if let Some(virt) = retiring_virtual {
+        if let Some(idx) = find_path_index(&base.paths, virt) {
+            base.paths.remove(idx);
+            removed_virtual = true;
+        }
+    }
+    if let Some(existing_idx) = already_active {
+        let live_source = source_name(&fresh.active.paths[existing_idx])
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| replaced.source_name.clone());
+        let mut shifted_any = false;
+        for shift in &replaced.shifted_neighbors {
+            if let Some(idx) = find_path_index(&base.paths, &shift.key) {
+                if set_path_source_position(&mut base, idx, shift.original_position).is_ok() {
+                    shifted_any = true;
+                }
+            }
+        }
+        if (removed_virtual || shifted_any) && !base.paths.is_empty() {
+            if let Ok(compacted) = compact_topology(base) {
+                let mut submitted = false;
+                if let Err(error) = apply(&compacted, &mut submitted) {
+                    tracing::warn!(%error, "could not adjust topology while physical display was already active");
+                }
+            }
+        }
+        return Ok(Some(live_source));
+    }
+
+    let mut with_shifts = base.clone();
+    for shift in &replaced.shifted_neighbors {
+        if let Some(idx) = find_path_index(&with_shifts.paths, &shift.key) {
+            let _ = set_path_source_position(&mut with_shifts, idx, shift.original_position);
+        }
+    }
+
+    let exact_refresh = if replaced.refresh_den > 0 && replaced.refresh_num > 0 {
+        DISPLAYCONFIG_RATIONAL {
+            Numerator: replaced.refresh_num,
+            Denominator: replaced.refresh_den,
+        }
+    } else {
+        DISPLAYCONFIG_RATIONAL {
+            Numerator: replaced.spec.refresh_millihz,
+            Denominator: 1000,
+        }
+    };
+    let auto_refresh = DISPLAYCONFIG_RATIONAL {
+        Numerator: 0,
+        Denominator: 0,
+    };
+
+    // Build fallback surviving rectangles in case another monitor moved during the session.
+    let mut surviving_rects = Vec::new();
+    for path in &base.paths {
+        if let Some(mode) = base.modes.get(source_mode_index(path) as usize) {
+            if mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+                let s = unsafe { mode.Anonymous.sourceMode };
+                surviving_rects.push((Position { x: s.position.x, y: s.position.y }, s.width, s.height));
+            }
+        }
+    }
+    let fallback_pos = super::super::placement::choose(replaced.spec, Some(replaced.position), &surviving_rects)
+        .unwrap_or(replaced.position);
+
+    let candidates: [(Topology, Position, DISPLAYCONFIG_RATIONAL); 3] = [
+        (with_shifts.clone(), replaced.position, exact_refresh),
+        (with_shifts, replaced.position, auto_refresh),
+        (base.clone(), fallback_pos, auto_refresh),
+    ];
+
+    let mut applied = false;
+    let mut last_error: Option<Error> = None;
+    for (candidate_base, pos, rate) in candidates {
+        let proposal = match append_path_at_position(
+            candidate_base,
+            &fresh.all,
+            &replaced.key,
+            replaced.spec,
+            pos,
+            Some(rate),
+        ) {
+            Ok(p) => p,
+            Err(Error::NoAvailableSlot) => {
+                tracing::warn!(
+                    monitor = %replaced.friendly_name,
+                    "replaced physical monitor is no longer connected; skipping re-enable"
+                );
+                if removed_virtual && !base.paths.is_empty() {
+                    if let Ok(compacted) = compact_topology(base) {
+                        let mut submitted = false;
+                        let _ = apply(&compacted, &mut submitted);
+                    }
+                }
+                return Ok(None);
+            }
+            Err(error) => {
+                last_error = Some(error);
+                continue;
+            }
+        };
+        let compacted = compact_topology(proposal)?;
+        let mut submitted = false;
+        match apply(&compacted, &mut submitted) {
+            Ok(()) => {
+                applied = true;
+                break;
+            }
+            Err(error) if !submitted => {
+                last_error = Some(error);
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    if !applied {
+        return Err(last_error.unwrap_or_else(|| fail("无法恢复原物理显示器")));
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Ok(topology) = query(QDC_ONLY_ACTIVE_PATHS) {
+            if let Some(idx) = find_path_index(&topology.paths, &replaced.key) {
+                let path = &topology.paths[idx];
+                let _ = set_color(path, replaced.spec.hdr);
+                let live_source = source_name(path)
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| replaced.source_name.clone());
+                return Ok(Some(live_source));
+            }
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(Some(replaced.source_name.clone()))
+}
+
+pub(super) fn create_replacing_physical(
+    scope: &str,
+    id: LeaseId,
+    saved: &BTreeSet<TargetKey>,
+    name: &str,
+    spec: Spec,
+    target_source: &str,
+    _existing: &[(TargetKey, Spec)],
+) -> Result<ReplacedAllocation> {
+    let before = snapshot()?;
+    let owned = owned_keys(scope)?;
+    let mut matching_indices = Vec::new();
+    for (idx, path) in before.scene.active.paths.iter().enumerate() {
+        if source_name(path)
+            .ok()
+            .is_some_and(|src| src.eq_ignore_ascii_case(target_source))
+        {
+            matching_indices.push(idx);
+        }
+    }
+    if matching_indices.is_empty() {
+        return Err(fail(uu_i18n::text("未找到要替换的活动物理显示器")));
+    }
+    if matching_indices.len() > 1 {
+        return Err(fail(uu_i18n::text("当前显示器处于复制模式，暂不支持一键替换，请先切换为扩展模式")));
+    }
+    let phys_index = matching_indices[0];
+    let phys_path = before.scene.active.paths[phys_index];
+    let (phys_key, phys_friendly) = target_key(&phys_path)?;
+    if owned.contains(&phys_key)
+        || before
+            .scene
+            .supported_adapters
+            .contains_key(&phys_key.adapter)
+    {
+        return Err(fail(uu_i18n::text("当前画面已是虚拟显示器，无需再次替换")));
+    }
+    let phys_spec = actual(&phys_path, &before.scene.active.modes)?
+        .ok_or_else(|| fail("无法读取当前物理显示器模式"))?;
+    let phys_pos = position_of(&before.scene.active, &phys_key)?
+        .ok_or_else(|| fail("无法读取当前物理显示器位置"))?;
+
+    let phys_source_id = (
+        adapter(phys_path.sourceInfo.adapterId),
+        phys_path.sourceInfo.id,
+    );
+    let mut other_keys = Vec::new();
+    let mut other_rects = Vec::new();
+    for (idx, path) in before.scene.active.paths.iter().enumerate() {
+        if idx == phys_index {
+            continue;
+        }
+        let source_id = (adapter(path.sourceInfo.adapterId), path.sourceInfo.id);
+        let mode = before
+            .scene
+            .active
+            .modes
+            .get(source_mode_index(path) as usize)
+            .filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+            .ok_or(Error::UnknownSlot)?;
+        let src = unsafe { mode.Anonymous.sourceMode };
+        let pos = Position {
+            x: src.position.x,
+            y: src.position.y,
+        };
+        if source_id == phys_source_id || pos == phys_pos {
+            return Err(fail(uu_i18n::text("当前显示器处于复制模式，暂不支持一键替换，请先切换为扩展模式")));
+        }
+        let (other_key, _) = target_key(path)?;
+        other_keys.push(other_key);
+        other_rects.push((pos, src.width, src.height));
+    }
+
+    let plan = super::super::placement::plan_replacement(
+        (phys_pos, phys_spec.width, phys_spec.height),
+        spec,
+        &other_rects,
+    )?;
+    let shifted_neighbors: Vec<ShiftedNeighbor> = plan
+        .neighbor_shifts
+        .iter()
+        .map(|(other_idx, _)| ShiftedNeighbor {
+            key: other_keys[*other_idx].clone(),
+            original_position: other_rects[*other_idx].0,
+        })
+        .collect();
+    let replaced_label = if !phys_friendly.trim().is_empty() {
+        phys_friendly.trim().to_owned()
+    } else {
+        target_source.to_owned()
+    };
+    let replaced_physical = ReplacedPhysical {
+        key: phys_key.clone(),
+        source_name: target_source.to_owned(),
+        friendly_name: replaced_label.clone(),
+        spec: phys_spec,
+        position: phys_pos,
+        refresh_num: phys_path.targetInfo.refreshRate.Numerator,
+        refresh_den: phys_path.targetInfo.refreshRate.Denominator,
+        shifted_neighbors,
+    };
+
+    let (target, claim) = create_named(scope, id, saved, name, spec)?;
+    {
+        let mut state = load()?;
+        let record = state
+            .records
+            .iter_mut()
+            .find(|r| r.scope == scope && r.lease == id.0 && r.target.as_ref() == Some(&target.key))
+            .ok_or(Error::UnknownSlot)?;
+        record.replaced_physical = Some(replaced_physical.clone());
+        save(&state)?;
+    }
+
+    let publish = (|| -> Result<Target> {
+        let fresh = scene()?;
+        let mut base = before.scene.active.clone();
+        base.paths.remove(phys_index);
+        for (other_idx, new_pos) in &plan.neighbor_shifts {
+            if let Some(path_idx) = find_path_index(&base.paths, &other_keys[*other_idx]) {
+                set_path_source_position(&mut base, path_idx, *new_pos)?;
+            }
+        }
+
+        let mut candidates = vec![spec];
+        if let Some(alt) = RefreshAlternative::nearest_integer(spec) {
+            if !candidates.contains(&alt.available) {
+                candidates.push(alt.available);
+            }
+        }
+        let fallback_60 = Spec {
+            refresh_millihz: 60_000,
+            ..spec
+        };
+        if !candidates.contains(&fallback_60) {
+            candidates.push(fallback_60);
+        }
+        if spec.hdr {
+            let fallback_sdr = Spec {
+                refresh_millihz: 60_000,
+                hdr: false,
+                ..spec
+            };
+            if !candidates.contains(&fallback_sdr) {
+                candidates.push(fallback_sdr);
+            }
+        }
+
+        let mut applied_spec = None;
+        for candidate_spec in candidates {
+            let proposal = append_path_at_position(
+                base.clone(),
+                &fresh.all,
+                &target.key,
+                candidate_spec,
+                plan.virtual_pos,
+                None,
+            )?;
+            let compacted = compact_topology(proposal)?;
+            let mut submitted = false;
+            match apply(&compacted, &mut submitted) {
+                Ok(()) => {
+                    applied_spec = Some(candidate_spec);
+                    break;
+                }
+                Err(Error::InvalidDisplayConfiguration) if !submitted => {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let applied_spec = applied_spec.ok_or_else(|| {
+            fail(uu_i18n::format!(
+                "Windows 无法验证替换虚拟屏的 {}×{} 显示模式",
+                spec.width,
+                spec.height
+            ))
+        })?;
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let active_topology = loop {
+            if let Ok(topology) = query(QDC_ONLY_ACTIVE_PATHS) {
+                if topology
+                    .paths
+                    .iter()
+                    .any(|p| target_key(p).is_ok_and(|(k, _)| k == target.key))
+                {
+                    break topology;
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(fail("替换虚拟屏未能及时激活"));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        if let Some(path) = active_topology
+            .paths
+            .iter()
+            .find(|p| target_key(p).is_ok_and(|(k, _)| k == target.key))
+        {
+            if let Err(error) = set_color(path, applied_spec.hdr) {
+                if applied_spec.hdr {
+                    tracing::warn!(%error, "could not enable HDR on replacement virtual display");
+                }
+            }
+        }
+        let settled = query(QDC_ONLY_ACTIVE_PATHS)?;
+        let path = settled
+            .paths
+            .iter()
+            .find(|p| target_key(p).is_ok_and(|(k, _)| k == target.key))
+            .ok_or(Error::UnknownSlot)?;
+        let source = source_name(path)?;
+        if source.is_empty() {
+            return Err(fail("替换虚拟屏未分配可采集显示名称"));
+        }
+        let observed_actual = actual(path, &settled.modes)?.or(Some(applied_spec));
+        Ok(Target {
+            key: target.key.clone(),
+            name: name.to_owned(),
+            source,
+            active: true,
+            available: false,
+            actual: observed_actual,
+        })
+    })();
+
+    match publish {
+        Ok(active) => Ok(ReplacedAllocation {
+            target: active,
+            claim,
+            replaced_label,
+            replaced_source: target_source.to_owned(),
+        }),
+        Err(error) => {
+            let _ = mark_pending(scope, id, &target.key);
+            match remove_with_context(scope, &target.key, None) {
+                Ok(_) => Err(error),
+                Err(cleanup) => Err(fail(format!("{error}; cleanup: {cleanup}"))),
+            }
+        }
+    }
+}
+
+pub(super) fn remove(scope: &str, key: &TargetKey) -> Result<()> {
+    remove_with_context(scope, key, None).map(|_| ())
+}
+pub(super) fn remove_restoring(scope: &str, key: &TargetKey) -> Result<Option<String>> {
+    remove_with_context(scope, key, None)
+}
+fn remove_with_context(scope: &str, key: &TargetKey,context:Option<(&DisplaySnapshot,&[(TargetKey,Spec,Option<Position>)])>) -> Result<Option<String>> {
     #[cfg(test)] let timer=Instant::now();
     let mut state = load()?;
     let record = target_record(&state, scope, key)?.cloned();
@@ -553,9 +1080,23 @@ fn remove_with_context(scope: &str, key: &TargetKey,context:Option<(&DisplaySnap
         // A preceding uninstall can have committed its ledger deletion before
         // a later preference-cleanup error. Absence is idempotent only after
         // freshly proving that this adapter no longer exists in CCD.
-        if !scene()?.supported_adapters.contains_key(&key.adapter) {return Ok(());}
+        if !scene()?.supported_adapters.contains_key(&key.adapter) {return Ok(None);}
         return Err(Error::UnknownSlot);
     };
+    if let Some(replaced) = &record.replaced_physical {
+        let restored = restore_physical_display(replaced, Some(key))?;
+        recover_record_inner(&state, &record, false)?;
+        state.records.retain(|r| r.token != record.token);
+        save(&state)?;
+        if state.records.is_empty() && driver::demand_instances()?.is_empty() {
+            if let Some(directory) = &state.directory {
+                if driver::current_configuration()?.as_ref() == Some(directory) {
+                    driver::retire_uninstalled_configuration(directory)?;
+                }
+            }
+        }
+        return Ok(restored);
+    }
     let before=snapshot()?;
     let survivors:Vec<_>=inventory(Some(&record.scope))?.targets.into_iter().filter(|t|t.key!=*key&&t.active).filter_map(|t|t.actual.map(|spec|(t.key,spec))).collect();
     let survivors=owned_placements(&before.scene.active,&survivors)?;
@@ -582,7 +1123,7 @@ fn remove_with_context(scope: &str, key: &TargetKey,context:Option<(&DisplaySnap
             #[cfg(test)] eprintln!("remove detached {:?}",timer.elapsed());
         }
     }
-    let removed = recover_record(&state, &record)?;
+    let removed = recover_record_inner(&state, &record, false)?;
     #[cfg(test)] eprintln!("remove uninstalled {:?}",timer.elapsed());
     // Windows can select an older mode for the new connected combination.
     // Restore only this scope's surviving, exactly owned display specifications
@@ -602,7 +1143,7 @@ fn remove_with_context(scope: &str, key: &TargetKey,context:Option<(&DisplaySnap
             }
         }
     }
-    Ok(())
+    Ok(None)
 }
 pub(super) fn inventory(scope: Option<&str>) -> Result<Inventory> {
     let state = load()?;
