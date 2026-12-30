@@ -62,6 +62,16 @@ def prepare_workspace(engine, source, target):
     metadata = json.loads(subprocess.check_output(
         ['cargo','metadata','--no-deps','--format-version','1','--locked'], cwd=engine, text=True))
     environment['CARGO_TARGET_DIR'] = metadata['target_directory']
+    # Preserve host-configured rustflags (such as CI's -fuse-ld=lld via
+    # CARGO_TARGET_<TRIPLE>_RUSTFLAGS) so the mirrored build matches the
+    # application's exact CARGO_ENCODED_RUSTFLAGS and SDK identity.
+    target_flags_var = 'CARGO_TARGET_' + target.upper().replace('-', '_') + '_RUSTFLAGS'
+    if 'CARGO_ENCODED_RUSTFLAGS' in os.environ:
+        environment['CARGO_ENCODED_RUSTFLAGS'] = os.environ['CARGO_ENCODED_RUSTFLAGS']
+    elif os.environ.get('RUSTFLAGS'):
+        environment['CARGO_ENCODED_RUSTFLAGS'] = '\x1f'.join(os.environ['RUSTFLAGS'].split())
+    elif os.environ.get(target_flags_var):
+        environment['CARGO_ENCODED_RUSTFLAGS'] = '\x1f'.join(os.environ[target_flags_var].split())
     # The independent helper can predate new engine members, such as extensions.
     for member in tomllib.loads((engine/'Cargo.toml').read_text())['workspace']['members']:
         for path in engine.glob(member):
