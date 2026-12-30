@@ -57,11 +57,17 @@ impl crate::App {
             .zip(device_id.as_deref())
             .and_then(|(config, id)| crate::device_login_secret::prefs(config, id))
             .is_some();
+        let c = crate::stream_menu::cc_colors_from_ui(ui);
         if status.is_none() && actions.is_none() && !has_saved_login {
+            ui.label(
+                egui::RichText::new(uu_i18n::text("当前连接未提供锁屏与电源控制"))
+                    .size(11.5)
+                    .color(c.muted),
+            );
             return;
         }
+        let mut need_divider = false;
         if has_saved_login {
-            ui.separator();
             let can_input = handle.native_input.is_some()
                 && stats.capabilities.allows(uu_core::capabilities::Capability::Input)
                 && stats
@@ -78,10 +84,26 @@ impl crate::App {
             } else {
                 "唤醒远端锁屏并自动输入保存在本机系统凭据库中的 Windows 登录密码。"
             };
-            if crate::theme::menu_action(ui, enabled, uu_i18n::text("输入 Windows 登录密码"))
-                .on_hover_text(uu_i18n::text(hint))
-                .clicked()
-            {
+            let btn = ui
+                .add_enabled(
+                    enabled,
+                    egui::Button::new(
+                        egui::RichText::new(uu_i18n::text("输入 Windows 登录密码"))
+                            .size(12.0)
+                            .color(if enabled { c.accent } else { c.muted }),
+                    )
+                    .fill(if enabled { c.accent_soft } else { c.well_bg })
+                    .stroke(if enabled {
+                        egui::Stroke::new(1.0, c.accent_border)
+                    } else {
+                        egui::Stroke::NONE
+                    })
+                    .rounding(8.0)
+                    .min_size(egui::vec2(ui.available_width(), 30.0)),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(uu_i18n::text(hint));
+            if btn.clicked() {
                 self.release_all_keys();
                 self.release_pointer_capture(ui.ctx());
                 if let Some(handle) = self.controller.as_ref() {
@@ -105,12 +127,17 @@ impl crate::App {
                 self.stream_menu.open = false;
                 ui.close_menu();
             }
+            need_divider = true;
         }
         if let Some(status) = status {
-            ui.separator();
+            if need_divider {
+                crate::stream_menu::cc_hairline(ui, &c);
+            }
             let supported = stats.desktop_lock.exit_lock_supported();
             let can_change = supported && status.can_lock && status.originally_locked.is_some();
-            let mut exit_lock = stats.desktop_lock.exit_lock_override()
+            let exit_lock = stats
+                .desktop_lock
+                .exit_lock_override()
                 .filter(|_| can_change)
                 .unwrap_or(status.originally_locked.is_some() && status.locks_on_exit());
             let hint = if !supported {
@@ -122,45 +149,141 @@ impl crate::App {
             } else {
                 "本次串流退出时生效。主机有其它会话时，继续保留远端桌面。"
             };
-            if ui.add_enabled_ui(can_change, |ui| {
-                crate::theme::switch(ui, &mut exit_lock, uu_i18n::text("退出当前串流后锁屏"))
-            }).inner.on_hover_text(uu_i18n::text(hint)).changed() {
-                self.set_stream_exit_lock(Some(exit_lock));
+            if crate::stream_menu::cc_toggle_row(
+                ui,
+                &c,
+                "cc-exit-lock",
+                uu_i18n::text("退出当前串流后锁屏"),
+                "",
+                exit_lock,
+                can_change,
+            )
+            .on_disabled_hover_text(uu_i18n::text(hint))
+            .on_hover_text(uu_i18n::text(hint))
+            .clicked()
+            {
+                self.set_stream_exit_lock(Some(!exit_lock));
             }
             if let Some(error) = &status.error {
                 ui.colored_label(crate::theme::palette(ui.visuals()).warning, error);
             }
-            for (disconnect, label) in [(false, "锁定远端"), (true, "锁定远端并断开")] {
-                if crate::theme::menu_action(ui, status.can_lock && !stats.desktop_lock.busy(), uu_i18n::text(label))
-                    .on_hover_text(uu_i18n::text("锁定远端的整个 Windows 桌面，会影响其他正在观看的客户端；断开只退出当前设备的串流。"))
-                    .clicked() {
-                    self.release_all_keys(); self.release_pointer_capture(ui.ctx());
-                    match stats.desktop_lock.lock(disconnect) {
-                        Ok(()) => self.native_ui.feedback.report(crate::ui_feedback::Scope::Stream, crate::ui_feedback::Kind::Progress,
-                            uu_i18n::text("正在等待远端确认锁屏")),
-                        Err(error) => self.native_ui.feedback.error(crate::ui_feedback::Scope::Stream, error.to_string()),
+            ui.add_space(6.0);
+            let can_lock = status.can_lock && !stats.desktop_lock.busy();
+            let lock_tip = uu_i18n::text(
+                "锁定远端的整个 Windows 桌面，会影响其他正在观看的客户端；断开只退出当前设备的串流。",
+            );
+            let mut lock_choice = None;
+            ui.columns(2, |cols| {
+                for (idx, (disconnect, label)) in [(false, "锁定远端"), (true, "锁定并断开")]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let col = &mut cols[idx];
+                    let btn = col
+                        .add_enabled(
+                            can_lock,
+                            egui::Button::new(
+                                egui::RichText::new(uu_i18n::text(label))
+                                    .size(11.5)
+                                    .color(if can_lock { c.text } else { c.muted }),
+                            )
+                            .fill(c.well_bg)
+                            .stroke(egui::Stroke::NONE)
+                            .rounding(8.0)
+                            .min_size(egui::vec2(col.available_width(), 28.0)),
+                        )
+                        .on_hover_text(lock_tip);
+                    if can_lock {
+                        if btn.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            lock_choice = Some(disconnect);
+                        }
                     }
-                    self.stream_menu.open = false; ui.close_menu();
                 }
+            });
+            if let Some(disconnect) = lock_choice {
+                self.release_all_keys();
+                self.release_pointer_capture(ui.ctx());
+                match stats.desktop_lock.lock(disconnect) {
+                    Ok(()) => self.native_ui.feedback.report(
+                        crate::ui_feedback::Scope::Stream,
+                        crate::ui_feedback::Kind::Progress,
+                        uu_i18n::text("正在等待远端确认锁屏"),
+                    ),
+                    Err(error) => self
+                        .native_ui
+                        .feedback
+                        .error(crate::ui_feedback::Scope::Stream, error.to_string()),
+                }
+                self.stream_menu.open = false;
+                ui.close_menu();
             }
+            need_divider = true;
         }
         if let Some(caps) = actions {
             if caps.sas || caps.power {
-                ui.separator();
-                let busy = stats.desktop_lock.action_busy();
-                if crate::theme::menu_action(ui, caps.sas && !busy, SystemAction::SendSas.label())
-                    .on_hover_text(uu_i18n::text("向被控端发送安全注意序列 (Ctrl+Alt+Del)，需要远端以后台服务运行且当前会话有键盘控制权。"))
-                    .clicked()
-                {
-                    self.submit_system_action(ui.ctx(), SystemAction::SendSas);
-                    self.stream_menu.open = false;
-                    ui.close_menu();
+                if need_divider {
+                    crate::stream_menu::cc_hairline(ui, &c);
                 }
-                for action in [SystemAction::Reboot, SystemAction::Sleep, SystemAction::Shutdown] {
-                    if crate::theme::menu_action(ui, caps.power && !busy, action.label())
-                        .on_hover_text(uu_i18n::text("需要被控端授出「管理服务」权限；点击后会弹出二次确认窗口。"))
-                        .clicked()
-                    {
+                let busy = stats.desktop_lock.action_busy();
+                if caps.sas {
+                    let sas_enabled = caps.sas && !busy;
+                    let sas_btn = ui
+                        .add_enabled(
+                            sas_enabled,
+                            egui::Button::new(
+                                egui::RichText::new(SystemAction::SendSas.label())
+                                    .size(11.5)
+                                    .color(if sas_enabled { c.text } else { c.muted }),
+                            )
+                            .fill(c.well_bg)
+                            .stroke(egui::Stroke::NONE)
+                            .rounding(8.0)
+                            .min_size(egui::vec2(ui.available_width(), 28.0)),
+                        )
+                        .on_hover_text(uu_i18n::text("向被控端发送安全注意序列 (Ctrl+Alt+Del)，需要远端以后台服务运行且当前会话有键盘控制权。"));
+                    if sas_enabled && sas_btn.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        self.submit_system_action(ui.ctx(), SystemAction::SendSas);
+                        self.stream_menu.open = false;
+                        ui.close_menu();
+                    }
+                    if caps.power {
+                        ui.add_space(6.0);
+                    }
+                }
+                if caps.power {
+                    let power_enabled = caps.power && !busy;
+                    let mut chosen_power = None;
+                    let tip = uu_i18n::text("需要被控端授出「管理服务」权限；点击后会弹出二次确认窗口。");
+                    ui.columns(3, |cols| {
+                        for (idx, action) in [SystemAction::Reboot, SystemAction::Sleep, SystemAction::Shutdown]
+                            .into_iter()
+                            .enumerate()
+                        {
+                            let danger = action == SystemAction::Shutdown;
+                            let col = &mut cols[idx];
+                            let (fill, fg, stroke) = if !power_enabled {
+                                (c.well_bg, c.muted, egui::Stroke::NONE)
+                            } else if danger {
+                                (c.danger_soft, c.danger, egui::Stroke::new(1.0, c.danger_border))
+                            } else {
+                                (c.well_bg, c.text, egui::Stroke::NONE)
+                            };
+                            let btn = col
+                                .add_enabled(
+                                    power_enabled,
+                                    egui::Button::new(egui::RichText::new(action.label()).size(11.5).color(fg))
+                                        .fill(fill)
+                                        .stroke(stroke)
+                                        .rounding(8.0)
+                                        .min_size(egui::vec2(col.available_width(), 28.0)),
+                                )
+                                .on_hover_text(tip);
+                            if power_enabled && btn.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                chosen_power = Some(action);
+                            }
+                        }
+                    });
+                    if let Some(action) = chosen_power {
                         self.pending_power_confirm = Some(action);
                         self.suspend_stream_input_for_dialog();
                         ui.close_menu();

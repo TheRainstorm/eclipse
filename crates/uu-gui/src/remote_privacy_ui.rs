@@ -61,37 +61,58 @@ impl crate::App {
         let privacy = &handle.stats.remote_privacy;
         privacy.refresh();
         let snapshot = privacy.snapshot();
-        ui.separator();
-        for (kind, label) in [
+        let c = crate::stream_menu::cc_colors_from_ui(ui);
+        for (idx, (kind, label)) in [
             (Kind::Screen, "被控端屏幕黑屏"),
             (Kind::Speaker, "被控端扬声器静音"),
             (Kind::Input, "禁用被控端本地键鼠"),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            crate::stream_menu::cc_hairline(ui, &c);
             let row = PrivacyRow::from(&snapshot, kind);
-            let mut selected = row.owned;
-            let clicked = ui
-                .add_enabled_ui(row.enabled, |ui| {
-                    theme::switch(ui, &mut selected, text(label))
-                })
-                .inner
-                .on_disabled_hover_text(text(row.hint))
-                .on_hover_text(text(row.hint))
-                .changed();
+            let selected = row.owned;
+            let resp = crate::stream_menu::cc_toggle_row(
+                ui,
+                &c,
+                ("cc-privacy", idx),
+                text(label),
+                "",
+                selected,
+                row.enabled,
+            )
+            .on_disabled_hover_text(text(row.hint))
+            .on_hover_text(text(row.hint));
             if let Some(note) = row.state_note {
-                ui.weak(text(note));
-            } else if kind == Kind::Speaker && self.preferences.remote_privacy.mute_speakers
-                && !row.owned && snapshot.status.is_some_and(|s| !s.supported(kind))
+                ui.add(egui::Label::new(egui::RichText::new(text(note)).size(10.5).color(c.muted)).wrap());
+            } else if kind == Kind::Speaker
+                && self.preferences.remote_privacy.mute_speakers
+                && !row.owned
+                && snapshot.status.is_some_and(|s| !s.supported(kind))
             {
-                ui.weak(text("被控端未提供保留串流声音的外放静音，本次已跳过。"));
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(text("被控端未提供保留串流声音的外放静音，本次已跳过。"))
+                            .size(10.5)
+                            .color(c.muted),
+                    )
+                    .wrap(),
+                );
             }
-            if clicked {
-                match privacy.set(kind, selected) {
-                    Ok(()) => self.preferences.remote_privacy.set(kind, selected),
-                    Err(error) => self.native_ui.feedback.error(crate::ui_feedback::Scope::Stream, error.to_string()),
+            if resp.clicked() {
+                let next = !selected;
+                match privacy.set(kind, next) {
+                    Ok(()) => self.preferences.remote_privacy.set(kind, next),
+                    Err(error) => self
+                        .native_ui
+                        .feedback
+                        .error(crate::ui_feedback::Scope::Stream, error.to_string()),
                 }
             }
         }
         if let Some(error) = snapshot.error {
+            ui.add_space(4.0);
             ui.colored_label(theme::palette(ui.visuals()).warning, error);
         }
         let interval = if snapshot.busy { 100 } else { 2000 };

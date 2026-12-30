@@ -168,7 +168,7 @@ pub(super) fn run() {
             | "host-sessions"
             | "host-ball"
             | "host-floating"
-            | "stream-center" | "stream-ball"
+            | "stream-center" | "stream-ball" | "control-center"
     ));
     struct Preview {
         app: crate::App,
@@ -235,7 +235,7 @@ pub(super) fn run() {
             if !matches!(
                 self.surface.as_str(),
                 "host-sessions" | "host-send" | "host-ball" | "host-floating" | "transfers"
-                | "stream-center" | "stream-ball"
+                | "stream-center" | "stream-ball" | "control-center"
             ) {
                 if self.surface == "wallpaper" {
                     self.app.background.paint_background(ctx, ctx.screen_rect());
@@ -264,6 +264,28 @@ pub(super) fn run() {
             ) {
                 self.app.workspace_home(ctx);
                 self.app.workspace_dialogs(ctx);
+            } else if self.surface == "control-center" {
+                // Realistic desktop stream backdrop behind the floating control center
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::none().fill(egui::Color32::from_rgb(20, 32, 50)))
+                    .show(ctx, |ui| {
+                        let rect = ui.max_rect();
+                        ui.painter().rect_filled(
+                            Rect::from_min_max(rect.left_top(), egui::pos2(rect.right(), rect.center().y)),
+                            0.0,
+                            egui::Color32::from_rgb(24, 42, 68),
+                        );
+                        ui.painter().text(
+                            rect.left_top() + egui::vec2(24.0, 24.0),
+                            egui::Align2::LEFT_TOP,
+                            "Eclipse · 串流画面预览背景",
+                            egui::FontId::proportional(15.0),
+                            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 130),
+                        );
+                    });
+                self.app.stream_menu.open = true;
+                self.app.stream_menu.anchor = egui::pos2(440.0, 18.0);
+                let _ = self.app.stream_controls(ctx);
             } else if matches!(self.surface.as_str(), "stream-center" | "stream-ball") {
                 self.app.stream_center.preview(ctx, self.surface == "stream-center");
                 egui::CentralPanel::default().frame(egui::Frame::none().fill(egui::Color32::from_rgb(28, 47, 70)))
@@ -575,9 +597,63 @@ pub(super) fn run() {
                 app.preferences.hdr = true;
                 app.target_fps = 165;
                 let stats = Arc::new(uu_core::media::MediaStats::default());
-                *stats.codec.lock().unwrap() = "video/AV1".into();
+                *stats.codec.lock().unwrap() = "video/HEVC".into();
+                stats.width.store(2560, Ordering::Relaxed);
+                stats.height.store(1440, Ordering::Relaxed);
+                stats.rtt_ms.store(9, Ordering::Relaxed);
+                stats.control_open.store(1, Ordering::Release);
                 stats.audio.volume.store(72, Ordering::Relaxed);
                 *stats.audio.status.lock().unwrap() = "Opus".into();
+                app.fps.insert(app.selected_track, 120.0);
+                if surface == "control-center" {
+                    app.onboarding_open = false;
+                    if let Some(target) = app.stream_target.as_mut() {
+                        target.alias = "Studio 4090 工作站".into();
+                        target.view_only = false;
+                    }
+                    app.view_only = false;
+                    app.hud = true;
+                    app.displays.selected = Some(1);
+                    stats.chat.receive_from_host(1, "远程协助已连通，帮我看下网络设置".into(), 0);
+                    *stats.remote_screens.lock().unwrap() = uu_core::screen_control::RemoteScreens {
+                        current_id: 1,
+                        screens: vec![
+                            uu_core::screen_control::RemoteScreen {
+                                id: 1,
+                                refresh_hz: 165,
+                                kind: 0,
+                                width: 2560,
+                                height: 1440,
+                                dpi_scale: Some(125),
+                                video_track_index: 0,
+                                display_name: r"\\.\DISPLAY1".into(),
+                                primary: true,
+                            },
+                            uu_core::screen_control::RemoteScreen {
+                                id: 2,
+                                refresh_hz: 60,
+                                kind: 1,
+                                width: 1920,
+                                height: 1080,
+                                dpi_scale: Some(100),
+                                video_track_index: -1,
+                                display_name: r"\\.\DISPLAY2".into(),
+                                primary: false,
+                            },
+                        ],
+                    };
+                    app.stream_menu.active_tab = match std::env::var("ECLIPSE_UI_PREVIEW_CC_TAB").as_deref() {
+                        Ok("input") => MenuTab::Input,
+                        Ok("security") => MenuTab::Security,
+                        Ok("tools") => MenuTab::Tools,
+                        _ => MenuTab::Picture,
+                    };
+                    if std::env::var("ECLIPSE_UI_PREVIEW_CC_ENHANCE").as_deref() == Ok("1") {
+                        app.stream_menu.enhance_open = true;
+                        app.preferences.video_enhance.super_resolution.placement =
+                            uu_core::video_enhance::EnhancePlacement::Client;
+                    }
+                }
                 app.controller =
                     crate::connection::Controller::new(uu_core::controller::ControllerHandle {
                         stopped: Arc::new(AtomicBool::new(true)),
