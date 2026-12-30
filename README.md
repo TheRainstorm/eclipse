@@ -14,7 +14,7 @@
     <a href="https://github.com/TheRainstorm/eclipse/releases">⬇️ 下载完整包</a> ·
     <a href="docs/guides/getting-started.md">🚀 30 秒上手</a> ·
     <a href="docs/README.md">📚 精简文档</a> ·
-    <a href="docs/releases/v0.25.12.md">✨ v0.25.12 更新日志</a>
+    <a href="docs/releases/v0.25.13.md">✨ v0.25.13 更新日志</a>
   </p>
 </div>
 
