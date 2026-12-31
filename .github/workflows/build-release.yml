@@ -302,15 +302,17 @@ jobs:
           if not found or not latest_found:
               raise RuntimeError('Wallpaper test module is missing')
           if production == expected:
-              path.write_text(production + marker + tests)
+              updated = production + marker + tests
+              if updated != original:
+                  path.write_text(updated)
           else:
               print('Retaining original wallpaper tests: production source differs')
           PY
-          trap 'git restore -- crates/uu-gui/src/background.rs' EXIT
+          trap 'git diff --quiet -- crates/uu-gui/src/background.rs || git restore -- crates/uu-gui/src/background.rs' EXIT
           # Using --target "$LINUX_TARGET" shares one release dependency graph
           # across unit tests, package.py, server packaging, and all probe builds.
           cargo test --workspace --lib --bins --tests --release --target "$LINUX_TARGET" --features vaapi --locked -- --test-threads=1
-          git restore -- crates/uu-gui/src/background.rs
+          git diff --quiet -- crates/uu-gui/src/background.rs || git restore -- crates/uu-gui/src/background.rs
           trap - EXIT
           cargo test --workspace --doc --release --target "$LINUX_TARGET" --features vaapi --locked
           cargo test --manifest-path vendor/webrtc-srtp/Cargo.toml --release --target "$LINUX_TARGET" --target-dir target
@@ -591,20 +593,26 @@ jobs:
           # so all 350+ dependencies and uu-plugin-sdk are not compiled a second time.
           WIN_TARGET_DIR="$(python3 -c "import pathlib, sys; sys.path.insert(0, 'tools/windows'); import package; print(package.package_target(pathlib.Path('target'), pathlib.Path('.').resolve()))")"
           export CARGO_TARGET_DIR="$WIN_TARGET_DIR"
+          # Keep uu-media probes/tests separate from uu-gui: uu-media's Windows
+          # dev-dependencies enable windows/Win32_Graphics_Direct3D_Fxc, which
+          # would alter uu-plugin-sdk's feature hash and break keyboard-tests.exe
+          # against the packaged uu_plugin_sdk.dll.
           cargo build --release --target x86_64-pc-windows-gnu --locked \
-            -p uu-plugin-sdk \
             -p uu-input --example windows_owned_probe \
-            -p uu-gui --example windows_clipboard_probe --example video_renderer_probe \
-            -p uu-media --example color_probe
-          # Batch all Windows unit-test binaries in one Cargo invocation alongside
-          # uu-plugin-sdk so dependency features unify once instead of recompiling
-          # uu-core's dependency tree separately.
+            -p uu-gui --example windows_clipboard_probe --example video_renderer_probe
           cargo test --release --target x86_64-pc-windows-gnu --no-run --locked \
-            -p uu-plugin-sdk -p uu-gui -p uu-core -p uu-media -p uu-input --bin eclipse --lib \
+            -p uu-gui -p uu-core -p uu-input --bin eclipse --lib \
             --message-format=json-render-diagnostics > artifacts/windows-test-build.jsonl
+          cargo build --release --target x86_64-pc-windows-gnu --locked \
+            -p uu-media --example color_probe
+          cargo test --release --target x86_64-pc-windows-gnu --no-run --locked \
+            -p uu-media --lib \
+            --message-format=json-render-diagnostics > artifacts/windows-media-test-build.jsonl
           python3 - <<'PY'
-          import json, os, shutil
+          import json, os, shutil, sys, tempfile, zipfile
           from pathlib import Path
+          sys.path.insert(0, 'tools/release')
+          import plugin_sdk
           target_dir = Path(os.environ['CARGO_TARGET_DIR'])
           examples = target_dir / 'x86_64-pc-windows-gnu' / 'release' / 'examples'
           destination = Path('artifacts/validation')
@@ -612,7 +620,9 @@ jobs:
           shutil.copy2(examples / 'windows_clipboard_probe.exe', destination / 'clipboard-probe.exe')
           shutil.copy2(examples / 'color_probe.exe', destination / 'color-probe.exe')
           shutil.copy2(examples / 'video_renderer_probe.exe', destination / 'video-renderer-probe.exe')
-          messages = [json.loads(line) for line in Path('artifacts/windows-test-build.jsonl').read_text().splitlines()]
+          messages = []
+          for path in ('artifacts/windows-test-build.jsonl', 'artifacts/windows-media-test-build.jsonl'):
+              messages.extend(json.loads(line) for line in Path(path).read_text().splitlines())
           by_target = {}
           for m in messages:
               if m.get('reason') == 'compiler-artifact' and m.get('profile', {}).get('test') and m.get('executable'):
@@ -629,6 +639,13 @@ jobs:
               if len(exes) != 1:
                   raise RuntimeError(f'Expected exactly one freshly built {target_name} test executable, got {exes!r}')
               shutil.copy2(exes[0], destination / out_name)
+          archive = Path(f"artifacts/packages/eclipse-windows-x64-{os.environ['SOURCE_COMMIT'][:12]}.zip")
+          with tempfile.TemporaryDirectory(prefix='verify-win-sdk-') as tmp:
+              sdk_path = Path(tmp) / 'uu_plugin_sdk.dll'
+              with zipfile.ZipFile(archive) as bundle:
+                  sdk_path.write_bytes(bundle.read('uu_plugin_sdk.dll'))
+              matched = plugin_sdk.verify_windows_imports(destination / 'keyboard-tests.exe', sdk_path)
+              print(f'Verified keyboard-tests.exe against packaged uu_plugin_sdk.dll ({matched} imports)')
           PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
