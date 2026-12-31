@@ -2043,6 +2043,7 @@ fn inspection_keeps_disabled_definitions_and_counts_pending_enabled_records() {
 #[test]
 fn replacement_display_restores_physical_screen_on_explicit_restore_and_session_disconnect() {
     let (manager, backend) = fixture();
+    let path = saved_policy(&manager);
     backend.on_demand.store(true, Ordering::Relaxed);
     backend.supports_replace.store(true, Ordering::Relaxed);
     let session = Uuid::new_v4();
@@ -2097,4 +2098,5 @@ fn replacement_display_restores_physical_screen_on_explicit_restore_and_session_
         &[r"\\.\DISPLAY2".to_owned(), r"\\.\DISPLAY2".to_owned()]
     );
     assert!(manager.list().unwrap().is_empty());
+    std::fs::remove_dir_all(path).unwrap();
 }

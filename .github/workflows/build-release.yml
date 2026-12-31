@@ -252,9 +252,9 @@ jobs:
           echo "SOURCE_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
           echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)" >> "$GITHUB_ENV"
           echo "LD_LIBRARY_PATH=$(rustc --target "$LINUX_TARGET" --print target-libdir):$PWD/target/$LINUX_TARGET/release:$PWD/target/$LINUX_TARGET/release/deps:$PWD/target/$LINUX_TARGET/release/examples" >> "$GITHUB_ENV"
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cargo-cache
         with:
-          save-always: true
           path: |
             ~/.cargo/registry
             ~/.cargo/git
@@ -494,6 +494,17 @@ jobs:
           if-no-files-found: warn
           compression-level: 0
           retention-days: 14
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: always() && !cancelled() && steps.cargo-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/go/pkg/mod
+            ~/.cache/go-build
+            target
+          key: cargo-release-linux-v2-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'tools/tailnet/go.sum') }}
 
   build-windows:
     name: Build windows-x64
@@ -525,9 +536,9 @@ jobs:
           rustup target add x86_64-pc-windows-gnu
           echo "SOURCE_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
           echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)" >> "$GITHUB_ENV"
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cargo-cache
         with:
-          save-always: true
           path: |
             ~/.cargo/registry
             ~/.cargo/git
@@ -589,7 +600,7 @@ jobs:
           # uu-plugin-sdk so dependency features unify once instead of recompiling
           # uu-core's dependency tree separately.
           cargo test --release --target x86_64-pc-windows-gnu --no-run --locked \
-            -p uu-plugin-sdk -p uu-gui --bin eclipse -p uu-core --lib -p uu-media --lib -p uu-input --lib \
+            -p uu-plugin-sdk -p uu-gui -p uu-core -p uu-media -p uu-input --bin eclipse --lib \
             --message-format=json-render-diagnostics > artifacts/windows-test-build.jsonl
           python3 - <<'PY'
           import json, os, shutil
@@ -648,6 +659,17 @@ jobs:
           if-no-files-found: warn
           compression-level: 0
           retention-days: 14
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: always() && !cancelled() && steps.cargo-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/go/pkg/mod
+            ~/.cache/go-build
+            target
+          key: cargo-release-windows-v2-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'tools/tailnet/go.sum') }}
 
   windows-smoke:
     name: Windows executable smoke test
