@@ -1995,7 +1995,13 @@ impl super::App {
 
         // 1) Remote Displays Card (clean aligned segmented bar for <=4 displays)
         let screens = self.visible_remote_screens();
-        if !screens.screens.is_empty() {
+        let has_active_replacements = self.uses_engine_controls()
+            && self
+                .virtual_display
+                .active_displays()
+                .iter()
+                .any(|d| d.replaced_display.is_some());
+        if !screens.screens.is_empty() || has_active_replacements {
             cc_card(ui, c, |ui| {
                 cc_section_header(
                     ui,
@@ -2056,34 +2062,58 @@ impl super::App {
                                 .iter()
                                 .find(|s| Some(s.id) == self.displays.selected)
                                 .or_else(|| screens.selected());
-                            let current_source =
-                                current_screen.map(|s| s.display_name.clone());
-                            let active_replacements: Vec<(
+                            let current_source = current_screen
+                                .map(|s| s.display_name.clone())
+                                .or_else(|| self.fixed_display_target().map(|t| t.source));
+                            let all_replacements: Vec<(
                                 uu_core::virtual_display::LeaseId,
                                 String,
                                 Option<uu_core::virtual_display::Spec>,
+                                String,
                             )> = self
                                 .virtual_display
                                 .active_displays()
                                 .iter()
                                 .filter_map(|d| {
-                                    d.replaced_display
-                                        .as_ref()
-                                        .map(|phys| (d.id, phys.clone(), d.actual.or(Some(d.spec))))
+                                    d.replaced_display.as_ref().map(|phys| {
+                                        (
+                                            d.id,
+                                            phys.clone(),
+                                            d.actual.or(Some(d.spec)),
+                                            d.source.clone(),
+                                        )
+                                    })
                                 })
                                 .collect();
+                            let active_replacements: Vec<_> = if let Some(cur) = &current_source {
+                                let matching: Vec<_> = all_replacements
+                                    .iter()
+                                    .filter(|(_, _, _, src)| src.eq_ignore_ascii_case(cur))
+                                    .cloned()
+                                    .collect();
+                                if !matching.is_empty() || !screens.screens.is_empty() {
+                                    matching
+                                } else {
+                                    all_replacements
+                                }
+                            } else {
+                                all_replacements
+                            };
                             let current_is_virtual = current_source.as_ref().is_some_and(|src| {
                                 self.virtual_display
                                     .active_displays()
                                     .iter()
-                                    .any(|d| d.source == *src)
+                                    .any(|d| d.source.eq_ignore_ascii_case(src))
                             });
 
-                            let mut restore_id = None;
+                            let mut restore_target: Option<(
+                                uu_core::virtual_display::LeaseId,
+                                String,
+                            )> = None;
                             let mut trigger_replace = false;
                             if !active_replacements.is_empty() {
                                 cc_hairline(ui, c);
-                                for (id, phys, spec) in &active_replacements {
+                                for (id, phys, spec, src) in &active_replacements {
                                     cc_inset(ui, c, |ui| {
                                         ui.horizontal(|ui| {
                                             ui.vertical(|ui| {
@@ -2121,7 +2151,7 @@ impl super::App {
                                                     ))
                                                     .clicked()
                                                     {
-                                                        restore_id = Some(*id);
+                                                        restore_target = Some((*id, src.clone()));
                                                     }
                                                 },
                                             );
@@ -2172,13 +2202,19 @@ impl super::App {
                                 }
                             }
 
-                            if let Some(id) = restore_id {
+                            if let Some((id, src)) = restore_target {
                                 stats.native_displays.clear_exact_mode();
                                 match self
                                     .virtual_display
                                     .restore_replaced(&stats.virtual_displays, id)
                                 {
                                     Ok(msg) => {
+                                        if current_source
+                                            .as_deref()
+                                            .is_some_and(|c| c.eq_ignore_ascii_case(&src))
+                                        {
+                                            self.displays.begin_in_place_swap(src, false);
+                                        }
                                         self.native_ui.feedback.report(
                                             crate::ui_feedback::Scope::Stream,
                                             crate::ui_feedback::Kind::Progress,
@@ -2211,12 +2247,16 @@ impl super::App {
                                         hdr: false,
                                     };
                                     stats.native_displays.clear_exact_mode();
+                                    let old_source = current_source.clone();
                                     match self.virtual_display.replace_current(
                                         &stats.virtual_displays,
                                         spec,
                                         current_source,
                                     ) {
                                         Ok(msg) => {
+                                            if let Some(old_src) = old_source {
+                                                self.displays.begin_in_place_swap(old_src, true);
+                                            }
                                             self.native_ui.feedback.report(
                                                 crate::ui_feedback::Scope::Stream,
                                                 crate::ui_feedback::Kind::Progress,

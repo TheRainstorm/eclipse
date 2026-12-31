@@ -85,6 +85,8 @@ pub enum Response {
     },
     Removed {
         id: LeaseId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restored_source: Option<String>,
     },
     Error {
         message: String,
@@ -212,14 +214,20 @@ pub fn execute_local_owner(request: LocalRequest) -> Result<Response> {
         },
         Request::Remove { id } => {
             manager.remove(id)?;
-            Response::Removed { id }
+            Response::Removed {
+                id,
+                restored_source: None,
+            }
         }
         Request::ReplaceCurrent { .. } => {
             return Err(crate::virtual_display::Error::Unsupported.into());
         }
         Request::RestoreReplaced { id } => {
-            manager.restore_replaced(id, None, |_| {})?;
-            Response::Removed { id }
+            let restored = manager.restore_replaced(id, None, |_| {})?;
+            Response::Removed {
+                id,
+                restored_source: restored,
+            }
         }
     })
 }
@@ -424,7 +432,7 @@ impl Client {
         match &response {
             Response::Snapshot{status,displays,slots}=>{state.catalog=Some((status.clone(),displays.clone()));state.slots=slots.clone();state.catalog_updated=Some(std::time::Instant::now());},
             Response::Created{display}=>if let Some((_,displays))=&mut state.catalog {displays.retain(|d|d.id!=display.id);displays.push(display.clone());},
-            Response::Removed{id}=>if let Some((_,displays))=&mut state.catalog {displays.retain(|d|d.id!=*id);},
+            Response::Removed{id,..}=>if let Some((_,displays))=&mut state.catalog {displays.retain(|d|d.id!=*id);},
             _=>{},
         }
         let responses = &mut state.responses;
@@ -598,9 +606,7 @@ impl Host {
             }
             Request::RestoreReplaced { id } => {
                 let owned = self.manager.list()?.into_iter().find(|display| {
-                    display.id == id
-                        && display.replaced_display.is_some()
-                        && (display.owner == Owner::Session(self.owner) || display.owner == Owner::Manual)
+                    display.id == id && display.replaced_display.is_some()
                 });
                 let owned = owned.context(uu_i18n::text("未找到可恢复的替换虚拟屏"))?;
                 let was_viewing = displays.references_source(&owned.source);
@@ -616,7 +622,10 @@ impl Host {
                 } else {
                     let _ = displays.refresh();
                 }
-                Response::Removed { id }
+                Response::Removed {
+                    id,
+                    restored_source: restored,
+                }
             }
             Request::SetPersistent{id,persistent}=>{
                 let owned=self.manager.list()?.into_iter().any(|d|d.id==id&&(d.owner==Owner::Session(self.owner)||d.owner==Owner::Manual));
@@ -650,7 +659,10 @@ impl Host {
                     } else {
                         let _ = displays.refresh();
                     }
-                    Response::Removed { id }
+                    Response::Removed {
+                        id,
+                        restored_source: restored,
+                    }
                 } else {
                     ensure!(
                         !displays.references_source(&owned.source),
@@ -659,7 +671,10 @@ impl Host {
                     );
                     self.manager.remove(id)?;
                     displays.refresh()?;
-                    Response::Removed { id }
+                    Response::Removed {
+                        id,
+                        restored_source: None,
+                    }
                 }
             }
         };
@@ -780,6 +795,20 @@ pub(crate) fn host_channel(
             // At most one owned task is outstanding per connection; normal
             // shutdown waits for it before closing its display leases.
             *slot = Some(tokio::spawn(async move {
+                let hold_renewal = matches!(
+                    command,
+                    Request::ReplaceCurrent { .. }
+                        | Request::RestoreReplaced { .. }
+                        | Request::Remove { .. }
+                );
+                // Keep DXGI-triggered DisplayModeChanged renewals waiting until
+                // the topology swap finishes staging the new source AND this
+                // management reply is delivered on the current data channel.
+                let renewal_guard = if hold_renewal {
+                    Some(controls.hold_mode_renewal().await)
+                } else {
+                    None
+                };
                 let worker = owner.clone();
                 let worker_displays = displays.clone();
                 let result = tokio::task::spawn_blocking(move || {
@@ -803,11 +832,14 @@ pub(crate) fn host_channel(
                         ),
                     };
                     let _ = send(&channel, Packet::Response { id, response }).await;
+                    drop(renewal_guard);
                     if renew_display && !owner.stopped.load(Ordering::Acquire) {
                         if let Err(error) = controls.request_mode_renewal(&displays).await {
                             tracing::debug!(%error, "display mode renewal skipped after replacement");
                         }
                     }
+                } else {
+                    drop(renewal_guard);
                 }
                 owner.busy.store(false, Ordering::Release);
             }));
@@ -987,6 +1019,36 @@ mod tests {
                 id: 3,
                 command: Request::RestoreReplaced { id }
             }) if id == restore_id
+        ));
+        let removed_plain = serde_json::to_vec(&Packet::Response {
+            id: 4,
+            response: Response::Removed {
+                id: restore_id,
+                restored_source: None,
+            },
+        })
+        .unwrap();
+        assert!(
+            !String::from_utf8_lossy(&removed_plain).contains("restored_source"),
+            "plain Removed keeps backward-compatible wire JSON"
+        );
+        let removed_restored = serde_json::to_vec(&Packet::Response {
+            id: 5,
+            response: Response::Removed {
+                id: restore_id,
+                restored_source: Some(r"\\.\DISPLAY2".into()),
+            },
+        })
+        .unwrap();
+        assert!(matches!(
+            parse(&removed_restored),
+            Some(Packet::Response {
+                id: 5,
+                response: Response::Removed {
+                    id,
+                    restored_source: Some(src)
+                }
+            }) if id == restore_id && src == r"\\.\DISPLAY2"
         ));
         assert!(parse(br#"{"type":"request","id":1,"command":{"action":"create","spec":{"width":1920,"height":1080,"refresh_millihz":60000,"hdr":false}},"unknown":true}"#).is_none());
         assert!(parse(br#"{"type":"request","id":0,"command":{"action":"inspect"}}"#).is_none());

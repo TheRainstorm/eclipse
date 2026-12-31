@@ -693,6 +693,12 @@ impl Manager {
     pub(crate) fn preparation_in_flight(&self) -> bool {
         self.preparation.in_flight() || self.editing_mode.load(Ordering::Acquire)
     }
+    /// Blocks until any in-flight display layout mutation (such as an atomic
+    /// physical-display replace or restore) has finished and staged its target
+    /// source on the active session.
+    pub(crate) fn wait_layout_change(&self) {
+        drop(self.entries.lock());
+    }
     fn begin_layout_change(&self) -> Result<LayoutChange<'_>> {
         if self.editing_mode.swap(true, Ordering::AcqRel) {
             return Err(Error::Platform("another virtual display edit is running".into()));

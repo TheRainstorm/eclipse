@@ -3473,5 +3473,8 @@
   "已恢复原物理显示器": "Restored original physical display",
   "另一项虚拟显示器操作尚未完成，请稍候": "Another virtual display operation is still in progress, please wait",
   "替换物理屏：{phys}": "Replaces: {phys}",
-  "关闭此临时替换虚拟屏，并恢复原来的物理显示器与桌面布局。": "Close this temporary replacement virtual display and restore the original physical monitor and desktop layout."
+  "关闭此临时替换虚拟屏，并恢复原来的物理显示器与桌面布局。": "Close this temporary replacement virtual display and restore the original physical monitor and desktop layout.",
+  "正在切换至替换虚拟屏…": "Switching to replacement virtual display…",
+  "当前版本：v{}": "Current version: v{}",
+  "当前已是最新版本（最新正式版：{}，来源：{}）": "Up to date (latest release: {}, via {})"
 }

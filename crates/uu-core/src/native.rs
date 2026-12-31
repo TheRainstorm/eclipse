@@ -613,6 +613,7 @@ async fn send_video(
         let allow_headless=displays.first_offer() && !*stop.borrow();
         let request=initial_request.filter(|request| initial_supported || request.virtual_spec().is_some());
         let (source,reply)=tokio::task::spawn_blocking(move||->Result<_> {
+            crate::virtual_display::Manager::shared().wait_layout_change();
             let Some(request)=request else {
                 let select = |headless: Option<&str>| match headless {
                     Some(source) => displays.prepare_initial_source(source),
@@ -949,6 +950,19 @@ async fn send_video(
                         (displays.as_ref().filter(|_| mode_renewal), &encoded)
                     {
                         if matches!(error.downcast_ref::<uu_capture::CaptureError>(), Some(uu_capture::CaptureError::DisplayModeChanged)) {
+                            // Wait for any in-flight host display mutation (HDR toggle,
+                            // virtual-display replace/restore) to finish staging its
+                            // target source and replying before timing client confirmation.
+                            let mut aborted = false;
+                            tokio::select! {
+                                _ = cancelled(&mut stop) => {peer.diagnostics.exit("stop_requested"); aborted = true;},
+                                _ = &mut deadline => {peer.diagnostics.exit("session_limit"); aborted = true;},
+                                _ = controls.closed.notified() => {peer.diagnostics.exit("control_closed"); aborted = true;},
+                                _ = controls.wait_display_operation() => {},
+                            }
+                            if aborted {
+                                break;
+                            }
                             let confirmation = async {
                                 controls.request_mode_renewal(displays).await?;
                                 if !displays.switching() {

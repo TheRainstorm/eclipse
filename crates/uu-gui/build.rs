@@ -55,10 +55,13 @@ fn embed_provenance() {
         .chain(git(&["symbolic-ref", "-q", "HEAD"]).map(|s| s.trim().to_owned()))
     {
         if let Some(path) = git(&["rev-parse", "--git-path", &name]) {
-            println!(
-                "cargo:rerun-if-changed={}",
-                root.join(path.trim()).display()
-            );
+            let full = root.join(path.trim());
+            // Emitting a nonexistent path (such as .git/packed-refs in fresh CI
+            // checkouts) forces Cargo to re-run build.rs and recompile uu-gui
+            // on every single invocation.
+            if full.exists() {
+                println!("cargo:rerun-if-changed={}", full.display());
+            }
         }
     }
     let mut args = vec!["status", "--porcelain", "--ignore-submodules=none", "--untracked-files=normal", "--"];

@@ -67,11 +67,24 @@ class UuPackageTests(unittest.TestCase):
             self.assertEqual(environment['CARGO_ENCODED_RUSTFLAGS'],'-C\x1fprefer-dynamic')
             self.assertTrue((workspace/'member/src/lib.rs').is_file())
             self.assertEqual((workspace/'rust-toolchain.toml').read_text(), '[toolchain]\nchannel = "1.95.0"\n')
-        with patch.dict(os.environ, {'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS': '-C prefer-dynamic -C link-arg=-fuse-ld=lld'}):
+        with patch.dict(os.environ, {'RUSTFLAGS': '-C prefer-dynamic -C link-arg=-fuse-ld=lld'}):
+            os.environ.pop('CARGO_ENCODED_RUSTFLAGS', None)
+            os.environ.pop('CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS', None)
+            _, environment = package_uu.prepare_workspace(engine, source, 'x86_64-unknown-linux-gnu')
+        self.assertEqual(environment['CARGO_ENCODED_RUSTFLAGS'], '-C\x1fprefer-dynamic\x1f-C\x1flink-arg=-fuse-ld=lld')
+        (engine/'.cargo/config.toml').write_text(
+            '[build]\ntarget-dir="configured-target"\n'
+            '[target.\'cfg(target_os = "linux")\']\n'
+            'rustflags=["-C","prefer-dynamic","-C","link-arg=-Wl,-rpath,$ORIGIN"]\n'
+        )
+        with patch.dict(os.environ, {'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS': '-C link-arg=-fuse-ld=lld'}):
             os.environ.pop('CARGO_ENCODED_RUSTFLAGS', None)
             os.environ.pop('RUSTFLAGS', None)
             _, environment = package_uu.prepare_workspace(engine, source, 'x86_64-unknown-linux-gnu')
-        self.assertEqual(environment['CARGO_ENCODED_RUSTFLAGS'], '-C\x1fprefer-dynamic\x1f-C\x1flink-arg=-fuse-ld=lld')
+        self.assertEqual(
+            environment['CARGO_ENCODED_RUSTFLAGS'],
+            '-C\x1flink-arg=-fuse-ld=lld\x1f-C\x1fprefer-dynamic\x1f-C\x1flink-arg=-Wl,-rpath,$ORIGIN',
+        )
 
     def build_fixture(self, sdk='f'*64):
         application = self.root/'application'; application.mkdir()

@@ -10,9 +10,24 @@ impl State {
         }
         let mut catalogs=Vec::new();
         let mut virtual_catalogs=Vec::new();
+        let mut rebounds=Vec::new();
         for window in &mut self.windows {
+            let window_id = window.id;
             for session in window.sessions.iter_mut().filter(|s|!s.app.exit_requested&&!s.app.controller.closing()) {
                 let Some(view)=window.views.iter_mut().find(|v|v.id==session.id) else{continue;};
+                if let Some((old_source, new_target)) = session.app.displays.take_rebound_source() {
+                    let device = base_key(&view.launch.target);
+                    view.source = Some(new_target.clone());
+                    if let ConnectionTarget::NativeDisplay { display, .. } = &mut view.launch.target.connection {
+                        *display = new_target.clone();
+                    }
+                    if let Some(stream_target) = &mut session.app.stream_target {
+                        if let ConnectionTarget::NativeDisplay { display, .. } = &mut stream_target.connection {
+                            *display = new_target.clone();
+                        }
+                    }
+                    rebounds.push((window_id, session.id, device, old_source, new_target.source));
+                }
                 let Some(handle)=session.app.controller.as_ref() else{continue;};
                 if handle.stats.virtual_displays.available.load(Ordering::Acquire) {
                     let inquiry=self.inquiries.entry(session.id).or_insert((Instant::now(),None));
@@ -68,16 +83,51 @@ impl State {
                 }
             }
         }
+        for (window_id, session_id, device, old_source, new_source) in rebounds {
+            if let Some(window) = self.windows.iter_mut().find(|w| w.id == window_id) {
+                window.discovered_sources.remove(&(device.clone(), old_source));
+                window.discovered_sources.insert((device.clone(), new_source.clone()));
+                // Drop any idle duplicate discovered tab that now points to the
+                // same source owned in-place by this rebound session.
+                let active = window.active;
+                let sessions = &window.sessions;
+                let pending = &window.pending;
+                window.views.retain(|view| {
+                    let duplicate = view.id != session_id
+                        && view.discovered
+                        && view.id != active
+                        && !sessions.iter().any(|s| s.id == view.id)
+                        && !pending.iter().any(|l| l.target.key() == view.launch.target.key())
+                        && base_key(&view.launch.target) == device
+                        && view
+                            .source
+                            .as_ref()
+                            .is_some_and(|s| s.source.eq_ignore_ascii_case(&new_source));
+                    !duplicate
+                });
+            }
+        }
         self.reconcile_discovered_views();
         // An explicit virtual launch owns its eventual source before SDP tells
         // us its name. Wait for that binding instead of adding a competing lazy
         // view as soon as the original connection sees the new desktop output.
+        // Likewise pause automatic lazy-tab discovery while an in-place
+        // physical/virtual display swap is settling on this device.
         let creating:std::collections::HashSet<_>=self.windows.iter().flat_map(|window| {
-            window.views.iter().filter(|view|view.source.is_none()&&view.launch.target.connection.virtual_display().is_some()
+            let launching = window.views.iter().filter(|view|view.source.is_none()&&view.launch.target.connection.virtual_display().is_some()
                 && (window.pending.iter().any(|launch|launch.target.key()==view.launch.target.key())
                     ||window.sessions.iter().any(|session|session.id==view.id&&!session.app.exit_requested&&!session.app.controller.closing()
                         &&(session.app.connect_deferred||session.app.controller.as_ref().is_some_and(|handle|!handle.stopped.load(Ordering::Acquire))))))
-                .map(|view|base_key(&view.launch.target))
+                .map(|view|base_key(&view.launch.target));
+            let swapping = window.sessions.iter().filter(|session| {
+                !session.app.exit_requested
+                    && !session.app.controller.closing()
+                    && (session.app.displays.in_place_swap_active()
+                        || session.app.virtual_display.pending_replace_active())
+            }).filter_map(|session| {
+                window.views.iter().find(|v| v.id == session.id).map(|v| base_key(&v.launch.target))
+            });
+            launching.chain(swapping)
         }).collect();
         // A normal connection owns every source it has ever discovered as a
         // lazy view. A host may publish its catalog in more than one packet;

@@ -132,6 +132,11 @@ enum Startup {
     Waiting(Instant),
     Finished,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingReplace {
+    Replace,
+    Restore(uu_core::virtual_display::LeaseId),
+}
 #[derive(Clone,PartialEq,Eq)]
 struct DisplayEditor { id:uu_core::virtual_display::LeaseId, name:String, spec:Spec }
 impl From<&Display> for DisplayEditor {
@@ -232,7 +237,10 @@ pub struct State {
     uncertain_owners: BTreeSet<LocalOwner>,
     pending: Option<(u64, Instant)>,
     pending_timed_out: bool,
-    pending_replace_kind: Option<bool>,
+    pending_replace: Option<PendingReplace>,
+    swap_begin: Option<(String, bool)>,
+    swap_target_source: Option<String>,
+    swap_failed: bool,
     last_synced_snapshot: Option<Instant>,
     pub source: Option<(String, Instant)>,
     source_timed_out: bool,
@@ -341,7 +349,10 @@ impl State {
         self.pending = None;
         self.deferred_request = None;
         self.pending_timed_out = false;
-        self.pending_replace_kind = None;
+        self.pending_replace = None;
+        self.swap_begin = None;
+        self.swap_target_source = None;
+        self.swap_failed = false;
         self.last_synced_snapshot = None;
         self.source = None;
         self.source_timed_out = false;
@@ -606,7 +617,20 @@ impl State {
         self.busy()
     }
     pub(super) fn pending_replace_kind(&self) -> Option<bool> {
-        self.pending_replace_kind
+        self.pending_replace
+            .map(|kind| matches!(kind, PendingReplace::Replace))
+    }
+    pub(super) fn pending_replace_active(&self) -> bool {
+        self.pending_replace.is_some()
+    }
+    pub(super) fn take_swap_begin(&mut self) -> Option<(String, bool)> {
+        self.swap_begin.take()
+    }
+    pub(super) fn take_swap_target_source(&mut self) -> Option<String> {
+        self.swap_target_source.take()
+    }
+    pub(super) fn take_swap_failed(&mut self) -> bool {
+        std::mem::take(&mut self.swap_failed)
     }
     pub(super) fn replace_current(
         &mut self,
@@ -618,7 +642,7 @@ impl State {
             client,
             Request::ReplaceCurrent { spec, target_source },
             uu_i18n::text("正在用本地比例虚拟屏替换当前显示器…"),
-            true,
+            PendingReplace::Replace,
         )
     }
     pub(super) fn restore_replaced(
@@ -630,7 +654,7 @@ impl State {
             client,
             Request::RestoreReplaced { id },
             uu_i18n::text("正在恢复原物理显示器…"),
-            false,
+            PendingReplace::Restore(id),
         )
     }
     fn submit_replace(
@@ -638,7 +662,7 @@ impl State {
         client: &Client,
         request: Request,
         progress: &str,
-        replacing: bool,
+        kind: PendingReplace,
     ) -> Result<String, String> {
         if self.busy() && !self.inspect_inflight {
             return Err(uu_i18n::text("另一项虚拟显示器操作尚未完成，请稍候").into());
@@ -648,7 +672,8 @@ impl State {
                 self.pending = Some((id, Instant::now()));
                 self.inspect_inflight = false;
                 self.pending_timed_out = false;
-                self.pending_replace_kind = Some(replacing);
+                self.pending_replace = Some(kind);
+                self.swap_failed = false;
                 self.remote_refresh_attempted = false;
                 self.details.clear();
                 self.message(Kind::Progress, progress.into());
@@ -684,7 +709,7 @@ impl State {
                 Response::Created { display } => {
                     if display.enabled||display.cleanup_pending {self.foreground_displays.insert(display.id);}
                 }
-                Response::Removed { id } => {
+                Response::Removed { id, .. } => {
                     self.foreground_displays.remove(id);
                 }
                 Response::Error { .. } => {}
@@ -758,8 +783,10 @@ impl State {
                     self.startup = Some(Startup::Finished);
                 }
                 let is_replacement = display.replaced_display.is_some();
-                self.pending_replace_kind = None;
-                if matches!(display.owner, Owner::Session(_)) && !is_replacement {
+                self.pending_replace = None;
+                if is_replacement {
+                    self.swap_target_source = Some(display.source.clone());
+                } else if matches!(display.owner, Owner::Session(_)) {
                     self.source = Some((display.source.clone(), Instant::now()));
                     self.source_timed_out = false;
                 }
@@ -788,13 +815,17 @@ impl State {
                 self.details.clear();
                 self.next_inventory_check=Some(Instant::now());
             }
-            Response::Removed { id } => {
-                let was_replacement = self
-                    .displays
-                    .iter()
-                    .find(|d| d.id == id)
-                    .is_some_and(|d| d.replaced_display.is_some());
-                self.pending_replace_kind = None;
+            Response::Removed { id, restored_source } => {
+                let was_replacement = restored_source.is_some()
+                    || self
+                        .displays
+                        .iter()
+                        .find(|d| d.id == id)
+                        .is_some_and(|d| d.replaced_display.is_some());
+                self.pending_replace = None;
+                if let Some(source) = restored_source {
+                    self.swap_target_source = Some(source);
+                }
                 self.displays.retain(|d| d.id != id);
                 self.editors.remove(&id);
                 if !was_replacement {
@@ -818,7 +849,9 @@ impl State {
                 self.enable_after_install = None;
                 self.driver_check_pending=false;
                 self.submitted_editor=None;
-                self.pending_replace_kind = None;
+                if self.pending_replace.take().is_some() {
+                    self.swap_failed = true;
+                }
                 if self.startup.is_some() {
                     self.startup = Some(Startup::Finished);
                 }
@@ -925,40 +958,6 @@ impl State {
                 .into(),
             );
         }
-        if let Some(client) = client {
-            if let Some(updated) = client.catalog_updated() {
-                if self.last_synced_snapshot.is_none_or(|prev| updated > prev) {
-                    self.last_synced_snapshot = Some(updated);
-                    if let Some((status, displays)) = client.snapshot() {
-                        if !self.open {
-                            self.status = Some(status);
-                            self.displays = displays;
-                        }
-                    }
-                    if let Some((_, started)) = self.pending {
-                        if self.pending_replace_kind.is_some() && updated > started {
-                            let replacing = self.pending_replace_kind.take().unwrap_or(true);
-                            self.pending = None;
-                            self.pending_timed_out = false;
-                            self.inspect_inflight = false;
-                            if let Some((status, displays)) = client.snapshot() {
-                                self.status = Some(status);
-                                self.displays = displays;
-                            }
-                            self.message(
-                                Kind::Success,
-                                uu_i18n::text(if replacing {
-                                    "已用本地比例虚拟屏替换当前显示器"
-                                } else {
-                                    "已恢复原物理显示器"
-                                })
-                                .into(),
-                            );
-                        }
-                    }
-                }
-            }
-        }
         if let Some((id, started)) = self.pending {
             if let Some(response) = client.and_then(|client| client.take_response(id)) {
                 self.pending = None;
@@ -978,6 +977,57 @@ impl State {
                     )
                     .into(),
                 );
+            }
+        }
+        if let Some(client) = client {
+            if let Some(updated) = client.catalog_updated() {
+                if self.last_synced_snapshot.is_none_or(|prev| updated > prev) {
+                    self.last_synced_snapshot = Some(updated);
+                    if let Some((status, displays)) = client.snapshot() {
+                        let settled = self.pending.zip(self.pending_replace).and_then(
+                            |((_, started), kind)| {
+                                if updated <= started {
+                                    return None;
+                                }
+                                match kind {
+                                    PendingReplace::Replace => displays
+                                        .iter()
+                                        .find(|d| {
+                                            d.replaced_display.is_some()
+                                                && !self.displays.iter().any(|old| old.id == d.id)
+                                        })
+                                        .map(|d| (true, Some(d.source.clone()))),
+                                    PendingReplace::Restore(restore_id) => {
+                                        (!displays.iter().any(|d| d.id == restore_id))
+                                            .then_some((false, None))
+                                    }
+                                }
+                            },
+                        );
+                        if !self.open || settled.is_some() {
+                            self.status = Some(status);
+                            self.displays = displays;
+                        }
+                        if let Some((replacing, target_source)) = settled {
+                            self.pending_replace = None;
+                            self.pending = None;
+                            self.pending_timed_out = false;
+                            self.inspect_inflight = false;
+                            if let Some(src) = target_source {
+                                self.swap_target_source = Some(src);
+                            }
+                            self.message(
+                                Kind::Success,
+                                uu_i18n::text(if replacing {
+                                    "已用本地比例虚拟屏替换当前显示器"
+                                } else {
+                                    "已恢复原物理显示器"
+                                })
+                                .into(),
+                            );
+                        }
+                    }
+                }
             }
         }
         if !self.source_timed_out
@@ -1309,6 +1359,22 @@ impl State {
             if let Some(client) = client {
                 if matches!(command, Request::Create { .. }) {
                     self.create_requested = true;
+                } else if let Request::RestoreReplaced { id } = command {
+                    let current_src = self
+                        .displays
+                        .iter()
+                        .find(|d| d.id == id && d.replaced_display.is_some())
+                        .filter(|d| {
+                            self.fixed_source
+                                .as_deref()
+                                .is_some_and(|s| s.eq_ignore_ascii_case(&d.source))
+                        })
+                        .map(|d| d.source.clone());
+                    if self.restore_replaced(client, id).is_ok() {
+                        if let Some(src) = current_src {
+                            self.swap_begin = Some((src, false));
+                        }
+                    }
                 } else {
                     self.remote(client, command);
                 }
@@ -1817,7 +1883,7 @@ mod tests {
         let created=display();
         state.receive(Response::Created{display:created.clone()},Some(LocalOwner::Background));
         assert!(state.next_inventory_check.is_some_and(|at|at<=Instant::now()),"creation schedules a read-only inventory refresh");
-        state.receive(Response::Removed{id:second.id},Some(LocalOwner::Background));
+        state.receive(Response::Removed{id:second.id,restored_source:None},Some(LocalOwner::Background));
         assert!(!state.editors.contains_key(&second.id));
         assert!(state.next_inventory_check.is_some_and(|at|at<=Instant::now()),"deletion updates capacity automatically");
     }
@@ -1952,7 +2018,7 @@ mod tests {
     #[test]
     fn success_expires_across_inventory_refresh_without_clearing_a_newer_stream_notice() {
         let mut state=State{local_owner:Some(LocalOwner::Background),..Default::default()};
-        state.receive(Response::Removed{id:display().id},Some(LocalOwner::Background));
+        state.receive(Response::Removed{id:display().id,restored_source:None},Some(LocalOwner::Background));
         let mut stream_notice=String::new();
         state.forward_notice(&mut stream_notice);
         assert_eq!(stream_notice,uu_i18n::text("虚拟副屏已移除"));
@@ -2043,7 +2109,7 @@ mod tests {
         );
         assert_eq!(state.displays, vec![background]);
         state.receive(
-            Response::Removed { id: foreground.id },
+            Response::Removed { id: foreground.id, restored_source: None },
             Some(LocalOwner::Background),
         );
         assert!(
@@ -2051,7 +2117,7 @@ mod tests {
             "a background reply cannot release a foreground lease"
         );
         state.receive(
-            Response::Removed { id: foreground.id },
+            Response::Removed { id: foreground.id, restored_source: None },
             Some(LocalOwner::Foreground),
         );
         assert!(!state.owns_foreground_displays());
@@ -2379,6 +2445,18 @@ impl crate::App {
         }
         self.virtual_display
             .poll(stats.as_ref().map(|stats| &stats.virtual_displays));
+        if let Some((old_source, replacing)) = self.virtual_display.take_swap_begin() {
+            if let Some(stats) = &stats {
+                stats.native_displays.clear_exact_mode();
+            }
+            self.displays.begin_in_place_swap(old_source, replacing);
+        }
+        if let Some(target_source) = self.virtual_display.take_swap_target_source() {
+            self.displays.expect_in_place_swap_source(target_source);
+        }
+        if self.virtual_display.take_swap_failed() {
+            self.displays.cancel_in_place_swap();
+        }
         if let Some((_,displays))=stats.as_ref().and_then(|stats|stats.virtual_displays.snapshot()) {
             if let Some(source)=self.fixed_display_target() {
                 if let Some(display)=displays.iter().find(|display|display.source==source.source) {

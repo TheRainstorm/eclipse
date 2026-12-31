@@ -1724,3 +1724,90 @@ fn stream_session_center_shortcut_and_tool_share_only_the_active_view() {
     app.retire_stopped_controller(&ctx);
     assert!(!app.stream_center.expanded() && app.controller.is_none());
 }
+
+#[test]
+fn in_place_virtual_replace_and_restore_rebind_the_same_tab_without_spawning_duplicates() {
+    let phys0 = generated_screen(0);
+    let phys1 = generated_screen(1);
+    let (mut state, stats, _, session_id) = catalog_state(vec![phys0.clone(), phys1.clone()], 1);
+    state.sync_owned_views();
+    assert_eq!(state.windows[0].views.len(), 2);
+    assert_eq!(
+        state.windows[0]
+            .views
+            .iter()
+            .find(|v| v.id == session_id)
+            .unwrap()
+            .source
+            .as_ref()
+            .unwrap()
+            .source,
+        "Generated source 1"
+    );
+
+    // 1) Begin in-place replace on the active tab (Generated source 1 -> Virtual replacement).
+    let app = &mut state.windows[0].sessions[0].app;
+    app.displays.begin_in_place_swap("Generated source 1".into(), true);
+    app.displays.expect_in_place_swap_source("Virtual replace 4".into());
+
+    // Host publishes new catalog with Virtual replace 4 active and Generated source 1 gone.
+    let virt = uu_core::screen_control::RemoteScreen {
+        id: 3,
+        display_name: "Virtual replace 4".into(),
+        refresh_hz: 120,
+        kind: 1,
+        width: 2880,
+        height: 1800,
+        dpi_scale: None,
+        primary: false,
+        video_track_index: 0,
+    };
+    *stats.remote_screens.lock().unwrap() = uu_core::screen_control::RemoteScreens {
+        current_id: 3,
+        screens: vec![
+            uu_core::screen_control::RemoteScreen {
+                video_track_index: -1,
+                ..phys0.clone()
+            },
+            virt.clone(),
+        ],
+    };
+    state.windows[0].sessions[0].app.poll_displays(&[0]);
+    state.sync_owned_views();
+
+    // Still exactly 2 tabs (phys0 + the SAME session_id tab, now bound to Virtual replace 4).
+    assert_eq!(state.windows[0].views.len(), 2);
+    let view = state.windows[0].views.iter().find(|v| v.id == session_id).unwrap();
+    assert_eq!(view.source.as_ref().unwrap().source, "Virtual replace 4");
+    assert_eq!(state.windows[0].active, session_id);
+    assert!(!uu_i18n::matches(
+        &state.windows[0].sessions[0].app.displays.notice,
+        "固定显示器不可用，正在等待原显示器恢复；也可关闭此标签"
+    ));
+
+    // 2) Restore back in-place (Virtual replace 4 -> Generated source 1).
+    let app = &mut state.windows[0].sessions[0].app;
+    app.displays.begin_in_place_swap("Virtual replace 4".into(), false);
+    app.displays.expect_in_place_swap_source("Generated source 1".into());
+    *stats.remote_screens.lock().unwrap() = uu_core::screen_control::RemoteScreens {
+        current_id: 1,
+        screens: vec![
+            uu_core::screen_control::RemoteScreen {
+                video_track_index: -1,
+                ..phys0.clone()
+            },
+            uu_core::screen_control::RemoteScreen {
+                video_track_index: 0,
+                ..phys1.clone()
+            },
+        ],
+    };
+    state.windows[0].sessions[0].app.poll_displays(&[0]);
+    state.sync_owned_views();
+
+    // Still exactly 2 tabs; same tab is smoothly back on Generated source 1!
+    assert_eq!(state.windows[0].views.len(), 2);
+    let view = state.windows[0].views.iter().find(|v| v.id == session_id).unwrap();
+    assert_eq!(view.source.as_ref().unwrap().source, "Generated source 1");
+    assert_eq!(state.windows[0].active, session_id);
+}

@@ -66,7 +66,9 @@ def main():
     args = parser.parse_args()
     source = revision()
     definition = json.loads(args.manifest.read_text())
-    sdk, standard, metadata = plugin_sdk.build(ROOT, args.target, ['uu-gui', 'uu-cli'], args.features)
+    sdk, standard, metadata = plugin_sdk.build(
+        ROOT, args.target, ['uu-plugin-sdk', 'uu-gui', 'uu-cli'], args.features, library_only=True
+    )
     application_source = None
     application_sdk, application_standard = sdk, standard
     if args.application:
@@ -75,7 +77,9 @@ def main():
             raise RuntimeError('application package does not match this plugin SDK')
         application_source = installed.get('source_commit')
         application_sdk, application_standard = args.application / sdk.name, args.application / standard.name
-    _, _, extension_metadata = plugin_sdk.build(ROOT, args.target, ['uu-gui', 'uu-cli', definition['package']], args.features)
+    _, _, extension_metadata = plugin_sdk.build(
+        ROOT, args.target, ['uu-gui', 'uu-cli', definition['package']], args.features, library_only=True
+    )
     if extension_metadata['sdk_id'] != metadata['sdk_id']:
         raise RuntimeError('plugin dependencies change the application SDK contract')
     workspace = json.loads(subprocess.check_output(['cargo', 'metadata', '--locked', '--format-version', '1', '--no-deps'], cwd=ROOT, text=True))

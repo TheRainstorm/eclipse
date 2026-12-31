@@ -16,6 +16,8 @@ pub(super) struct Displays {
     initial_selection_checked: bool,
     initial_display: Option<super::sessions::DisplayTarget>,
     fixed_display: Option<super::sessions::DisplayTarget>,
+    in_place_swap: Option<InPlaceSwap>,
+    rebound_source: Option<(String, super::sessions::DisplayTarget)>,
     pub(super) persistent_virtual: bool,
     awaiting_virtual: bool,
     remember_on_confirmation: Option<i32>,
@@ -37,6 +39,12 @@ pub(super) struct Displays {
     settings_sent: Option<(u64, i32, u32, CaptureProfile)>,
     bindings: HashMap<u32, i32>,
     last_frames: HashMap<u32, Instant>,
+}
+struct InPlaceSwap {
+    old_source: String,
+    expected_source: Option<String>,
+    replacing: bool,
+    started: Instant,
 }
 struct Pending {
     request: u64,
@@ -83,7 +91,124 @@ impl Displays {
         }
         self.fixed_display.clone().map(|target|InitialRequest::Existing{id:target.id,source:target.source})
     }
+    pub(super) fn begin_in_place_swap(&mut self, old_source: String, replacing: bool) {
+        self.in_place_swap = Some(InPlaceSwap {
+            old_source,
+            expected_source: None,
+            replacing,
+            started: Instant::now(),
+        });
+        self.queued = None;
+        self.notice = uu_i18n::text(if replacing {
+            "正在切换至替换虚拟屏…"
+        } else {
+            "正在恢复原物理显示器…"
+        })
+        .into();
+    }
+    pub(super) fn expect_in_place_swap_source(&mut self, source: String) {
+        if let Some(swap) = &mut self.in_place_swap {
+            if !source.is_empty() {
+                swap.expected_source = Some(source);
+            }
+        }
+    }
+    pub(super) fn cancel_in_place_swap(&mut self) {
+        if self.in_place_swap.take().is_some()
+            && self.initial_display.is_none()
+            && self.pending.is_none()
+            && self.connection_error.is_none()
+        {
+            self.blocked = false;
+        }
+    }
+    pub(super) fn in_place_swap_active(&self) -> bool {
+        self.in_place_swap.is_some()
+    }
+    pub(super) fn take_rebound_source(&mut self) -> Option<(String, super::sessions::DisplayTarget)> {
+        self.rebound_source.take()
+    }
     fn reconcile_fixed_source(&mut self,screens:&RemoteScreens) {
+        if let Some(swap) = &self.in_place_swap {
+            if swap.started.elapsed() > Duration::from_secs(25) {
+                self.in_place_swap = None;
+            } else {
+                let matched = if let Some(expected) = &swap.expected_source {
+                    let mut found = screens
+                        .screens
+                        .iter()
+                        .filter(|s| s.display_name.eq_ignore_ascii_case(expected));
+                    let candidate = found.next().filter(|_| found.next().is_none()).cloned();
+                    // Wait for the host's DisplayModeChanged renewal to land on
+                    // `expected` so we do not issue a racing SelectDisplay RPC;
+                    // fall back to active selection after 3s if renewal didn't fire.
+                    candidate.filter(|s| {
+                        s.id == screens.current_id
+                            || swap.started.elapsed() >= Duration::from_secs(3)
+                    })
+                } else {
+                    // Fallback if media renewal raced ahead of the management reply:
+                    // only adopt the new active source after the old source left.
+                    let old_gone = !screens
+                        .screens
+                        .iter()
+                        .any(|s| s.display_name.eq_ignore_ascii_case(&swap.old_source));
+                    old_gone
+                        .then(|| screens.selected())
+                        .flatten()
+                        .filter(|s| {
+                            !s.display_name.is_empty()
+                                && screens
+                                    .screens
+                                    .iter()
+                                    .filter(|other| {
+                                        other.display_name.eq_ignore_ascii_case(&s.display_name)
+                                    })
+                                    .count()
+                                    == 1
+                        })
+                        .cloned()
+                };
+                if let Some(screen) = matched {
+                    let old_source = swap.old_source.clone();
+                    let replacing = swap.replacing;
+                    let target = super::sessions::DisplayTarget {
+                        id: screen.id,
+                        source: screen.display_name.clone(),
+                    };
+                    self.in_place_swap = None;
+                    self.fixed_display = Some(target.clone());
+                    self.initial_display = Some(target.clone());
+                    self.initial_selection_checked = false;
+                    self.selected = Some(screen.id);
+                    self.pending = None;
+                    self.queued = None;
+                    self.blocked = true;
+                    self.notice = uu_i18n::text(if replacing {
+                        "正在切换至替换虚拟屏…"
+                    } else {
+                        "正在恢复原物理显示器…"
+                    })
+                    .into();
+                    self.rebound_source = Some((old_source, target));
+                    return;
+                }
+                if self
+                    .fixed_display
+                    .as_ref()
+                    .is_some_and(|target| target.resolve(&screens.screens) != Ok(screens.current_id))
+                {
+                    self.blocked = true;
+                    self.notice = uu_i18n::text(if swap.replacing {
+                        "正在切换至替换虚拟屏…"
+                    } else {
+                        "正在恢复原物理显示器…"
+                    })
+                    .into();
+                }
+                return;
+            }
+        }
         let Some(target)=self.fixed_display.clone() else{return;};
         let result=target.resolve(&screens.screens);
         if result==Ok(screens.current_id){return;}
@@ -115,7 +240,7 @@ impl Displays {
         self.notice=uu_i18n::text("正在准备指定显示器…").into();
     }
     fn restore_selection(&mut self, screens: &RemoteScreens, catalog_current: bool, control_ready: bool) -> Option<i32> {
-        if self.awaiting_virtual || self.initial_selection_checked || self.pending.is_some() || !catalog_current || !control_ready {return None;}
+        if self.awaiting_virtual || self.in_place_swap.is_some() || self.initial_selection_checked || self.pending.is_some() || !catalog_current || !control_ready {return None;}
         if let Some(target)=&self.initial_display {
             match target.resolve(&screens.screens) {
                 Ok(id)=>{
@@ -159,6 +284,7 @@ impl Displays {
         self.connection_error = Some(message);
         self.refresh_alternative = None;
         self.initial_display = None;
+        self.in_place_swap = None;
         self.awaiting_virtual = false;
         self.pending = None;
         self.queued = None;
@@ -987,5 +1113,71 @@ mod tests {
         d.profiles.clear();
         d.capture_response(2002, true);
         assert!(!d.settings_match(42, 2, profile));
+    }
+    #[test]
+    fn in_place_swap_rebinds_fixed_display_seamlessly_for_replace_and_restore() {
+        let mut d = explicit(1, "Source 1");
+        assert_eq!(d.restore_selection(&catalog(1), true, true), None);
+        d.confirm_initial_current(&catalog(1), true, true, true);
+        assert!(d.ready());
+
+        // 1) Normal replace: Response::Created sets expected_source before renewed catalog arrives.
+        d.begin_in_place_swap("Source 1".into(), true);
+        assert!(d.in_place_swap_active());
+        d.expect_in_place_swap_source("Virtual 4".into());
+
+        // Intermediate catalog where Source 1 is gone and Virtual 4 hasn't appeared yet:
+        // must NOT show "固定显示器不可用".
+        let mut transient = catalog(0);
+        transient.screens.retain(|s| s.id == 0);
+        d.reconcile_fixed_source(&transient);
+        assert!(!d.ready());
+        assert!(!uu_i18n::matches(
+            &d.notice,
+            "固定显示器不可用，正在等待原显示器恢复；也可关闭此标签"
+        ));
+
+        // Renewed catalog with Virtual 4 as current_id: rebinds in-place with zero extra RPC.
+        let mut replaced_cat = catalog(0);
+        replaced_cat.current_id = 3;
+        replaced_cat.screens[0].video_track_index = -1;
+        replaced_cat.screens[1] = uu_core::screen_control::RemoteScreen {
+            id: 3,
+            display_name: "Virtual 4".into(),
+            refresh_hz: 120,
+            kind: 1,
+            width: 2880,
+            height: 1800,
+            dpi_scale: None,
+            primary: false,
+            video_track_index: 0,
+        };
+        d.reconcile_fixed_source(&replaced_cat);
+        assert!(!d.in_place_swap_active());
+        let (old_src, new_target) = d.take_rebound_source().expect("rebound target");
+        assert_eq!(old_src, "Source 1");
+        assert_eq!(new_target.id, 3);
+        assert_eq!(new_target.source, "Virtual 4");
+        assert_eq!(d.restore_selection(&replaced_cat, true, true), None);
+        d.confirm_initial_current(&replaced_cat, true, true, true);
+        assert!(d.ready() && d.notice.is_empty());
+        assert_eq!(d.fixed_display.as_ref().unwrap().source, "Virtual 4");
+
+        // 2) Raced restore: catalog switches back to Source 1 before Response arrives.
+        d.begin_in_place_swap("Virtual 4".into(), false);
+        d.reconcile_fixed_source(&catalog(1));
+        assert!(!d.in_place_swap_active());
+        let (old_src, restored_target) = d.take_rebound_source().expect("restored target");
+        assert_eq!(old_src, "Virtual 4");
+        assert_eq!(restored_target.source, "Source 1");
+        assert_eq!(d.restore_selection(&catalog(1), true, true), None);
+        d.confirm_initial_current(&catalog(1), true, true, true);
+        assert!(d.ready() && d.notice.is_empty());
+        assert_eq!(d.fixed_display.as_ref().unwrap().source, "Source 1");
+
+        // 3) Failed swap rolls back cleanly without locking the existing stream.
+        d.begin_in_place_swap("Source 1".into(), true);
+        d.cancel_in_place_swap();
+        assert!(!d.in_place_swap_active() && d.ready());
     }
 }

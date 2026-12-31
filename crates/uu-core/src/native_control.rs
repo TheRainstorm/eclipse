@@ -669,6 +669,7 @@ pub(crate) struct HostControl {
     capture_mapping: std::sync::OnceLock<uu_capture::DesktopMapping>,
     #[cfg(windows)]
     hdr_operation: tokio::sync::Mutex<()>,
+    display_operation: Arc<tokio::sync::Mutex<()>>,
     pending_display:Mutex<Option<u64>>,
     control_channel: Mutex<std::sync::Weak<RTCDataChannel>>,
     stopped:AtomicBool,
@@ -1121,6 +1122,7 @@ impl HostControl {
             capture_mapping: Default::default(),
             #[cfg(windows)]
             hdr_operation: Default::default(),
+            display_operation: Arc::new(tokio::sync::Mutex::new(())),
             pending_display:Mutex::new(None),
             control_channel: Mutex::default(),
             stopped:AtomicBool::new(false),
@@ -1208,9 +1210,21 @@ impl HostControl {
         }
         Ok(())
     }
+    /// Serializes host-initiated display mode renewals behind an active
+    /// virtual-display replace/restore so `stage_source` and the management
+    /// reply always complete before `DisplayModeChanged` retires the epoch.
+    pub(crate) async fn hold_mode_renewal(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.display_operation.clone().lock_owned().await
+    }
+    pub(crate) async fn wait_display_operation(&self) {
+        #[cfg(windows)]
+        let _hdr = self.hdr_operation.lock().await;
+        let _op = self.display_operation.lock().await;
+    }
     pub async fn request_mode_renewal(&self, displays: &crate::native_displays::Host) -> Result<()> {
         #[cfg(windows)]
         let _hdr = self.hdr_operation.lock().await;
+        let _op = self.display_operation.lock().await;
         let channel = {
             let mut pending = self.pending_display.lock().unwrap();
             // An accepted display selection uses the same confirmation. It

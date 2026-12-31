@@ -199,6 +199,15 @@ struct Offer {
     source_label: String,
 }
 
+#[derive(Clone)]
+enum CheckOutcome {
+    Available(Offer),
+    Current {
+        latest_tag: Option<String>,
+        source_label: String,
+    },
+}
+
 impl Offer {
     fn release_url(&self) -> String {
         format!("{REPOSITORY}/releases/tag/{}", self.tag)
@@ -249,9 +258,12 @@ fn newer(
     release: Release,
     installed: &Version,
     platform: Option<(&str, &str)>,
-) -> Result<Option<Offer>> {
+) -> Result<CheckOutcome> {
     if release.draft || release.prerelease {
-        return Ok(None);
+        return Ok(CheckOutcome::Current {
+            latest_tag: None,
+            source_label: "GitHub".into(),
+        });
     }
     let tag = release.tag_name;
     let version = Version::parse(
@@ -263,7 +275,10 @@ fn newer(
         "Invalid stable release tag"
     );
     if version.cmp_precedence(installed).is_le() {
-        return Ok(None);
+        return Ok(CheckOutcome::Current {
+            latest_tag: Some(tag),
+            source_label: "GitHub".into(),
+        });
     }
     let get = |name: &str, maximum: u64| -> Option<Asset> {
         let mut matches = release.assets.iter().filter(|a| a.name == name);
@@ -279,7 +294,7 @@ fn newer(
             sums: get("SHA256SUMS", META_LIMIT as u64)?,
         })
     });
-    Ok(Some(Offer {
+    Ok(CheckOutcome::Available(Offer {
         tag,
         payload,
         in_app: false,
@@ -292,9 +307,13 @@ fn offer_from_sums(
     installed: &Version,
     platform: Option<(&str, &str)>,
     route: DownloadRoute,
-) -> Result<Option<Offer>> {
+) -> Result<CheckOutcome> {
+    let source_label = route.label().to_owned();
     let Some((kind, extension)) = platform else {
-        return Ok(None);
+        return Ok(CheckOutcome::Current {
+            latest_tag: None,
+            source_label,
+        });
     };
     let prefix = format!("eclipse-{kind}-v");
     let suffix = format!(".{extension}");
@@ -328,10 +347,12 @@ fn offer_from_sums(
         anyhow::bail!("Platform archive missing from SHA256SUMS");
     };
     if version.cmp_precedence(installed).is_le() {
-        return Ok(None);
+        return Ok(CheckOutcome::Current {
+            latest_tag: Some(tag),
+            source_label,
+        });
     }
-    let source_label = route.label().to_owned();
-    Ok(Some(Offer {
+    Ok(CheckOutcome::Available(Offer {
         tag,
         payload: Some(Payload::Mirror {
             archive_name,
@@ -719,7 +740,7 @@ fn current_installation() -> Result<Installation> {
     installation(&executable, env!("UU_BUILD_COMMIT"))
 }
 
-async fn check_github_direct(current: &Version) -> Result<Option<Offer>> {
+async fn check_github_direct(current: &Version) -> Result<CheckOutcome> {
     let client = github()?;
     let response = metadata(request(&client, "releases/latest"), META_LIMIT).await?;
     newer(
@@ -729,7 +750,7 @@ async fn check_github_direct(current: &Version) -> Result<Option<Offer>> {
     )
 }
 
-async fn check_github_head_fallback(current: &Version) -> Result<Option<Offer>> {
+async fn check_github_head_fallback(current: &Version) -> Result<CheckOutcome> {
     let client = github()?;
     let response = client
         .head(format!("{REPOSITORY}/releases/latest"))
@@ -752,7 +773,7 @@ async fn check_github_head_fallback(current: &Version) -> Result<Option<Offer>> 
     )
 }
 
-async fn check_via_mirrors(current: &Version, routes: &[DownloadRoute]) -> Result<Option<Offer>> {
+async fn check_via_mirrors(current: &Version, routes: &[DownloadRoute]) -> Result<CheckOutcome> {
     let client = mirror_client()?;
     let plat = platform().map(|(p, e, _, _)| (p, e));
     let mut last_error: Option<anyhow::Error> = None;
@@ -760,7 +781,7 @@ async fn check_via_mirrors(current: &Version, routes: &[DownloadRoute]) -> Resul
         let url = route.latest_sums_url();
         match metadata(client.get(&url), META_LIMIT).await {
             Ok(bytes) => match offer_from_sums(&bytes, current, plat, route.clone()) {
-                Ok(offer) => return Ok(offer),
+                Ok(outcome) => return Ok(outcome),
                 Err(err) => last_error = Some(err.context(format!("镜像 {} 清单无效", route.label()))),
             },
             Err(err) => last_error = Some(err.context(format!("无法访问镜像 {}", route.label()))),
@@ -769,24 +790,24 @@ async fn check_via_mirrors(current: &Version, routes: &[DownloadRoute]) -> Resul
     Err(last_error.unwrap_or_else(|| anyhow!("没有可用的镜像源")))
 }
 
-async fn check(config: UpdateConfig) -> Result<Option<Offer>> {
+async fn check(config: UpdateConfig) -> Result<CheckOutcome> {
     let current = Version::parse(env!("CARGO_PKG_VERSION"))?;
     let mut update = match config.source {
         UpdateSource::GitHub => match check_github_direct(&current).await {
-            Ok(offer) => offer,
+            Ok(outcome) => outcome,
             Err(api_error) => match check_github_head_fallback(&current).await {
-                Ok(offer) => offer,
+                Ok(outcome) => outcome,
                 Err(_) => return Err(api_error),
             },
         },
         UpdateSource::Auto => match check_github_direct(&current).await {
-            Ok(offer) => offer,
+            Ok(outcome) => outcome,
             Err(api_error) => {
                 let mirrors = builtin_mirror_routes(config.preset_index());
                 match check_via_mirrors(&current, &mirrors).await {
-                    Ok(offer) => offer,
+                    Ok(outcome) => outcome,
                     Err(_) => match check_github_head_fallback(&current).await {
-                        Ok(offer) => offer,
+                        Ok(outcome) => outcome,
                         Err(_) => return Err(api_error),
                     },
                 }
@@ -795,9 +816,9 @@ async fn check(config: UpdateConfig) -> Result<Option<Offer>> {
         UpdateSource::MirrorPreset => {
             let mirrors = builtin_mirror_routes(config.preset_index());
             match check_via_mirrors(&current, &mirrors).await {
-                Ok(offer) => offer,
+                Ok(outcome) => outcome,
                 Err(mirror_err) => match check_github_direct(&current).await {
-                    Ok(offer) => offer,
+                    Ok(outcome) => outcome,
                     Err(_) => return Err(mirror_err),
                 },
             }
@@ -807,7 +828,7 @@ async fn check(config: UpdateConfig) -> Result<Option<Offer>> {
             check_via_mirrors(&current, &routes).await?
         }
     };
-    if let Some(offer) = &mut update {
+    if let CheckOutcome::Available(offer) = &mut update {
         offer.in_app = offer.payload.is_some() && current_installation().is_ok();
     }
     Ok(update)
@@ -1206,7 +1227,10 @@ enum State {
     #[default]
     Idle,
     Checking,
-    Current,
+    Current {
+        latest_tag: Option<String>,
+        source_label: String,
+    },
     Available(Offer),
     Installing,
     Installed(String),
@@ -1226,7 +1250,7 @@ enum OfflineState {
 }
 
 enum Completion {
-    Checked(Result<Option<Offer>>),
+    Checked(Result<CheckOutcome>),
     Installed(Offer, Result<()>),
 }
 
@@ -1337,8 +1361,14 @@ impl Updates {
                             },
                     );
                     match result {
-                        Ok(Some(offer)) => State::Available(offer),
-                        Ok(None) => State::Current,
+                        Ok(CheckOutcome::Available(offer)) => State::Available(offer),
+                        Ok(CheckOutcome::Current {
+                            latest_tag,
+                            source_label,
+                        }) => State::Current {
+                            latest_tag,
+                            source_label,
+                        },
                         Err(error) => State::CheckError(format!("{error:#}")),
                     }
                 }
@@ -1374,7 +1404,10 @@ impl Updates {
             );
 
         ui.separator();
-        ui.strong(text("软件更新"));
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(text("软件更新"));
+            ui.weak(uu_i18n::format!("当前版本：v{}", env!("CARGO_PKG_VERSION")));
+        });
         ui.add_space(4.0);
 
         // Download source / mirror selector
@@ -1460,8 +1493,25 @@ impl Updates {
                     ui.label(text("正在检查更新…"));
                 });
             }
-            State::Current => {
-                ui.label(text("没有比当前版本更新的正式版本。"));
+            State::Current {
+                latest_tag,
+                source_label,
+            } => {
+                if let Some(tag) = latest_tag {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(uu_i18n::format!(
+                            "当前已是最新版本（最新正式版：{}，来源：{}）",
+                            tag,
+                            source_label
+                        ));
+                        ui.hyperlink_to(
+                            text("查看发布说明"),
+                            format!("{REPOSITORY}/releases/tag/{tag}"),
+                        );
+                    });
+                } else {
+                    ui.label(text("没有比当前版本更新的正式版本。"));
+                }
             }
             State::Available(offer) | State::InstallError(offer, _) => {
                 ui.label(uu_i18n::format!(
@@ -1768,31 +1818,38 @@ mod tests {
     fn stable_versions_compare_numerically_and_prereleases_are_not_offered() {
         let local = Version::parse("0.25.2-rc.1").unwrap();
         let windows = Some(("windows-x64", "zip"));
-        let offer = newer(release("v0.25.2", false, false), &local, windows)
-            .unwrap()
-            .unwrap();
+        let offer = match newer(release("v0.25.2", false, false), &local, windows).unwrap() {
+            CheckOutcome::Available(offer) => offer,
+            CheckOutcome::Current { .. } => panic!("expected available update"),
+        };
         match offer.payload.unwrap() {
             Payload::GitHub { archive, .. } => {
                 assert_eq!(archive.name, "eclipse-windows-x64-v0.25.2.zip")
             }
             _ => panic!("expected GitHub payload"),
         }
+        assert!(matches!(
+            newer(release("v0.25.1", false, false), &local, windows).unwrap(),
+            CheckOutcome::Current { latest_tag: Some(ref tag), .. } if tag == "v0.25.1"
+        ));
         for (tag, draft, rc) in [
-            ("v0.25.1", false, false),
             ("v9.0.0", true, false),
             ("v0.25.3-rc1", false, true),
         ] {
-            assert!(newer(release(tag, draft, rc), &local, windows)
-                .unwrap()
-                .is_none());
+            assert!(matches!(
+                newer(release(tag, draft, rc), &local, windows).unwrap(),
+                CheckOutcome::Current { latest_tag: None, .. }
+            ));
         }
         let stable = Version::parse("0.25.9").unwrap();
-        assert!(newer(release("v0.25.9", false, false), &stable, windows)
-            .unwrap()
-            .is_none());
-        assert!(newer(release("v0.25.10", false, false), &stable, windows)
-            .unwrap()
-            .is_some());
+        assert!(matches!(
+            newer(release("v0.25.9", false, false), &stable, windows).unwrap(),
+            CheckOutcome::Current { latest_tag: Some(ref tag), .. } if tag == "v0.25.9"
+        ));
+        assert!(matches!(
+            newer(release("v0.25.10", false, false), &stable, windows).unwrap(),
+            CheckOutcome::Available(_)
+        ));
         assert!(newer(release("v9.9.9/foo", false, false), &local, windows).is_err());
     }
 
@@ -1802,9 +1859,10 @@ mod tests {
         let a = release.assets[0].clone();
         release.assets.push(a.clone());
         let local = Version::parse("0.25.1").unwrap();
-        let offer = newer(release, &local, Some(("windows-x64", "zip")))
-            .unwrap()
-            .unwrap();
+        let offer = match newer(release, &local, Some(("windows-x64", "zip"))).unwrap() {
+            CheckOutcome::Available(offer) => offer,
+            CheckOutcome::Current { .. } => panic!("expected available update"),
+        };
         assert!(offer.payload.is_none());
         let sha = "a".repeat(64);
         let file = format!("{sha}  {}\n", a.name);
@@ -1843,14 +1901,17 @@ mod tests {
             label: "ghfast.top".into(),
             prefix: "https://ghfast.top/".into(),
         };
-        let offer = offer_from_sums(
+        let offer = match offer_from_sums(
             sums.as_bytes(),
             &Version::parse("0.25.11-rc1").unwrap(),
             Some(("windows-x64", "zip")),
             route.clone(),
         )
         .unwrap()
-        .unwrap();
+        {
+            CheckOutcome::Available(offer) => offer,
+            CheckOutcome::Current { .. } => panic!("expected available update"),
+        };
         assert_eq!(offer.tag, "v0.25.12");
         assert_eq!(offer.source_label, "ghfast.top");
         match offer.payload.unwrap() {
@@ -1864,15 +1925,20 @@ mod tests {
             }
             _ => panic!("expected Mirror payload"),
         }
-        // Same version returns None
-        assert!(offer_from_sums(
-            sums.as_bytes(),
-            &Version::parse("0.25.12").unwrap(),
-            Some(("windows-x64", "zip")),
-            route.clone(),
-        )
-        .unwrap()
-        .is_none());
+        // Same version returns Current while preserving the latest tag and mirror label.
+        assert!(matches!(
+            offer_from_sums(
+                sums.as_bytes(),
+                &Version::parse("0.25.12").unwrap(),
+                Some(("windows-x64", "zip")),
+                route.clone(),
+            )
+            .unwrap(),
+            CheckOutcome::Current {
+                latest_tag: Some(ref tag),
+                ref source_label,
+            } if tag == "v0.25.12" && source_label == "ghfast.top"
+        ));
         // Prerelease is rejected
         let pre = format!("{sha_win}  eclipse-windows-x64-v0.25.13-rc1.zip\n");
         assert!(offer_from_sums(

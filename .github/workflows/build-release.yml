@@ -161,7 +161,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
-      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C prefer-dynamic -C link-arg=-Wl,-rpath,$ORIGIN -C link-arg=-fuse-ld=lld"
+      RUSTFLAGS: "-C prefer-dynamic -C link-arg=-Wl,-rpath,$ORIGIN -C link-arg=-fuse-ld=lld"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -223,7 +223,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
-      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C prefer-dynamic -C link-arg=-Wl,-rpath,$ORIGIN -C link-arg=-fuse-ld=lld"
+      RUSTFLAGS: "-C prefer-dynamic -C link-arg=-Wl,-rpath,$ORIGIN -C link-arg=-fuse-ld=lld"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -250,9 +250,11 @@ jobs:
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
           rustup default "$RUST_TOOLCHAIN"
           echo "SOURCE_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)" >> "$GITHUB_ENV"
           echo "LD_LIBRARY_PATH=$(rustc --target "$LINUX_TARGET" --print target-libdir):$PWD/target/$LINUX_TARGET/release:$PWD/target/$LINUX_TARGET/release/deps:$PWD/target/$LINUX_TARGET/release/examples" >> "$GITHUB_ENV"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
+          save-always: true
           path: |
             ~/.cargo/registry
             ~/.cargo/git
@@ -522,8 +524,10 @@ jobs:
           rustup default "$RUST_TOOLCHAIN"
           rustup target add x86_64-pc-windows-gnu
           echo "SOURCE_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)" >> "$GITHUB_ENV"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
+          save-always: true
           path: |
             ~/.cargo/registry
             ~/.cargo/git
@@ -577,43 +581,43 @@ jobs:
           WIN_TARGET_DIR="$(python3 -c "import pathlib, sys; sys.path.insert(0, 'tools/windows'); import package; print(package.package_target(pathlib.Path('target'), pathlib.Path('.').resolve()))")"
           export CARGO_TARGET_DIR="$WIN_TARGET_DIR"
           cargo build --release --target x86_64-pc-windows-gnu --locked \
+            -p uu-plugin-sdk \
             -p uu-input --example windows_owned_probe \
             -p uu-gui --example windows_clipboard_probe --example video_renderer_probe \
             -p uu-media --example color_probe
-          cargo test -p uu-input --release --target x86_64-pc-windows-gnu --lib --no-run --locked --message-format=json-render-diagnostics > artifacts/input-test-build.jsonl
-          cargo test -p uu-gui --release --target x86_64-pc-windows-gnu --bin eclipse --no-run --locked --message-format=json-render-diagnostics > artifacts/gui-test-build.jsonl
-          cargo test -p uu-core --release --target x86_64-pc-windows-gnu --lib --no-run --locked --message-format=json-render-diagnostics > artifacts/core-test-build.jsonl
-          cargo test -p uu-media --release --target x86_64-pc-windows-gnu --lib --no-run --locked --message-format=json-render-diagnostics > artifacts/media-test-build.jsonl
+          # Batch all Windows unit-test binaries in one Cargo invocation alongside
+          # uu-plugin-sdk so dependency features unify once instead of recompiling
+          # uu-core's dependency tree separately.
+          cargo test --release --target x86_64-pc-windows-gnu --no-run --locked \
+            -p uu-plugin-sdk -p uu-gui --bin eclipse -p uu-core --lib -p uu-media --lib -p uu-input --lib \
+            --message-format=json-render-diagnostics > artifacts/windows-test-build.jsonl
           python3 - <<'PY'
           import json, os, shutil
           from pathlib import Path
           target_dir = Path(os.environ['CARGO_TARGET_DIR'])
           examples = target_dir / 'x86_64-pc-windows-gnu' / 'release' / 'examples'
-          messages = [json.loads(line) for line in Path('artifacts/input-test-build.jsonl').read_text().splitlines()]
-          executables = [m['executable'] for m in messages if m.get('reason') == 'compiler-artifact' and m.get('profile', {}).get('test') and m.get('executable')]
-          if len(executables) != 1:
-              raise RuntimeError('Expected exactly one freshly built input validation executable')
-          destination = Path('artifacts/validation/input-tests.exe')
-          destination.parent.mkdir(parents=True, exist_ok=True)
-          shutil.copy2(executables[0], destination)
-          shutil.copy2(examples / 'windows_clipboard_probe.exe', destination.parent / 'clipboard-probe.exe')
-          shutil.copy2(examples / 'color_probe.exe', destination.parent / 'color-probe.exe')
-          shutil.copy2(examples / 'video_renderer_probe.exe', destination.parent / 'video-renderer-probe.exe')
-          gui_messages = [json.loads(line) for line in Path('artifacts/gui-test-build.jsonl').read_text().splitlines()]
-          gui_tests = [m['executable'] for m in gui_messages if m.get('reason') == 'compiler-artifact' and m.get('profile', {}).get('test') and m.get('executable')]
-          if len(gui_tests) != 1:
-              raise RuntimeError('Expected exactly one freshly built GUI keyboard validation executable')
-          shutil.copy2(gui_tests[0], destination.parent / 'keyboard-tests.exe')
-          core_messages = [json.loads(line) for line in Path('artifacts/core-test-build.jsonl').read_text().splitlines()]
-          core_tests = [m['executable'] for m in core_messages if m.get('reason') == 'compiler-artifact' and m.get('profile', {}).get('test') and m.get('executable')]
-          if len(core_tests) != 1:
-              raise RuntimeError('Expected exactly one Windows core validation executable')
-          shutil.copy2(core_tests[0], destination.parent / 'core-tests.exe')
-          media_messages = [json.loads(line) for line in Path('artifacts/media-test-build.jsonl').read_text().splitlines()]
-          media_tests = [m['executable'] for m in media_messages if m.get('reason') == 'compiler-artifact' and m.get('profile', {}).get('test') and m.get('executable')]
-          if len(media_tests) != 1:
-              raise RuntimeError('Expected exactly one Windows media validation executable')
-          shutil.copy2(media_tests[0], destination.parent / 'media-tests.exe')
+          destination = Path('artifacts/validation')
+          destination.mkdir(parents=True, exist_ok=True)
+          shutil.copy2(examples / 'windows_clipboard_probe.exe', destination / 'clipboard-probe.exe')
+          shutil.copy2(examples / 'color_probe.exe', destination / 'color-probe.exe')
+          shutil.copy2(examples / 'video_renderer_probe.exe', destination / 'video-renderer-probe.exe')
+          messages = [json.loads(line) for line in Path('artifacts/windows-test-build.jsonl').read_text().splitlines()]
+          by_target = {}
+          for m in messages:
+              if m.get('reason') == 'compiler-artifact' and m.get('profile', {}).get('test') and m.get('executable'):
+                  name = m.get('target', {}).get('name')
+                  by_target.setdefault(name, []).append(m['executable'])
+          expected = {
+              'uu_input': 'input-tests.exe',
+              'eclipse': 'keyboard-tests.exe',
+              'uu_core': 'core-tests.exe',
+              'uu_media': 'media-tests.exe',
+          }
+          for target_name, out_name in expected.items():
+              exes = by_target.get(target_name, [])
+              if len(exes) != 1:
+                  raise RuntimeError(f'Expected exactly one freshly built {target_name} test executable, got {exes!r}')
+              shutil.copy2(exes[0], destination / out_name)
           PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
